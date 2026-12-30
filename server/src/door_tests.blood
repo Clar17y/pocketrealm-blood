@@ -1,0 +1,651 @@
+/// The web server with real sockets on this computer. The cases are those of `realm/online/door/src/tests.rt`.
+namespace realm.door
+
+const HOME: str = "http://localhost:3002"
+const PLAIN: str = "GET /a HTTP/1.1\r\nhost: a\r\n\r\n"
+const OFFER: str = "GET /socket.io/?transport=websocket HTTP/1.1\r\nhost: a\r\nconnection: keep-alive, Upgrade\r\nupgrade: websocket\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\nsec-websocket-version: 13\r\n\r\n"
+
+/// This computer, with everything that the door asks for.
+layer Here = { Bell.Live, System, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live }
+
+/// The door with its port and the requests that came while somebody read.
+struct Trial { door: Door, port: u16, came: Vec<(Ticket, realm.online.words.Request)>, still: bool }
+
+fn trial(limits: Limits, proxies: u64) -> Trial
+    needs { System, Bell, std.sys.Clock, std.sys.Poll } fails { std.os.Errno, std.sys.IoError } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001), 0)
+    let listener = std.os.tcp_listen_with(addr, std.sys.ListenOptions { backlog: 64 })?
+    let port = try std.os.port_of(listener)
+    let raw = std.os.into_raw(move listener)
+    let port = port?
+    let policy = Policy.new("http://localhost:3002,http://127.0.0.1:3002", true, proxies, false)
+    let door = Door.open(raw, limits.clone(), move policy)?
+    Trial { door: move door, port, came: [], still: false }
+}
+
+fn usual() -> Trial needs { System, Bell, std.sys.Clock, std.sys.Poll } fails { std.os.Errno, std.sys.IoError } {
+    trial(Limits {}, 1)?
+}
+
+fn Trial.end(mut me: Trial) needs { System } {
+    me.door.shut()
+    for place in 0..me.door.clients.len() { me.door.leave(place) }
+}
+
+/// A new connection that never waits, with these bytes sent.
+fn Trial.call(me: Trial, text: str) -> i32 needs { System } fails { std.os.Errno } {
+    let fd = std.os.tcp_connect(0x7f00_0001, me.port, .None)?
+    let raw = std.os.into_raw(move fd)
+    std.os.fcntl_nonblocking(raw, true)?
+    say(raw, text)?
+    raw
+}
+
+fn say(raw: i32, text: str) needs { System } fails { std.os.Errno } {
+    let sent: u64 = 0
+    while sent < text.len() { sent += send_some(raw, realm.carry.bytes(text)[sent..])? }
+}
+
+fn Trial.look(mut me: Trial, millis: u64)
+    needs { System, Bell, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    let more = me.door.look(millis)
+    me.came.append_move(move more)
+}
+
+/// What the client has received. `.None` when the server has closed the connection.
+fn hear(raw: i32, mut all: Vec<u8>) -> Option<u64> needs { System } {
+    let chunk: [u8; 16384] = [0; 16384]
+    match try std.os.Libc.read(raw, mut chunk) {
+        .Ok(n) => {
+            if n <= 0 { return .None }
+            all.push_bytes(chunk[..n.to_u64()])
+            .Some(n.to_u64())
+        }
+        .Err(why) => if waits(why) { .Some(0) } else { .None }
+    }
+}
+
+/// Everything until this text, or until the connection ends.
+fn Trial.read(mut me: Trial, raw: i32, until: str) -> str
+    needs { System, Bell, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    let all: Vec<u8> = []
+    for _ in 0..600 {
+        let text = std.text.from_utf8_lossy(all)
+        if !until.is_empty() && text.ends_with(until) { return text }
+        if hear(raw, mut all).is_none() { return std.text.from_utf8_lossy(all) }
+        me.look(5)
+    }
+    "waited too long: ${std.text.from_utf8_lossy(all)}"
+}
+
+/// The next request, at most two seconds later.
+fn Trial.next(mut me: Trial) -> Option<(Ticket, realm.online.words.Request)>
+    needs { System, Bell, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    for _ in 0..100 {
+        if !me.came.is_empty() { return .Some(me.came.remove(0) ?? { assert false }) }
+        me.look(20)
+    }
+    .None
+}
+
+/// Nobody has asked anything after some looks.
+fn Trial.quiet(mut me: Trial) -> bool needs { System, Bell, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    for _ in 0..5 { me.look(20) }
+    me.came.is_empty()
+}
+
+fn Trial.ask(mut me: Trial, text: str) -> (i32, Ticket, realm.online.words.Request)
+    needs { System, Bell, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { std.os.Errno } {
+    let raw = me.call(text)?
+    let .Some((ticket, request)) = me.next() else { assert false }
+    (raw, ticket, move request)
+}
+
+fn Trial.reply(mut me: Trial, ticket: Ticket, move answer: Answer)
+    needs { System, std.sys.Clock, std.sys.Random } {
+    let more = me.door.reply(ticket, move answer)
+    me.came.append_move(move more)
+}
+
+fn fine(body: str) -> Answer { Answer { status: 200, body: body.clone(), ..Answer.default() } }
+
+fn trace(name: str) -> realm.app.log.Trace { realm.app.log.Trace.background(name.clone(), "test") }
+
+fn has(text: str, part: str) -> bool { text.contains(part) }
+
+test "the origin of a stranger is refused before anybody hears of it" {
+    provide { Here } {
+        let t = usual()?
+        for (path, status) in [("/socket.io/?EIO=4&transport=polling", 400u32), ("/health", 500)] {
+            let raw = t.call("GET $path HTTP/1.1\r\nhost: a\r\norigin: https://blocked.invalid\r\nconnection: close\r\n\r\n")?
+            let text = t.read(raw, "")
+            assert text.starts_with("HTTP/1.1 $status ")
+            assert !has(text, "access-control-") && !has(text, "x-request-id:")
+            if status == 400 {
+                assert text.ends_with("{\"code\":3,\"message\":\"Bad request\"}")
+                assert !has(text, "etag:")
+            }
+            drop_socket(raw)
+        }
+        assert t.came.is_empty()
+        t.end()
+    }
+}
+
+test "one connection has many requests in order" {
+    provide { Here } {
+        let t = usual()?
+        // Two requests at once, and a third in pieces.
+        let (raw, first, request) = t.ask("GET /1 HTTP/1.1\r\nhost: a\r\n\r\nPOST /2 HTTP/1.1\r\nhost: a\r\ncontent-length: 2\r\n\r\nhi")?
+        assert request.path == "/1"
+        assert t.quiet()
+        Bell.answer(first, fine("one"))
+        assert t.read(raw, "one").starts_with("HTTP/1.1 200 OK\r\n")
+        let .Some((second, request)) = t.next() else { assert false }
+        assert request.path == "/2" && request.body[..] == b"hi"
+        // An answer to an old request changes nothing.
+        Bell.answer(first, fine("late"))
+        Bell.answer(second, fine("two"))
+        assert !has(t.read(raw, "two"), "late")
+        for piece in ["GET /3 HT", "TP/1.1\r\nhost: a\r\nconnection: close\r\n\r", "\n"] {
+            say(raw, piece)?
+            t.look(20)
+        }
+        let .Some((third, request)) = t.next() else { assert false }
+        assert request.path == "/3"
+        Bell.answer(third, fine("three"))
+        let end = t.read(raw, "")
+        assert has(end, "connection: close") && end.ends_with("three")
+        drop_socket(raw)
+        t.end()
+    }
+}
+
+test "a pipeline is not a disconnect, and a half close still gets an answer" {
+    provide { Here } {
+        let t = usual()?
+        let (raw, first, _) = t.ask(PLAIN)?
+        t.door.on_leave(first, trace("first"))
+        say(raw, "$PLAIN$PLAIN")?
+        assert t.quiet()
+        t.reply(first, fine("one"))
+        assert t.read(raw, "one").ends_with("one")
+        let .Some((second, _)) = t.next() else { assert false }
+        assert t.door.left().is_empty()
+        t.door.on_leave(second, trace("second"))
+        assert finish(raw)
+        assert t.quiet()
+        let left = t.door.left()
+        assert left.len() == 1 && left[0].id == "second"
+        t.reply(second, fine("two"))
+        assert t.read(raw, "two").ends_with("two")
+        let .Some((third, _)) = t.next() else { assert false }
+        t.door.on_leave(third, trace("third"))
+        assert t.quiet()
+        let left = t.door.left()
+        assert left.len() == 1 && left[0].id == "third"
+        t.reply(third, fine("three"))
+        assert t.came.is_empty()
+        assert t.read(raw, "three").ends_with("three")
+        assert t.door.left().is_empty()
+        drop_socket(raw)
+        t.end()
+    }
+}
+
+test "the end waits for the rest of a body" {
+    provide { Here } {
+        let t = usual()?
+        let raw = t.call("POST /data HTTP/1.1\r\nhost: a\r\ncontent-length: 4\r\n\r\nab")?
+        assert t.quiet() && t.door.under_way()
+        t.door.shut()
+        assert t.door.under_way()
+        say(raw, "cd")?
+        let .Some((ticket, request)) = t.next() else { assert false }
+        assert request.body[..] == b"abcd" && t.door.under_way()
+        t.reply(ticket, fine("done"))
+        assert t.came.is_empty()
+        let reply = t.read(raw, "")
+        assert reply.starts_with("HTTP/1.1 200") && has(reply, "connection: close\r\n") && reply.ends_with("done")
+        assert !t.door.under_way() && t.door.count == 0
+        drop_socket(raw)
+        t.end()
+    }
+}
+
+test "a silent client leaves and a waiting one stays" {
+    provide { Here } {
+        let t = trial(Limits { patience: 300 * MILLI, rest: 300 * MILLI, clients: 2 }, 1)?
+        let (waiting, ticket, _) = t.ask("GET /slow HTTP/1.1\r\nhost: a\r\n\r\n")?
+        let silent = t.call("GET /half")?
+        assert t.read(silent, "") == ""
+        let since = std.sys.Clock.now()
+        while std.sys.Clock.now() - since < 500 * MILLI { t.look(50) }
+        t.reply(ticket, fine("patience"))
+        assert t.read(waiting, "patience").ends_with("patience")
+        drop_socket(silent)
+        drop_socket(waiting)
+        t.end()
+    }
+}
+
+test "a full door lets go of the one that has been quiet longest" {
+    provide { Here } {
+        let t = trial(Limits { clients: 2 }, 1)?
+        let (waiting, first, _) = t.ask("GET /slow HTTP/1.1\r\nhost: a\r\n\r\n")?
+        let silent = t.call("GET /half")?
+        assert t.quiet()
+        let (third, second, request) = t.ask("GET /third HTTP/1.1\r\nhost: a\r\n\r\n")?
+        assert request.path == "/third" && t.read(silent, "") == ""
+        // Both others wait for an answer, so there is no place for a fourth.
+        let fourth = t.call("")?
+        assert t.read(fourth, "") == ""
+        t.reply(second, fine("quick"))
+        assert t.read(third, "quick").ends_with("quick")
+        t.reply(first, fine("patience"))
+        assert t.read(waiting, "patience").ends_with("patience")
+        for raw in [waiting, silent, third, fourth] { drop_socket(raw) }
+        t.end()
+    }
+}
+
+test "one address has only some of the places" {
+    provide { Here } {
+        let t = trial(Limits { address: 2 }, 1)?
+        let (first, ticket, _) = t.ask(PLAIN)?
+        let (second, _, _) = t.ask(PLAIN)?
+        let third = t.call(PLAIN)?
+        assert t.quiet()
+        let refusal = t.read(third, "")
+        assert refusal.starts_with("HTTP/1.1 429") && has(refusal, "connection: close")
+        assert refusal.ends_with("{\"error\":\"Too many connections, please try again later\",\"code\":\"RATE_LIMITED\"}")
+        // A proxy sends for many. Its connection counts for the one who sent the last request.
+        let (other, _, _) = t.ask("GET /a HTTP/1.1\r\nhost: a\r\nx-forwarded-for: 192.0.2.7\r\n\r\n")?
+        t.reply(ticket, fine("ok"))
+        drop_socket(first)
+        assert t.quiet()
+        assert t.door.count == 2
+        let (fourth, _, _) = t.ask(PLAIN)?
+        for raw in [second, third, other, fourth] { drop_socket(raw) }
+        t.end()
+    }
+}
+
+fn Trial.early(mut me: Trial, method: str, origin: str) -> str
+    needs { System, Bell, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { std.os.Errno } {
+    let raw = me.call("$method /a HTTP/1.1\r\nhost: a\r\norigin: $origin\r\nconnection: close\r\n\r\n")?
+    let text = me.read(raw, "")
+    drop_socket(raw)
+    text
+}
+
+test "a full address sends the length of its options error" {
+    provide { Here } {
+        let t = trial(Limits { address: 1 }, 1)?
+        let ok = t.early("OPTIONS", HOME)?
+        assert ok.starts_with("HTTP/1.1 204") && has(ok, "content-length: 0\r\n") && ok.ends_with("\r\n\r\n")
+        let (first, _, _) = t.ask(PLAIN)?
+        let reply = t.early("OPTIONS", HOME)?
+        let .Some((head, body)) = realm.carry.split_once(reply, "\r\n\r\n") else { assert false }
+        assert head.starts_with("HTTP/1.1 429") && has(body, "RATE_LIMITED")
+        assert std.text.lines(head).any({ line => line == "content-length: ${body.len()}" })
+        assert has(head, "retry-after: 1") && !has(head, "access-control-allow-methods")
+        drop_socket(first)
+        t.end()
+    }
+}
+
+test "only an origin error that was sent is logged" {
+    provide { Here } {
+        let t = trial(Limits { address: 1 }, 1)?
+        assert t.early("GET", "https://blocked.invalid")?.starts_with("HTTP/1.1 500")
+        let (first, _, _) = t.ask(PLAIN)?
+        let reply = t.early("GET", "https://blocked.invalid")?
+        assert reply.starts_with("HTTP/1.1 429") && !has(reply, "access-control-allow-origin")
+        let told = t.door.faults()
+        assert told.len() == 1 && told[0].0 == "" && told[0].1 == "origin"
+        drop_socket(first)
+        t.end()
+    }
+}
+
+test "a refusal that still reads takes no place of its address" {
+    provide { Here } {
+        let t = trial(Limits { address: 2 }, 1)?
+        let (a, first, _) = t.ask(PLAIN)?
+        let (b, second, _) = t.ask(PLAIN)?
+        let c = t.call("POST /c HTTP/1.1\r\nhost: a\r\ncontent-length: 2\r\n\r\nx")?
+        assert t.quiet()
+        assert t.read(c, "").starts_with("HTTP/1.1 429")
+        for (raw, ticket) in [(a, first), (b, second)] {
+            t.reply(ticket, fine("first"))
+            say(raw, PLAIN)?
+            let .Some((next, _)) = t.next() else { assert false }
+            t.reply(next, fine("again"))
+            assert t.read(raw, "again").ends_with("again")
+        }
+        // A changes its address. The fourth can take its place even while C is still being read.
+        say(a, "GET /a HTTP/1.1\r\nhost: a\r\nx-forwarded-for: 192.0.2.7\r\n\r\n")?
+        let .Some((moved, _)) = t.next() else { assert false }
+        assert moved.address() != first.address()
+        let (d, fourth, _) = t.ask(PLAIN)?
+        assert fourth.address() == second.address()
+        for raw in [a, b, c, d] { drop_socket(raw) }
+        t.end()
+    }
+}
+
+fn Trial.counted(mut me: Trial, ticket: Ticket, most: u32) -> bool needs { std.sys.Clock } {
+    match me.door.limit(ticket, "trial", most, 60, "Later") {
+        .Some(answer) => answer.status == 429
+        .None => false
+    }
+}
+
+test "a limit counts for the address of somebody who has left" {
+    provide { Here } {
+        let t = usual()?
+        let raws: Vec<i32> = []
+        let tickets: Vec<Ticket> = []
+        for address in ["192.0.2.7:4711", "192.0.2.7", "[2001:db8::1]:4711", "2001:db8::1"] {
+            let (raw, ticket, _) = t.ask("GET /a HTTP/1.1\r\nhost: a\r\nx-forwarded-for: $address\r\n\r\n")?
+            raws.push(raw)
+            tickets.push(ticket)
+        }
+        t.reply(tickets[0], fine("gone"))
+        assert !t.counted(tickets[0], 2) && !t.counted(tickets[0], 2) && t.counted(tickets[0], 2)
+        // The same address without its port, and then another one.
+        assert t.counted(tickets[1], 2)
+        assert !t.counted(tickets[2], 2) && !t.counted(tickets[3], 2) && t.counted(tickets[3], 2)
+        for raw in raws { drop_socket(raw) }
+        t.end()
+    }
+}
+
+test "the first trusted proxy has seen the sender" {
+    provide { Here } {
+        let cases: Vec<(u64, str, str)> = [
+            (1, "x-forwarded-for: 192.0.2.1, 192.0.2.7\r\n", "192.0.2.7"),
+            (2, "x-forwarded-for: 192.0.2.1, 192.0.2.7, 192.0.2.3\r\n", "192.0.2.7"),
+            (2, "x-forwarded-for: 192.0.2.1, 192.0.2.7\r\nx-forwarded-for: 192.0.2.3\r\n", "192.0.2.7"),
+            // Somebody has come past the first proxy.
+            (2, "x-forwarded-for: 192.0.2.7\r\n", "192.0.2.7"),
+            (2, "x-forwarded-for: unknown, 192.0.2.3\r\n", "127.0.0.1"),
+            (1, "", "127.0.0.1"),
+        ]
+        for (proxies, forwarded, seen) in cases {
+            let t = trial(Limits {}, proxies)?
+            let (one, first, _) = t.ask("GET /a HTTP/1.1\r\nhost: a\r\n$forwarded\r\n")?
+            let (two, second, _) = t.ask("GET /a HTTP/1.1\r\nhost: a\r\nx-forwarded-for: $seen\r\n\r\n")?
+            assert !t.counted(first, 1) && t.counted(second, 1)
+            drop_socket(one)
+            drop_socket(two)
+            t.end()
+        }
+    }
+}
+
+test "a slow reader gets everything as long as it moves" {
+    provide { Here } {
+        for (whole, complete) in [(20u64, true), (1, false)] {
+            let t = trial(Limits { patience: 400 * MILLI, whole: whole * SECOND }, 1)?
+            let (slow, ticket, _) = t.ask("GET /a HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n")?
+            t.reply(ticket, fine(std.text.repeat("x", 48 * 1024 * 1024)))
+            let got: u64 = 0
+            // At most 20 MiB in a second, so that it takes longer than the patience and the shorter limit.
+            loop {
+                t.look(0)
+                std.sys.Clock.sleep(std.time.millis(12))
+                let part: Vec<u8> = []
+                let over = false
+                while part.len() < 256 * 1024 && !over {
+                    match hear(slow, mut part) {
+                        .Some(n) => if n == 0 { break }
+                        .None => over = true
+                    }
+                }
+                got += part.len()
+                if over { break }
+            }
+            assert got > 48 * 1024 * 1024 == complete
+            drop_socket(slow)
+            t.end()
+        }
+    }
+}
+
+test "a long answer waits for a slow reader" {
+    provide { Here } {
+        let t = usual()?
+        let (raw, ticket, _) = t.ask("GET /long HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n")?
+        t.reply(ticket, fine(std.text.repeat("x", 8 * 1024 * 1024)))
+        let (other, second, request) = t.ask("GET /other HTTP/1.1\r\nhost: a\r\n\r\n")?
+        assert request.path == "/other"
+        t.reply(second, fine("short"))
+        assert t.read(other, "short").ends_with("short")
+        let all: Vec<u8> = []
+        while hear(raw, mut all) is .Some(n) { if n == 0 { t.look(5) } }
+        assert all.len() > 8 * 1024 * 1024 && all[all.len() - 4..] == b"xxxx"
+        drop_socket(raw)
+        drop_socket(other)
+        t.end()
+    }
+}
+
+test "a refused offer finishes the error and discards later bytes" {
+    provide { Here } {
+        let t = usual()?
+        let (raw, ticket, request) = t.ask(OFFER)?
+        assert request.upgrade
+        say(raw, "GET /after HTTP/1.1\r\nhost: a\r\n\r\n")?
+        t.reply(ticket, Answer { status: 503, later: .Some(2), ..fine("busy") })
+        let reply = t.read(raw, "")
+        assert reply.starts_with("HTTP/1.1 503") && has(reply, "retry-after: 2") && reply.ends_with("busy")
+        assert t.quiet()
+        drop_socket(raw)
+        t.end()
+    }
+}
+
+fn is_closed(events: [Event], ticket: Ticket) -> bool {
+    events.len() == 1 && match events[0] {
+        .Closed(who) => who == ticket
+        .Bytes(_, _) => false
+    }
+}
+
+test "an upgrade keeps early bytes and closes in order" {
+    provide { Here } {
+        let t = usual()?
+        let (raw, ticket, request) = t.ask("${OFFER}abc")?
+        assert request.upgrade && t.door.accept(ticket) && !t.door.accept(ticket)
+        let received: Vec<u8> = []
+        for _ in 0..20 {
+            for event in move t.door.events() {
+                let .Bytes(who, part) = move event else { assert false }
+                assert who == ticket
+                received.push_bytes(part)
+            }
+            if received.len() >= 3 { break }
+            t.look(50)
+        }
+        assert received[..] == b"abc"
+        assert t.door.send(ticket, b"xyz")
+        t.door.close(ticket)
+        assert !t.door.send(ticket, b"late")
+        for _ in 0..20 { if t.door.count > 0 { t.look(50) } }
+        assert is_closed(t.door.events(), ticket)
+        let reply = t.read(raw, "")
+        assert reply.starts_with("HTTP/1.1 101") && has(reply, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") && reply.ends_with("xyz")
+
+        let (next, second, _) = t.ask(OFFER)?
+        assert t.door.accept(second) && !t.door.send(ticket, b"old")
+        assert !t.door.send(second, Vec.filled(256 * 1024 + 1, 0u8))
+        assert t.door.count == 0 && is_closed(t.door.events(), second)
+        drop_socket(raw)
+        drop_socket(next)
+        t.end()
+    }
+}
+
+test "continue, then a body in pieces, then the next request" {
+    provide { Here } {
+        let t = usual()?
+        let raw = t.call("POST /data HTTP/1.1\r\nhost: a\r\nexpect: 100-continue\r\ntransfer-encoding: chunked\r\ncontent-type: application/json\r\n\r\n")?
+        assert t.read(raw, "\r\n\r\n") == "HTTP/1.1 100 Continue\r\n\r\n"
+        let rest = "1\r\n{\r\n1\r\n}\r\n0\r\n\r\nHEAD /after HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n"
+        for i in 0..rest.len() {
+            say(raw, rest[i..i + 1].clone())?
+            t.look(0)
+        }
+        let .Some((ticket, request)) = t.next() else { assert false }
+        assert request.body[..] == b"{}"
+        t.reply(ticket, fine("done"))
+        let .Some((ticket, request)) = t.next() else { assert false }
+        assert request.method == .Head && request.path == "/after"
+        t.reply(ticket, fine("hidden"))
+        let all = t.read(raw, "")
+        assert has(all, "doneHTTP/1.1 200 OK") && has(all, "content-length: 6") && !has(all, "hidden")
+        drop_socket(raw)
+        t.end()
+    }
+}
+
+fn Trial.page(mut me: Trial, path: str, move headers: Vec<(str, str)>) -> str
+    needs { System, Bell, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { std.os.Errno } {
+    let (raw, ticket, _) = me.ask("GET $path HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n")?
+    me.reply(ticket, Answer { headers: move headers, ..fine("body") })
+    let text = me.read(raw, "")
+    drop_socket(raw)
+    text
+}
+
+test "headers of an answer replace ours and cannot begin another" {
+    provide { Here } {
+        let t = usual()?
+        let plain = t.page("/api/v1/zones", [])?
+        assert has(plain, "cache-control: private, max-age=60\r\n") && has(plain, "etag: W/")
+        let timed = t.page("/api/v1/zones", [("Cache-Control", "no-store"), ("Content-Length", "1"), ("Date", "never")])?
+        assert has(timed, "cache-control: no-store\r\n") && !has(timed, "max-age=60")
+        assert has(timed, "content-length: 4\r\n") && !has(timed, "never") && has(timed, "etag: W/")
+        let page = t.page("/page", [
+            ("content-type", "text/html; charset=utf-8"), ("content-security-policy", "default-src 'none'"),
+        ])?
+        assert has(page, "content-type: text/html; charset=utf-8\r\n") && !has(page, "application/json")
+        assert !has(page, "etag") && !has(page, "'self'") && has(page, "vary: Origin, Accept-Encoding\r\n")
+        let lines = t.page("/lines", [("content-type", "application/x-ndjson; charset=utf-8"), ("x-truncated", "true")])?
+        assert has(lines, "vary: Origin\r\n") && has(lines, "x-truncated: true\r\n") && !has(lines, "etag")
+        let broken = t.page("/page", [("x-one\r\nx-two", "1"), ("x-three", "1\r\nx-four: 2"), ("", "x-five")])?
+        for part in ["x-one", "x-two", "x-three", "x-four", "x-five"] { assert !has(broken, part) }
+        t.end()
+    }
+}
+
+test "a polling body that is too long is not a fault of the server" {
+    provide { Here } {
+        let t = usual()?
+        let raw = t.call("POST /socket.io/ HTTP/1.1\r\nhost: a\r\ncontent-length: 1000001\r\n\r\n")?
+        assert t.quiet()
+        let reply = t.read(raw, "")
+        assert reply.starts_with("HTTP/1.1 413") && has(reply, "cache-control: no-store\r\n")
+        assert t.door.faults().is_empty()
+        drop_socket(raw)
+        t.end()
+    }
+}
+
+test "a refusal of the door is told once" {
+    provide { Here } {
+        let t = usual()?
+        let raw = t.call("POST /data HTTP/1.1\r\nhost: a\r\ncontent-type: application/json\r\ncontent-length: 1\r\nx-request-id: 00000000-0000-4000-8000-000000000001\r\nconnection: close\r\n\r\n{")?
+        let told: Vec<(str, str)> = []
+        for _ in 0..10 {
+            t.look(20)
+            let more = t.door.faults()
+            told.append_move(move more)
+        }
+        assert t.came.is_empty() && told.len() == 1
+        assert told[0].0 == "00000000-0000-4000-8000-000000000001" && told[0].1 == "json"
+        assert t.read(raw, "").starts_with("HTTP/1.1 500")
+        drop_socket(raw)
+        t.end()
+    }
+}
+
+test "whoever holds most leaves, and some places are never streams" {
+    provide { Here } {
+        let t = trial(Limits { clients: 8, extra: 100_000 }, 1)?
+        let raws: Vec<i32> = []
+        let tickets: Vec<Ticket> = []
+        for _ in 0..7 {
+            let (raw, ticket, _) = t.ask(OFFER)?
+            assert t.door.accept(ticket)
+            raws.push(raw)
+            tickets.push(ticket)
+        }
+        let (eighth, ticket, _) = t.ask(OFFER)?
+        assert !t.door.accept(ticket)
+        t.reply(ticket, Answer { status: 400, ..fine("full") })
+        assert t.read(eighth, "full").starts_with("HTTP/1.1 400")
+        let (a, b, c) = (tickets[0], tickets[1], tickets[2])
+        t.door.hold(a, 90_000)
+        t.door.hold(b, 40_000)
+        assert t.door.events().is_empty()
+        // The second one crosses the limit, but the first one has more.
+        t.door.hold(b, 60_000)
+        assert is_closed(t.door.events(), a)
+        assert !t.door.send(a, b"x") && t.door.send(b, b"x")
+        t.door.hold(b, 0)
+        t.door.hold(c, 110_000)
+        assert t.door.events().is_empty() && t.door.send(c, b"x")
+        for raw in raws { drop_socket(raw) }
+        drop_socket(eighth)
+        t.end()
+    }
+}
+
+test "the limit of a route replaces the general one only when it is reached" {
+    provide { Here } {
+        let t = usual()?
+        t.door.policy.still = true
+        for i in 0u32..=11 {
+            let (raw, ticket, _) = t.ask("POST /api/v1/auth/login HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n")?
+            let refusal: Option<Answer> = if i == 0 { .None } else {
+                t.door.limit(ticket, "login", 10, 900, "Too many login attempts, please try again later")
+            }
+            assert refusal.is_some() == (i == 11)
+            let answer = refusal.unwrap_or(fine("ok"))
+            t.reply(ticket, move answer)
+            let reply = t.read(raw, "")
+            if i == 0 { assert has(reply, "ratelimit-policy: 120;w=60") } else {
+                assert has(reply, "ratelimit-policy: 10;w=900") && !has(reply, "ratelimit-policy: 120")
+            }
+            if i == 11 {
+                assert has(reply, "429 Too Many Requests") && has(reply, "retry-after: 900")
+                assert reply.ends_with("{\"error\":\"Too many login attempts, please try again later\",\"code\":\"RATE_LIMITED\"}")
+            }
+            drop_socket(raw)
+        }
+        t.end()
+    }
+}
+
+test "the window for new live sessions belongs to the address of the request" {
+    provide { Here } {
+        let t = trial(Limits { openings: 2 }, 1)?
+        let raws: Vec<i32> = []
+        let tickets: Vec<Ticket> = []
+        for address in ["192.0.2.7:4711", "192.0.2.7", "192.0.2.8"] {
+            let (raw, ticket, _) = t.ask("GET /socket.io/ HTTP/1.1\r\nhost: a\r\nx-forwarded-for: $address\r\n\r\n")?
+            raws.push(raw)
+            tickets.push(ticket)
+        }
+        let (a, b, c) = (tickets[0], tickets[1], tickets[2])
+        assert t.door.opening(a, 0).is_none() && t.door.opening(b, 0).is_none()
+        let refused = t.door.opening(a, 999)
+        assert refused is .Some(_) && t.door.opening(c, 999).is_none()
+        assert t.door.opening(a, 1000).is_none()
+        for raw in raws { drop_socket(raw) }
+        t.end()
+    }
+}
