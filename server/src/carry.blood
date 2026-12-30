@@ -1,0 +1,486 @@
+/// Small pieces of Rust's library that Blood's own library spells or decides differently. The modules written by
+/// tools/carry call them, so everything here does exactly what its Rust counterpart does.
+namespace realm.carry
+
+// Rattle fails with plain texts, numbers and places. Blood wants a type of its own for each.
+struct Why { text: str }
+struct Code { code: u16 }
+struct Place { place: u64 }
+struct Unreadable {}
+
+// Closures
+
+/// Runs a closure at once, so that `return` and `?` inside it end only the closure.
+fn now<T>(f: () -> T fails E) -> T fails E { f()? }
+
+// Lists
+
+fn at<T>(xs: [T], i: u64) -> Option<view T> { if i < xs.len() { .Some(xs[i]) } else { .None } }
+
+fn first<T>(xs: [T]) -> Option<view T> { if xs.len() > 0 { .Some(xs[0]) } else { .None } }
+
+fn last<T>(xs: [T]) -> Option<view T> { if xs.len() > 0 { .Some(xs[xs.len() - 1]) } else { .None } }
+
+fn part<T>(xs: [T], n: u64) -> [T] { xs[..std.num.min(n, xs.len())] }
+
+fn rest<T>(xs: [T], n: u64) -> [T] { xs[std.num.min(n, xs.len())..] }
+
+/// The items from `lo` up to `hi`, or nothing if the list does not have them.
+fn between<T: std.Clone>(xs: [T], lo: u64, hi: u64) -> Option<Vec<T>> {
+    if lo <= hi && hi <= xs.len() { .Some(xs[lo..hi].to_vec()) } else { .None }
+}
+
+fn list<T: std.Clone>(xs: [T]) -> Vec<T> { xs.to_vec() }
+
+fn same<T: std.Eq>(a: [T], b: [T]) -> bool { a == b }
+
+fn contains<T: std.Eq>(xs: [T], x: T) -> bool {
+    for y in xs { if y == x { return true } }
+    false
+}
+
+fn extend<T: std.Clone>(mut v: Vec<T>, xs: [T]) { for x in xs { v.push(x.clone()) } }
+
+fn append<T: std.Storable>(mut v: Vec<T>, mut more: Vec<T>) { v.append_move(std.mem.take(mut more)) }
+
+fn insert<T>(mut v: Vec<T>, i: u64, move x: T) {
+    let done = (try v.insert(i, move x)).is_ok()
+    assert done
+}
+
+fn remove<T: std.Clone>(mut v: Vec<T>, i: u64) -> T {
+    let x = v[i].clone()
+    let _ = v.try_remove(i)
+    x
+}
+
+fn resize<T: std.Clone>(mut v: Vec<T>, n: u64, move x: T) {
+    v.truncate(n)
+    while v.len() < n { v.push(x.clone()) }
+}
+
+fn binary_search<T: std.Ord>(xs: [T], x: T) -> u64 fails { Place } {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match xs[mid].cmp(x) {
+            .Less => { lo = mid + 1 }
+            .Equal => { return mid }
+            .Greater => { hi = mid }
+        }
+    }
+    fail Place { place: lo }
+}
+
+/// The first of the smallest items.
+fn min_by_key<T, K: std.Ord>(xs: [T], key: (T) -> K) -> Option<view T> {
+    let best: Option<view T> = .None
+    for x in xs {
+        if best is .Some(b) && key(x).cmp(key(b)) != .Less { continue }
+        best = .Some(x)
+    }
+    best
+}
+
+/// The last of the largest items.
+fn max_by_key<T, K: std.Ord>(xs: [T], key: (T) -> K) -> Option<view T> {
+    let best: Option<view T> = .None
+    for x in xs {
+        if best is .Some(b) && key(x).cmp(key(b)) == .Less { continue }
+        best = .Some(x)
+    }
+    best
+}
+
+fn min_by<T>(xs: [T], order: (T, T) -> Ordering) -> Option<view T> {
+    let best: Option<view T> = .None
+    for x in xs {
+        if best is .Some(b) && order(x, b) != .Less { continue }
+        best = .Some(x)
+    }
+    best
+}
+
+fn max_by<T>(xs: [T], order: (T, T) -> Ordering) -> Option<view T> {
+    let best: Option<view T> = .None
+    for x in xs {
+        if best is .Some(b) && order(x, b) == .Less { continue }
+        best = .Some(x)
+    }
+    best
+}
+
+fn list_starts_with<T: std.Eq>(xs: [T], start: [T]) -> bool {
+    xs.len() >= start.len() && same(xs[..start.len()], start)
+}
+
+/// A list with a place in it: an iterator that is kept in a name.
+struct Walk<T> { items: Vec<T>, at: u64 }
+
+fn walk<T>(move items: Vec<T>) -> Walk<T> { Walk { items: move items, at: 0 } }
+
+fn Walk.next<T: std.Clone>(mut w: Walk<T>) -> Option<T> {
+    let x = w.items.get_cloned(w.at)
+    if x.is_some() { w.at += 1 }
+    x
+}
+
+fn Walk.peek<T>(w: Walk<T>) -> Option<view T> { w.items.get_view(w.at) }
+
+fn Walk.next_if<T: std.Clone>(mut w: Walk<T>, fits: (T) -> bool) -> Option<T> {
+    let x = w.items.get_cloned(w.at)
+    if x is .Some(v) && fits(v) {
+        w.at += 1
+        x
+    } else { .None }
+}
+
+// Maps and sets, sorted by key
+
+struct TreeMap<K, V> { keys: Vec<K>, vals: Vec<V> }
+
+fn TreeMap.new<K, V>() -> TreeMap<K, V> { TreeMap { keys: [], vals: [] } }
+
+/// Where a key is.
+fn TreeMap.spot<K: std.Ord, V>(m: TreeMap<K, V>, key: K) -> Option<u64> { (try binary_search(m.keys, key)).ok() }
+
+fn TreeMap.get<K: std.Ord, V>(m: TreeMap<K, V>, key: K) -> Option<view V> {
+    match m.spot(key) {
+        .Some(i) => .Some(m.vals[i])
+        .None => .None
+    }
+}
+
+fn TreeMap.has<K: std.Ord, V>(m: TreeMap<K, V>, key: K) -> bool { m.spot(key).is_some() }
+
+/// Where a key is, after adding it with a first value if it was missing.
+fn TreeMap.slot<K: std.Ord, V>(mut m: TreeMap<K, V>, move key: K, move start: V) -> u64 {
+    match try binary_search(m.keys, key) {
+        .Ok(i) => i
+        .Err(e) => {
+            let i = e.place
+            insert(mut m.keys, i, move key)
+            insert(mut m.vals, i, move start)
+            i
+        }
+    }
+}
+
+fn TreeMap.put<K: std.Ord, V>(mut m: TreeMap<K, V>, move key: K, move value: V) {
+    match try binary_search(m.keys, key) {
+        .Ok(i) => { m.vals[i] = move value }
+        .Err(e) => {
+            let i = e.place
+            insert(mut m.keys, i, move key)
+            insert(mut m.vals, i, move value)
+        }
+    }
+}
+
+fn TreeMap.insert<K: std.Ord, V: std.Clone>(mut m: TreeMap<K, V>, move key: K, move value: V) -> Option<V> {
+    let old: Option<V> = match m.spot(key) {
+        .Some(i) => .Some(m.vals[i].clone())
+        .None => .None
+    }
+    m.put(move key, move value)
+    old
+}
+
+fn TreeMap.remove<K: std.Ord, V>(mut m: TreeMap<K, V>, key: K) -> Option<V> {
+    match m.spot(key) {
+        .Some(i) => {
+            let _ = m.keys.try_remove(i)
+            m.vals.try_remove(i)
+        }
+        .None => .None
+    }
+}
+
+fn TreeMap.clear<K, V>(mut m: TreeMap<K, V>) {
+    m.keys.clear()
+    m.vals.clear()
+}
+
+struct TreeSet<T> { items: Vec<T> }
+
+fn TreeSet.new<T>() -> TreeSet<T> { TreeSet { items: [] } }
+
+fn TreeSet.has<T: std.Ord>(s: TreeSet<T>, x: T) -> bool { (try binary_search(s.items, x)).is_ok() }
+
+fn TreeSet.insert<T: std.Ord>(mut s: TreeSet<T>, move x: T) -> bool {
+    match try binary_search(s.items, x) {
+        .Ok(_) => false
+        .Err(e) => {
+            insert(mut s.items, e.place, move x)
+            true
+        }
+    }
+}
+
+fn TreeSet.remove<T: std.Ord>(mut s: TreeSet<T>, x: T) -> bool {
+    match try binary_search(s.items, x) {
+        .Ok(i) => s.items.try_remove(i).is_some()
+        .Err(_) => false
+    }
+}
+
+// Whole numbers
+
+fn u8(x: u8) -> u8 { x }
+fn u16(x: u16) -> u16 { x }
+fn u32(x: u32) -> u32 { x }
+fn u64(x: u64) -> u64 { x }
+fn i32(x: i32) -> i32 { x }
+fn i64(x: i64) -> i64 { x }
+fn f64(x: f64) -> f64 { x }
+
+fn u64_to_u64(x: u64) -> u64 fails { Unreadable } { x }
+fn u64_to_i64(x: u64) -> i64 fails { Unreadable } { if x <= 0x7fff_ffff_ffff_ffff { x.to_i64() } else { fail Unreadable {} } }
+fn u64_to_u32(x: u64) -> u32 fails { Unreadable } { if x <= 0xffff_ffff { x.to_u32() } else { fail Unreadable {} } }
+fn u64_to_i32(x: u64) -> i32 fails { Unreadable } { if x <= 0x7fff_ffff { x.to_i32() } else { fail Unreadable {} } }
+fn u32_to_i32(x: u32) -> i32 fails { Unreadable } { if x <= 0x7fff_ffff { x.to_i32() } else { fail Unreadable {} } }
+fn i32_to_u32(x: i32) -> u32 fails { Unreadable } { if x >= 0 { x.to_u32() } else { fail Unreadable {} } }
+fn i64_to_u64(x: i64) -> u64 fails { Unreadable } { if x >= 0 { x.to_u64() } else { fail Unreadable {} } }
+fn i64_to_u32(x: i64) -> u32 fails { Unreadable } { if x >= 0 && x <= 0xffff_ffff { x.to_u32() } else { fail Unreadable {} } }
+fn i64_to_i32(x: i64) -> i32 fails { Unreadable } { if x >= -0x8000_0000 && x <= 0x7fff_ffff { x.to_i32() } else { fail Unreadable {} } }
+
+fn saturating_add_u8(a: u8, b: u8) -> u8 { std.num.min(a.to_u32() + b.to_u32(), 255).to_u8() }
+fn saturating_sub_u8(a: u8, b: u8) -> u8 { if a > b { a - b } else { 0 } }
+
+/// Rounds towards minus infinity for a positive `b`, as Rust's `div_euclid` does.
+fn div_euclid_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b >= 0 { q } else if b > 0 { q - 1 } else { q + 1 }
+}
+
+fn rem_euclid_i64(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r >= 0 { r } else if b > 0 { r + b } else { r - b }
+}
+
+fn to_be_bytes_u16(x: u16) -> [u8; 2] { [(x >> 8).to_u8(), x.to_u8()] }
+
+fn to_be_bytes_u32(x: u32) -> [u8; 4] { [(x >> 24).to_u8(), (x >> 16).to_u8(), (x >> 8).to_u8(), x.to_u8()] }
+
+fn to_be_bytes_u64(x: u64) -> [u8; 8] {
+    let a = to_be_bytes_u32((x >> 32).to_u32())
+    let b = to_be_bytes_u32(x.to_u32())
+    [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
+}
+
+fn to_le_bytes_i32(x: i32) -> [u8; 4] {
+    let u = x.to_u32()
+    [u.to_u8(), (u >> 8).to_u8(), (u >> 16).to_u8(), (u >> 24).to_u8()]
+}
+
+fn from_be_bytes_u32(b: [u8; 4]) -> u32 {
+    (b[0].to_u32() << 24) | (b[1].to_u32() << 16) | (b[2].to_u32() << 8) | b[3].to_u32()
+}
+
+fn from_le_bytes_u64(b: [u8; 8]) -> u64 {
+    let x: u64 = 0
+    for i in 0u64..8 { x = x | (b[i].to_u64() << (8 * i)) }
+    x
+}
+
+fn bytes_3(b: [u8]) -> [u8; 3] fails { Unreadable } { if b.len() == 3 { [b[0], b[1], b[2]] } else { fail Unreadable {} } }
+
+fn parse_u8(s: str) -> u8 fails { Unreadable } { std.num.parse_u8(s) ?? fail Unreadable {} }
+fn parse_u16(s: str) -> u16 fails { Unreadable } { std.num.parse_u16(s) ?? fail Unreadable {} }
+fn parse_u32(s: str) -> u32 fails { Unreadable } { std.num.parse_u32(s) ?? fail Unreadable {} }
+fn parse_u64(s: str) -> u64 fails { Unreadable } { std.num.parse_u64(s) ?? fail Unreadable {} }
+fn parse_i32(s: str) -> i32 fails { Unreadable } { std.num.parse_i32(s) ?? fail Unreadable {} }
+fn parse_i64(s: str) -> i64 fails { Unreadable } { std.num.parse_i64(s) ?? fail Unreadable {} }
+fn parse_f64(s: str) -> f64 fails { Unreadable } { std.num.parse_f64(s) ?? fail Unreadable {} }
+
+fn parse_u32_radix(s: str, radix: u32) -> u32 fails { Unreadable } {
+    let x = std.num.parse_u64_radix(s, radix.to_u8()) ?? fail Unreadable {}
+    u64_to_u32(x)?
+}
+
+/// At least `width` digits, with zeros in front.
+fn padded(x: u64, width: u64) -> str {
+    let s = ""
+    s.push_pad_start("$x", width, std.text.Char('0'))
+    s
+}
+
+// Fractions
+
+/// `{}` in Rust: the shortest digits that read back the same, never with an exponent, whole numbers without a point.
+fn number(x: f64) -> str {
+    let s = ""
+    s.push_f64_shortest_compact(x)
+    let e = s.find("e") ?? return s
+    let negative = s.starts_with("-")
+    let from: u64 = if negative { 1 } else { 0 }
+    let digits = ""
+    for c in s[from..e].chars() { if c != '.' { digits.push_char(c) } }
+    let exponent = std.num.parse_i64(s[e + 1..]) ?? return s
+    let out = if negative { "-" } else { "" }
+    if exponent < 0 {
+        out.push("0.")
+        out.push(std.text.repeat("0", (-exponent).to_u64() - 1))
+        out.push(digits)
+    } else {
+        out.push(digits)
+        out.push(std.text.repeat("0", exponent.to_u64() + 1 - digits.len()))
+    }
+    out
+}
+
+/// `{:.n}` in Rust: exactly so many digits after the point, halves to the even digit.
+fn fixed(x: f64, n: u64) -> str { std.text.fmt_f64_fixed_ties_even(x, n) }
+
+// Characters
+
+fn code(c: std.text.Char) -> u32 { c }
+
+fn char(b: u8) -> std.text.Char { std.text.Char(b.to_u32()) }
+
+fn letter(c: std.text.Char) -> str { std.text.from_scalar(c) }
+
+fn digit(c: std.text.Char, radix: u32) -> Option<u32> {
+    let n: u32 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'z' { c - 'a' + 10 } else if c >= 'A' && c <= 'Z' {
+        c - 'A' + 10
+    } else { return .None }
+    if n < radix { .Some(n) } else { .None }
+}
+
+fn char_is_ascii_digit(c: std.text.Char) -> bool { c >= '0' && c <= '9' }
+
+fn char_is_ascii_alphabetic(c: std.text.Char) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+
+fn char_is_ascii_alphanumeric(c: std.text.Char) -> bool { char_is_ascii_digit(c) || char_is_ascii_alphabetic(c) }
+
+fn char_to_ascii_uppercase(c: std.text.Char) -> std.text.Char { if c >= 'a' && c <= 'z' { std.text.Char(c - 32) } else { c } }
+
+fn char_to_ascii_lowercase(c: std.text.Char) -> std.text.Char { if c >= 'A' && c <= 'Z' { std.text.Char(c + 32) } else { c } }
+
+fn char_len_utf8(c: std.text.Char) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 } }
+
+fn char_len_utf16(c: std.text.Char) -> u64 { if c < 0x10000 { 1 } else { 2 } }
+
+// Text
+
+/// The bytes of a text, to look at.
+fn bytes(s: str) -> [u8] { s }
+
+fn split_once(s: str, sep: str) -> Option<(str, str)> {
+    let i = s.find(sep) ?? return .None
+    .Some((s[..i].clone(), s[i + sep.len()..].clone()))
+}
+
+fn rsplit_once(s: str, sep: str) -> Option<(str, str)> {
+    let i = s.rfind(sep) ?? return .None
+    .Some((s[..i].clone(), s[i + sep.len()..].clone()))
+}
+
+fn rsplit(s: str, sep: str) -> Vec<str> {
+    let parts = std.text.split(s, sep)
+    parts.reverse()
+    parts
+}
+
+fn splitn(s: str, n: u64, sep: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let left = s.clone()
+    while out.len() + 1 < n && split_once(left, sep) is .Some((a, b)) {
+        out.push(a.clone())
+        left = b.clone()
+    }
+    if n > 0 { out.push(move left) }
+    out
+}
+
+fn split_where(s: str, cut: (std.text.Char) -> bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let part = ""
+    for c in s.chars() { if cut(c) { out.push(std.mem.take(mut part)) } else { part.push_char(c) } }
+    out.push(move part)
+    out
+}
+
+fn find_char(s: str, fits: (std.text.Char) -> bool) -> Option<u64> {
+    let i: u64 = 0
+    for c in s.chars() {
+        if fits(c) { return .Some(i) }
+        i += char_len_utf8(c)
+    }
+    .None
+}
+
+fn any_char(s: str, fits: (std.text.Char) -> bool) -> bool { find_char(s, fits).is_some() }
+
+fn first_char(s: str, fits: (std.text.Char) -> bool) -> bool {
+    for c in s.chars() { return fits(c) }
+    false
+}
+
+fn trim_start_matches(s: str, cut: (std.text.Char) -> bool) -> str {
+    let from: u64 = 0
+    for c in s.chars() {
+        if !cut(c) { break }
+        from += char_len_utf8(c)
+    }
+    s[from..]
+}
+
+fn trim_end_matches(s: str, cut: (std.text.Char) -> bool) -> str {
+    let to: u64 = 0
+    let i: u64 = 0
+    for c in s.chars() {
+        i += char_len_utf8(c)
+        if !cut(c) { to = i }
+    }
+    s[..to]
+}
+
+fn trim_matches(s: str, cut: (std.text.Char) -> bool) -> str { trim_end_matches(trim_start_matches(s, cut), cut) }
+
+fn trim_end_text(s: str, end: str) -> str {
+    let to = s.len()
+    while end.len() > 0 && s[..to].ends_with(end) { to -= end.len() }
+    s[..to]
+}
+
+/// Spaces as Unicode knows them, not only the ASCII ones.
+fn trim(s: str) -> str { trim_matches(s, { c => std.text.is_whitespace(c) }) }
+
+fn trim_start(s: str) -> str { trim_start_matches(s, { c => std.text.is_whitespace(c) }) }
+
+fn trim_end(s: str) -> str { trim_end_matches(s, { c => std.text.is_whitespace(c) }) }
+
+/// The words between spaces as Unicode knows them.
+fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in move split_where(s, { c => std.text.is_whitespace(c) }) { if !w.is_empty() { out.push(move w) } }
+    out
+}
+
+fn replacen(s: str, old: str, with: str, n: u64) -> str {
+    let out = ""
+    let left = s.clone()
+    let done: u64 = 0
+    while done < n && split_once(left, old) is .Some((a, b)) {
+        out.push(a)
+        out.push(with)
+        left = b.clone()
+        done += 1
+    }
+    out.push(left)
+    out
+}
+
+fn utf16(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in s.chars() {
+        if c < 0x10000 { out.push(c.to_u16()) } else {
+            let x = c - 0x10000
+            out.push((0xd800 + (x >> 10)).to_u16())
+            out.push((0xdc00 + (x & 0x3ff)).to_u16())
+        }
+    }
+    out
+}

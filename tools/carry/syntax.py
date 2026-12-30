@@ -10,9 +10,14 @@ class Node:
         self.k = k
         self.pos = pos
         self.__dict__.update(fields)
+        self.names = tuple(fields)
+
+    def parts(self):
+        """What the source says, without what later steps have noted on the node."""
+        return [(n, self.__dict__[n]) for n in self.names]
 
     def __repr__(self):
-        rest = ", ".join(f"{n}={v!r}" for n, v in self.__dict__.items() if n not in ("k", "pos") and v not in (None, [], ()))
+        rest = ", ".join(f"{n}={v!r}" for n, v in self.__dict__.items() if n not in ("k", "pos", "names") and v not in (None, [], ()))
         return f"{self.k}({rest})"
 
 
@@ -1154,10 +1159,10 @@ class Parser:
             variants = []
             while not self.at("}"):
                 notes = self.tok.notes
-                self.attrs()
+                attrs = self.attrs()
                 vpos = self.tok.pos
                 vname = self.ident()
-                v = Node("variant", vpos, name=vname, items=None, fields=None, value=None, notes=notes)
+                v = Node("variant", vpos, name=vname, items=None, fields=None, value=None, notes=notes, attrs=attrs)
                 if self.eat("("):
                     v.items = []
                     while not self.at(")"):

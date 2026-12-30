@@ -1,0 +1,123 @@
+namespace realm.json
+
+fn number(value: f64) -> str {
+    let out: Vec<u8> = []
+    push_number(mut out, value)
+    std.text.from_utf8_lossy(out)
+}
+
+fn text(value: str) -> str {
+    let out: Vec<u8> = []
+    push_text(mut out, value)
+    std.text.from_utf8_lossy(out)
+}
+
+fn again(value: str) -> str {
+    let got = read(value) ?? return "refused"
+    write(got)
+}
+
+test "numbers change their layout where ECMA-262 says" {
+    assert number(0.0) == "0"
+    assert number(-0.0) == "0"
+    assert number(100.0) == "100"
+    assert number(-1.5) == "-1.5"
+    assert number(0.1) == "0.1"
+    assert number(1e15) == "1000000000000000"
+    assert number(1e16) == "10000000000000000"
+    assert number(1e20) == "100000000000000000000"
+    assert number(1e21) == "1e+21"
+    assert number(1.5e300) == "1.5e+300"
+    assert number(-1.5e300) == "-1.5e+300"
+    assert number(0.0001) == "0.0001"
+    assert number(0.00001) == "0.00001"
+    assert number(0.000001) == "0.000001"
+    assert number(-0.00000123) == "-0.00000123"
+    assert number(0.0000001) == "1e-7"
+    assert number(1.25e-7) == "1.25e-7"
+    assert number(123456789012345680000.0) == "123456789012345680000"
+    assert number(5e-324) == "5e-324"
+    assert number(1.7976931348623157e308) == "1.7976931348623157e+308"
+}
+
+test "a tie goes to the even digit" {
+    assert number(140737488355328.125) == "140737488355328.12"
+    assert number(1.0 / 33554432.0) == "2.9802322387695312e-8"
+    assert number(1.0 / 16777216.0) == "5.960464477539063e-8"
+    assert number(1.0 / 17592186044416.0) == "5.684341886080802e-14"
+}
+
+test "numbers without a value are null" {
+    assert number(0.0 / 0.0) == "null"
+    assert number(1.0 / 0.0) == "null"
+    assert number(-1.0 / 0.0) == "null"
+}
+
+test "only quotes, backslashes and controls are escaped" {
+    assert text("a/b \u{7f} \u{2028} \u{1F600}") == "\"a/b \u{7f} \u{2028} \u{1F600}\""
+    assert text("\"\\\u{8}\t\n\u{c}\r") == "\"\\\"\\\\\\b\\t\\n\\f\\r\""
+    assert text("\u{0}\u{b}\u{1f}x") == "\"\\u0000\\u000b\\u001fx\""
+}
+
+test "values are read and written in the same order" {
+    assert again("{\"b\":[1,2.50,-0.0,1e3,1E-2],\"a\":{\"\":null},\"c\":[true,false],\"d\":[],\"e\":{}}") ==
+        "{\"b\":[1,2.5,0,1000,0.01],\"a\":{\"\":null},\"c\":[true,false],\"d\":[],\"e\":{}}"
+    assert again(" \t\r\n[ 1 , { \"a\" : 2 } ] ") == "[1,{\"a\":2}]"
+    assert again("\"\\u00e9\\ud83d\\ude00\\/\\b\\f\\n\\r\\t\\\"\\\\\"") == "\"é😀/\\b\\f\\n\\r\\t\\\"\\\\\""
+    assert again("123") == "123"
+}
+
+test "what is no JSON is refused" {
+    let texts: Vec<str> = ["", " ", "{", "}", "[1,]", "[,1]", "{\"a\"}", "{\"a\":}", "{\"a\":1,}", "{a:1}", "{'a':1}", "01", "-", "+1",
+        "1.", ".5", "1e", "1e+", "0x10", "NaN", "Infinity", "nul", "nulll", "True", "[1 2]", "1 2", "\"", "\"\\\"", "\"\\x\"",
+        "\"\\u12\"", "\"\\u12g4\"", "\"a\nb\"", "\"\\ud800\"", "\"\\ud800\\u0041\"", "\"\\udc00\"", "\u{feff}1"]
+    for x in texts { assert again(x) == "refused" }
+    let half: [u8; 3] = [34, 255, 34]
+    assert read(half).is_none()
+    let surrogate: [u8; 5] = [34, 237, 160, 128, 34]
+    assert read(surrogate).is_none()
+}
+
+test "at most 32 levels are read" {
+    assert read("${std.text.repeat("[", 32)}${std.text.repeat("]", 32)}").is_some()
+    assert read("${std.text.repeat("[", 33)}${std.text.repeat("]", 33)}").is_none()
+}
+
+test "the last member of a name counts" {
+    let value = read("{\"a\":1,\"b\":2,\"a\":3}") ?? .Null
+    assert value.get("a").cloned() == .Some(.Number(3.0))
+    assert value.get("c").is_none()
+    let none: Json = .Null
+    assert none.get("a").is_none()
+}
+
+fn bits(s: str) -> u64 { match read(s) { .Some(.Number(x)) => x.to_bits(), _ => 7 } }
+
+test "numbers are read as the nearest float" {
+    assert bits("-0") == 1u64 << 63
+    assert bits("9007199254740993") == 9007199254740992.0f64.to_bits()
+    assert bits("1e999") == (1.0f64 / 0.0).to_bits()
+    assert bits("-1e999") == (-1.0f64 / 0.0).to_bits()
+    assert bits("1e-999") == 0
+}
+
+test "equality uses the order of the members" {
+    let original = read("{\"a\":[true,null,\"x\",{}],\"a\":0}") ?? .Null
+    let copy = original.clone()
+    assert copy == original
+    assert Option.Some(original.clone()) == read("{\"a\":[true,null,\"x\",{}],\"a\":-0}")
+    assert Option.Some(original.clone()) != read("{\"a\":0,\"a\":[true,null,\"x\",{}]}")
+    assert Option.Some(original.clone()) != read("{\"a\":[true,null,\"x\"],\"a\":0}")
+    let nan: Json = .List([Json.Number(0.0 / 0.0)])
+    assert nan != nan.clone()
+}
+
+test "parts are taken out and put back" {
+    let value: Json = .Object([("a", Json.Number(1.0))])
+    let fields = take_fields(mut value)
+    fields.push(("b", Json.Null))
+    value = .Object(move fields)
+    assert write(value) == "{\"a\":1,\"b\":null}"
+    assert take_items(mut value).is_empty()
+    assert write(value) == "{\"a\":1,\"b\":null}"
+}

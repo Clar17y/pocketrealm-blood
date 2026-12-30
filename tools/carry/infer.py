@@ -708,6 +708,8 @@ class Infer:
         elif want.k == "ref" and want.a and have.k == "adt" and have.d.name in SMART:
             return True
         if is_adt(want, "Box") and is_adt(have, "Box") and w.norm(want.a[0]).k in ("dyn", "fn"):
+            if w.norm(have.a[0]).k != "dyn" and w.norm(want.a[0]).k == "dyn":
+                self.as_dyn(node, have.a[0])
             return True
         if want.k == "fn" and strip(have).k == "fn":
             return w.unify(strip(have), want)
@@ -715,6 +717,19 @@ class Infer:
         if not ok:
             self.error(node, f"{show(have)} where {show(want)} is expected ({node.k})")
         return ok
+
+    def as_dyn(self, node, t):
+        """Notes where a concrete type becomes something that is known by its trait."""
+        if node.k == "block" and node.tail is not None:
+            self.as_dyn(node.tail, t)
+        elif node.k == "if":
+            self.as_dyn(node.then, t)
+            self.as_dyn(node.other, t)
+        elif node.k == "match":
+            for a in node.arms:
+                self.as_dyn(a.body, t)
+        else:
+            node.as_dyn = t
 
     def same_head(self, a, b):
         a, b = short(a), short(b)
@@ -1187,6 +1202,7 @@ class Infer:
                     if name in d.extra.get("items", {}):
                         item = d.extra["items"][name]
                         found = (None, item.node, item.mod)
+                        e.trait = d
             elif step.k == "fn":
                 field = None
                 break

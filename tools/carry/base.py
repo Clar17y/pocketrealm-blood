@@ -1,0 +1,247 @@
+"""What the writers of Blood code share: pieces of text with their meaning, layout, and names."""
+
+import re
+
+from infer import INTS, is_adt, short, show, strip
+from syntax import Node
+
+# Blood's own words. A name like these is written with `r#` in front.
+WORDS = set(
+    "_ namespace priv fn struct enum const test requires ensures view mut move let if else match loop for recur "
+    "continue while return break region self true false assert fail try provide scope fork all race quote race_ok "
+    "with_timeout dyn buf simd is as in where from needs fails catch extern service layer bundle default trait impl "
+    "type linear defer copy errdefer shareable pub prop".split()
+)
+
+# Names that every Blood file knows without a path. Locals must not hide the lower-case ones.
+KNOWN = {"Vec", "Box", "Option", "Result", "Map", "Set", "Ordering", "NotFound", "Eq", "Copy", "Shared", "Mutex", "Atomic"}
+
+NUMS = {"usize": "u64", "isize": "i64"}
+
+
+class Stuck(Exception):
+    """Something that has to be written by hand."""
+
+    def __init__(self, node, why):
+        super().__init__(why)
+        self.node, self.why = node, why
+
+
+class V:
+    """A piece of Blood text and what may be done with it.
+
+    `how` says who holds the value:
+    lent  a place that belongs to someone else: owning it takes a copy
+    mine  a place that may be moved from
+    mut   a place that may be changed
+    temp  a fresh value
+    view  a fresh Option around a view
+    fail  a call that gives the value or fails, still without its `?`
+    held  a stored Result
+    never does not come back
+    """
+
+    __slots__ = ("t", "how", "ty", "p", "parts", "bare", "loose")
+
+    def __init__(self, t, how, ty, p=20, parts=None, bare=False, loose=False):
+        self.t, self.how, self.ty, self.p, self.parts = t, how, ty, p, parts
+        # A literal or the like, which takes its type from where it stands.
+        self.bare = bare
+        # The text can fail by itself, inside.
+        self.loose = loose
+
+    def __repr__(self):
+        return f"<{self.how} {self.t!r}: {show(self.ty) if self.ty is not None else '?'}>"
+
+
+# A variant whose owner may be left out where the type is known.
+OPEN, SHUT = "\ue000", "\ue001"
+OWNER = re.compile(OPEN + "([^" + SHUT + "]*)" + SHUT)
+
+
+def variant(owner, name):
+    return f"{OPEN}{owner}{SHUT}.{name}"
+
+
+def brief(text):
+    return OWNER.sub("", text)
+
+
+def full(text):
+    return OWNER.sub(lambda m: m.group(1), text)
+
+
+def width(text):
+    """The length of the longest line, without the hidden owners."""
+    return max(len(x) for x in brief(text).split("\n"))
+
+
+def indent(text):
+    return "\n".join("    " + x if x else x for x in text.split("\n"))
+
+
+LINE = 112
+
+
+def braces(lines, limit=76):
+    lines = [x for x in lines if x is not None]
+    if not lines:
+        return "{}"
+    text = "\n".join(lines)
+    if len(lines) == 1 and "\n" not in text and width(text) <= limit and not text.lstrip().startswith("//"):
+        return "{ " + text + " }"
+    return "{\n" + indent(text) + "\n}"
+
+
+def group(head, items, close, limit=LINE):
+    """`head(a, b, c)`, over several lines when it is long."""
+    one = head + ", ".join(items) + close
+    if "\n" not in one:
+        if width(one) <= limit:
+            return one
+    else:
+        # One block at the end may stay open on the line.
+        first, last = items[:-1], items[-1]
+        if not any("\n" in x for x in first) and width(head + ", ".join(first)) <= limit - 20 and last[:1] in "{[(" or len(items) == 1:
+            return one
+    if not items:
+        return one
+    rows, row = [], ""
+    for x in items:
+        if "\n" in x or width(x) > limit - 30:
+            if row:
+                rows.append(row)
+            rows.append(x + ",")
+            row = ""
+            continue
+        more = (row + " " if row else "") + x + ","
+        if width(more) > limit - 8:
+            rows.append(row)
+            row = x + ","
+        else:
+            row = more
+    if row:
+        rows.append(row)
+    return head + "\n" + indent("\n".join(rows)) + "\n" + close
+
+
+def quote(s):
+    out = []
+    i = 0
+    while i < len(s):
+        c = s[i]
+        if c == "$" and i + 1 < len(s) and (s[i + 1].isalpha() or s[i + 1] in "_{$"):
+            out.append("$$")
+        elif c == "\\":
+            out.append("\\\\")
+        elif c == '"':
+            out.append('\\"')
+        elif c == "\n":
+            out.append("\\n")
+        elif c == "\r":
+            out.append("\\r")
+        elif c == "\t":
+            out.append("\\t")
+        elif c == "\0":
+            out.append("\\0")
+        elif ord(c) < 32 or ord(c) == 127 or 0xE000 <= ord(c) <= 0xF8FF:
+            out.append("\\u{%x}" % ord(c))
+        else:
+            out.append(c)
+        i += 1
+    return '"' + "".join(out) + '"'
+
+
+def word(name):
+    return "r#" + name if name in WORDS else name
+
+
+def notes(node, out):
+    """The comments before a node."""
+    lines = list(getattr(node, "notes", None) or [])
+    while lines and not lines[-1]:
+        lines.pop()
+    for x in lines:
+        x = x.strip()
+        if x.startswith("//!"):
+            x = "//" + x[3:]
+        out.append(x)
+
+
+def cat(t):
+    """The kind of library type, by the methods it has."""
+    t = strip(t)
+    if t.k == "prim":
+        if t.d == "str":
+            return "str"
+        if t.d in INTS:
+            return "int"
+        if t.d in ("f32", "f64"):
+            return "float"
+        return t.d
+    if t.k in ("slice", "array"):
+        return "vec"
+    if t.k == "range":
+        return "range"
+    if t.k == "tup":
+        return "tuple"
+    if t.k == "adt" and t.d.mod is not None and t.d.mod.pkg.name in ("std", "alloc", "core"):
+        return {
+            "String": "str", "Vec": "vec", "Option": "opt", "Result": "res", "Iter": "iter", "Peekable": "iter",
+            "BTreeMap": "map", "HashMap": "map", "BTreeSet": "set", "HashSet": "set", "VecDeque": "deque",
+            "Ordering": "ordering",
+        }.get(t.d.name, "std " + t.d.name)
+    if t.k == "adt":
+        return "own"
+    return t.k
+
+
+def is_ref(t):
+    return short(t).k == "ref"
+
+
+def is_unit(t):
+    t = short(t)
+    return t.k == "tup" and not t.a
+
+
+def is_never(t):
+    return short(t).k == "never"
+
+
+def one_of(t, *names):
+    return is_adt(t, *names)
+
+
+def peel(n):
+    """Without the parentheses and references around an expression."""
+    while n.k == "ref" or n.k == "unary" and n.op == "*" or n.k == "block" and not n.stmts and n.tail is not None and not getattr(n, "last", None):
+        n = n.tail if n.k == "block" else n.e
+    return n
+
+
+def plain(p):
+    """Without the references around a pattern."""
+    while p is not None and p.k == "pref":
+        p = p.p
+    return p
+
+
+def nodes(n):
+    """All nodes below one, itself included, with the insides of macros."""
+    todo = [n]
+    while todo:
+        x = todo.pop()
+        if isinstance(x, Node):
+            yield x
+            for _, v in x.parts():
+                if isinstance(v, (Node, list, tuple)):
+                    todo.append(v)
+            e = getattr(x, "expanded", None)
+            if e is not None:
+                todo.append(e)
+            for h in getattr(x, "holes", None) or []:
+                if not isinstance(h, str):
+                    todo.append(h[0])
+        elif isinstance(x, (list, tuple)):
+            todo.extend(x)

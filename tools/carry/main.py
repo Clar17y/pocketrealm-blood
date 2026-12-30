@@ -1,0 +1,223 @@
+"""Carries Rattle's rules over to Blood.
+
+    python -B tools/carry/main.py --rattle C:/dev/PocketRealm-Rattle/public --out server/src [NAMESPACE...]
+
+Without names every module is written. Pieces that need a person are listed and left out; the files in `by_hand` hold
+them, one file per namespace.
+"""
+
+import argparse
+import gc
+import os
+import re
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+from acts import acts_text, find_acts  # noqa: E402
+from base import Stuck, brief  # noqa: E402
+from emit import NEEDS, Writer  # noqa: E402
+from infer import World, infer_module  # noqa: E402
+from program import Program, read_builds  # noqa: E402
+from spell import HOMES, ROOT, file_of, namespace  # noqa: E402
+
+NOTE = "// Carried over from the Rattle server by tools/carry. Change the rules there, not here.\n"
+HAND = os.path.join(HERE, "by_hand")
+SERVER = os.path.join(HERE, "..", "..", "server", "src")
+FN = re.compile(r"^(?:pub |priv )*fn ([\w.#]+)", re.M)
+KINDS = re.compile(r"^(?:@\S+\s+)*(?:pub |priv )*(?:fn|struct|enum|const|type|trait|service) ([\w.#]+)", re.M)
+
+
+def by_hand(mod):
+    """Whether a package has no translation: Blood's version of it is in `server/src`."""
+    return mod.pkg.dir.replace("\\", "/").split("/public/")[-1] in HOMES
+
+
+def load(rattle, made, label="//realm/online/app:online", tests=()):
+    builds = read_builds(rattle, made)
+    text = [open(os.path.join(HERE, x), encoding="utf8").read() for x in ("std.rt", "outside.rt")]
+    prog = Program(*text)
+    prog.load(builds, [label], tests=tests)
+    return prog
+
+
+def modules(prog):
+    """What is carried over: everything but tests, hand-written packages and the start of the program."""
+    return [m for m in prog.modules if m.pkg.name not in ("std", "online") and not m.tests and not by_hand(m) and not getattr(m.pkg, "missing", False)]
+
+
+def read(path):
+    with open(path, encoding="utf8") as f:
+        return f.read()
+
+
+def hand_text(space):
+    path = os.path.join(HAND, space.replace("r#", "") + ".blood")
+    return read(path) if os.path.exists(path) else ""
+
+
+def services_of(space, text):
+    """The services that hand-written functions ask for, by their full names."""
+    out = {}
+    for m in FN.finditer(text):
+        head = text[m.start():]
+        end = re.search(r"\{(?=\s*\n)|\n\n", re.sub(r"needs \{[^}]*\}|fails \{[^}]*\}", lambda x: "." * len(x.group(0)), head))
+        needs = re.search(r"needs \{([^}]*)\}", head[:end.start() if end else len(head)])
+        names = [x.strip() for x in needs.group(1).split(",") if x.strip()] if needs else []
+        out[f"{space}.{m.group(1)}"] = {x if "." in x else f"{space}.{x}" for x in names}
+    return out
+
+
+def written_by_hand():
+    """Every function that a person wrote, with its services."""
+    out = {}
+    for folder in (SERVER, HAND):
+        for path, _, files in os.walk(folder):
+            for name in files:
+                text = read(os.path.join(path, name)) if name.endswith(".blood") else NOTE
+                space = re.search(r"^namespace ([\w.#]+)", text, re.M)
+                if space and not text.startswith(NOTE):
+                    out.update(services_of(space.group(1), text))
+    return out
+
+
+def fill_services(writer, texts):
+    """Puts into each function's head which services it needs, by following its calls."""
+    known = written_by_hand()
+    need = {name: set(x) for name, x in known.items()}
+    for name in writer.names:
+        need.setdefault(name, set())
+    again = True
+    while again:
+        again = False
+        for name, f in writer.names.items():
+            if name in known:
+                continue
+            for other in writer.calls.get(f, ()):
+                more = need.get(other, set()) - need[name]
+                if more:
+                    need[name] |= more
+                    again = True
+    rows = {f: sorted(need[name]) for name, f in writer.names.items()}
+
+    def row(m):
+        names = rows.get(writer.heads[int(m.group(1))], [])
+        return f" needs {{ {', '.join(names)} }}" if names else ""
+
+    def fill(text):
+        out = []
+        for line in text.split("\n"):
+            if NEEDS in line:
+                new = re.sub(NEEDS + r"(\d+)" + NEEDS, row, line)
+                if len(new) > 110 and " needs {" in new:
+                    a, b = new.split(" needs {", 1)
+                    new = f"{a}\n    needs {{{b}"
+                line = new
+            out.append(line)
+        return "\n".join(out)
+    return {space: fill(text) for space, text in texts.items()}, need
+
+
+def write(writer, mod, stuck):
+    space = namespace(mod)
+    hand = hand_text(space)
+    skip = set(KINDS.findall(hand))
+    writer.current = mod
+    parts = writer.module(mod, skip | {space + "." + s for s in skip})
+    text = []
+    for name, item, got in parts:
+        if isinstance(got, Stuck):
+            at = got.node.pos if got.node is not None and got.node.pos else item.pos
+            stuck.append((space, name, f"{mod.file}:{mod.line(at)}", got.why))
+            text.append(f"// BY HAND: {name}: {got.why}")
+        else:
+            text.append(got)
+    if not text and not hand:
+        return None
+    if re.search(r"^namespace ", hand, re.M):
+        hand = re.sub(r"\A(?:.*\n)*?namespace .*\n+", "", hand, count=1)
+    body = joined(parts, text)
+    if hand:
+        body += "\n// By hand, from tools/carry/by_hand.\n\n" + hand.strip() + "\n"
+    return space, brief(body)
+
+
+def joined(parts, text):
+    """Constants stay together, everything else has an empty line around it."""
+    out = ""
+    last = None
+    for (name, item, _), t in zip(parts, text):
+        small = "\n" not in t and item.k == "constdef"
+        if out and not (small and last):
+            out += "\n"
+        out += t + "\n"
+        last = small
+    return out
+
+
+def write_all(world, mods):
+    """Every module as text. It takes a few rounds until it is clear which functions change what they only borrow."""
+    writer = Writer(world)
+    impls = find_acts(world, mods, writer)
+    for _ in range(9):
+        before = len(writer.changes)
+        writer.restart()
+        texts, stuck = {}, []
+        for m in mods:
+            got = write(writer, m, stuck)
+            if got is None:
+                continue
+            space, body = got
+            if space in texts:
+                raise SystemExit(f"two modules want to be {space}")
+            texts[space] = body
+        if len(writer.changes) == before:
+            break
+    else:
+        raise SystemExit("the changes behind shared references don't settle")
+    if impls:
+        texts[ROOT + ".acts"] = acts_text(writer, impls)
+    texts, need = fill_services(writer, texts)
+    return writer, texts, stuck, need
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--rattle", default="C:/dev/PocketRealm-Rattle/public")
+    ap.add_argument("--made", default=os.path.join(HERE, "../../deps/made"))
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--list", help="a file for the pieces that need a person")
+    ap.add_argument("names", nargs="*")
+    a = ap.parse_args()
+    gc.disable()
+    t = time.time()
+    prog = load(a.rattle, os.path.abspath(a.made))
+    world = World(prog)
+    mods = modules(prog)
+    for m in mods:
+        infer_module(world, m)
+    for e in world.errors[:20]:
+        print("type:", e[0], e[2], e[3])
+    print(f"read {len(mods)} modules in {time.time() - t:.0f} s", flush=True)
+    t = time.time()
+    writer, texts, stuck, _ = write_all(world, mods)
+    for space, text in texts.items():
+        if a.names and not any(space == x or x.endswith("*") and space.startswith(x[:-1]) for x in a.names):
+            continue
+        path = os.path.join(a.out, file_of(space))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf8", newline="\n") as f:
+            f.write(NOTE + f"namespace {space}\n\n" + text)
+    print(f"wrote {len(texts)} files in {time.time() - t:.0f} s, {len(stuck)} pieces left for a person")
+    rows = [f"{s[0]} {s[1]} {s[2].replace(chr(92), '/').split('/public/')[-1]} | {s[3]}" for s in stuck]
+    if a.list:
+        with open(a.list, "w", encoding="utf8", newline="\n") as f:
+            f.write("\n".join(rows) + "\n")
+    else:
+        print("\n".join("  " + x for x in rows))
+
+
+if __name__ == "__main__":
+    main()
