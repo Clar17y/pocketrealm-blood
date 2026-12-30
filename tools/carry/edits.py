@@ -1,0 +1,246 @@
+"""What Rattle's code says differently before it is carried over, because Blood has no word for what stands there.
+
+Each old text has to be there exactly once. A function that is called here and not in Rattle stands in `by_hand`; the line
+with its head tells the translation about its types.
+"""
+
+ONLINE = "realm/online/"
+
+EDITS = {
+    ONLINE + "parts/office/src/admin.rt": [
+        # The answers of the last ten minutes belong to a service.
+        ("""        if let Ok(cache) = BALANCES.lock() {
+            if let Some((when, answer)) = cache.as_ref().and_then(|entries| entries.get(period)) {
+                if tx.now >= *when && tx.now.saturating_sub(*when) < 600_000 { return Ok(answer.clone()); }
+            }
+        }
+""", """        if let Some(answer) = kept_balance(period, tx.now) { return Ok(answer); }
+"""),
+        ("""        if let Ok(mut cache) = BALANCES.lock() {
+            cache.get_or_insert_with(BTreeMap::new).insert(period.to_string(), (tx.now, answer.clone()));
+        }
+""", """        keep_balance(period, tx.now, &answer);
+"""),
+        ("""// One response per validated period. Never hold the process lock while querying the database.
+""", """fn kept_balance(period: &str, now: u64) -> Option<Done> { None }
+fn keep_balance(period: &str, now: u64, answer: &Done) {}
+
+// One response per validated period. Never hold the process lock while querying the database.
+"""),
+        # Nobody records so many samples in a minute that this needs 128 bits.
+        ("(u128::from(p).saturating_mul(sorted.len() as u128).saturating_add(99) / 100) as usize",
+         "(u64::from(p).saturating_mul(sorted.len() as u64).saturating_add(99) / 100) as usize"),
+    ],
+    ONLINE + "parts/battle/src/session.rt": [
+        ("""        let [vitality, strength, dexterity, intelligence, luck, evasion] = array(&base, "attributes")?;
+        let stats = attributes::Stats { vitality, strength, dexterity, intelligence, luck, evasion };
+        let [melee, ranged, magic, broken] = array(&base, "skills")?;
+""", """        let a = array::<6>(&base, "attributes")?;
+        let stats = attributes::Stats { vitality: a[0], strength: a[1], dexterity: a[2], intelligence: a[3], luck: a[4], evasion: a[5] };
+        let skills = array::<4>(&base, "skills")?;
+        let (melee, ranged, magic, broken) = (skills[0], skills[1], skills[2], skills[3]);
+"""),
+        ('&array(&base, "worn")?', '&array::<12>(&base, "worn")?'),
+        ("""padded(&base, "stock")?);
+        let enter""", """padded::<17>(&base, "stock")?);
+        let enter"""),
+    ],
+    ONLINE + "parts/battle/src/templates.rt": [
+        ("""        for id in std::iter::once(&slot.action_id).chain(&slot.then_action_id) {
+            if rotations::lookup(id) >= rotations::COUNT {
+                return Some(api::refusal(400, "UNKNOWN_ACTION", &format!("Unknown action '{id}'")));
+            }
+            if !fighters::available(id) && !unlocked.contains(id) {
+                return Some(api::refusal(400, "ACTION_UNAVAILABLE", &format!("Action '{id}' is not available")));
+            }
+        }
+    }
+    slots.iter().any(|s| s.sort_order == UNFIT).then(invalid)
+}
+""", """        if let Some(refusal) = check_action(&slot.action_id, unlocked) { return Some(refusal); }
+        if let Some(id) = &slot.then_action_id {
+            if let Some(refusal) = check_action(id, unlocked) { return Some(refusal); }
+        }
+    }
+    slots.iter().any(|s| s.sort_order == UNFIT).then(invalid)
+}
+
+fn check_action(id: &String, unlocked: &[String]) -> Option<Refusal> {
+    if rotations::lookup(id) >= rotations::COUNT {
+        return Some(api::refusal(400, "UNKNOWN_ACTION", &format!("Unknown action '{id}'")));
+    }
+    if !fighters::available(id) && !unlocked.contains(id) {
+        return Some(api::refusal(400, "ACTION_UNAVAILABLE", &format!("Action '{id}' is not available")));
+    }
+    None
+}
+"""),
+    ],
+    ONLINE + "parts/world/src/action.rt": [
+        ("""                    added.sort_by_key(|item| {
+                        let id = text(item, "id").ok();
+                        ids.new_item_ids.iter().position(|s| Some(s.as_str()) == id).unwrap_or(usize::MAX)
+                    });
+""", """                    added.sort_by_key(|item| grant_place(item, &ids.new_item_ids));
+"""),
+        ("""use super::*;
+
+impl World {
+""", """use super::*;
+
+/// The place of an item among the grants. One that isn't granted comes last.
+fn grant_place(item: &Json, ids: &[String]) -> usize {
+    let Ok(id) = text(item, "id") else { return usize::MAX };
+    ids.iter().position(|s| s.as_str() == id).unwrap_or(usize::MAX)
+}
+
+impl World {
+"""),
+    ],
+    ONLINE + "door/src/wire.rt": [
+        ("pub fn write(&self, answer: &Answer, last: bool, rest: u64) -> Vec<u8> {",
+         "pub fn write(&self, answer: &Answer, last: bool, rest: u64, now: u64) -> Vec<u8> {"),
+        ("        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());\n", ""),
+    ],
+    ONLINE + "link/src/queue.rt": [
+        ("while words.len() <= BATCH_KEYS && let Some(key) = self.keys.pop_first() { words.push(key); }",
+         "first_keys(&mut self.keys, &mut words);"),
+        ("pub fn deletes(", """/// Takes the first keys out and puts them behind the words.
+fn first_keys(keys: &mut BTreeSet<Vec<u8>>, words: &mut Words) {}
+
+pub fn deletes("""),
+    ],
+    ONLINE + "live/src/chat.rt": [
+        ("""fn authenticate(""", """/// What stands between the first and the second dot.
+fn middle(token: &[u8]) -> Option<&[u8]> {
+    let from = token.iter().position(|b| *b == b'.')?;
+    let rest = token.get(from.saturating_add(1)..)?;
+    let end = rest.iter().position(|b| *b == b'.').unwrap_or(rest.len());
+    rest.get(..end)
+}
+
+fn authenticate("""),
+        ("token.split(|b| *b == b'.').nth(1)?", "middle(token)?"),
+        ("let seconds: u64 = (*end).cast();", "let seconds: u64 = *end as u64;"),
+    ],
+    ONLINE + "live/src/others.rt": [
+        ("Some((*it).cast())", "Some(*it as u64)"),
+        ("self.rooms.values().any(|room| room.waiting.iter().any(|it| it.own))", "self.rooms.values().any(|room| own(&room.waiting))"),
+        ("let is_ours = room.waiting.iter().any(|it| it.own);", "let is_ours = own(&room.waiting);"),
+        ("""#[derive(Clone, Default, Drop)]
+pub struct Numbers {""", """/// Whether one of these comes from this server itself.
+fn own(waiting: &VecDeque<Waiting>) -> bool { false }
+
+#[derive(Clone, Default, Drop)]
+pub struct Numbers {"""),
+        ("""        if let Some(part) = known.or_else(nearest).and_then(|i| self.parts.get_mut(i)) {
+            let changed = part.numbers.distance(&new.numbers) > 0;
+            *part = new;
+            return changed;
+        }
+""", """        if let Some(i) = known.or_else(nearest) {
+            let changed = self.parts[i].numbers.distance(&new.numbers) > 0;
+            self.parts[i] = new;
+            return changed;
+        }
+"""),
+    ],
+    ONLINE + "parts/office/src/merge.rt": [
+        # A run has its state to itself. Blood checks that when it compiles.
+        ("    state: RefCell<State>,\n", "    state: State,\n"),
+        ("Self { id, since, state: RefCell::new(State::default()) }", "Self { id, since, state: State::default() }"),
+        ("self.state.try_borrow().map_or(true, |state| state.committed || state.pending.is_some())",
+         "self.state.committed || self.state.pending.is_some()"),
+        ("""    pub fn run(&self, tx: &mut Tx<'_>, office: &Office) -> Work<Done> {
+        let mut state = self.state.try_borrow_mut().map_err(|_| Fault::BadRow)?;
+        if let Some(done) = state.recover(tx)?""", """    pub fn run(&mut self, tx: &mut Tx<'_>, office: &Office) -> Work<Done> {
+        if let Some(done) = self.state.recover(tx)?"""),
+        ("""        let id = &self.id;
+        let (receipt, status) = begin(tx, id)?;
+        if status.as_deref() != Some("ended") {
+            tx.ask(ROLLBACK, &[])?;
+            if status.as_deref() == Some("archived") && state.merged > 0 {
+                return self.report(tx, office, &mut state, Vec::new());
+""", """        let id = &self.id.clone();
+        let (receipt, status) = begin(tx, id)?;
+        if status.as_deref() != Some("ended") {
+            tx.ask(ROLLBACK, &[])?;
+            if status.as_deref() == Some("archived") && self.state.merged > 0 {
+                return self.report(tx, office, Vec::new());
+"""),
+        ("return state.commit(tx, receipt, Saved::Reply(partial))?", "return self.state.commit(tx, receipt, Saved::Reply(partial))?"),
+        ("        state.commit(tx, receipt, Saved::Board)?;", "        self.state.commit(tx, receipt, Saved::Board)?;"),
+        ("if state.failures.iter().any(", "if self.state.failures.iter().any("),
+        ("Ok(None) => match state.commit(", "Ok(None) => match self.state.commit("),
+        ("            state.commit(tx, receipt, Saved::Failed(from, message))?;", "            self.state.commit(tx, receipt, Saved::Failed(from, message))?;"),
+        ("self.report(tx, office, &mut state, errors)", "self.report(tx, office, errors)"),
+        ("fn report(&self, tx: &mut Tx<'_>, office: &Office, state: &mut State, mut errors: Vec<Json>) -> Work<Done> {\n        let id = &self.id;",
+         "fn report(&mut self, tx: &mut Tx<'_>, office: &Office, mut errors: Vec<Json>) -> Work<Done> {\n        let id = &self.id.clone();"),
+        ("for (from, message) in &state.failures {", "for (from, message) in &self.state.failures {"),
+        ("let count = state.merged as f64;", "let count = self.state.merged as f64;"),
+        ("        state.commit(tx, receipt, Saved::Reply(done))?.ok_or(Fault::BadRow)\n    }\n}", "        self.state.commit(tx, receipt, Saved::Reply(done))?.ok_or(Fault::BadRow)\n    }\n}"),
+    ],
+    ONLINE + "parts/rounds/src/raid.rt": [
+        # The room stays in its list, and every use names its place.
+        ("""        let room = rooms.get_mut(e.current_room as usize).filter(|r| matches!(r.get("mobs"), Some(Json::List(_))));
+""", """        let at = e.current_room as usize;
+        let known = rooms.get(at).is_some_and(|r| matches!(r.get("mobs"), Some(Json::List(_))));
+"""),
+        ("if play == Play::Due && (room.is_none() || theme.is_none()) {", "if play == Play::Due && (!known || theme.is_none()) {"),
+        ("""        let Some(room) = room else {
+            return Ok(if auto { self.fail(400, "NO_ROOM", "No room to resolve") } else { crate::empty() });
+        };
+""", """        if !known {
+            return Ok(if auto { self.fail(400, "NO_ROOM", "No room to resolve") } else { crate::empty() });
+        }
+"""),
+        ("raid_party::enemies(room, theme)?", "raid_party::enemies(&rooms[at], theme)?"),
+        ("""hazard: matches!(room.get("environmentalDotPercent"), Some(Json::Number(n)) if *n > 0.0)""",
+         """hazard: matches!(rooms[at].get("environmentalDotPercent"), Some(Json::Number(n)) if *n > 0.0)"""),
+        ("raid_party::update_room(tx, room, theme, &foes)?", "raid_party::update_room(tx, &mut rooms[at], theme, &foes)?"),
+        # Blood's guards only look. These ask the database or a service.
+        ("""            Some(row) if rowbase::text(row, 0)?.as_deref() != Some("in_progress") => Seen::Inactive,
+            Some(row) => {
+                let number""", """            Some(row) => if rowbase::text(row, 0)?.as_deref() != Some("in_progress") { Seen::Inactive } else {
+                let number"""),
+        ("""        let current = match seen {
+            _ if attempt.order.late().is_some() => false,
+""", """        let late = attempt.order.late().is_some();
+        let current = if late { false } else { match seen {
+"""),
+        ("""            _ => return Ok(self.fail(400, "NOT_ACTIVE", "Expedition is not active")),
+        };
+        if !current {""", """            _ => return Ok(self.fail(400, "NOT_ACTIVE", "Expedition is not active")),
+        } };
+        if !current {"""),
+    ],
+    # Guards again.
+    ONLINE + "parts/discord/src/links.rt": [
+        ("            Action::Claim(_) if settings().secret.is_empty() => Mode::One,\n",
+         "            Action::Claim(_) => if settings().secret.is_empty() { Mode::One } else { Mode::Write },\n"),
+    ],
+    ONLINE + "rows/common/src/write.rt": [
+        ("""            "ms" if !in_range(s.parse::<i64>().map_err(|_| Fault::BadRow)?.unsigned_abs()) => return Err(Fault::BadRow),
+            "numeric" if !valid_decimal(s) => return Err(Fault::BadRow),
+            "double precision" if !s.parse::<f64>().map_err(|_| Fault::BadRow)?.is_finite() => return Err(Fault::BadRow),
+""", """            "ms" => if !in_range(s.parse::<i64>().map_err(|_| Fault::BadRow)?.unsigned_abs()) { return Err(Fault::BadRow); },
+            "numeric" => if !valid_decimal(s) { return Err(Fault::BadRow); },
+            "double precision" => if !s.parse::<f64>().map_err(|_| Fault::BadRow)?.is_finite() { return Err(Fault::BadRow); },
+"""),
+    ],
+    ONLINE + "shared/growth/src/lib.rt": [
+        ("""        Json::Object(fields) if fields.iter().all(|(_, v)| matches!(v, Json::Number(_))) => fields,
+""", """        Json::Object(fields) => if fields.iter().all(|(_, v)| matches!(v, Json::Number(_))) { fields } else { Vec::new() },
+"""),
+    ],
+}
+
+
+def edited(file, text):
+    """The text of a file with our changes."""
+    name = file.replace("\\", "/").split("/public/")[-1]
+    for old, new in EDITS.get(name, ()):
+        if text.count(old) != 1:
+            raise ValueError(f"{name} has this {text.count(old)} times: {old[:80]!r}")
+        text = text.replace(old, new)
+    return text

@@ -47,16 +47,20 @@ class V:
     fail  a call that gives the value or fails, still without its `?`
     held  a stored Result
     never does not come back
+
+    `seen` marks what Blood knows as a `view`: a lent value that did not come from a name or a field,
+    or a call that gives such an Option.
     """
 
-    __slots__ = ("t", "how", "ty", "p", "parts", "bare", "loose")
+    __slots__ = ("t", "how", "ty", "p", "parts", "bare", "loose", "seen")
 
-    def __init__(self, t, how, ty, p=20, parts=None, bare=False, loose=False):
+    def __init__(self, t, how, ty, p=20, parts=None, bare=False, loose=False, seen=False):
         self.t, self.how, self.ty, self.p, self.parts = t, how, ty, p, parts
         # A literal or the like, which takes its type from where it stands.
         self.bare = bare
         # The text can fail by itself, inside.
         self.loose = loose
+        self.seen = seen
 
     def __repr__(self):
         return f"<{self.how} {self.t!r}: {show(self.ty) if self.ty is not None else '?'}>"
@@ -75,8 +79,95 @@ def brief(text):
     return OWNER.sub("", text)
 
 
+def text_end(text, i):
+    """The place behind the text literal that begins at i, with the values inside it."""
+    i += 1
+    while i < len(text) and text[i] != '"':
+        if text[i] == "\\":
+            i += 1
+        elif text.startswith("$$", i):
+            i += 1
+        elif text.startswith("${", i):
+            depth = 1
+            i += 2
+            while i < len(text) and depth:
+                if text[i] == '"':
+                    i = text_end(text, i) - 1
+                elif text[i] in "{}":
+                    depth += 1 if text[i] == "{" else -1
+                i += 1
+            continue
+        i += 1
+    return i + 1
+
+
+def closed(text, i):
+    """The place behind the bracket that opens at i."""
+    depth = 0
+    while i < len(text):
+        if text[i] == '"':
+            i = text_end(text, i)
+            continue
+        depth += (text[i] in "([{") - (text[i] in ")]}")
+        i += 1
+        if not depth:
+            break
+    return i
+
+
 def full(text):
-    return OWNER.sub(lambda m: m.group(1), text)
+    """With the owners of the variants that are the value of the text, for a place that does not know its type.
+
+    That is the text itself or what its branches give. Inside brackets and calls the type is known.
+    """
+    if OPEN not in text:
+        return text
+    out, open_, i, first = [], [], 0, True
+    while i < len(text):
+        c = text[i]
+        if c == OPEN:
+            j = text.index(SHUT, i)
+            if first and all(open_):
+                # A pattern stands in the same place, but an arrow follows it.
+                k = re.compile(r"\.[\w#]+").match(text, j + 1).end()
+                if text.startswith("(", k) or text.startswith(" {", k) and not text.startswith(" {\n", k):
+                    k = closed(text, k + (text[k] == " "))
+                if not re.match(r"\s*(=>|\||if\b)", text[k:]):
+                    out.append(text[i + 1:j])
+            first = False
+            i = j + 1
+            continue
+        if c == '"':
+            j = text_end(text, i)
+            out.append(text[i:j])
+            i, first = j, False
+            continue
+        if c == "'":
+            m = re.compile(r"'(\\.[^']*|[^'])'").match(text, i)
+            if m:
+                out.append(m.group(0))
+                i, first = m.end(), False
+                continue
+        if c in "([{":
+            # Curly brackets hold a block, round ones at the start of a value only hold it together.
+            open_.append(c == "{" or c == "(" and first)
+            first = open_[-1]
+        elif c in ")]}":
+            open_.pop()
+            first = False
+        elif c == ",":
+            first = True
+        elif c == "\n":
+            first = True
+        elif text.startswith("=> ", i):
+            out.append("=> ")
+            i, first = i + 3, True
+            continue
+        elif c != " ":
+            first = False
+        out.append(c)
+        i += 1
+    return "".join(out)
 
 
 def width(text):

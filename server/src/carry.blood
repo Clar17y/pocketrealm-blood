@@ -5,6 +5,7 @@ namespace realm.carry
 // Rattle fails with plain texts, numbers and places. Blood wants a type of its own for each.
 struct Why { text: str }
 struct Code { code: u16 }
+struct Reason { reason: u32 }
 struct Place { place: u64 }
 
 /// 128 bits, such as the address of a client.
@@ -150,6 +151,16 @@ fn list_starts_with<T: std.Eq>(xs: [T], start: [T]) -> bool {
     xs.len() >= start.len() && same(xs[..start.len()], start)
 }
 
+fn list_strip_prefix<T: std.Eq + std.Clone>(xs: [T], start: [T]) -> Option<Vec<T>> {
+    if list_starts_with(xs, start) { .Some(list(xs[start.len()..])) } else { .None }
+}
+
+fn list_strip_suffix<T: std.Eq + std.Clone>(xs: [T], end: [T]) -> Option<Vec<T>> {
+    if xs.len() < end.len() { return .None }
+    let at = xs.len() - end.len()
+    if same(xs[at..], end) { .Some(list(xs[..at])) } else { .None }
+}
+
 /// A list with a place in it: an iterator that is kept in a name.
 struct Walk<T> { items: Vec<T>, at: u64 }
 
@@ -235,6 +246,26 @@ fn TreeMap.remove<K: std.Ord, V>(mut m: TreeMap<K, V>, key: K) -> Option<V> {
 fn TreeMap.clear<K, V>(mut m: TreeMap<K, V>) {
     m.keys.clear()
     m.vals.clear()
+}
+
+/// How often each name is in use.
+struct Tally { counts: std.Map<str, u64> }
+
+fn Tally.new() -> Tally { Tally { counts: std.Map.new() } }
+
+fn Tally.count(me: Tally, name: str) -> u64 { me.counts.get_cloned_str(name) ?? 0 }
+
+/// One more. Gives how many there were before.
+fn Tally.add(mut me: Tally, name: str) -> u64 {
+    let before = me.count(name)
+    me.counts.insert(name.clone(), before + 1)
+    before
+}
+
+/// One less. The last one takes the name along.
+fn Tally.end(mut me: Tally, name: str) {
+    let left = me.count(name).saturating_sub(1)
+    if left == 0 { let _ = me.counts.remove(name) } else { me.counts.insert(name.clone(), left) }
 }
 
 struct TreeSet<T> { items: Vec<T> }
@@ -364,6 +395,27 @@ fn parse_u32_radix(s: str, radix: u32) -> u32 fails { Unreadable } {
     let x = std.num.parse_u64_radix(s, radix.to_u8()) ?? fail Unreadable {}
     u64_to_u32(x)?
 }
+
+fn parse_u64_radix(s: str, radix: u32) -> u64 fails { Unreadable } { std.num.parse_u64_radix(s, radix.to_u8()) ?? fail Unreadable {} }
+
+/// The order of all numbers, also of those that are none.
+fn total_cmp(a: f64, b: f64) -> Ordering {
+    let x = a.to_bits()
+    let y = b.to_bits()
+    // The sign turns the order of the rest around.
+    let half: u64 = 1 << 63
+    let p = if x >= half { ~x } else { x + half }
+    let q = if y >= half { ~y } else { y + half }
+    p.cmp(q)
+}
+
+fn abs_diff_u64(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// What a printer shows, without the space.
+fn is_ascii_graphic(c: u8) -> bool { c > 32 && c < 127 }
+
+/// As in HTML: without the vertical tab.
+fn is_ascii_space(c: u8) -> bool { c == 32 || c == 9 || c == 10 || c == 12 || c == 13 }
 
 /// At least `width` digits, with zeros in front.
 fn padded(x: u64, width: u64) -> str {
@@ -514,6 +566,16 @@ fn trim_end_text(s: str, end: str) -> str {
 }
 
 /// Spaces as Unicode knows them, not only the ASCII ones.
+fn trim_start_text(s: str, start: str) -> str {
+    let from: u64 = 0
+    while !start.is_empty() && from + start.len() <= s.len() && std.bytes.of_str(s)[from..from + start.len()] == std.bytes.of_str(start)[..] {
+        from += start.len()
+    }
+    s[from..].clone()
+}
+
+fn trim_text(s: str, cut: str) -> str { trim_end_text(trim_start_text(s, cut), cut) }
+
 fn trim(s: str) -> str { trim_matches(s, { c => std.text.is_whitespace(c) }) }
 
 fn trim_start(s: str) -> str { trim_start_matches(s, { c => std.text.is_whitespace(c) }) }
@@ -619,6 +681,7 @@ fn Span.from_secs(seconds: u64) -> Span { Span { ns: seconds.saturating_mul(1_00
 fn Span.from_millis(ms: u64) -> Span { Span { ns: ms.saturating_mul(1_000_000) } }
 fn Span.as_secs(me: Span) -> u64 { me.ns / 1_000_000_000 }
 fn Span.as_millis(me: Span) -> u64 { me.ns / 1_000_000 }
+fn Span.is_zero(me: Span) -> bool { me.ns == 0 }
 fn Span.checked_sub(me: Span, other: Span) -> Option<Span> { if me.ns >= other.ns { .Some(Span { ns: me.ns - other.ns }) } else { .None } }
 
 /// Milliseconds are 128 bits wide in Rust, but ours always fit.

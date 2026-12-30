@@ -1,0 +1,19 @@
+namespace realm.online.link.wire.pack
+
+/// A whole number in as few bytes as possible, everything else in eight.
+fn push_number(mut out: Vec<u8>, value: f64) {
+    let natural = value.to_u64()
+    let whole = value.to_i64()
+    if from_natural(natural) == value { push_natural(mut out, natural) } else if from_whole(whole) == value {
+        push_negative(mut out, whole)
+    } else {
+        out.push(0xcb)
+        realm.carry.extend(mut out, realm.carry.to_be_bytes_u64(value.to_bits()))
+    }
+}
+
+fn read_text(bytes: [u8], size: u64) -> Option<(str, Vec<u8>)> {
+    if size > bytes.len() { return .None }
+    let .Ok(text) = try std.text.from_utf8_slice(bytes[..size]) else { return .None }
+    .Some((move text, realm.carry.list(bytes[size..])))
+}

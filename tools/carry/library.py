@@ -91,7 +91,15 @@ class Library:
             if c == "own" and strip(n.e.ty).d.mod.pkg.name in ("postgres", "crypto"):
                 v = self.ex(n.e)
                 args = [self.argument(a, t) for a, t in zip(n.args, n.params)]
-                return self.outcome(f"{self.base(v)}.{name}({', '.join(args)})", n.ty)
+                v = self.outcome(f"{self.base(v)}.{name}({', '.join(args)})", n.ty)
+                t = short(n.ty) if v.how != "fail" else short(self.result_of(n.ty)[0])
+                if is_adt(t, "Option") and is_ref(t.a[0]):
+                    # A part of what is asked, not a copy of it.
+                    if v.how == "fail":
+                        v.seen = True
+                    else:
+                        v.how = "view"
+                return v
             raise Stuck(n, f"method {c}.{name}")
         return f(n, name, self.ex(n.e))
 
@@ -122,21 +130,21 @@ class Library:
         sa, sb = strip(a), strip(b)
         if sa.k == "dyn" and sa.a:
             # Whoever called has turned it into the wanted type.
-            return V(v.t, v.how, b, v.p, v.parts, v.bare, v.loose)
+            return V(v.t, v.how, b, v.p, v.parts, v.bare, v.loose, v.seen)
         if x == "vec" and y == "deque":
             return V(f"{KIT}.queue({brief(self.owned(v))})", "temp", b)
         if y == "str":
             if x == "str":
-                return V(v.t, v.how, b, v.p, None, v.bare, v.loose)
+                return V(v.t, v.how, b, v.p, None, v.bare, v.loose, v.seen)
             return V(self.shown(v, a, n), "temp", b)
         if x == "int" and y in ("int", "float"):
             return self.cast(v, b)
         if x == "bool" and y == "int":
             return self.cast(v, b)
         if y == "opt" and (x != "opt"):
-            return V(variant("Option", "Some") + f"({brief(self.owned(v))})", "temp", b, bare=True)
+            return V(variant(self.whole_type(b), "Some") + f"({brief(self.owned(v))})", "temp", b, bare=True)
         if y == x and (sa.k != "adt" or sa.d is sb.d):
-            return V(v.t, v.how, b, v.p, v.parts, v.bare, v.loose)
+            return V(v.t, v.how, b, v.p, v.parts, v.bare, v.loose, v.seen)
         if y == "own" and sb.d.name == "Json":
             return self.to_json(v, a, b)
         if y == "own":
@@ -148,7 +156,7 @@ class Library:
         d = strip(b).d
         if strip(a).k == "adt" and self.error(a) == self.error(b):
             # Two names for one type in Blood.
-            return V(v.t, v.how, b, v.p, v.parts, v.bare, v.loose)
+            return V(v.t, v.how, b, v.p, v.parts, v.bare, v.loose, v.seen)
         for m in {d.mod, getattr(strip(a).d, "mod", None)} - {None}:
             for imp in m.impls:
                 if imp.trait is None or imp.trait.segs[-1][0] != "From" or getattr(imp, "me_ty", None) is None:
@@ -180,7 +188,7 @@ class Library:
         if x == "int":
             return head("Number", self.owned(self.cast(v, Ty("prim", [], "f64"))))
         if x == "own" and strip(a).d is strip(b).d:
-            return V(v.t, v.how, b, v.p, None, v.bare, v.loose)
+            return V(v.t, v.how, b, v.p, None, v.bare, v.loose, v.seen)
         if x == "vec":
             el = strip(a).a[0]
             if cat(el) == "own" and strip(el).d is strip(b).d:
@@ -193,6 +201,14 @@ class Library:
             lines = self.opt_value(v, lambda w: self.kept(self.to_json(w, el, b)), lambda: [variant(j, "Null")])
             return self.opt_text(lines, b)
         raise Stuck(None, f"{show(a)} as Json")
+
+    def json_of(self, x, j):
+        """An expression as Json. An Option that is only turned into another one first takes one question, not two."""
+        q = self.bare(x)
+        if cat(x.ty) == "opt" and self.is_library(q) and cat(q.e.ty) == "opt" and q.name in ("map", "filter", "and_then"):
+            lines = self.opt_case(q, lambda w: self.kept(self.to_json(w, self.payload(x.ty), j)), lambda: [variant(self.path_of(j), "Null")])
+            return self.opt_text(lines, j)
+        return self.to_json(self.ex(x), x.ty, j)
 
     def short_name(self, t):
         c = cat(t)
@@ -221,6 +237,9 @@ class Library:
         if m and c == "int":
             f = "fmt_hex_u64" + ("_upper" if m.group(2) == "X" else "")
             return f"std.text.{f}({brief(self.owned(self.cast(v, Ty('prim', [], 'u64'))))}, {int(m.group(1))})"
+        if how in ("x", "X") and c == "int":
+            f = "fmt_hex_u64" + ("_upper" if how == "X" else "")
+            return f"std.text.{f}({brief(self.owned(self.cast(v, Ty('prim', [], 'u64'))))}, 1)"
         m = re.fullmatch(r"\.(\d+)", how)
         if m and c == "float":
             return f"{KIT}.fixed({brief(self.lent(v))}, {m.group(1)})"
@@ -251,7 +270,7 @@ class Library:
         else:
             t = f"{self.int_base(n.e, a) if c == 'int' else self.base(a)}.cmp({brief(self.lent(b))})"
         if n.name == "partial_cmp":
-            t = variant("Option", "Some") + f"({t})"
+            t = variant("Option<Ordering>", "Some") + f"({t})"
         return V(t, "temp", n.ty, bare=n.name == "partial_cmp")
 
     def bounded(self, n):
@@ -331,7 +350,7 @@ class Library:
                 lines, w = [], self.ex(n.args[0])
             cond = brief(self.cond_text(v))
             yes = lines + self.some(w)
-            return V(f"if {cond} {braces(yes, 60)} else {{ {variant('Option', 'None')} }}", "temp", t, 0, bare=True)
+            return V(f"if {cond} {braces(yes, 60)} else {{ {self.none(t)} }}", "temp", t, 0, bare=True)
         if name == "not":
             return V("!" + self.paren(v, 15), "temp", t, 15)
         raise Stuck(n, f"bool.{name}")
@@ -384,7 +403,7 @@ class Library:
         s = brief(self.lent(v))
         b = self.base(v)
         if name in ("as_str", "as_ref", "borrow", "into_boxed_str"):
-            return V(v.t, "lent" if v.how == "mine" else v.how, t, v.p, None, v.bare, v.loose)
+            return V(v.t, "lent" if v.how == "mine" else v.how, t, v.p, None, v.bare, v.loose, v.seen)
         if name == "len":
             return V(f"{b}.len()", "temp", t)
         if name == "is_empty":
@@ -484,7 +503,7 @@ class Library:
         b = self.base(v)
         vec = self.is_vec(v) if v.ty is not None else False
         if name in ("as_slice", "as_mut_slice", "as_ref", "into_boxed_slice", "into_vec", "as_mut"):
-            return V(v.t, v.how, t, v.p, None, v.bare, v.loose)
+            return V(v.t, v.how, t, v.p, None, v.bare, v.loose, v.seen)
         if name == "len":
             if v.how == "temp" and v.bare:
                 raise Stuck(n, "length of a fresh list")
@@ -907,7 +926,7 @@ class Library:
                 return V(self.default(t), "temp", t, bare=True)
             if o == "std Box" or kind.k == "adt" and kind.d.name in ("Box", "Rc", "Arc", "Reverse"):
                 v = self.ex(n.args[0])
-                return V(v.t, v.how, t, v.p, v.parts, v.bare, v.loose)
+                return V(v.t, v.how, t, v.p, v.parts, v.bare, v.loose, v.seen)
             if o == "str" and name in ("from_utf8", "from_utf8_lossy"):
                 if name == "from_utf8":
                     return V(f"std.text.from_utf8_slice({self.a(n)})", "fail", t, 20)
@@ -972,7 +991,7 @@ class Library:
                 return V(f"[{self.k(n)}]", "temp", t, bare=True)
         if d is not None and d.k == "struct" and d.name == "Reverse":
             v = self.ex(n.args[0])
-            return V(v.t, v.how, t, v.p, v.parts, v.bare, v.loose)
+            return V(v.t, v.how, t, v.p, v.parts, v.bare, v.loose, v.seen)
         if name == "cast" and names[0] == "FloatCast":
             return self.cast(self.ex(n.args[0]), t)
         if name == "default" and names[0] == "Default":
@@ -1061,7 +1080,7 @@ class Library:
             for key, x in n.members:
                 comments = []
                 notes(x, comments)
-                rows.append("\n".join(comments + [f"({quote(key)}, {brief(self.to_json(self.ex(x), x.ty, t).t)})"]))
+                rows.append("\n".join(comments + [f"({quote(key)}, {brief(self.json_of(x, t).t)})"]))
             return V(variant(j, "Object") + group("([", rows, "])"), "temp", t, bare=True)
         if name == "matches":
             fake = Node("is", n.pos, pat=n.pat, e=n.e)

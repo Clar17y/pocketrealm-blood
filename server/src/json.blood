@@ -52,6 +52,27 @@ fn take_items(mut value: Json) -> Vec<Json> {
     }
 }
 
+/// Takes the value of a member out, to change it. `put_back` returns it to its place.
+fn take_out(mut value: Json, name: str) -> Option<(u64, Json)> {
+    if !(value is .Object(_)) { return .None }
+    let members = take_fields(mut value)
+    let place = members.len()
+    // The last member of a name counts.
+    while place > 0 && members[place - 1].0 != name { place -= 1 }
+    let out: Option<(u64, Json)> = if place == 0 { .None } else {
+        .Some((place - 1, std.mem.replace(mut members[place - 1].1, .Null)))
+    }
+    value = .Object(move members)
+    out
+}
+
+fn put_back(mut value: Json, place: u64, move member: Json) {
+    if !(value is .Object(_)) { return }
+    let members = take_fields(mut value)
+    if place < members.len() { members[place].1 = move member }
+    value = .Object(move members)
+}
+
 // Values from the rules' own values
 
 fn Json.list_of_text(xs: [str]) -> Vec<Json> { [Json.Text(x.clone()) for x in xs] }

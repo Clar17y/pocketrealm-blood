@@ -1,0 +1,26 @@
+namespace realm.parts.discord.links
+
+// In place of Rattle's SETTINGS.
+
+/// What the owner of the server has set for the bot.
+shareable service Links {
+    fn set(new: Settings);
+    fn settings() -> Settings;
+}
+
+layer Links.Live: Links {
+    let kept: std.sync.Shared<std.sync.Mutex<Settings>> =
+        std.sync.Shared.new_mutex(Settings { secret: "", web: "", rankings: 0 })
+
+    fn set(new: Settings) { kept.with_mutex({ mut s => s = new.clone() }) }
+    fn settings() -> Settings { kept.with_mutex({ mut s => s.clone() }) }
+}
+
+fn settings() -> Settings needs { Links } { Links.settings() }
+
+fn configure(secret: Option<str>, web: str, rankings: u64, bot: bool, triage: Option<str>)
+    needs { Links, realm.online.triage.Triage, realm.shared.news.notices.Discord } {
+    Links.set(Settings { secret: secret.clone() ?? "", web: web.clone(), rankings })
+    if bot { realm.shared.news.notices.enable_discord() }
+    if triage is .Some(url) { realm.online.triage.configure(url) }
+}

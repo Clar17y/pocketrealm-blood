@@ -1,0 +1,150 @@
+/// Notifications for devices that a player has registered. They leave after the commit.
+namespace realm.push
+
+/// `public_key` is `.None` on a server without keys of its own. Then all of this does nothing.
+shareable service Push {
+    fn public_key() -> Option<str>;
+    /// False if there is no place left, or if the server stops.
+    fn put(move job: Job) -> bool;
+}
+
+layer Push.None: Push {
+    fn public_key() -> Option<str> { .None }
+    fn put(move job: Job) -> bool { false }
+}
+
+enum Audience {
+    Players(Vec<str>),
+    Guild(str),
+    All,
+}
+
+struct Device {
+    player: str,
+    id: str,
+    endpoint: str,
+    service: str,
+    p256dh: str,
+    auth: str,
+}
+
+struct Note {
+    kind: realm.push.pure.Kind,
+    payload: Vec<u8>,
+    /// All jobs of one notification have the same number.
+    number: u64,
+}
+
+fn Note.new(kind: realm.push.pure.Kind, move payload: Vec<u8>) -> Note needs { std.sys.Clock } {
+    Note { kind, payload: move payload, number: std.sys.Clock.now() }
+}
+
+enum Job {
+    /// The next page of players, behind this one.
+    Select { note: Note, audience: Audience, cursor: str },
+    Post { note: Note, device: Device },
+}
+
+fn public_key() -> Option<str> needs { Push } { Push.public_key() }
+
+fn send(mut tx: realm.works.Tx, message: realm.push.pure.Message, audience: () -> Audience)
+    needs { Push, std.sys.Clock } {
+    if Push.public_key().is_none() { return }
+    let (kind, payload) = message.payload()
+    let job: Job = .Select { note: Note.new(kind, move payload), audience: audience(), cursor: "" }
+    try { tx.after_commit(.Push([move job]))? } catch { _ => () }
+}
+
+fn player(mut tx: realm.works.Tx, message: realm.push.pure.Message, id: str) needs { Push, std.sys.Clock } {
+    send(mut tx, message, { => .Players([id.clone()]) })
+}
+
+/// The devices of bots disappear with them in this very transaction, so they are read before the commit.
+fn finish(mut tx: realm.works.Tx, message: realm.push.pure.Message, roster: () -> Vec<str>)
+    needs { Push, realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.sql.Database, std.sys.Clock, std.sys.Stdio }
+    fails { realm.works.Fault } {
+    if Push.public_key().is_none() { return }
+    let (kind, payload) = message.payload()
+    let note = Note.new(kind, move payload)
+    let players = roster()
+    let bots = tx.aside({ mut tx =>
+        try {
+            let rows = tx.ask(DEVICES, [.Some(realm.sql.array_of_text(players)), .Some("${kind.preference()}"), .Some("true")])?
+            let found: Vec<Device> = []
+            for row in rows.list {
+                if subscription(row) is .Some(device) { found.push(device.clone()) }
+            }
+            found
+        }
+    })?
+    let jobs: Vec<Job> = []
+    if bots is .Some(devices) {
+        for device in devices { jobs.push(.Post { note: note.clone(), device: device.clone() }) }
+    }
+    jobs.push(.Select { note: move note, audience: .Players(move players), cursor: "" })
+    tx.after_commit(.Push(move jobs))?
+}
+
+// A due boss can be saved even when the surrounding request is refused. Such a commit keeps the live messages but
+// drops what comes after a success, so these two travel among the messages, and `take` finds them there.
+const APPEARED: str = "push:bossAppeared"
+const KILLED: str = "push:bossKilled"
+
+fn appearance(mut live: Vec<realm.works.Live>, name: str, zone: str) needs { Push } {
+    if Push.public_key().is_none() { return }
+    let (_, payload) = realm.push.pure.Message.payload(.Appeared(name.clone(), zone.clone()))
+    let json = std.bytes.to_str(payload) ?? return
+    live.push(realm.works.Live { to: .Room("world"), event: APPEARED.clone(), json: move json })
+}
+
+fn defeat(mut live: Vec<realm.works.Live>, name: str, id: str, move players: realm.carry.Walk<str>) needs { Push } {
+    if Push.public_key().is_none() { return }
+    let (_, payload) = realm.push.pure.Message.payload(.Killed(name.clone(), id.clone()))
+    let json = std.bytes.to_str(payload) ?? return
+    while players.next() is .Some(player) {
+        live.push(realm.works.Live { to: .Room(player.clone()), event: KILLED.clone(), json: json.clone() })
+    }
+}
+
+/// Takes the messages for devices out before the rest reaches a connection.
+fn take(event: realm.works.Live) -> bool needs { Push, std.sys.Clock } {
+    let (kind, audience): (realm.push.pure.Kind, Audience) = if event.event == APPEARED { (.Appeared, .All) } else {
+        if event.event != KILLED { return false }
+        let .Room(id) = event.to else { return false }
+        (.Killed, .Players([id.clone()]))
+    }
+    let _ = Push.put(.Select { note: Note.new(kind, std.bytes.of_str(event.json)), audience: move audience, cursor: "" })
+    true
+}
+
+// The cursor is read by itself, so the next page is reached even if a query for devices fails.
+const PAGE: str = """
+    SELECT p.id FROM players p
+    WHERE ($1::boolean OR p.id=ANY($2::text[]) OR p.id IN
+        (SELECT player_id FROM guild_members WHERE guild_id=$3::text))
+    AND p.id COLLATE "C" > $4::text
+    AND EXISTS (SELECT 1 FROM push_subscriptions s WHERE s.player_id=p.id)
+    ORDER BY p.id COLLATE "C" LIMIT 50
+    """
+
+// At most 50 players and 500 devices. Disappearing bots are read in the same way.
+const DEVICES: str = """
+    SELECT s.id, s.endpoint, s.p256dh, s.auth, p.id
+    FROM players p CROSS JOIN LATERAL (
+        SELECT id, endpoint, p256dh, auth FROM push_subscriptions
+        WHERE player_id=p.id AND octet_length(endpoint)<=2048
+        ORDER BY created_at DESC, endpoint COLLATE "C" DESC LIMIT 10
+    ) s WHERE p.id=ANY($1::text[]) AND (NOT $3::boolean OR p.is_bot)
+    AND (ARRAY[p.notify_pvp_attack, p.notify_pvp_scout, p.notify_boss_appeared, p.notify_boss_killed,
+        p.notify_turn_bank_full, p.notify_expedition_started, p.notify_expedition_finished])[$2::integer]
+    """
+
+fn subscription(row: realm.sql.Row) -> Option<Device> {
+    let text: Vec<str> = []
+    for i in 0u64..5 { text.push(((try row.get_text(i)).ok() ?? .None).cloned()?) }
+    let service = realm.push.pure.wire.audience(realm.push.pure.wire.destination(text[1])) ?? ""
+    .Some(Device {
+        player: text[4].clone(), id: text[0].clone(), endpoint: text[1].clone(), service: move service, p256dh: text[2].clone(),
+        auth: text[3].clone(),
+    })
+}

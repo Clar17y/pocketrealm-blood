@@ -1,0 +1,97 @@
+namespace realm.parts.office.wheel
+
+// In place of Rattle's SEATED, Chair, Chair.take, Chair.Drop.
+
+/// How many visitors wait for a slow draw. A waiting visitor holds a worker that others need.
+shareable service Chairs {
+    fn take() -> bool;
+    fn leave();
+}
+
+layer Chairs.Live: Chairs {
+    let taken: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
+
+    fn take() -> bool {
+        taken.with_mutex({ mut n =>
+            let free = n < CHAIRS
+            if free { n += 1 }
+            free
+        })
+    }
+    fn leave() { taken.with_mutex({ mut n => n = n.saturating_sub(1) }) }
+}
+
+/// The number of each round that this server is drawing, once its transaction has it. Gone again if the transaction is.
+shareable service Drawn {
+    fn note(round: str, number: i32);
+    fn take(round: str) -> Option<i32>;
+}
+
+layer Drawn.Live: Drawn {
+    let numbers: std.sync.Shared<std.sync.Mutex<std.Map<str, i32>>> = std.sync.Shared.new_mutex(std.Map.new())
+
+    fn note(round: str, number: i32) { numbers.with_mutex({ mut all => all.insert(round.clone(), number) }) }
+    fn take(round: str) -> Option<i32> { numbers.with_mutex({ mut all => all.remove(round) }) }
+}
+
+/// A round that this server has to draw, because it got the lock. Nobody gives that lock back: it runs out by itself.
+struct Draw {
+    round: Round,
+    /// The exact text of `current_round`, if the round is on the table. Only then may others hear the result,
+    /// because a website settles the bets that it shows with every result it hears.
+    table: Option<Vec<u8>>,
+    /// Whether somebody still has to announce the result phase. A visitor of another server who finds the number in the
+    /// row first can announce it too. That is the same phase twice, but nobody hears it later than the result.
+    news: bool,
+}
+
+fn Draw.new(move round: Round, move table: Option<Vec<u8>>, last: Option<Vec<u8>>) -> Draw {
+    let news = table.is_some() && !(last is .Some(phase) && phase[..] == b"result")
+    Draw { round: move round, table: move table, news }
+}
+
+/// Remembers the number until the end of this try.
+fn Draw.note(me: Draw, mut tx: realm.works.Tx, result: i32) needs { Drawn } fails { realm.works.Fault } {
+    Drawn.note(me.round.id, result)
+    tx.if_undone(.Number(me.round.id.clone()))?
+}
+
+/// After the transaction. If nobody knows how it ended, the lock keeps others away for longer than the round stays
+/// on the table, so an original can't draw it again.
+fn Draw.finish(me: Draw, store: realm.link.Store, known: bool) needs { Drawn, realm.link.Redis } {
+    let drawn = Drawn.take(me.round.id)
+    if !known { return }
+    let .Some(result) = drawn else { return }
+    let .Some(table) = me.table else { return }
+    let shown = me.round.text(.Some(result))
+    let _ = try store.ask(
+        [
+            b"EVAL", realm.carry.list(SHOW), b"3", realm.carry.list(CURRENT), realm.carry.list(RESOLVED),
+            realm.carry.list(PHASE), table.clone(), realm.carry.list(realm.carry.bytes(shown)),
+        ],
+        realm.link.PATIENCE,
+    )
+}
+
+/// Looks for the number that another server draws. After the first looks only a few may stay.
+fn wait(mut rounds: realm.works.Tx, move round: Round) -> Seat
+    needs { Chairs, realm.sql.Database, std.sys.Clock } fails { realm.works.Failure } {
+    let seated = false
+    let result = try look_again(mut rounds, round.id, mut seated)
+    if seated { Chairs.leave() }
+    match result? {
+        .Some(number) => .Over(move round, number)
+        .None => .Taken
+    }
+}
+
+fn look_again(mut rounds: realm.works.Tx, id: str, mut seated: bool) -> Option<i32>
+    needs { Chairs, realm.sql.Database, std.sys.Clock } fails { realm.works.Failure } {
+    for looks in 0..PAUSES.len() {
+        if rounds_result(mut rounds, id)? is .Some(result) { return .Some(result) }
+        if looks == SHORT { seated = Chairs.take() }
+        if looks >= SHORT && !seated { return .None }
+        rounds_pause(mut rounds, PAUSES[looks])
+    }
+    rounds_result(mut rounds, id)?
+}

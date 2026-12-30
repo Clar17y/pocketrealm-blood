@@ -66,7 +66,7 @@ def errands_text(writer):
     return "\n" + "\n\n".join(out) + "\n"
 
 
-def acts_text(writer, impls):
+def acts_text(writer, impls, ends):
     writer.here = ROOT + ".acts"
     rows = ["/// An action that is away while it changes itself.", "Gone,"]
     rows += [f"{writer.acts[imp.me_ty.d]}({writer.ty(imp.me_ty)})," for _, imp in impls]
@@ -88,29 +88,49 @@ def acts_text(writer, impls):
         writer.heads.append(node)
         head += f" fails {{ {error} }}" if error else ""
         rows = []
-        for _, imp in impls:
-            d = imp.me_ty.d
-            f = fns[d]
-            own = f is not None
-            call = f"x.{called[d]}({args})" if own else default
+        for d in called:
+            call = f"x.{called[d]}({args})"
             if not changes:
-                asks = "x" if "x." in call else "_"
-                rows.append(f".{writer.acts[d]}({asks}) => {call}{'?' if own and error else ''}")
+                rows.append(f".{writer.acts[d]}(x) => {call}{'?' if error else ''}")
                 continue
             lines = ["let x = move x"]
-            if own and error:
+            if error:
                 lines += [f"let r = try {call}", f"me = .{writer.acts[d]}(move x)", "r?"]
             elif value is None:
-                lines += [call] if own else []
-                lines += [f"me = .{writer.acts[d]}(move x)"]
+                lines += [call, f"me = .{writer.acts[d]}(move x)"]
             else:
                 lines += [f"let r: {value} = {call}", f"me = .{writer.acts[d]}(move x)", "r"]
             rows.append(f".{writer.acts[d]}(x) => " + braces(lines, 0))
-        gone = "fail .BadRow" if name == "run" else GONE.get(name, "[]" if name == "roster" else default)
-        rows.append(f".Gone => {gone}")
+        rows.append(others(name, default, changes))
         at = "std.mem.replace(mut me, .Gone)" if changes else "me"
         out.append(f"{head} {{\n    match {at} " + indented(braces(rows, 0)) + "\n}")
+    out.append(over_text(writer, impls, ends))
     return brief(full("\n\n".join(out))) + "\n"
+
+
+def others(name, default, changes):
+    """What a function says about all actions that don't answer it themselves, and about a place without an action."""
+    if default is None:
+        return ".Gone => " + ("fail .BadRow" if name == "run" else GONE[name])
+    if not changes:
+        return "_ => " + default.replace("x.", "me.")
+    if "x." in default:
+        return "other => " + braces([f"let r = {default.replace('x.', 'other.')}", "me = move other", "r"], 0)
+    return "other => " + braces(["me = move other", default], 0)
+
+
+def over_text(writer, impls, ends):
+    """The end of an action. Some hold a place that others wait for, and only hand-written functions give it back."""
+    node = ("act", "over")
+    writer.names[f"{writer.here}.Act.over"] = node
+    mine = {imp.me_ty.d: f"{writer.space(imp.me_ty.d.mod)}.{imp.me_ty.d.name}.over" for _, imp in impls}
+    mine = {d: name for d, name in mine.items() if name in ends}
+    writer.calls[node] = set(mine.values())
+    head = f"fn Act.over(me: Act)\ue300{len(writer.heads)}\ue300"
+    writer.heads.append(node)
+    rows = [f".{writer.acts[d]}(x) => x.over()" for d in mine] + ["_ => ()"]
+    note = "/// Call this once when nobody needs the action any more, also if nobody has ever tried it.\n"
+    return f"{note}{head} {{\n    match me " + indented(braces(rows, 0)) + "\n}"
 
 
 def indented(text):

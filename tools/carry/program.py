@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 
+from edits import edited
 from syntax import Bad, Node, Parser, Tok, lex, parse
 
 
@@ -435,7 +436,7 @@ class Program:
                     self.fill(p.top, self.outsiders[p.name].items)
 
     def read(self, mod, file, tests):
-        mod.text = open(file, encoding="utf8").read()
+        mod.text = edited(file, open(file, encoding="utf8").read())
         node = parse(mod.text, file)
         mod.notes = node.notes
         mod.keep_tests = tests

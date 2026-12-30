@@ -1,0 +1,83 @@
+namespace realm.parts.battle.history
+
+// In place of Rattle's field.
+
+const LOOT: [str; 4] = ["itemTemplateId", "quantity", "rarity", "itemName"]
+
+const LOGGED: str = """
+SELECT result::text,(extract(epoch FROM created_at)*1000)::bigint FROM activity_logs
+WHERE player_id=$1::text AND id=$2::text AND activity_type='combat'
+"""
+
+fn is_loot(v: realm.json.Json) -> bool {
+    if !(v.get("itemTemplateId") is .Some(.Text(id)) && !id.is_empty()) { return false }
+    if !(v.get("quantity") is .Some(.Number(n)) && n >= 1.0 && n.fract() == 0.0) { return false }
+    if !(v.get("itemName") is .None | .Some(.Text(_) | .Null)) { return false }
+    v.get("rarity") is .None | .Some(.Text("common" | "uncommon" | "rare" | "epic" | "legendary"))
+}
+
+fn place(key: str) -> Option<u64> { std.slice.find_index(LOOT, { name => name == key }) }
+
+/// The loot of a reward with the names that its items have today.
+fn enrich(mut tx: realm.works.Tx, mut reward: realm.json.Json)
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some((at, loot)) = realm.json.take_out(mut reward, "loot") else { return }
+    if loot is .List(_) {
+        let items = realm.json.take_items(mut loot)
+        items.retain({ v => is_loot(v) })
+        for i in 0..items.len() {
+            let fields = realm.json.take_fields(mut items[i])
+            fields.retain({ member => place(member.0).is_some() })
+            fields.sort_by({ a, b => place(a.0).cmp(place(b.0)) })
+            items[i] = .Object(move fields)
+        }
+        realm.shared.bag.names(mut tx, mut items)?
+        loot = .List(move items)
+    }
+    realm.json.put_back(mut reward, at, move loot)
+}
+
+fn realm.parts.battle.Battle.detail(
+    me: realm.parts.battle.Battle, mut tx: realm.works.Tx, id: str, children: bool,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(LOGGED, [.Some(me.player.clone()), .Some(id.clone())])?
+    let .Some(row) = rows.get(0) else { return me.error(404, "NOT_FOUND", "Combat log not found") }
+    let combat = realm.parts.battle.parse(realm.rows.common.text(row, 0)? ?? fail .BadRow)?
+    if children {
+        if !(combat.get("source") is .Some(.Text("encounter_site"))) {
+            return me.error(400, "INVALID_SOURCE", "Not an encounter site summary log")
+        }
+        return fights(mut tx, me.player, id)?
+    }
+    match realm.json.take_out(mut combat, "rewards") {
+        .Some((at, rewards)) => {
+            enrich(mut tx, mut rewards)?
+            match realm.json.take_out(mut rewards, "siteCompletion") {
+                .Some((inner, site)) => {
+                    enrich(mut tx, mut site)?
+                    realm.json.put_back(mut rewards, inner, move site)
+                }
+                .None => ()
+            }
+            realm.json.put_back(mut combat, at, move rewards)
+        }
+        .None => ()
+    }
+    match realm.json.take_out(mut combat, "chestReward") {
+        .Some((at, chest)) => {
+            enrich(mut tx, mut chest)?
+            realm.json.put_back(mut combat, at, move chest)
+        }
+        .None => ()
+    }
+    match realm.json.take_out(mut combat, "log") {
+        .Some((at, log)) => {
+            if log is .List(_) { log = .List(realm.shared.fighters.wire.map_log(realm.json.take_items(mut log))?) }
+            realm.json.put_back(mut combat, at, move log)
+        }
+        .None => ()
+    }
+    realm.parts.json(200, .Object([
+        ("logId", .Text(id.clone())), ("createdAt", .Text(date(row)?)), ("combat", move combat),
+    ]))
+}

@@ -17,25 +17,30 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from acts import acts_text, errands_text, find_acts  # noqa: E402
+from acts import acts_text, errands_text, find_acts, split  # noqa: E402
 from base import Stuck, brief  # noqa: E402
 from change import DESK  # noqa: E402
 from emit import NEEDS, Writer  # noqa: E402
 from infer import World, infer_module  # noqa: E402
 from lost import lost  # noqa: E402
 from program import Program, read_builds  # noqa: E402
-from spell import HOMES, ROOT, file_of, namespace  # noqa: E402
+from spell import CARRIED, HOMES, ROOT, file_of, namespace  # noqa: E402
 
 NOTE = "// Carried over from the Rattle server by tools/carry. Change the rules there, not here.\n"
 HAND = os.path.join(HERE, "by_hand")
 SERVER = os.path.join(HERE, "..", "..", "server", "src")
 FN = re.compile(r"^(?:pub |priv )*fn ([\w.#]+)", re.M)
-KINDS = re.compile(r"^(?:@\S+\s+)*(?:pub |priv )*(?:fn|struct|enum|const|type|trait|service) ([\w.#]+)", re.M)
+KINDS = re.compile(r"^(?:@\S+\s+)*(?:pub |priv )*(?:fn|struct|enum|const|type|trait|(?:shareable )?service|layer) ([\w.#]+)", re.M)
+# What else a hand-written file stands for.
+PLACE = re.compile(r"^// In place of Rattle's ([^\n]+)\.$", re.M)
+CALL = re.compile(r"\brealm\.[\w.#]+(?=\()")
+MEMORY = ROOT + ".memory.Memory"
 
 
 def by_hand(mod):
-    """Whether a package has no translation: Blood's version of it is in `server/src`."""
-    return mod.pkg.dir.replace("\\", "/").split("/public/")[-1] in HOMES
+    """Whether a module has no translation: Blood's version of it is in `server/src`."""
+    home = mod.pkg.dir.replace("\\", "/").split("/public/")[-1]
+    return home in HOMES and not set(mod.path[1:2]) & set(CARRIED.get(home, ()))
 
 
 def load(rattle, made, label="//realm/online/app:online", tests=()):
@@ -70,8 +75,32 @@ def services_of(space, text):
         end = re.search(r"\{(?=\s*\n)|\n\n", re.sub(r"needs \{[^}]*\}|fails \{[^}]*\}", lambda x: "." * len(x.group(0)), head))
         needs = re.search(r"needs \{([^}]*)\}", head[:end.start() if end else len(head)])
         names = [x.strip() for x in needs.group(1).split(",") if x.strip()] if needs else []
-        out[f"{space}.{m.group(1)}"] = {x if "." in x else f"{space}.{x}" for x in names}
+        name = m.group(1)
+        out[name if name.startswith(ROOT + ".") else f"{space}.{name}"] = {x if "." in x else f"{space}.{x}" for x in names}
     return out
+
+
+def parameters(text):
+    """The parameters of hand-written functions: for each its name and whether the function changes it."""
+    out = {}
+    for m in FN.finditer(text):
+        at = text.index("(", m.end())
+        end, depth = at, 0
+        while True:
+            depth += {"(": 1, ")": -1}.get(text[end], 0)
+            end += 1
+            if depth == 0:
+                break
+        params = split(text[at + 1:end - 1])
+        out[m.group(1)] = {p.replace("mut ", "", 1).split(":")[0].strip() for p in params if p.startswith("mut ")}
+    return out
+
+
+def in_memory():
+    """The services that keep something for the whole process."""
+    text = read(os.path.join(SERVER, "memory.blood"))
+    names = re.search(r"^layer Memory = \{(.*?)\}", text, re.M | re.S).group(1)
+    return {x.strip().removesuffix(".Live") for x in names.split(",") if x.strip()}
 
 
 def written_by_hand():
@@ -89,8 +118,8 @@ def written_by_hand():
 
 def fill_services(writer, texts):
     """Puts into each function's head which services it needs, by following its calls."""
-    known = written_by_hand()
-    need = {name: set(x) for name, x in known.items()}
+    known, memory = written_by_hand(), in_memory()
+    need = {name: x - {MEMORY} | (memory if MEMORY in x else set()) for name, x in known.items()}
     for name in writer.names:
         need.setdefault(name, set())
     again = True
@@ -104,7 +133,7 @@ def fill_services(writer, texts):
                 if more:
                     need[name] |= more
                     again = True
-    rows = {f: sorted(need[name]) for name, f in writer.names.items()}
+    rows = {f: sorted(need[name] - memory | {MEMORY} if len(need[name] & memory) > 3 else need[name]) for name, f in writer.names.items()}
 
     def row(m):
         names = rows.get(writer.heads[int(m.group(1))], [])
@@ -127,8 +156,10 @@ def fill_services(writer, texts):
 def write(writer, mod, stuck, stubs):
     space = namespace(mod)
     hand = hand_text(space)
-    skip = set(KINDS.findall(hand)) | ({"Action.run"} if space == DESK else set())
+    skip = set(KINDS.findall(hand)) | {x.strip() for row in PLACE.findall(hand) for x in row.split(",")}
+    skip |= {"Action.run"} if space == DESK else set()
     writer.current = mod
+    writer.by_hand = parameters(hand)
     parts = writer.module(mod, skip | {space + "." + s for s in skip})
     text = []
     for name, item, got in parts:
@@ -139,6 +170,10 @@ def write(writer, mod, stuck, stubs):
         else:
             text.append(got)
             if item.k == "fn":
+                calls = writer.calls.setdefault(item, set())
+                calls.update(CALL.findall(got))
+                if ".elapsed()" in got:
+                    calls.add(ROOT + ".carry.Instant.elapsed")
                 writer.missed += [f"{space} {name} {mod.file}:{mod.line(item.pos)} | {x}" for x in lost(item, got)]
     if not text and not hand:
         return None
@@ -215,7 +250,7 @@ def write_all(world, mods, stubs=False, notes=None):
     if writer.errands:
         texts[DESK] += errands_text(writer)
     if impls:
-        texts[ROOT + ".acts"] = acts_text(writer, impls)
+        texts[ROOT + ".acts"] = acts_text(writer, impls, written_by_hand())
     texts, need = fill_services(writer, texts)
     return writer, texts, stuck, need
 

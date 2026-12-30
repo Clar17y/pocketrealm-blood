@@ -1,0 +1,20 @@
+namespace realm.parts.office.pure
+
+/// Estimate a percentile (e.g. 50, 90, 95, 99) from a canonical 11-bucket histogram.
+fn estimate_percentile(counts: [u64; 11], percentile: u32) -> u32 {
+    let total: u64 = 0
+    for c in counts { total = total.saturating_add(c) }
+    if total == 0 { return 0 }
+    // The hundredth part of the whole times the percentile, rounded up, in numbers that never grow beyond the total.
+    let share = percentile.to_u64()
+    let ceil_rank = (total / 100).saturating_mul(share).saturating_add((total % 100 * share + 99) / 100)
+    let rank = std.num.clamp(ceil_rank, 1, total)
+    let cumulative: u64 = 0
+    let finite: u32 = 0
+    for i in 0u64..11 {
+        cumulative = cumulative.saturating_add(counts[i])
+        if HISTOGRAM_BOUNDS[i] is .Some(bound) { finite = bound }
+        if cumulative >= rank { return finite }
+    }
+    finite
+}

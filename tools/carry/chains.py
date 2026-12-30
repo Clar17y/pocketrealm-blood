@@ -90,7 +90,7 @@ class Chains:
         if v.how in ("lent", "mut"):
             name = self.fresh(*wishes)
             self.pre.append(f"let {name} = {brief(v.t)}")
-            return V(name, "lent", v.ty)
+            return V(name, "lent", v.ty, seen=v.seen)
         return self.named(self.owned(v), v.ty, *wishes)
 
     # -- closures ---------------------------------------------------------------------
@@ -191,7 +191,7 @@ class Chains:
                 f = n.args[0]
 
                 def go(v):
-                    lines, w = self.apply(f, [v if name != "filter" else V(v.t, "lent" if v.how == "mine" else v.how, v.ty, v.p, v.parts)])
+                    lines, w = self.apply(f, [v if name != "filter" else V(v.t, "lent" if v.how == "mine" else v.how, v.ty, v.p, v.parts, seen=v.seen)])
                     if name == "map":
                         return lines + some(w)
                     if name == "filter":
@@ -209,7 +209,7 @@ class Chains:
         return self.opt_value(self.option(n), some, none, wish)
 
     def retyped(self, v, t):
-        return V(v.t, v.how, t, v.p, v.parts, v.bare, v.loose)
+        return V(v.t, v.how, t, v.p, v.parts, v.bare, v.loose, v.seen)
 
     def cond_text(self, v):
         t = full(self.text(v))
@@ -221,7 +221,8 @@ class Chains:
         t = short(strip_refs(o.ty)).a[0]
         q = plain(wish) if wish is not None else None
         shown = dict(self.visible)
-        names, v = self.item_names(q, t, "mine" if o.how in ("temp", "mine") and not is_ref(t) and not self.rust_copy(t) else "lent")
+        names, v = self.item_names(q, t, "mine" if o.how in ("temp", "mine") and not is_ref(t) and not self.rust_copy(t) else "lent",
+                                   seen=o.how in ("view", "views"))
         text = brief(self.match_text(o, v.how == "mine" or v.parts is not None and any(x.how == "mine" for x in v.parts)))
         yes = some(v)
         self.visible = shown
@@ -235,8 +236,8 @@ class Chains:
         if not lines:
             return f"{head} => ()"
         if len(lines) == 1 and not re.match(r"let |[\w.\[\]#]+ [-+*/%]?= |//", lines[0]) and (width(lines[0]) + len(head) < 108 or "\n" in lines[0]):
-            return f"{head} => {brief(lines[0])}"
-        return f"{head} => " + brief(braces(lines, 88))
+            return f"{head} => {lines[0]}"
+        return f"{head} => " + braces(lines, 88)
 
     def match_text(self, o, take):
         """What to write between `match` and `{`."""
@@ -249,12 +250,12 @@ class Chains:
             return f"({t})"
         return t
 
-    def item_names(self, q, t, how, fallback=("x", "it", "item")):
+    def item_names(self, q, t, how, fallback=("x", "it", "item"), seen=False):
         """Names for a new value, after the pattern that will take it apart."""
         if q is not None and q.k == "pbind" and q.sub is None:
             name = self.let_name(q)
-            return name, V(name, how, t)
-        if q is not None and q.k == "ptuple" and strip(t).k == "tup" and all(x.k != "prest" for x in q.items):
+            return name, V(name, how, t, seen=seen)
+        if not seen and q is not None and q.k == "ptuple" and strip(t).k == "tup" and all(x.k != "prest" for x in q.items):
             inner = strip(t).a
             names, parts = [], []
             for x, s in zip(q.items, inner):
@@ -269,7 +270,7 @@ class Chains:
                 parts.append(v)
             return "(" + ", ".join(names) + ")", V(None, how, t, parts=parts)
         name = self.fresh(*fallback)
-        return name, V(name, how, t)
+        return name, V(name, how, t, seen=seen)
 
     def opt_text(self, lines, t, loose=False):
         """The value of a match or question given as lines."""
@@ -282,17 +283,26 @@ class Chains:
         return [self.owned(v, move=False)]
 
     def some(self, v):
-        return [variant("Option", "Some") + f"({self.owned(v)})"]
+        return [variant(self.option_of(v), "Some") + f"({brief(self.owned(v))})"]
+
+    def option_of(self, v):
+        """The type of an Option around a value."""
+        def of(v):
+            return "(" + ", ".join(of(x) for x in v.parts) + ")" if v.parts is not None and v.ty is None else self.ty(strip_refs(v.ty))
+        try:
+            return f"Option<{of(v)}>"
+        except (Stuck, AttributeError):
+            return "Option"
 
     def m_opt(self, n, name, o):
         """The methods of Option."""
         t = n.ty
-        none = lambda: [variant("Option", "None")]
+        none = lambda: [self.none(t)]
         if name in ("as_ref", "as_deref", "as_deref_mut", "as_mut", "copied", "cloned"):
             if name in ("copied", "cloned") and o.how in ("view", "views"):
                 return V(self.paren(o, 20) + ".cloned()", "temp", t)
             how = "lent" if o.how == "mine" else o.how
-            return V(o.t, how, t, o.p, o.parts, o.bare, o.loose)
+            return V(o.t, how, t, o.p, o.parts, o.bare, o.loose, o.seen)
         if name in ("is_some", "is_none"):
             if o.how == "fail":
                 return V(f"(try {full(o.t)}).{'is_ok' if name == 'is_some' else 'is_err'}()", "temp", t)
@@ -331,7 +341,7 @@ class Chains:
         if name in ("unwrap", "expect"):
             return V(f"{KIT}.sure({brief(self.owned(o))})", "temp", t)
         if name in ("iter", "into_iter"):
-            return V(o.t, o.how, t, o.p)
+            return V(o.t, o.how, t, o.p, seen=o.seen)
         raise Stuck(n, f"Option.{name}")
 
     def opt_default(self, n, name, o):
@@ -385,7 +395,7 @@ class Chains:
         f = n.args[0]
         q = self.first_param(f)
         t = short(strip_refs(o.ty)).a[0]
-        names, v = self.item_names(q, t, "lent")
+        names, v = self.item_names(q, t, "lent", seen=o.how in ("view", "views"))
         lines, c = self.apply(f, [v])
         text = brief(self.match_text(o, False))
         if name == "is_some_and":
@@ -470,20 +480,20 @@ class Chains:
                 self.pre = old
                 text = self.fail_text(w)
                 text = brief(text) if not lines else braces(lines + [text], 0)
-                return V(f"{self.if_ok(v)} ?? {text}", "temp", value, 0, loose=True)
+                return V(f"{self.if_ok(v)} ?? {text}", self.gives(v), value, 0, loose=True)
             if v.how != "fail" and v.how != "held" and not v.loose:
                 return v
-            return V(self.caught(v, self.catching(f, have, fail=True)), "temp", value, 0, bare=True, loose=True)
+            return V(self.caught(v, self.catching(f, have, fail=True)), self.gives(v), value, 0, bare=True, loose=True)
         if name == "map":
             v = self.trying(n.e)
-            got = V(self.raised(v), "temp", self.result_of(n.e.ty)[0], 0 if v.how != "fail" else 16, loose=True)
+            got = V(self.raised(v), self.gives(v), self.result_of(n.e.ty)[0], 0 if v.how != "fail" else 16, loose=True)
             lines, w = self.apply(n.args[0], [got])
             w = self.scoped(lines, w)
             w.loose = True
             return w
         if name == "and_then":
             v = self.trying(n.e)
-            got = V(self.raised(v), "temp", self.result_of(n.e.ty)[0], 0 if v.how != "fail" else 16, loose=True)
+            got = V(self.raised(v), self.gives(v), self.result_of(n.e.ty)[0], 0 if v.how != "fail" else 16, loose=True)
             lines, w = self.apply(n.args[0], [got], "try")
             if not lines:
                 return w
@@ -540,7 +550,7 @@ class Chains:
         if o.how == "temp":
             return V(f"{left} ?? {text}", "temp", value, 0, loose=True)
         if o.how in ("view", "views"):
-            return V(f"{left} ?? {text}", "lent", value, 0, loose=True)
+            return V(f"{left} ?? {text}", "lent", value, 0, loose=True, seen=True)
         if self.blood_copy(value):
             return V(f"{left} ?? {text}", "temp", value, 0, loose=True)
         if o.how == "mine":
@@ -550,7 +560,7 @@ class Chains:
     def turned(self, n):
         """`Option<Result>` to `Result<Option>`: failures raised inside the match."""
         value, error = self.result_of(n.ty)
-        none = lambda: [variant("Option", "None")]
+        none = lambda: [self.none(value)]
         inner = self.bare(n.e)
         if self.is_library(inner) and cat(inner.e.ty) == "opt" and inner.name == "map":
             f = inner.args[0]
@@ -560,10 +570,10 @@ class Chains:
                 t = self.raised(w)
                 if w.how == "never":
                     return lines + [t]
-                return lines + [variant("Option", "Some") + f"({brief(t) if w.p or w.how == 'fail' else t})"]
+                return lines + [variant(self.whole_type(value), "Some") + f"({brief(t) if w.p or w.how == 'fail' else t})"]
             return V(self.opt_case(inner.e, yes, none, self.first_param(f))[0], "temp", value, 0, bare=True, loose=True)
         o = self.option(n.e)
-        return V(self.opt_value(o, lambda v: [variant("Option", "Some") + f"({v.t}?)"], none)[0], "temp", value, 0, bare=True, loose=True)
+        return V(self.opt_value(o, lambda v: [variant(self.whole_type(value), "Some") + f"({v.t}?)"], none)[0], "temp", value, 0, bare=True, loose=True)
 
     def m_res(self, n, name):
         """The methods of Result that give something else."""
@@ -768,7 +778,7 @@ class Chains:
             lines, e = self.apply(q.args[0], [])
             why = lines + [self.fail_text(e, error)]
         how = "mine" if o.how == "mine" and not is_ref(value) else "lent"
-        names, v = self.item_names(p, value, how)
+        names, v = self.item_names(p, value, how, seen=o.how == "views")
         text = ("move " if how == "mine" else "") + brief(o.t)
         return [f"let .Some({names}) = {text} else " + braces(why, 60)] + self.bind(p, v)
 
@@ -1125,7 +1135,7 @@ class Chains:
             return self.each(n.e, go, self.first_param(f) or wish)
         if name == "filter":
             def go(v):
-                w = V(v.t, "lent" if v.how in ("mine", "temp") else v.how, v.ty, v.p, v.parts)
+                w = V(v.t, "lent" if v.how in ("mine", "temp") else v.how, v.ty, v.p, v.parts, seen=v.seen)
                 lines, cond = self.apply(f, [w])
                 return lines + [f"if {brief(self.cond_text(cond))} " + braces(body(v))]
             return self.each(n.e, go, self.wider(self.first_param(f), wish))
@@ -1174,7 +1184,7 @@ class Chains:
             return self.walk(s, body, wish)
         if name == "take_while":
             def go(v):
-                w = V(v.t, "lent" if v.how in ("mine", "temp") else v.how, v.ty, v.p, v.parts)
+                w = V(v.t, "lent" if v.how in ("mine", "temp") else v.how, v.ty, v.p, v.parts, seen=v.seen)
                 lines, cond = self.apply(f, [w])
                 return lines + [f"if {self.negated(brief(self.cond_text(cond)))} {{ break }}"] + body(v)
             return self.each(n.e, go, self.wider(self.first_param(f), wish))
@@ -1183,7 +1193,7 @@ class Chains:
             self.pre.append(f"let {flag} = true")
 
             def go(v):
-                w = V(v.t, "lent" if v.how in ("mine", "temp") else v.how, v.ty, v.p, v.parts)
+                w = V(v.t, "lent" if v.how in ("mine", "temp") else v.how, v.ty, v.p, v.parts, seen=v.seen)
                 lines, cond = self.apply(f, [w])
                 return lines + [f"if {flag} && {brief(self.paren(cond, 2))} {{ continue }}", f"{flag} = false"] + body(v)
             return self.each(n.e, go, self.wider(self.first_param(f), wish))
@@ -1383,7 +1393,7 @@ class Chains:
             kind = f"Vec<{self.ty(item)}>"
 
             def sort(v):
-                w = V(v.t, "lent" if v.how in ("mine", "temp") else v.how, v.ty, v.p, v.parts)
+                w = V(v.t, "lent" if v.how in ("mine", "temp") else v.how, v.ty, v.p, v.parts, seen=v.seen)
                 lines, c = self.apply(f, [w])
                 keep = brief(self.owned(v))
                 return lines + [f"if {brief(self.cond_text(c))} {{ {a}.push({keep}) }} else {{ {b}.push({keep}) }}"]
@@ -1555,7 +1565,7 @@ class Chains:
         if len(loop) != 1:
             raise Stuck(n, "collect of options over several loops")
         lines = self.pressed(got, kind, []) + [f"let {flag} = {loop[0]} else {{ true }}"]
-        return lines, V(f"if {flag} {{ {variant('Option', 'Some')}(move {got}) }} else {{ {variant('Option', 'None')} }}", "temp", n.ty, 0, bare=True)
+        return lines, V(f"if {flag} {{ {variant(self.whole_type(n.ty), 'Some')}(move {got}) }} else {{ {self.none(n.ty)} }}", "temp", n.ty, 0, bare=True)
 
 
 def strip_refs(t):

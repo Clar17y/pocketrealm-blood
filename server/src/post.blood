@@ -1,0 +1,21 @@
+/// What leaves the server for people outside of the game: letters, and notes for the staff's channel.
+namespace realm.post
+
+/// It waits in a queue and never holds up an action.
+shareable service Post {
+    fn letter(move letter: realm.online.mail.pure.Letter);
+    /// A note for the staff, ready to send.
+    fn triage(move note: str);
+}
+
+/// A server without a mail service and without a channel for its staff.
+layer Post.None: Post {
+    fn letter(move letter: realm.online.mail.pure.Letter) {}
+    fn triage(move note: str) {}
+}
+
+/// Stands in a request if the server sends mail.
+@derive(Copy)
+struct Mailbox {}
+
+fn Mailbox.enqueue(me: Mailbox, move letter: realm.online.mail.pure.Letter) needs { Post } { Post.letter(move letter) }

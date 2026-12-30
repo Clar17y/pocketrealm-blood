@@ -1,0 +1,26 @@
+namespace realm.parts.battle.rounds
+
+/// Shows every effect with the rounds that it still has in the round it is listed for.
+fn finish_effects(mut rounds: [realm.json.Json]) fails { realm.works.Fault } {
+    let later: [u32; 5] = [0; 5]
+    let k = rounds.len()
+    while k > 0 {
+        k -= 1
+        let .Some((at, states)) = realm.json.take_out(mut rounds[k], "mobStates") else { fail .BadRow }
+        if !(states is .List(_)) { fail .BadRow }
+        let foes = realm.json.take_items(mut states)
+        for i in 0..std.num.min(foes.len(), 5) {
+            if !(foes[i].get("alive") is .Some(.Flag(true))) { continue }
+            let .Some((place, listed)) = realm.json.take_out(mut foes[i], "activeEffects") else { fail .BadRow }
+            if !(listed is .List(_)) { fail .BadRow }
+            let effects = realm.json.take_items(mut listed)
+            for j in 0..effects.len() {
+                let left = realm.parts.battle.session.uint(effects[j], "roundsRemaining")?.saturating_sub(later[i])
+                realm.shared.foes.put(mut effects[j], "roundsRemaining", .Number(left.to_f64()))
+            }
+            realm.json.put_back(mut foes[i], place, .List(move effects))
+            later[i] = later[i].saturating_add(1)
+        }
+        realm.json.put_back(mut rounds[k], at, .List(move foes))
+    }
+}

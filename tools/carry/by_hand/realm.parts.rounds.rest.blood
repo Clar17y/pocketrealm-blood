@@ -1,0 +1,31 @@
+namespace realm.parts.rounds.rest
+
+struct Rest {
+    /// Whether the world is shared, so that a room rests before it opens.
+    shared: bool,
+    fallen: Option<(str, i32)>,
+    next: Option<Room>,
+}
+
+/// Only in a shared world.
+fn Rest.enter(mut me: Rest) { me.shared = true }
+
+/// Try before the answer. If no connection is free, the next reader can do it on its own connection.
+fn Rest.open(mut me: Rest) needs { realm.sql.Database, std.sys.Clock } {
+    let room = match me.next.take() {
+        .Some(room) => room
+        .None => return
+    }
+    if !me.shared { return }
+    realm.carry.sleep(MOMENT)
+    let base = realm.works.Tx.new()
+    base.end = std.sys.Clock.now() + MOMENT.ns
+    base.outside = false
+    if (try base.connect()).is_ok() {
+        let _ = try base.ask(
+            OPEN,
+            [.Some(room.run.clone()), .Some("${room.round}"), .Some("${room.number}"), .Some("${room.deadline}")],
+        )
+    }
+    base.close()
+}

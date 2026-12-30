@@ -1,0 +1,55 @@
+namespace realm.parts.discord.member.reads
+
+// In place of Rattle's RANKS.
+
+/// The places that a bot asked for lately.
+shareable service Ranks {
+    fn find(player: Player, category: str) -> Option<Position>;
+    fn put(player: Player, new: Position);
+}
+
+layer Ranks.Live: Ranks {
+    let ranks: std.sync.Shared<std.sync.Mutex<Vec<Position>>> = std.sync.Shared.new_mutex([])
+
+    fn find(player: Player, category: str) -> Option<Position> {
+        ranks.with_mutex({ mut list => list.find({ r => r.fits(player, category) }) })
+    }
+    fn put(player: Player, new: Position) {
+        ranks.with_mutex({ mut list =>
+            list.retain({ r => !r.fits(player, new.category) })
+            if list.len() >= 256 { list.drop_front(1) }
+            list.push(new.clone())
+        })
+    }
+}
+
+fn Position.fits(me: Position, player: Player, category: str) -> bool {
+    me.player == player.id && me.category == category && me.season == player.season && me.active == player.active
+}
+
+fn rank(mut tx: realm.works.Tx, request: str, p: Player, category: str, seconds: u64) -> realm.works.Done
+    needs { Ranks, realm.sql.Database } fails { realm.works.Fault } {
+    if realm.shared.progress.stats.crown_group(category).is_none() && !(category is "guild_level" | "guild_members" | "guild_renown") {
+        return realm.parts.discord.member.error(
+            request, 400, "INVALID_CATEGORY", "Invalid leaderboard category: $category",
+        )
+    }
+    if seconds == 0 { return realm.parts.json(200, calculate(mut tx, p, category)?) }
+    let previous = Ranks.find(p, category)
+    if previous is .Some(r) && realm.parts.discord.member.pure.fresh(r.at, tx.now, seconds) {
+        return realm.parts.json(200, r.value)
+    }
+    let value: realm.json.Json = match try calculate(mut tx, p, category) {
+        .Ok(value) => value
+        .Err(fault) => {
+            if fault is .Db(.Refused(_)) && previous is .Some(r) { return realm.parts.json(200, r.value) }
+            fail move fault
+        }
+    }
+    let done = realm.parts.json(200, value)
+    Ranks.put(p, Position {
+        player: p.id.clone(), category: category.clone(), season: p.season.clone(), active: p.active, at: tx.now,
+        value: move value,
+    })
+    done
+}

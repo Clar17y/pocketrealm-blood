@@ -22,10 +22,13 @@ ATOMS = {"AtomicBool": "bool", "AtomicU64": "u64", "AtomicUsize": "u64", "Atomic
 
 # Packages that are written by hand for Blood, or that Rattle took from elsewhere, and their namespaces.
 HOMES = {
-    "realm/json": "json", "realm/online/works": "works", "realm/online/base": "sql", "realm/online/live": "live",
-    "realm/online/link": "link", "realm/online/door": "door", "realm/online/words": "words", "realm/online/https": "https",
-    "realm/online/limits/waits": "waits", "realm/foreign/openrattle/postgres": "sql", "realm/foreign/openrattle/crypto": "crypto",
+    "realm/json": "json", "realm/online/works": "works", "realm/online/base": "sql",
+    "realm/online/link": "link", "realm/online/door": "door", "realm/online/https": "https",
+    "realm/online/limits/waits": "waits", "realm/online/push": "push", "realm/online/mail": "post", "realm/foreign/openrattle/postgres": "sql", "realm/foreign/openrattle/crypto": "crypto",
 }
+
+# Modules of these packages that are carried over all the same.
+CARRIED = {"realm/online/link": ("address", "queue"), "realm/online/door": ("wire",)}
 
 # Packages whose folder has the same name as another one.
 OWN_NAMES = {"chamber": "chamber", "discorddesk": "parts.discord.rules"}
@@ -35,7 +38,8 @@ ROLES = {"Session": ROOT + ".works.Tx", "Rounds": ROOT + ".works.Tx", "Store": R
 CONNECTION = {("sql", "Base"), ("works", "Tx"), ("waits", "Desk")}
 
 # Error types that are no structs or enums in Rattle, with the struct that stands for them and its field.
-PLAIN_ERRORS = {"str": (KIT + ".Why", "text"), "u16": (KIT + ".Code", "code"), "u64": (KIT + ".Place", "place")}
+PLAIN_ERRORS = {"str": (KIT + ".Why", "text"), "u16": (KIT + ".Code", "code"), "u32": (KIT + ".Reason", "reason"),
+                "u64": (KIT + ".Place", "place")}
 
 
 # The tables that belong to one server and not to the game. The Rattle server keeps its own in the schema `rattle`.
@@ -58,7 +62,8 @@ def namespace(mod):
     else:
         d = d.split("/public/", 1)[-1]
         if d in HOMES:
-            return f"{ROOT}.{HOMES[d]}"
+            own = mod.path[1:2] if set(mod.path[1:2]) & set(CARRIED.get(d, ())) else []
+            return ".".join([ROOT, HOMES[d], *map(word, own)])
         parts = d.split("/")
     parts = [x for x in parts if x]
     if parts and parts[0] == "realm":
@@ -211,6 +216,8 @@ class Speller:
                 return f"{KIT}.TreeSet{self.args(t)}"
             if c == "deque":
                 return "std.VecDeque" + self.args(t)
+            if c == "iter":
+                return f"{KIT}.Walk{self.args(t)}"
             if c == "ordering":
                 return "Ordering"
             if c.startswith("std "):

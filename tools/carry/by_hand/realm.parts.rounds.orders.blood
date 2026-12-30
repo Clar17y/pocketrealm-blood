@@ -1,0 +1,93 @@
+namespace realm.parts.rounds.orders
+
+// In place of Rattle's BOOK, book, Order.Drop, Step, Step.begin, Step.undo, Step.Drop.
+
+/// Every step that was saved between the admission of an order and its turn.
+shareable service Book {
+    /// One more order. Gives how many steps were saved until now.
+    fn admit(key: str) -> u64;
+    fn leave(key: str);
+    /// The saved steps, the round of the newest one, and the newest round whose end nobody knows yet.
+    fn look(key: str) -> (u64, i32, Option<i32>);
+    fn begin(key: str, round: i32);
+    /// A step counts unless somebody knows that it was undone.
+    fn done(key: str, round: i32, undone: bool);
+}
+
+layer Book.Live: Book {
+    let entries: std.sync.Shared<std.sync.Mutex<std.Map<str, Entry>>> = std.sync.Shared.new_mutex(std.Map.new())
+
+    fn admit(key: str) -> u64 {
+        entries.with_mutex({ mut all =>
+            change(mut all, key, { mut e =>
+                e.orders = e.orders.saturating_add(1)
+                e.saved
+            })
+        })
+    }
+    fn leave(key: str) {
+        entries.with_mutex({ mut all => change(mut all, key, { mut e => e.orders = e.orders.saturating_sub(1) }) })
+    }
+    fn look(key: str) -> (u64, i32, Option<i32>) {
+        entries.with_mutex({ mut all =>
+            change(mut all, key, { mut e => (e.saved, e.round, realm.carry.last(e.open).cloned()) })
+        })
+    }
+    fn begin(key: str, round: i32) {
+        entries.with_mutex({ mut all => change(mut all, key, { mut e => e.open.push(round) }) })
+    }
+    fn done(key: str, round: i32, undone: bool) {
+        entries.with_mutex({ mut all =>
+            change(mut all, key, { mut e =>
+                if std.slice.find_index(e.open, { r => r == round }) is .Some(at) { let _ = realm.carry.remove(mut e.open, at) }
+                if !undone {
+                    e.saved = e.saved.wrapping_add(1)
+                    e.round = round
+                }
+            })
+        })
+    }
+}
+
+/// Changes what the book says about a key. An entry without orders and open steps is forgotten.
+fn change<T>(mut all: std.Map<str, Entry>, key: str, change: (mut Entry) -> T) -> T {
+    let entry = all.remove(key) ?? Entry.default()
+    let result = change(mut entry)
+    if entry.orders > 0 || !entry.open.is_empty() { all.insert(key.clone(), move entry) }
+    result
+}
+
+fn Order.admit(move key: str) -> Order needs { Book } {
+    let seen = Book.admit(key)
+    Order { key: move key, seen }
+}
+
+/// The round of the newest step since the admission. Ask this with the row held and before the own step.
+/// Whoever took an open step has let go of the row, so the database knows how it ended, and the news is on its
+/// way. If that takes a second the answer to a COMMIT was lost. Then the step counts, because it can be saved.
+fn Order.late(me: Order) -> Option<i32> needs { Book, std.sys.Clock } {
+    let open: Option<i32> = .None
+    for _ in 0u32..500 {
+        let (saved, round, newest) = Book.look(me.key)
+        if saved != me.seen { return .Some(round) }
+        open = newest
+        if open.is_none() { break }
+        realm.carry.sleep(realm.carry.Span.from_millis(2))
+    }
+    open
+}
+
+/// Nobody waits for the turn of this order any more.
+fn Order.over(me: Order) needs { Book } { Book.leave(me.key) }
+
+/// For the end of a transaction that changes what the key names, once. Whoever can see the change finds the step here.
+fn step(mut tx: realm.works.Tx, move key: str, round: i32) needs { Book } fails { realm.works.Fault } {
+    Book.begin(key, round)
+    match try tx.if_undone(.Step { key: key.clone(), round }) {
+        .Ok(_) => ()
+        .Err(fault) => {
+            Book.done(key, round, false)
+            fail move fault
+        }
+    }
+}

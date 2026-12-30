@@ -88,9 +88,25 @@ fn state(error: realm.sql.Trouble) -> str {
 // Lines on stderr
 
 const TRACE: u64 = 0
+const DEBUG: u64 = 1
 const INFO: u64 = 2
 const WARN: u64 = 3
 const ERROR: u64 = 4
+
+/// Which lines the owner of the server wants to see. The start of the program sets it once.
+shareable service Log {
+    fn set(least: u64);
+    fn least() -> u64;
+}
+
+layer Log.Live: Log {
+    let level: std.sync.Atomic<u64> = std.sync.Atomic.new(INFO)
+
+    fn set(least: u64) { level.store(least, .Relaxed) }
+    fn least() -> u64 { level.load(.Relaxed) }
+}
+
+fn enabled(level: u64) -> bool needs { Log } { level >= Log.least() }
 
 /// A stored ID may contain anything. Only one that cannot forge or flood a line of the log is printed.
 fn public_id(id: str) -> str {
@@ -112,15 +128,41 @@ enum Later {
     Begin { key: str, seconds: u32 },
     /// The winners of a week are read again.
     ForgetWinners,
+    /// A letter for the mail service.
+    Letter(realm.online.mail.pure.Letter),
+    /// A new ticket, for the channel of the staff.
+    Triage(str),
+    /// Notifications for devices.
+    Push(Vec<realm.push.Job>),
 }
 
-fn Later.carry_out(move me: Later) needs { realm.link.Redis, std.sys.Stdio } {
+/// What a transaction has told the rest of the process before its end.
+enum Undo {
+    /// A step of a raid or at a boss, in the book of orders.
+    Step { key: str, round: i32 },
+    /// The number of a round of the roulette.
+    Number(str),
+}
+
+/// The transaction is over. Nobody hears of what was undone.
+fn Undo.end(me: Undo, undone: bool) needs { realm.parts.rounds.orders.Book, realm.parts.office.wheel.Drawn } {
+    match me {
+        .Step { key, round } => realm.parts.rounds.orders.Book.done(key, round, undone)
+        .Number(round) => if undone { let _ = realm.parts.office.wheel.Drawn.take(round) }
+    }
+}
+
+fn Later.carry_out(move me: Later)
+    needs { realm.link.Redis, realm.parts.awards.kept.Pages, realm.post.Post, realm.push.Push, std.sys.Stdio } {
     match move me {
         .Say(line) => std.sys.Stdio.eprintln(line)
         .Delete(key) => realm.link.Redis.send([std.bytes.of_str("DEL"), std.bytes.of_str(key)])
         .DeleteIf { key, sample } => realm.link.delete_if(realm.link.Store {}, key, sample)
         .Begin { key, seconds } => { realm.waits.begin(realm.link.Store {}, key, seconds) ?? () }
-        .ForgetWinners => ()
+        .ForgetWinners => realm.parts.awards.kept.forget()
+        .Letter(letter) => realm.post.Post.letter(move letter)
+        .Triage(note) => realm.post.Post.triage(move note)
+        .Push(jobs) => for job in move jobs { let _ = realm.push.Push.put(move job) }
     }
 }
 
@@ -134,8 +176,8 @@ linear struct Tx {
     /// The action has no transaction, so nobody can say that all of its statements are undone.
     alone: bool,
     later: Vec<Later>,
-    /// A step of a raid or at a boss that this transaction takes. The book of orders hears how it ended.
-    step: Option<realm.orders.Step>,
+    /// What the rest of the process has to forget if this transaction is undone.
+    undo: Option<Undo>,
     /// What the other servers remember in Redis about the rows of this transaction.
     copies: Vec<str>,
     now: u64,
@@ -147,7 +189,7 @@ linear struct Tx {
 
 fn Tx.new() -> Tx {
     Tx {
-        link: .None, end: 0, outside: true, alone: false, later: [], step: .None, copies: [], now: 0,
+        link: .None, end: 0, outside: true, alone: false, later: [], undo: .None, copies: [], now: 0,
         rng: Draw { x: 0, count: 0 }, roots: [], players: [], guilds: [],
     }
 }
@@ -239,10 +281,11 @@ fn Tx.strict(mut me: Tx) needs { realm.sql.Database } fails { Fault } {
 /// Does something that may be refused. Then only this step is undone, and the answer is `.None`. Return messages and
 /// entries of a settlement from the step, and add them only on `.Some`.
 fn Tx.aside<T>(mut me: Tx, step: (mut Tx) -> Result<T, Fault>) -> Option<T>
-    needs { realm.sql.Database, std.sys.Stdio } fails { Fault } {
+    needs { realm.sql.Database, realm.parts.rounds.orders.Book, realm.parts.office.wheel.Drawn, std.sys.Stdio } fails { Fault } {
     if me.alone { fail .BadRow }
     let _ = me.ask("SAVEPOINT optional_step", [])?
     let later = me.later.len()
+    let told = me.undo.is_some()
     let result: Option<T> = match move step(mut me) {
         .Ok(value) => .Some(move value)
         .Err(fault) => {
@@ -251,6 +294,7 @@ fn Tx.aside<T>(mut me: Tx, step: (mut Tx) -> Result<T, Fault>) -> Option<T>
             me.refused("optional step", error)
             let _ = me.ask("ROLLBACK TO SAVEPOINT optional_step", [])?
             me.later.truncate(later)
+            if !told { me.tell_undone() }
             .None
         }
     }
@@ -356,7 +400,7 @@ struct Start { mode: Mode, strict: bool }
 
 /// The answer of one attempt and the number of its receipt, which is empty if there is nothing to save.
 fn body(mut act: realm.acts.Act, start: Start, mut tx: Tx, seed: u32) -> (Done, str)
-    needs { realm.sql.Database, realm.link.Redis, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Fault } {
+    needs { realm.memory.Memory, realm.sql.Database, realm.link.Redis, realm.post.Post, realm.push.Push, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Fault } {
     tx.alone = start.mode == .One
     tx.later.clear()
     tx.copies.clear()
@@ -405,7 +449,7 @@ fn body(mut act: realm.acts.Act, start: Start, mut tx: Tx, seed: u32) -> (Done, 
 }
 
 fn restart(mut act: realm.acts.Act, start: Start, mut tx: Tx, seed: u32) -> (Done, str)
-    needs { realm.sql.Database, realm.link.Redis, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Fault } {
+    needs { realm.memory.Memory, realm.sql.Database, realm.link.Redis, realm.post.Post, realm.push.Push, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Fault } {
     let _ = tx.ask(realm.sql.ROLLBACK, [])?
     body(mut act, start, mut tx, seed)?
 }
@@ -435,7 +479,20 @@ fn Tx.undo(mut me: Tx) needs { realm.sql.Database } {
 }
 
 /// Nothing of this transaction can have been saved.
-fn Tx.tell_undone(mut me: Tx) { if me.step.take() is .Some(step) { step.undo() } }
+fn Tx.tell_undone(mut me: Tx) needs { realm.parts.rounds.orders.Book, realm.parts.office.wheel.Drawn } {
+    if me.undo.take() is .Some(undo) { undo.end(true) }
+}
+
+/// It is saved, or nobody knows.
+fn Tx.tell_saved(mut me: Tx) needs { realm.parts.rounds.orders.Book, realm.parts.office.wheel.Drawn } {
+    if me.undo.take() is .Some(undo) { undo.end(false) }
+}
+
+/// What to take back if the changes of this transaction are undone. There is one such thing at most.
+fn Tx.if_undone(mut me: Tx, move undo: Undo) fails { Fault } {
+    if me.alone || me.undo.is_some() { fail .BadRow }
+    me.undo = .Some(move undo)
+}
 
 /// If Redis is slow, the order stays in the queue and the answer goes out.
 fn Tx.forget_all(mut me: Tx) needs { realm.link.Redis } {
@@ -446,15 +503,16 @@ fn Tx.forget_all(mut me: Tx) needs { realm.link.Redis } {
     if (try realm.link.Redis.ask(words, HASTE)).is_err() { realm.link.Redis.send(move words) }
 }
 
-fn Tx.committed(mut me: Tx) needs { realm.link.Redis, std.sys.Stdio } {
-    me.step = .None
+fn Tx.committed(mut me: Tx)
+    needs { realm.memory.Memory, realm.link.Redis, realm.post.Post, realm.push.Push, std.sys.Stdio } {
+    me.tell_saved()
     me.forget_all()
     for step in move std.mem.take(mut me.later) { step.carry_out() }
 }
 
 /// Does one action. `since` is its admission on the clock that only goes forward.
 fn perform(mut act: realm.acts.Act, mut tx: Tx, since: u64) -> Done
-    needs { realm.sql.Database, realm.link.Redis, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Failure } {
+    needs { realm.memory.Memory, realm.sql.Database, realm.link.Redis, realm.post.Post, realm.push.Push, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Failure } {
     tx.end = since + BUDGET
     tx.outside = true
     tx.now = clock()
@@ -483,7 +541,7 @@ fn Tx.lasting(me: Tx) -> bool {
 }
 
 fn attempt(mut act: realm.acts.Act, mut tx: Tx) -> Done
-    needs { realm.sql.Database, realm.link.Redis, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Failure } {
+    needs { realm.memory.Memory, realm.sql.Database, realm.link.Redis, realm.post.Post, realm.push.Push, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Failure } {
     let seed = act.seed()
     let start = Start { mode: act.mode(), strict: false }
     let failure = Failure.new(.Busy, "late", "")
@@ -562,7 +620,7 @@ fn attempt(mut act: realm.acts.Act, mut tx: Tx) -> Done
             }
             // A question that stays open leaves the changes possible.
             if next == .Ask {
-                tx.step = .None
+                tx.tell_saved()
                 tx.forget_all()
             } else { tx.tell_undone() }
         }

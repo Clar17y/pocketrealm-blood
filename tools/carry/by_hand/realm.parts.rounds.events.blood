@@ -1,0 +1,38 @@
+namespace realm.parts.rounds.events
+
+/// When this process began.
+shareable service Boot { fn since(now: u64) -> u64; }
+
+layer Boot.Live: Boot {
+    let began: std.sync.Shared<std.sync.Mutex<Option<u64>>> = std.sync.Shared.new_mutex(Option.None)
+
+    fn since(now: u64) -> u64 {
+        began.with_mutex({ mut at =>
+            if at is .Some(first) { first } else {
+                at = .Some(now)
+                now
+            }
+        })
+    }
+}
+
+fn background(mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let now = tx.now
+    let boot = Boot.since(now)
+    let hour: u64 = 3_600_000
+    if tx.ask(
+        "SELECT 1 FROM blood.cooldowns WHERE subject='accounts:premium' AND until_ms>$1::bigint AND until_ms>=$2::bigint",
+        [.Some("$now"), .Some("${boot.saturating_add(hour)}")],
+    )?.is_empty() {
+        let _ = tx.ask(
+            "UPDATE accounts SET is_premium=false WHERE is_premium AND premium_expires_at<=TIMESTAMP 'epoch'+$1::bigint*INTERVAL '1 ms'",
+            [.Some("$now")],
+        )?
+        let _ = tx.ask(
+            "INSERT INTO blood.cooldowns(subject,until_ms) VALUES('accounts:premium',$1::bigint) ON CONFLICT(subject) DO UPDATE SET until_ms=excluded.until_ms",
+            [.Some("${now.saturating_add(hour)}")],
+        )?
+    }
+    tick(mut tx)?
+}
