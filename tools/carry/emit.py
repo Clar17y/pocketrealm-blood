@@ -7,12 +7,12 @@ from base import (
     KNOWN, NUMS, Stuck, V, braces, brief, cat, full, group, indent, is_never, is_ref, is_unit, nodes, notes, peel, plain,
     quote, variant, width, word,
 )
-from chains import Chains
-from change import Changes
+from chains import Chains, leaves
+from change import DESK, Changes
 from infer import FLOATS, INTS, UNIT, Scope, Ty, is_adt, ref, short, show, strip
 from library import Library
 from program import Def
-from spell import KIT, ROOT, Speller
+from spell import KIT, ROOT, Speller, ours
 from syntax import Node
 
 PRIORITY = {"||": 1, "&&": 2, "==": 3, "!=": 3, "<": 3, ">": 3, "<=": 3, ">=": 3, "|": 4, "^": 5, "&": 6, "<<": 7, ">>": 7,
@@ -61,7 +61,7 @@ class Writer(Speller, Changes, Chains, Library):
 
     def restart(self):
         """Before every round over all modules."""
-        self.heads, self.calls, self.names, self.count = [], {}, {}, 0
+        self.heads, self.calls, self.names, self.errands, self.count = [], {}, {}, [], 0
 
     # -- names of locals ---------------------------------------------------------
 
@@ -243,24 +243,15 @@ class Writer(Speller, Changes, Chains, Library):
         out = "" if is_unit(value) or is_never(value) else f" -> {self.ty(value)}"
         out += f"{NEEDS}{len(self.heads)}{NEEDS}"
         self.heads.append(f)
-        kinds = [self.error(error)[0]] if error is not None else []
-        if any(short(t).k == "fn" and self.result_of(short(t).a[-1])[1] is not None for t in f.param_tys):
-            kinds.insert(0, "E")
-        if kinds == ["E"]:
-            out += " fails E"
-        elif kinds:
-            out += f" fails {{ {', '.join(kinds)} }}"
+        if error is not None:
+            out += f" fails {{ {self.error(error)[0]} }}"
         head = group(f"fn {name}{gen}(", params, ")" + out)
         return head, first
 
     def fn_param(self, t):
         t = short(t)
-        ins = ", ".join(self.conv(x) + self.ty(x, True) for x in t.a[:-1])
-        value, error = self.result_of(t.a[-1])
-        out = f"({ins}) -> {self.ty(value)}"
-        if error is not None:
-            out += " fails E"
-        return out
+        # A closure that can fail gives a Result, so that whoever calls it can look at the failure.
+        return "(" + ", ".join(self.conv(x) + self.ty(x, True) for x in t.a[:-1]) + ") -> " + self.ty(t.a[-1])
 
     def fn(self, f, name, owner=None):
         self.node = f
@@ -1314,7 +1305,7 @@ class Writer(Speller, Changes, Chains, Library):
         return None
 
     def x_str(self, n):
-        return V(quote(n.value), "temp", n.ty)
+        return V(quote(ours(n.value)), "temp", n.ty)
 
     def x_bytes(self, n):
         v = n.value
@@ -1360,6 +1351,12 @@ class Writer(Speller, Changes, Chains, Library):
         if not n.items:
             return V("()", "temp", n.ty)
         return V(None, "temp", n.ty, parts=[self.ex(x) for x in n.items], bare=True)
+
+    def x_range(self, n):
+        """A range that is kept: where it begins and where it ends."""
+        if n.closed or n.lo is None or n.hi is None:
+            raise Stuck(n, "a range as a value")
+        return V(None, "temp", n.ty, parts=[self.ex(n.lo), self.ex(n.hi)], bare=True)
 
     def x_array(self, n):
         el = strip(strip(n.ty).a[0])
@@ -1575,9 +1572,9 @@ class Writer(Speller, Changes, Chains, Library):
                 b = V(braces(pre + [self.owned(b)]), "temp", b.ty, 0)
         else:
             b = self.ex(n.r)
-        special = self.own_operator(n, a, b)
-        if special is not None:
-            return special
+        if op == "+" and cat(n.l.ty) == "str":
+            parts = [x.value if x.k == "str" else (x, "") for x in self.joined(n)]
+            return V(self.format_text(n, parts), "temp", n.ty)
         if op in ("==", "!=", "<", ">", "<=", ">="):
             x, y = brief(self.operand(a, 4)), self.operand(b, 4, True)
             ca, cb = strip(n.l.ty), strip(n.r.ty)
@@ -1603,9 +1600,10 @@ class Writer(Speller, Changes, Chains, Library):
         t = v.t if typed else full(v.t)
         return f"({t})" if v.p < p else t
 
-    def own_operator(self, n, a, b):
-        """Operators of library types that Blood lacks."""
-        return None
+    def joined(self, n):
+        """The texts that are joined with `+`, in order."""
+        n = peel(n)
+        return self.joined(n.l) + self.joined(n.r) if n.k == "binary" and n.op == "+" else [n]
 
     def x_is(self, n):
         cond, lines = self.condition(n)
@@ -1663,6 +1661,10 @@ class Writer(Speller, Changes, Chains, Library):
         self.open, self.loops = kept
         self.ret, self.fails = old
         head = "{ " + (", ".join(names) + " =>" if names else "=>")
+        if error is not None:
+            if leaves(n.body, False):
+                lines = [f"{KIT}.now<{self.ty(value)}>({{ =>\n{indent(chr(10).join(lines))}\n}})"]
+            lines = ["try " + braces(lines, 88)]
         text = "\n".join(lines)
         if "\n" not in text and width(text) < 90:
             return head + (" " + text if text else " ()") + " }"
@@ -1805,6 +1807,10 @@ class Writer(Speller, Changes, Chains, Library):
             v = self.ex(a) if a.k != "path" or getattr(a, "local", None) is None or self.vars[a.local].how != "closure" else None
             if v is None:
                 return self.closure_text(self.vars[a.local].t)
+            if a.k == "path" and getattr(a, "local", None) is None and is_adt(short(t.a[-1]), "Result"):
+                # A function that can fail, as a closure that gives a Result.
+                names = [self.conv(x) + f"x{i + 1}" for i, x in enumerate(t.a[:-1])]
+                return f"{{ {', '.join(names) + ' ' if names else ''}=> try {brief(v.t)}({', '.join(names)}) }}"
             return brief(v.t)
         if t.k == "ref" and t.d:
             v = self.ex(a)
@@ -1844,7 +1850,7 @@ class Writer(Speller, Changes, Chains, Library):
                 while ins.k == "ref":
                     ins = short(ins.a[0])
                 args = self.arguments(n.args, ins.a[:-1])
-                return self.outcome(group(f"{v.t}(", args, ")"), n.ty)
+                return self.given_by(group(f"{v.t}(", args, ")"), n.ty)
             if getattr(f, "convert", None):
                 return self.conversion(n, f)
             d = getattr(f, "target", None)
@@ -1860,6 +1866,8 @@ class Writer(Speller, Changes, Chains, Library):
                 v = self.ex(n.args[0])
                 return V(v.t, v.how, n.ty, v.p)
             name = self.fn_name_of(f)
+            if n.args and n.args[-1].k == "closure" and name == DESK + ".job":
+                return self.errand(n)
             me = getattr(f.fn, "me", None) is not None
             args = self.arguments(n.args, n.params, f.fn, 0 if me else 1)
             return self.outcome(group(f"{name}(", args, ")"), n.ty)
@@ -1867,8 +1875,12 @@ class Writer(Speller, Changes, Chains, Library):
             v = self.ex(f)
             ins = strip(f.ty)
             args = [self.argument(a, t) for a, t in zip(n.args, ins.a[:-1])]
-            return self.outcome(group(f"({v.t})(", args, ")"), n.ty)
+            return self.given_by(group(f"({v.t})(", args, ")"), n.ty)
         raise Stuck(n, f"call of {f.k}")
+
+    def given_by(self, text, t):
+        """What a closure or a stored function gives. It never fails, it gives a Result."""
+        return V(text, "held", short(t), ATOM) if is_adt(short(t), "Result") else self.outcome(text, t)
 
     def from_library(self, f):
         d = getattr(f, "target", None)
@@ -1896,7 +1908,7 @@ class Writer(Speller, Changes, Chains, Library):
         own = fn is not None and n.fn_mod.pkg.name not in ("std", "postgres", "crypto")
         if not own:
             return self.library_method(n)
-        role = self.role(n)
+        role = self.role(n) or self.saving(n)
         if role is not None:
             return role
         if n.impl is None:
@@ -1921,6 +1933,15 @@ class Writer(Speller, Changes, Chains, Library):
         name = self.own_name(n.impl, fn)
         self.call(self.method_name(n.impl, fn))
         return self.outcome(group(f"{base}.{name}(", args, ")"), n.ty)
+
+    def saving(self, n):
+        """What every record can do with the database. Blood's traits can't reach it, so these are functions."""
+        trait = n.impl.trait.segs[-1][0] if n.impl is not None and n.impl.trait is not None else None
+        if trait != "Record" or n.fn.name not in ("insert", "create", "patch", "delete"):
+            return None
+        name = f"{ROOT}.rows.common.{n.fn.name}"
+        self.call(name)
+        return self.outcome(group(name + "(", [self.arg(self.ex(n.e))] + self.arguments(n.args, n.params, n.fn), ")"), n.ty)
 
     # -- whole modules -------------------------------------------------------------------------------------------------------
 
@@ -2031,6 +2052,8 @@ class Writer(Speller, Changes, Chains, Library):
             finally:
                 self.start = self_start
             return text
+        if k == "made":
+            return item.text
         if k == "constdef":
             return self.constant(item, name)
         if k == "structdef":

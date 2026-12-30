@@ -6,6 +6,7 @@ nothing to copy.
 """
 
 import os
+import re
 
 from base import NUMS, Stuck, cat, word
 from infer import INTS, Scope, is_adt, short, show, strip
@@ -35,6 +36,16 @@ CONNECTION = {("sql", "Base"), ("works", "Tx"), ("waits", "Desk")}
 
 # Error types that are no structs or enums in Rattle, with the struct that stands for them and its field.
 PLAIN_ERRORS = {"str": (KIT + ".Why", "text"), "u16": (KIT + ".Code", "code"), "u64": (KIT + ".Place", "place")}
+
+
+# The tables that belong to one server and not to the game. The Rattle server keeps its own in the schema `rattle`.
+PRIVATE = re.compile(r"\brattle\.(?=(?:receipts|attempts|cooldowns|room_fights|expedition_fights|roulette_phase|merge_failures|"
+                     r"season_board|week_jobs|week_scores|pending_loot)\b)")
+
+
+def ours(text):
+    """A text of the program. Statements ask our own private tables."""
+    return PRIVATE.sub("blood.", text)
 
 
 def namespace(mod):
@@ -165,6 +176,8 @@ class Speller:
             return t.d
         if k == "never":
             return "()"
+        if k == "range":
+            return f"({self.ty(t.a[0])}, {self.ty(t.a[0])})"
         if k == "dyn":
             if t.a:
                 return self.ty(t.a[0], param)
@@ -262,4 +275,4 @@ def file_of(space):
     return os.path.join(*[x.replace("r#", "") for x in parts]) + ".blood"
 
 
-__all__ = ["Speller", "namespace", "file_of", "KIT", "ROOT", "INTS", "is_adt"]
+__all__ = ["Speller", "namespace", "file_of", "ours", "KIT", "ROOT", "INTS", "is_adt"]

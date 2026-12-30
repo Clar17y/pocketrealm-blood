@@ -16,8 +16,9 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from acts import acts_text, find_acts  # noqa: E402
+from acts import acts_text, errands_text, find_acts  # noqa: E402
 from base import Stuck, brief  # noqa: E402
+from change import DESK  # noqa: E402
 from emit import NEEDS, Writer  # noqa: E402
 from infer import World, infer_module  # noqa: E402
 from program import Program, read_builds  # noqa: E402
@@ -124,7 +125,7 @@ def fill_services(writer, texts):
 def write(writer, mod, stuck):
     space = namespace(mod)
     hand = hand_text(space)
-    skip = set(KINDS.findall(hand))
+    skip = set(KINDS.findall(hand)) | ({"Action.run"} if space == DESK else set())
     writer.current = mod
     parts = writer.module(mod, skip | {space + "." + s for s in skip})
     text = []
@@ -178,6 +179,8 @@ def write_all(world, mods):
             break
     else:
         raise SystemExit("the changes behind shared references don't settle")
+    if writer.errands:
+        texts[DESK] += errands_text(writer)
     if impls:
         texts[ROOT + ".acts"] = acts_text(writer, impls)
     texts, need = fill_services(writer, texts)

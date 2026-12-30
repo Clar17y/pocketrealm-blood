@@ -12,6 +12,12 @@ class Node:
         self.__dict__.update(fields)
         self.names = tuple(fields)
 
+    def add(self, **fields):
+        """More of what the source says."""
+        self.__dict__.update(fields)
+        self.names += tuple(fields)
+        return self
+
     def parts(self):
         """What the source says, without what later steps have noted on the node."""
         return [(n, self.__dict__[n]) for n in self.names]
@@ -934,29 +940,27 @@ class Parser:
         node = Node("mac", pos, name=name, brace=open_)
         if name == "vec":
             if self.eat(close):
-                node.items = []
-                return node
+                return node.add(items=[])
             first = self.expr()
             if self.eat(";"):
                 n = self.expr()
                 self.need(close)
                 return Node("repeat", pos, e=first, n=n, vec=True)
-            node.items = [first]
+            node.add(items=[first])
             if self.eat(","):
                 node.items += self.args(close)
             else:
                 self.need(close)
             return node
         if name == "matches":
-            node.e = self.expr()
+            node.add(e=self.expr())
             self.need(",")
-            node.pat = self.pattern()
-            node.guard = self.expr() if self.eat("if") else None
+            node.add(pat=self.pattern(), guard=self.expr() if self.eat("if") else None)
             self.eat(",")
             self.need(close)
             return node
         if name == "object":
-            node.members = []
+            node.add(members=[])
             while not self.at(close):
                 notes = self.tok.notes
                 key = self.literal(self.take()).value
@@ -970,7 +974,7 @@ class Parser:
             self.need(close)
             return node
         if name in FORMATS:
-            node.items = []
+            node.add(items=[])
             while not self.at(close):
                 if self.tok.k == "id" and self.at("=", 1):
                     n = self.ident()

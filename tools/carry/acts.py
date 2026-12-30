@@ -1,6 +1,8 @@
 """The list of all actions. Rattle keeps an action as "something that can act", Blood as one of the kinds listed here."""
 
 from base import braces, brief, full
+from change import DESK
+from infer import Ty
 from spell import ROOT
 
 # The functions of an action: parameters, result, failure, and what an action does that doesn't say it itself.
@@ -30,17 +32,38 @@ def find_acts(world, mods, writer):
     for m in mods:
         for imp in m.impls:
             if imp.trait is not None and imp.trait.segs[-1][0] == "Act" and getattr(imp, "me_ty", None) is not None:
+                if imp.me_ty.k == "adt" and writer.space(imp.me_ty.d.mod) == DESK:
+                    imp.me_ty = Ty("adt", [], imp.me_ty.d)
                 if imp.me_ty.k == "adt" and not imp.me_ty.a:
                     found.append((m, imp))
     names = [imp.me_ty.d.name for _, imp in found]
     for m, imp in found:
         d = imp.me_ty.d
         name = d.name
+        if writer.space(d.mod) == DESK:
+            name = "Errand"
         if names.count(name) > 1:
             space = writer.space(d.mod).split(".")
             name = space[-1].replace("r#", "").capitalize() + name
         writer.acts[d] = name
     return found
+
+
+def errands_text(writer):
+    """What a bot can ask for, and who answers it."""
+    out = ["/// What a bot asks for, with the checked fields of its request.\nenum Errand " + braces(
+        [kind + (" { " + ", ".join(f"{a}: {b}" for a, b in fields) + " }" if fields else "") + "," for kind, fields, _ in writer.errands], 0)]
+    node = ("errand", "run")
+    writer.names[DESK + ".Action.run"] = node
+    writer.calls[node] = {name for _, _, name in writer.errands}
+    rows = []
+    for kind, fields, name in writer.errands:
+        names = ", ".join(a for a, _ in fields)
+        rows.append(f".{kind}{' { ' + names + ' }' if names else ''} => {name}(mut tx, me.request{', ' + names if names else ''})?")
+    head = f"fn Action.run(me: Action, {TX}) -> {ROOT}.works.Done\ue300{len(writer.heads)}\ue300 fails {{ {FAULT} }}"
+    writer.heads.append(node)
+    out.append(head + " {\n    match me.errand " + indented(braces(rows, 0)) + "\n}")
+    return "\n" + "\n\n".join(out) + "\n"
 
 
 def acts_text(writer, impls):

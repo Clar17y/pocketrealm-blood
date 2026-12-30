@@ -4,7 +4,7 @@ import re
 
 from base import NUMS, Stuck, V, braces, brief, cat, full, group, is_ref, is_unit, notes, peel, plain, quote, variant
 from infer import INTS, UNIT, Ty, is_adt, ref, short, show, strip
-from spell import ATOMS, KIT, ONCE, SLOTS
+from spell import ATOMS, KIT, ONCE, ROOT, SLOTS, ours
 from syntax import Node
 
 SHOWN = {"str", "int", "bool"}
@@ -861,7 +861,7 @@ class Library:
         if c == "bool":
             return some(f'if {brief(self.lent(v))} {{ "t" }} else {{ "f" }}').t
         if c == "float":
-            return some(f"{KIT}.real({brief(self.lent(v))})").t
+            return some(f"{ROOT}.sql.real({brief(self.lent(v))})").t
         if c == "opt":
             el = short(s).a[0]
             if v.how == "temp" and brief(v.t) == ".None":
@@ -877,7 +877,7 @@ class Library:
                 raise Stuck(None, f"{show(t)} as an SQL parameter")
             if kind == "whole":
                 kind = NUMS.get(strip(el).d, strip(el).d)
-            return some(f"{KIT}.array_of_{kind}({brief(self.lent(v))})").t
+            return some(f"{ROOT}.sql.array_of_{kind}({brief(self.lent(v))})").t
         if s.k == "adt" and s.d.mod.pkg.name != "std":
             return f"{self.path_of(s)}.to_param({brief(self.lent(v))})"
         raise Stuck(None, f"{show(t)} as an SQL parameter")
@@ -952,7 +952,13 @@ class Library:
                 return V(f"{KIT}.char_{name}({', '.join(self.a(n, i) for i in range(len(n.args)))})", "temp", t)
             if d.mod.pkg.name == "crypto":
                 args = [self.argument(a, p) for a, p in zip(n.args, n.params)]
-                return self.outcome(f"{self.name(d)}({', '.join(args)})", t)
+                name = self.name(d)
+                if d.name == "array":
+                    # Blood has no numbers as parameters of types, so each length has its own function.
+                    size = [x for _, args in n.f.segs for x in args or [] if x.k == "const"]
+                    name = f"{name}_{size[0].value.text if size else short(self.result_of(t)[0]).d}"
+                self.call(name)
+                return self.outcome(f"{name}({', '.join(args)})", t)
             if name == "from_fn" and where == "array":
                 count = short(t).d
                 if isinstance(count, int) and count <= 40:
@@ -999,7 +1005,7 @@ class Library:
         out = []
         for h in holes:
             if isinstance(h, str):
-                out.append(quote(h)[1:-1])
+                out.append(quote(ours(h))[1:-1])
                 continue
             e, how = h
             how = how[1:] if how.startswith(":") else how

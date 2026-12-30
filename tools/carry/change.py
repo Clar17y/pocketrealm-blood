@@ -6,13 +6,31 @@ A value inside a variant can't be changed in place either: the variant is taken 
 
 import re
 
-from base import Stuck, V, brief, cat, group, is_ref, is_unit, plain, variant, word
-from infer import Ty, short, strip
+from base import Stuck, V, braces, brief, cat, group, is_ref, is_unit, nodes, plain, variant, word
+from infer import UNIT, Ty, short, strip
 from program import Def
 from spell import ATOMS, CONNECTION, ROOT
+from syntax import Node
 
 UNIT = Ty("tup", [])
 PLACE = re.compile(r"(r#)?\w+((\.(r#)?\w+)|(\[[\w. +\-()]+\]))*")
+
+
+# What an action asks for once its changes are saved. Rattle keeps a closure for it. Blood can't, so here it is a value of
+# `realm.works.Later`. {name} is what the closure takes along, {name_} the same only looked at.
+LATER = {
+    "parts.awards.weekly.Monday.close": '.Say(std.text.join(["background weekly-piece/$job 500 closed" for job in {failed_}], "\\n"))',
+    "parts.awards.weekly.Piece.run": ".ForgetWinners",
+    "parts.battle.Battle.discard": ".DeleteIf {{ key: {key}, sample: {value} }}",
+    "parts.battle.Battle.train": ".Begin {{ key: {key}, seconds: 60 }}",
+    "parts.entry.Request.deliver": ".Letter({letter})",
+    "parts.entry.Request.forgive": ".Delete({key})",
+    "parts.hall.core.disband_guild": '.Say("Guild disbanded guild=${{realm.works.public_id({guild_})}} leader=${{realm.works.public_id({leader_})}}")',
+}
+
+
+# Where the bot's requests become actions.
+DESK = ROOT + ".parts.discord.desk"
 
 
 def leaves_for_good(line):
@@ -343,6 +361,8 @@ class Changes:
         imp = getattr(n, "impl", None)
         fn = n.fn
         name = fn.name
+        if name == "after_commit" and self.is_connection(n.e.ty):
+            return self.later(n)
         me = strip(n.e.ty)
         kinds = [d.name for d in me.d] if me.k == "dyn" else []
         if imp is not None:
@@ -380,9 +400,66 @@ class Changes:
             return self.outcome(group(f"{space}.{name}(", [("mut " if fn.me.mut else "") + base] + self.arguments(n.args, n.params, fn), ")"), n.ty)
         return None
 
+    def later(self, n):
+        """Something to do once the changes are saved, as a value."""
+        at = self.fn_name if self.fn_name.startswith(ROOT + ".") else f"{self.here}.{self.fn_name}"
+        text = LATER.get(at[len(ROOT) + 1:])
+        if text is None:
+            raise Stuck(n, f"something to do after the commit of {at}")
+        taken = {}
+        for x in nodes(n.args[0]):
+            local = getattr(x, "local", None) if x.k == "path" else None
+            if local in self.vars:
+                v = self.vars[local]
+                taken[x.segs[0][0]] = brief(self.owned(v))
+                taken[x.segs[0][0] + "_"] = brief(self.lent(v))
+        return V(f"{brief(self.ex(n.e).t)}.after_commit({text.format(**taken)})", "temp", UNIT)
+
+    def errand(self, n):
+        """What a bot asks for. Rattle keeps it as a closure. Here the closure becomes a function of its own, and what it
+        takes along the fields of a variant of `Errand`."""
+        c = n.args[3]
+        ours = {p.local for p, _ in c.params if p.k == "pbind"}
+        took = []
+        for x in nodes(c.body):
+            local = getattr(x, "local", None) if x.k == "path" else None
+            if local in self.vars and local not in ours and local not in took:
+                took.append(local)
+        old = {k: getattr(self, k) for k in ("vars", "ret", "fails", "open", "loops", "pre", "node")}
+        fields = [(word(x.name), self.ty(x.ty)) for x in took]
+        given = [brief(self.owned(self.vars[x])) for x in took]
+        body = c.body
+        what = body.f.segs[-1][0] if body.k == "call" else body.name if body.k == "method" else self.fn_name.split(".")[-1]
+        name = f"errand_{what}"
+        while f"{self.here}.{name}" in self.names:
+            name += "_again"
+        self.vars = {x: V(word(x.name), "lent", x.ty) for x in took}
+        self.node, self.open, self.loops, self.pre = c, [], [], []
+        self.calls[c] = set()
+        self.names[f"{self.here}.{name}"] = c
+        for (p, _), wish in zip(c.params, ("tx", "req")):
+            if p.k == "pbind":
+                self.vars[p.local] = V(wish, "mut" if wish == "tx" else "lent", p.local.ty)
+        self.ret, self.fails = self.result_of(c.ret_ty)
+        params = [f"mut tx: {ROOT}.works.Tx", "req: str"] + [f"{a}: {b}" for a, b in fields]
+        head = group(f"fn {name}(", params, f") -> {self.ty(self.ret)}\ue300{len(self.heads)}\ue300 fails {{ {self.error(self.fails)[0]} }}")
+        self.heads.append(c)
+        text = self.finish_text(head + " " + braces(self.lines(body, "try"), 88))
+        for k, v in old.items():
+            setattr(self, k, v)
+        kind = "".join(x.capitalize() for x in (self.here.split(".")[-1] + "_" + name.replace("errand_", "", 1)).split("_"))
+        home, self.here = self.here, DESK
+        self.errands.append((kind, [(word(x.name), self.ty(x.ty)) for x in took], f"{home}.{name}"))
+        self.here = home
+        self.extra.append((Node("made", c.pos, text=text), name))
+        made = f".{kind}" + (" { " + ", ".join(a if a == b else f"{a}: {b}" for (a, _), b in zip(fields, given)) + " }" if fields else "")
+        args = self.arguments(n.args[:3], n.params[:3], n.f.fn)
+        self.call(DESK + ".job")
+        return self.outcome(group(f"{DESK}.job(", args + [made], ")"), n.ty)
+
     def trait_of(self, n):
         t = getattr(n, "trait", None)
         return getattr(t, "name", None)
 
 
-__all__ = ["Changes"]
+__all__ = ["Changes", "DESK"]

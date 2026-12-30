@@ -797,6 +797,10 @@ class Chains:
                 name = self.ty(item)
                 head = f"{lo}{name}{'..=' if n.closed else '..'}{hi}"
             return Seq(item, head, count, lambda i, lo=lo, item=item: self.counted(i, lo, item), None, "temp")
+        if t.k == "range" and n.k == "path":
+            v = self.ex(n)
+            lo, hi = (brief(x.t) for x in v.parts) if v.parts else (f"{brief(v.t)}.0", f"{brief(v.t)}.1")
+            return Seq(t.a[0], f"{lo}..{hi}", None, None, None, "temp")
         if n.k == "ref":
             inner = self.source(n.e) if cat(n.e.ty) != "iter" else None
             if inner is not None and inner.text is not None and inner.kind != "temp":
