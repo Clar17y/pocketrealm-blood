@@ -9,7 +9,7 @@ import os
 import re
 
 from base import NUMS, Stuck, cat, word
-from infer import INTS, Scope, is_adt, short, show, strip
+from infer import INTS, Scope, is_adt, short, show, size, strip
 
 ROOT = "realm"
 KIT = ROOT + ".carry"
@@ -156,12 +156,20 @@ class Speller:
     def args(self, t):
         return "<" + ", ".join(self.ty(x) for x in t.a) + ">" if t.a else ""
 
+    def size(self, t):
+        """The number of items of an array type."""
+        n = size(strip(t).d)
+        return self.number_of.get(n, n)
+
     def ty(self, t, param=False):
         """The type in Blood. A slice stays one only as a parameter."""
         t = strip(t)
         k = t.k
         if k == "prim":
-            if t.d in ("u128", "i128"):
+            if t.d == "u128":
+                # An address. Nothing that is carried over calculates with one.
+                return KIT + ".Wide"
+            if t.d == "i128":
                 raise Stuck(None, "128-bit numbers")
             return "std.text.Char" if t.d == "char" else NUMS.get(t.d, t.d)
         if k == "tup":
@@ -169,9 +177,10 @@ class Speller:
         if k == "slice":
             return f"[{self.ty(t.a[0])}]" if param else f"Vec<{self.ty(t.a[0])}>"
         if k == "array":
-            if not isinstance(t.d, int):
-                raise Stuck(None, f"array of unknown size {t.d}")
-            return f"[{self.ty(t.a[0])}; {t.d}]"
+            n = self.size(t)
+            if not isinstance(n, int):
+                raise Stuck(None, f"array of unknown size {n}")
+            return f"[{self.ty(t.a[0])}; {n}]"
         if k == "param":
             return t.d
         if k == "never":

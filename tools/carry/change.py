@@ -6,7 +6,7 @@ A value inside a variant can't be changed in place either: the variant is taken 
 
 import re
 
-from base import Stuck, V, braces, brief, cat, group, is_ref, is_unit, nodes, plain, variant, word
+from base import Stuck, V, braces, brief, cat, group, is_never, is_ref, is_unit, nodes, plain, variant, word
 from infer import UNIT, Ty, short, strip
 from program import Def
 from spell import ATOMS, CONNECTION, ROOT
@@ -36,6 +36,20 @@ DESK = ROOT + ".parts.discord.desk"
 def leaves_for_good(line):
     """Whether a line never goes on to the next one."""
     return re.match(r"(return|fail|break|continue|assert false)\b", line) is not None
+
+
+def leaves_loop(body):
+    """Whether the body of a loop leaves that loop or goes on with the next round."""
+    todo = [body]
+    while todo:
+        x = todo.pop()
+        if isinstance(x, (list, tuple)):
+            todo.extend(x)
+        elif isinstance(x, Node) and x.k not in ("closure", "for", "while", "loop"):
+            if x.k in ("break", "continue"):
+                return True
+            todo.extend(v for _, v in x.parts())
+    return False
 
 
 class Changes:
@@ -222,6 +236,70 @@ class Changes:
         if best is None:
             raise Stuck(None, "a variant with nothing to put in its place")
         return best
+
+    # -- one of several places to change -----------------------------------------------------------------
+
+    def choices(self, n, out):
+        """Marks what the branches of a choice give."""
+        if n.k == "block":
+            n.tail = self.choices(n.tail, out) if n.tail is not None else None
+        elif n.k == "if":
+            n.then, n.other = self.choices(n.then, out), self.choices(n.other, out)
+        elif n.k == "match":
+            for a in n.arms:
+                a.body = self.choices(a.body, out)
+        elif not is_never(n.ty):
+            made = Node("chosen", n.pos, e=n, at=len(out))
+            made.ty = n.ty
+            out.append(made)
+            return made
+        return n
+
+    def x_chosen(self, n):
+        """One of several places: its number, and what it holds."""
+        v = self.ex(n.e)
+        n.place = brief(v.t)
+        if v.how not in ("mut", "mine") or not PLACE.fullmatch(n.place):
+            raise Stuck(n, "a choice of something to change that is no place")
+        return V(f"({n.at}, {self.taken_out(n.place, short(n.ty).a[0])})", "temp", n.ty)
+
+    def taken_out(self, place, t):
+        """What a place holds, to change it somewhere else. It is put back later."""
+        if self.blood_copy(t):
+            return place
+        return f"std.mem.take(mut {place})" if cat(t) in ("vec", "str") else f"{place}.clone()"
+
+    def chosen_let(self, s, p):
+        """`let x = if … { &mut a } else { &mut b }`. The chosen one is taken out, changed and put back."""
+        n = self.bare(s.init)
+        if p.k != "pbind" or n.k not in ("if", "match") or not self.to_change(p.local.ty):
+            return None
+        if getattr(s, "chosen", None) is None:
+            s.chosen = []
+            self.choices(n, s.chosen)
+        t = short(p.local.ty).a[0]
+        which = self.fresh("which", "side")
+        text = brief(self.owned(self.ex(n)))
+        name = self.let_name(p)
+        self.hold(p.local, V(name, "mut", p.local.ty))
+        value = name if self.blood_copy(t) else "move " + name
+        rows = [f"{'_' if i == len(s.chosen) - 1 else i} => {{ {x.place} = {value} }}" for i, x in enumerate(s.chosen)]
+        self.open.append([f"match {which} " + braces(rows, 0)])
+        return [f"let ({which}, {name}): (u64, {self.ty(t)}) = {text}"]
+
+    def lends(self, n):
+        """Whether an expression names a place to change, or a tuple with one."""
+        return n.k == "ref" and n.mut or n.k == "tuple" and any(self.lends(x) for x in n.items)
+
+    def for_places(self, n, it):
+        """A loop over a few places to change, written out."""
+        if leaves_loop(n.body):
+            raise Stuck(n, "a loop over places to change that ends early")
+        out = []
+        for x in it.items:
+            v = self.ex(x)
+            out.append(braces(self.bind(n.pat, v) + self.repeated(n.body), 0))
+        return out
 
     def opened(self, n, p):
         """A pattern that changes what it looks at: conditions, lines that take it apart, lines that put it back."""

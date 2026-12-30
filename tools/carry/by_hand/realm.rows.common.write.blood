@@ -1,0 +1,35 @@
+namespace realm.rows.common.write
+
+/// What makes the short IDs of one process different from each other and from those of other processes.
+shareable service Ids {
+    /// A new number each time.
+    fn count() -> u64;
+    /// The number of this process: the first one that somebody offers, unless it is 0.
+    fn process(offer: u64) -> u64;
+}
+
+layer Ids.Live: Ids {
+    let counted: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let mine: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn count() -> u64 { counted.fetch_add(1, .Relaxed) }
+    fn process(offer: u64) -> u64 {
+        let (old, changed) = mine.compare_exchange(0, offer, .Relaxed, .Relaxed)
+        if changed { offer } else { old }
+    }
+}
+
+fn cuid(now: u64) -> str needs { Ids, std.sys.Random } fails { realm.works.Fault } {
+    let known = Ids.process(0)
+    let process = if known == 0 { Ids.process(std.num.max(random()?, 1)) } else { known }
+    let time = realm.rows.common.pure.digits(now, 8)
+    let count = realm.rows.common.pure.digits(Ids.count(), 4)
+    let place = realm.rows.common.pure.digits(process, 4)
+    let rest = realm.rows.common.pure.digits(random()?, 8)
+    "c$time$count$place$rest"
+}
+
+fn ask(mut t: realm.works.Tx, sql: str, args: [Option<str>]) -> realm.sql.Rows
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    t.ask(sql, args)?
+}

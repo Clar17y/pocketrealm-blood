@@ -8,6 +8,7 @@ them, one file per namespace.
 
 import argparse
 import gc
+import json
 import os
 import re
 import sys
@@ -21,6 +22,7 @@ from base import Stuck, brief  # noqa: E402
 from change import DESK  # noqa: E402
 from emit import NEEDS, Writer  # noqa: E402
 from infer import World, infer_module  # noqa: E402
+from lost import lost  # noqa: E402
 from program import Program, read_builds  # noqa: E402
 from spell import HOMES, ROOT, file_of, namespace  # noqa: E402
 
@@ -122,7 +124,7 @@ def fill_services(writer, texts):
     return {space: fill(text) for space, text in texts.items()}, need
 
 
-def write(writer, mod, stuck):
+def write(writer, mod, stuck, stubs):
     space = namespace(mod)
     hand = hand_text(space)
     skip = set(KINDS.findall(hand)) | ({"Action.run"} if space == DESK else set())
@@ -133,9 +135,11 @@ def write(writer, mod, stuck):
         if isinstance(got, Stuck):
             at = got.node.pos if got.node is not None and got.node.pos else item.pos
             stuck.append((space, name, f"{mod.file}:{mod.line(at)}", got.why))
-            text.append(f"// BY HAND: {name}: {got.why}")
+            text.append(f"// BY HAND: {name}: {got.why}" + ("\n" + got.stub if stubs and hasattr(got, "stub") else ""))
         else:
             text.append(got)
+            if item.k == "fn":
+                writer.missed += [f"{space} {name} {mod.file}:{mod.line(item.pos)} | {x}" for x in lost(item, got)]
     if not text and not hand:
         return None
     if re.search(r"^namespace ", hand, re.M):
@@ -159,26 +163,55 @@ def joined(parts, text):
     return out
 
 
-def write_all(world, mods):
+def functions(mods):
+    """Every function by its place in Rattle."""
+    return {(m.file, f.pos): f for m in mods for x in m.items for f in ([x] if x.k == "fn" else getattr(x, "items", None) or []) if f.k == "fn"}
+
+
+def recall(writer, mods, path):
+    """What the last run found out about the functions saves this one some rounds."""
+    fns = functions(mods)
+    if os.path.exists(path):
+        old = json.loads(read(path))
+        writer.changes |= {(fns[f, pos], at) for f, pos, at in old["changes"] if (f, pos) in fns}
+        for f, pos, n in old["sizes"]:
+            if (f, pos) in fns:
+                writer.sizes.setdefault(fns[f, pos], set()).add(n)
+
+
+def remember(writer, mods, path):
+    places = {f: at for at, f in functions(mods).items()}
+    rows = {"changes": [[*places[f], at] for f, at in writer.changes if f in places],
+            "sizes": [[*places[f], n] for f, x in writer.sizes.items() if f in places for n in x]}
+    with open(path, "w", encoding="utf8") as f:
+        json.dump(rows, f)
+
+
+def write_all(world, mods, stubs=False, notes=None):
     """Every module as text. It takes a few rounds until it is clear which functions change what they only borrow."""
     writer = Writer(world)
     impls = find_acts(world, mods, writer)
+    if notes:
+        recall(writer, mods, notes)
     for _ in range(9):
-        before = len(writer.changes)
+        before = writer.learned()
         writer.restart()
+        writer.missed = []
         texts, stuck = {}, []
         for m in mods:
-            got = write(writer, m, stuck)
+            got = write(writer, m, stuck, stubs)
             if got is None:
                 continue
             space, body = got
             if space in texts:
                 raise SystemExit(f"two modules want to be {space}")
             texts[space] = body
-        if len(writer.changes) == before:
+        if writer.learned() == before:
             break
     else:
         raise SystemExit("the changes behind shared references don't settle")
+    if notes:
+        remember(writer, mods, notes)
     if writer.errands:
         texts[DESK] += errands_text(writer)
     if impls:
@@ -187,12 +220,20 @@ def write_all(world, mods):
     return writer, texts, stuck, need
 
 
+def named(space, names):
+    return any(space == x or x.endswith("*") and space.startswith(x[:-1]) for x in names)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--rattle", default="C:/dev/PocketRealm-Rattle/public")
     ap.add_argument("--made", default=os.path.join(HERE, "../../deps/made"))
     ap.add_argument("--out", required=True)
     ap.add_argument("--list", help="a file for the pieces that need a person")
+    ap.add_argument("--stubs", action="store_true", help="write the heads of those pieces, for a look at everything else")
+    ap.add_argument("--notes", help="a file in which a run leaves for the next one what it found out")
+    ap.add_argument("--lost", help="a file for what the written text may have lost")
+    ap.add_argument("--without", nargs="*", default=[], help="leave these modules out")
     ap.add_argument("names", nargs="*")
     a = ap.parse_args()
     gc.disable()
@@ -202,13 +243,14 @@ def main():
     mods = modules(prog)
     for m in mods:
         infer_module(world, m)
+    mods = [m for m in mods if not named(namespace(m), a.without)]
     for e in world.errors[:20]:
         print("type:", e[0], e[2], e[3])
     print(f"read {len(mods)} modules in {time.time() - t:.0f} s", flush=True)
     t = time.time()
-    writer, texts, stuck, _ = write_all(world, mods)
+    writer, texts, stuck, _ = write_all(world, mods, a.stubs, a.notes)
     for space, text in texts.items():
-        if a.names and not any(space == x or x.endswith("*") and space.startswith(x[:-1]) for x in a.names):
+        if a.names and not named(space, a.names):
             continue
         path = os.path.join(a.out, file_of(space))
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -216,6 +258,11 @@ def main():
             f.write(NOTE + f"namespace {space}\n\n" + text)
     print(f"wrote {len(texts)} files in {time.time() - t:.0f} s, {len(stuck)} pieces left for a person")
     rows = [f"{s[0]} {s[1]} {s[2].replace(chr(92), '/').split('/public/')[-1]} | {s[3]}" for s in stuck]
+    for here, fn, name, other in sorted(set(writer.renamed)):
+        print(f"renamed: {here} {fn}: {name} -> {other}")
+    if a.lost:
+        with open(a.lost, "w", encoding="utf8", newline="\n") as f:
+            f.write("\n".join(x.replace(chr(92), "/").replace(a.rattle, "") for x in writer.missed) + "\n")
     if a.list:
         with open(a.list, "w", encoding="utf8", newline="\n") as f:
             f.write("\n".join(rows) + "\n")

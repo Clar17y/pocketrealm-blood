@@ -2,7 +2,7 @@
 
 import re
 
-from base import LINE, Stuck, V, braces, brief, cat, full, indent, is_ref, is_unit, nodes, peel, plain, variant, width, word
+from base import LINE, PLAIN, Stuck, V, braces, brief, cat, full, indent, is_ref, is_unit, nodes, peel, plain, variant, width, word
 from infer import UNIT, Ty, is_adt, ref, short, strip
 from spell import KIT
 from syntax import Node
@@ -85,7 +85,7 @@ class Chains:
 
     def steady(self, v, *wishes):
         """A value that can be mentioned twice."""
-        if v.how in ("lent", "mine", "mut", "views") and re.fullmatch(r"[\w.#]+(\[[\w.#]+\][\w.#]*)*", brief(v.t)):
+        if v.how in ("lent", "mine", "mut", "views") and PLAIN.fullmatch(brief(v.t)):
             return v
         if v.how in ("lent", "mut"):
             name = self.fresh(*wishes)
@@ -146,6 +146,8 @@ class Chains:
             t = short(f.ty)
             ret = t.a[-1] if t.k == "fn" else None
             n = Node("call", f.pos, f=f, args=[self.given(a) for a in args])
+            for a in n.args:
+                a.source = self.lens_from.get(f)
             n.ty = ret
             n.params = list(t.a[:-1])
             if getattr(f, "local", None) is None and getattr(f, "target", None) is None and getattr(f, "fn", None) is None and not getattr(f, "std_value", None) and not getattr(f, "convert", None):
@@ -218,9 +220,11 @@ class Chains:
     def opt_value(self, o, some, none, wish=None):
         t = short(strip_refs(o.ty)).a[0]
         q = plain(wish) if wish is not None else None
+        shown = dict(self.visible)
         names, v = self.item_names(q, t, "mine" if o.how in ("temp", "mine") and not is_ref(t) and not self.rust_copy(t) else "lent")
         text = brief(self.match_text(o, v.how == "mine" or v.parts is not None and any(x.how == "mine" for x in v.parts)))
         yes = some(v)
+        self.visible = shown
         no = none()
         if not no:
             return [f"if {text} is .Some({names}) " + braces(yes)]
@@ -473,14 +477,14 @@ class Chains:
         if name == "map":
             v = self.trying(n.e)
             got = V(self.raised(v), "temp", self.result_of(n.e.ty)[0], 0 if v.how != "fail" else 16, loose=True)
-            lines, w = self.apply(n.args[0], [self.once(got, n.args[0])])
+            lines, w = self.apply(n.args[0], [got])
             w = self.scoped(lines, w)
             w.loose = True
             return w
         if name == "and_then":
             v = self.trying(n.e)
             got = V(self.raised(v), "temp", self.result_of(n.e.ty)[0], 0 if v.how != "fail" else 16, loose=True)
-            lines, w = self.apply(n.args[0], [self.once(got, n.args[0])], "try")
+            lines, w = self.apply(n.args[0], [got], "try")
             if not lines:
                 return w
             return V(braces(lines + [self.raised(w)], 0), "temp", value, 0, bare=True, loose=True)
@@ -502,10 +506,6 @@ class Chains:
     def stored(self, n):
         """A Result worked out by a chain, as a value to keep."""
         return V(self.tried(self.inside(n)), "held", n.ty, 0)
-
-    def once(self, v, f):
-        """A computed value for a closure: named unless it is used once."""
-        return v
 
     def or_fail(self, n):
         """`ok_or`: the value, or a failure."""
@@ -653,10 +653,17 @@ class Chains:
             return f"{base}.spot({self.arg(self.ex(n.args[0]))}) is .Some({at})", V(f"{base}.vals[{at}]", "mut", inner)
         if c == "iter" and name in ("find", "rfind"):
             q = self.bare(n.e)
+            last, start = name == "rfind", None
+            while self.is_library(q) and cat(q.e.ty) == "iter" and start is None and (q.name == "rev" or q.name == "skip" and not last):
+                if q.name == "rev":
+                    last = not last
+                else:
+                    start = brief(self.paren(self.ex(q.args[0]), 8))
+                q = self.bare(q.e)
             if self.is_library(q) and q.name == "iter_mut" and cat(q.e.ty) == "vec":
                 xs = self.ex(q.e)
                 base = brief(self.paren(xs, 20))
-                where = self.where(base, xs, n.args[0], short(q.ty).a[0], name == "rfind")
+                where = self.where(base, xs, n.args[0], short(q.ty).a[0], last, start)
                 at = self.fresh("at", "place", "slot")
                 return f"{brief(self.paren(where, 4))} is .Some({at})", V(f"{base}[{at}]", "mut", inner)
         return None
@@ -671,12 +678,12 @@ class Chains:
             return None
         return got[0], p.items[0], got[1]
 
-    def where(self, base, xs, f, item, last=False):
+    def where(self, base, xs, f, item, last=False, start=None):
         """The number of the first item that fits, as an Option."""
         q = self.first_param(f)
         names, v = self.item_names(q if q is not None and q.k == "pbind" else None, item, "lent", ("it", "item", "row"))
         lines, c = self.apply(f, [v])
-        if not lines and "\n" not in c.t and not last and not c.loose:
+        if not lines and "\n" not in c.t and not last and start is None and not c.loose:
             call = f"{base}.find_index(" if self.is_vec(xs) else f"std.slice.find_index({base}, "
             return V(f"{call}{{ {names} => {brief(full(self.text(c)))} }})", "temp", None, 20)
         i = self.fresh("i", "at", "k")
@@ -684,7 +691,7 @@ class Chains:
         at = f"{n} - 1 - {i}" if last else i
         body = [f"let {names} = {base}[{at}]"] + lines + [f"if {brief(self.cond_text(c))} {{ break .Some({at}) }}"]
         name = self.fresh("found", "hit")
-        self.pre.append(f"let {name}: Option<u64> = for {i} in 0..{n} {braces(body)} else {{ .None }}")
+        self.pre.append(f"let {name}: Option<u64> = for {i} in {start or 0}..{n} {braces(body)} else {{ .None }}")
         return V(name, "lent", None)
 
     def is_vec(self, v):
@@ -717,8 +724,14 @@ class Chains:
         yes = no = None
         for a in n.arms:
             p = plain(a.pat)
-            if p.k == "pts" and p.target.name == "Some" and a.guard is None and self.always(p.items[0]):
-                yes = self.bind(p.items[0], place) + self.lines(a.body, mode)
+            if p.k == "pts" and p.target.name == "Some" and self.always(p.items[0]) and (a.guard is None or len(n.arms) == 2 and plain(n.arms[1].pat).k == "pwild"):
+                yes = self.bind(p.items[0], place)
+                if a.guard is not None:
+                    g, more = self.condition(a.guard)
+                    if yes or more:
+                        raise Stuck(a, "a guard on something to change")
+                    cond += " && " + (f"({g})" if "||" in g else g)
+                yes += self.lines(a.body, mode)
             elif (p.k == "ppath" or p.k == "pwild") and a.guard is None:
                 no = self.lines(a.body, mode)
             else:
@@ -1048,6 +1061,8 @@ class Chains:
         c = cat(n.e.ty) if lib else None
         if lib and n.name in PUSHED and c in ("iter", "range", "vec") and not (c == "vec" and n.name in ("map", "chain", "take_while")):
             return self.step(n, body, wish)
+        if lib and n.name == "take" and c == "iter" and self.sifted(n.e):
+            return self.step(n, body, wish)
         if lib and n.name in SAME and c == "iter":
             inner = self.bare(n.e)
             if self.is_library(inner) and inner.name in PUSHED:
@@ -1068,7 +1083,19 @@ class Chains:
             raise Stuck(n, f"a loop over {n.k} {getattr(n, 'name', '')}".strip())
         return self.walk(s, body, wish)
 
+    def sifted(self, n):
+        """Whether a chain only leaves out some items of a list."""
+        n = self.bare(n)
+        if not self.is_library(n) or n.name != "filter":
+            return False
+        q = self.bare(n.e)
+        return self.is_library(q) and q.name in ("iter", "iter_mut") or self.sifted(q)
+
     def walk(self, s, body, wish):
+        with self.scope():
+            return self.walked(s, body, wish)
+
+    def walked(self, s, body, wish):
         q = plain(wish) if wish is not None else None
         if s.head is not None:
             how = s.kind if s.kind in ("mut", "mine") else "lent"
@@ -1087,6 +1114,10 @@ class Chains:
     def step(self, n, body, wish):
         name = n.name
         f = n.args[0] if n.args else None
+        if name == "take":
+            left = self.fresh("left", "more")
+            self.pre.append(f"let {left} = {brief(self.lent(self.ex(f)))}")
+            return self.each(n.e, lambda v: [f"if {left} == 0 {{ break }}", f"{left} -= 1"] + body(v), wish)
         if name == "map":
             def go(v):
                 lines, w = self.apply(f, [v], "try" if getattr(self, "raising", False) and is_adt(short(n.ty).a[0], "Result") else "own")
@@ -1182,6 +1213,8 @@ class Chains:
 
     def for_loop(self, n):
         it = self.bare(n.it)
+        if it.k == "array" and any(self.lends(x) for x in it.items):
+            return self.for_places(n, it)
         nested = any(self.is_library(x) and x.name in ("flat_map", "flatten") for x in nodes(it) if x.k == "method")
         if cat(it.ty) == "opt" or nested and breaks(n.body):
             item = self.item_type(it)
@@ -1203,7 +1236,7 @@ class Chains:
             return not (n.name in ("next", "nth") and q.k == "path")
         return c == "range"
 
-    def built_let(self, s, p, name):
+    def built_let(self, s, p):
         """`let x = chain`: the loop fills x itself."""
         n = self.bare(s.init)
         inner = n
@@ -1213,10 +1246,12 @@ class Chains:
                 return None
             if self.fails is None or self.differs(short(inner.ty).a[1], self.fails):
                 return None
+            name = self.let_name(p)
             lines, v = self.collect(inner, name, raising=True)
         else:
             if not self.is_end(n) or n.name in ("next",):
                 return None
+            name = self.let_name(p)
             lines, v = self.consume(n, name)
         if v.t == name:
             t = p.local.ty

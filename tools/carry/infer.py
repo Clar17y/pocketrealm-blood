@@ -53,6 +53,15 @@ def short(t):
     return t
 
 
+def size(d):
+    """The number of items of an array type, or the generic name that stands for it."""
+    while isinstance(d, Var):
+        if d.ref is None:
+            return None
+        d = d.ref
+    return d.d if isinstance(d, Ty) else d
+
+
 def show(t):
     t = short(t)
     k = t.k
@@ -69,7 +78,7 @@ def show(t):
     if k == "slice":
         return f"[{show(t.a[0])}]"
     if k == "array":
-        return f"[{show(t.a[0])}; {t.d}]"
+        return f"[{show(t.a[0])}; {size(t.d)}]"
     if k == "fn":
         return f"fn({', '.join(map(show, t.a[:-1]))}) -> {show(t.a[-1])}"
     if k == "param":
@@ -187,7 +196,8 @@ class World:
         if n.k == "path" and len(n.segs) == 1:
             name = n.segs[0][0]
             if name in sc.generics:
-                return name
+                g = sc.generics[name]
+                return g if g.k == "var" else name
             for d in self.prog.path(sc.mod, [name], "value"):
                 if d.k == "const" and d.node.value is not None:
                     return self.count(d.node.value, Scope(d.mod))
@@ -408,6 +418,10 @@ class World:
             if a.d is not b.d:
                 return a.d.name == b.d.name and a.d.name in ("Entry",)
             return all([self.unify(x, y) for x, y in zip(a.a, b.a)])
+        if a.k == "array":
+            x, y = (Ty("num", [], size(t.d)) if size(t.d) is not None else t.d for t in (a, b))
+            if x is not None and y is not None and "var" in (x.k, y.k):
+                self.unify(x, y)
         if a.k in ("ref", "slice", "array", "range"):
             return self.unify(a.a[0], b.a[0])
         if a.k in ("tup", "fn"):
@@ -958,6 +972,9 @@ class Infer:
         names = self.w.generic_types(d.node.gen, d.node.where, Scope(d.mod), True)
         for g, t in zip([g for g in d.node.gen], gens):
             self.w.unify(names[g[0]], self.ty(t))
+        numbers = [t for t in e.segs[-1][1] or [] if t.k == "const"]
+        for g, t in zip([g for g in d.node.gen if g[2] is not None], numbers):
+            self.w.unify(names[g[0]], Ty("num", [], self.w.count(t.value, self.sc)))
         return self.signature(e, d.node, Scope(d.mod, names))
 
     def signature(self, e, f, sc):

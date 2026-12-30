@@ -607,7 +607,7 @@ class Library:
         raise Stuck(n, f"list.{name}")
 
     def array_map(self, n, v):
-        count = strip(n.e.ty).d
+        count = self.size(n.e.ty)
         if not isinstance(count, int) or count > 12:
             raise Stuck(n, "map over a long array")
         w = self.steady(v, "each", "all_of")
@@ -952,15 +952,16 @@ class Library:
                 return V(f"{KIT}.char_{name}({', '.join(self.a(n, i) for i in range(len(n.args)))})", "temp", t)
             if d.mod.pkg.name == "crypto":
                 args = [self.argument(a, p) for a, p in zip(n.args, n.params)]
+                if where == "ct" and name == "eq":
+                    return V(f"std.crypto.ct_eq({', '.join(args)})", "temp", t)
                 name = self.name(d)
                 if d.name == "array":
                     # Blood has no numbers as parameters of types, so each length has its own function.
-                    size = [x for _, args in n.f.segs for x in args or [] if x.k == "const"]
-                    name = f"{name}_{size[0].value.text if size else short(self.result_of(t)[0]).d}"
+                    name = f"{name}_{self.size(self.result_of(t)[0])}"
                 self.call(name)
                 return self.outcome(f"{name}({', '.join(args)})", t)
             if name == "from_fn" and where == "array":
-                count = short(t).d
+                count = self.size(t)
                 if isinstance(count, int) and count <= 40:
                     out = []
                     for i in range(count):
@@ -1003,9 +1004,10 @@ class Library:
     def format_text(self, n, holes, tail=""):
         """The text of a format macro with its holes filled in."""
         out = []
-        for h in holes:
+        for i, h in enumerate(holes):
             if isinstance(h, str):
-                out.append(quote(ours(h))[1:-1])
+                # A dollar sign is written twice where something other than a digit comes after it.
+                out.append(quote(ours(h))[1:-1] + ("$" if h.endswith("$") and i + 1 < len(holes) else ""))
                 continue
             e, how = h
             how = how[1:] if how.startswith(":") else how

@@ -27,6 +27,14 @@ class Stuck(Exception):
         self.node, self.why = node, why
 
 
+class Hidden(Exception):
+    """A pattern gives a name that hides another one which is still needed."""
+
+    def __init__(self, p, name):
+        super().__init__(name)
+        self.p, self.name = p, name
+
+
 class V:
     """A piece of Blood text and what may be done with it.
 
@@ -81,6 +89,8 @@ def indent(text):
 
 
 LINE = 112
+# A place that can be mentioned twice.
+PLAIN = re.compile(r"[\w.#]+(\[[\w.#]+\][\w.#]*)*")
 
 
 def braces(lines, limit=76):
