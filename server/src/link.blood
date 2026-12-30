@@ -1,0 +1,85 @@
+/// The Redis that the servers of one world share.
+namespace realm.link
+
+/// Redis did not answer in time, or it refused. Nobody knows whether it has done what was asked.
+@derive(Copy, Eq, Show)
+struct Away {}
+
+@derive(Eq)
+enum Answer { Nothing, Number(i64), Text(Vec<u8>), List(Vec<Answer>) }
+
+/// What a server says to Redis. Times are nanoseconds.
+shareable service Redis {
+    /// One command and its answer. `within` is the whole time, also for a new connection.
+    fn ask(words: [Vec<u8>], within: u64) -> Answer fails { Away };
+    /// Puts a notice (`PUBLISH` or `DEL`) into the queue of the sending task, which keeps the order. It never waits for
+    /// Redis. While Redis is away, a message is dropped after 5 seconds. A key to delete stays.
+    fn send(move words: Vec<Vec<u8>>);
+    /// A text that nobody can guess.
+    fn token() -> str;
+}
+
+/// The same for the rules, which ask for the store of a shared world.
+@derive(Copy, Eq)
+struct Store {}
+
+fn shared() -> Option<Store> { .Some(Store {}) }
+
+fn Store.ask(me: Store, words: [Vec<u8>], within: u64) -> Answer needs { Redis } fails { Away } { Redis.ask(words, within)? }
+
+fn Store.send(me: Store, move words: Vec<Vec<u8>>) needs { Redis } { Redis.send(move words) }
+
+/// Held until `unlock`, or until its time is over.
+@derive(Eq)
+struct Lock { key: str, token: str }
+
+/// How long an action waits for Redis at most.
+const PATIENCE: u64 = 500_000_000
+const RELEASE: str = "if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) else return 0 end"
+
+/// A command of texts.
+fn command(words: [str]) -> Vec<Vec<u8>> { [std.bytes.of_str(word) for word in words] }
+
+/// None if another server holds this key.
+fn lock(store: Store, move key: str, seconds: u32) -> Option<Lock> needs { Redis } fails { Away } {
+    let token = Redis.token()
+    if !is_free(Redis.ask(command(["SET", key.clone(), token.clone(), "EX", "$seconds", "NX"]), PATIENCE)?)? { return .None }
+    .Some(Lock { key: move key, token: move token })
+}
+
+/// The answer to `SET` with `NX`. Only `OK` says that the key was free.
+fn is_free(answer: Answer) -> bool fails { Away } {
+    match answer {
+        .Nothing => false
+        .Text(word) => if word[..] == b"OK" { true } else { fail Away {} }
+        _ => fail Away {}
+    }
+}
+
+/// Whether somebody holds this key.
+fn exists(store: Store, key: str) -> bool needs { Redis } fails { Away } {
+    match Redis.ask(command(["EXISTS", key.clone()]), PATIENCE)? {
+        .Number(count) => count > 0
+        _ => fail Away {}
+    }
+}
+
+/// Only its owner removes a lock. If this fails, the lock ends with its time.
+fn unlock(store: Store, lock: Lock) needs { Redis } {
+    let _ = try Redis.ask(command(["EVAL", RELEASE, "1", lock.key.clone(), lock.token.clone()]), PATIENCE)
+}
+
+// The length fixes both slice lengths, even for a short or empty fight. Long logs stay in Redis.
+const SAMPLE: str = "local k=KEYS[1] if redis.call('EXISTS',k)==0 then return false end local sample=redis.call('STRLEN',k)..':'..redis.call('GETRANGE',k,0,1999)..redis.call('GETRANGE',k,-2000,-1) return sample"
+const DELETE_SAMPLE: str = "local k=KEYS[1] if redis.call('EXISTS',k)==0 then return false end local sample=redis.call('STRLEN',k)..':'..redis.call('GETRANGE',k,0,1999)..redis.call('GETRANGE',k,-2000,-1) if sample==ARGV[1] then return redis.call('DEL',k) else return 0 end"
+
+fn sample(store: Store, key: str) -> Answer needs { Redis } fails { Away } {
+    Redis.ask(command(["EVAL", SAMPLE, "1", key.clone()]), PATIENCE)?
+}
+
+/// Compares the same length and ends in Redis. It never tries again, because then it could meet a successor.
+fn delete_if(store: Store, key: str, sample: [u8]) needs { Redis } {
+    let words = command(["EVAL", DELETE_SAMPLE, "1", key.clone()])
+    words.push(sample.to_vec())
+    let _ = try Redis.ask(words, PATIENCE)
+}

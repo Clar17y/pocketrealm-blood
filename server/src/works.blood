@@ -1,0 +1,613 @@
+/// One action of the game from its first statement to a certain end.
+namespace realm.works
+
+@derive(Copy, Eq, Show)
+enum Mode {
+    /// No transaction. Each statement stands alone.
+    One,
+    /// Reads one state of the database.
+    Snapshot,
+    /// Usually has nothing to write. It begins as `Snapshot`, and its first write starts it again as `Write`.
+    View,
+    Write,
+}
+
+/// What an action locks before everything else. The order of the variants is the order of the locks, and within a
+/// kind the IDs are sorted by their bytes.
+@derive(Eq, Ord, Show)
+enum Root { Slot(i64), Season(str), Boss(str), Run(str), Wheel(str) }
+
+@derive(Default)
+struct Locks { roots: Vec<Root>, due: bool }
+
+@derive(Eq, Show)
+enum Target { Room(str), Socket(str), Revoke(str) }
+
+/// A message for everybody who listens at a place.
+@derive(Eq, Show)
+struct Live { to: Target, event: str, json: str }
+
+/// A complete answer and the messages to send after it.
+@derive(Eq, Default)
+struct Done {
+    status: u16,
+    body: str,
+    headers: Vec<(str, str)>,
+    live: Vec<Live>,
+    save_refusal: bool,
+}
+
+@derive(Eq, Show)
+enum Fault { Db(realm.sql.Trouble), BadRow, Replan }
+
+/// The random numbers of one action. The same start gives the same numbers.
+@derive(Copy)
+struct Draw { x: u32, count: u64 }
+
+fn Draw.unit(mut me: Draw) -> f64 {
+    me.x = realm.wilds.next(me.x)
+    me.count = me.count.saturating_add(1)
+    me.x.to_f64() / 4294967296.0
+}
+
+/// Why there is nothing to say.
+@derive(Copy, Eq, Show)
+enum Why {
+    /// Nothing has changed, and it may work in a moment.
+    Busy,
+    /// Nothing has changed, and it would fail again.
+    Broken,
+    /// A commit is unresolved, or only part of the action is known to have been saved.
+    Unknown,
+}
+
+/// What went wrong last, and where. Fit for a log, because no value stands in it.
+@derive(Eq, Show)
+struct Failure {
+    why: Why,
+    /// The code of the database, or a word of ours if the database hasn't refused anything.
+    state: str,
+    /// The beginning of the last statement, which is a fixed text. Empty if there was none.
+    statement: str,
+}
+
+fn Failure.new(why: Why, state: str, statement: str) -> Failure {
+    Failure { why, state: state.clone(), statement: statement.clone() }
+}
+
+fn Failure.of(error: realm.sql.Trouble, statement: str) -> Failure { Failure.new(.Broken, state(error), statement) }
+
+fn state(error: realm.sql.Trouble) -> str {
+    match error {
+        .Lost => "lost"
+        // It never left the program.
+        .Refused(code) => if code.is_empty() { "unsent" } else { code.clone() }
+    }
+}
+
+// Lines on stderr
+
+const TRACE: u64 = 0
+const INFO: u64 = 2
+const WARN: u64 = 3
+const ERROR: u64 = 4
+
+/// A stored ID may contain anything. Only one that cannot forge or flood a line of the log is printed.
+fn public_id(id: str) -> str {
+    let bytes: [u8] = id
+    if bytes.len() <= 64 && std.slice.all(bytes, { b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' }) { id.clone() } else { "invalid" }
+}
+
+// What waits for the end of a transaction
+
+/// Something that is done once the changes are saved. A saved success alone does it.
+enum Later {
+    /// A line for the log.
+    Say(str),
+    /// Deletes a key in Redis.
+    Delete(str),
+    /// Deletes a key in Redis if its value still looks like this.
+    DeleteIf { key: str, sample: Vec<u8> },
+    /// Begins a wait of so many seconds.
+    Begin { key: str, seconds: u32 },
+    /// The winners of a week are read again.
+    ForgetWinners,
+}
+
+fn Later.carry_out(move me: Later) needs { realm.link.Redis, std.sys.Stdio } {
+    match move me {
+        .Say(line) => std.sys.Stdio.eprintln(line)
+        .Delete(key) => realm.link.Redis.send([std.bytes.of_str("DEL"), std.bytes.of_str(key)])
+        .DeleteIf { key, sample } => realm.link.delete_if(realm.link.Store {}, key, sample)
+        .Begin { key, seconds } => { realm.waits.begin(realm.link.Store {}, key, seconds) ?? () }
+        .ForgetWinners => ()
+    }
+}
+
+/// The transaction of an action, or its connection without one.
+linear struct Tx {
+    link: Option<realm.sql.Link>,
+    /// When the action has to be over, on the clock that only goes forward.
+    end: u64,
+    /// Outside of the action's transaction. Each statement is saved at once and may run twice.
+    outside: bool,
+    /// The action has no transaction, so nobody can say that all of its statements are undone.
+    alone: bool,
+    later: Vec<Later>,
+    /// A step of a raid or at a boss that this transaction takes. The book of orders hears how it ended.
+    step: Option<realm.orders.Step>,
+    /// What the other servers remember in Redis about the rows of this transaction.
+    copies: Vec<str>,
+    now: u64,
+    rng: Draw,
+    roots: Vec<Root>,
+    players: Vec<str>,
+    guilds: Vec<str>,
+}
+
+fn Tx.new() -> Tx {
+    Tx {
+        link: .None, end: 0, outside: true, alone: false, later: [], step: .None, copies: [], now: 0,
+        rng: Draw { x: 0, count: 0 }, roots: [], players: [], guilds: [],
+    }
+}
+
+fn Tx.close(move me: Tx) needs { realm.sql.Database } {
+    let Tx { link, .. } = move me
+    match move link {
+        .Some(link) => realm.sql.Database.close(move link)
+        .None => ()
+    }
+}
+
+/// Takes this connection, or none, and ends the one before.
+fn Tx.put_link(mut me: Tx, move link: Option<realm.sql.Link>) needs { realm.sql.Database } {
+    match std.mem.replace(mut me.link, move link) {
+        .Some(old) => realm.sql.Database.close(move old)
+        .None => ()
+    }
+}
+
+fn Tx.drop_link(mut me: Tx) needs { realm.sql.Database } { me.put_link(.None) }
+
+/// The beginning of the last statement.
+fn Tx.last(me: Tx) -> str {
+    match me.link {
+        .Some(link) => link.last()
+        .None => ""
+    }
+}
+
+fn Tx.is_open(me: Tx) -> bool {
+    match me.link {
+        .Some(link) => link.is_open()
+        .None => false
+    }
+}
+
+fn Tx.connect(mut me: Tx) needs { realm.sql.Database } fails { realm.sql.Trouble } {
+    if me.link is .None { me.put_link(.Some(realm.sql.Database.open(.Some(me.end))?)) }
+}
+
+fn Tx.say(mut me: Tx, statement: str, values: [Option<str>]) -> realm.sql.Rows
+    needs { realm.sql.Database } fails { realm.sql.Trouble } {
+    let link = match std.mem.replace(mut me.link, .None) {
+        .Some(link) => link
+        .None => fail .Lost
+    }
+    link.end = me.end
+    let answer = try realm.sql.Database.ask(mut link, statement, values)
+    me.put_link(.Some(move link))
+    answer?
+}
+
+fn Tx.ask(mut me: Tx, statement: str, values: [Option<str>]) -> realm.sql.Rows needs { realm.sql.Database } fails { Fault } {
+    if !me.outside { return try { me.say(statement, values)? } catch { e => fail .Db(e) } }
+    try { me.connect()? } catch { e => fail .Db(e) }
+    match try me.say(statement, values) {
+        .Ok(rows) => rows
+        .Err(e) => {
+            if e != .Lost { fail .Db(move e) }
+            // The connection can have ended since its last use, long before this statement.
+            me.drop_link()
+            try {
+                me.connect()?
+                me.say(statement, values)?
+            } catch { e => fail .Db(e) }
+        }
+    }
+}
+
+/// Starts a new lifetime after a lookup or a repeated draw, also with the fixed clock of the tests.
+fn Tx.fresh_time(me: Tx) -> u64 needs { std.sys.Clock } { clock() }
+
+/// Whether other servers share this world. Only then an action has to find out what they must forget.
+fn Tx.shared(me: Tx) -> bool { true }
+
+/// Names one more key that the other servers must read again once this is saved.
+fn Tx.forget(mut me: Tx, move key: str) { me.copies.push(move key) }
+
+fn Tx.after_commit(mut me: Tx, move step: Later) { me.later.push(move step) }
+
+/// Asks that everything this transaction has read stays true until it is saved, also against the other servers. Only a
+/// transaction that began so can promise it. Otherwise the action starts again from its beginning.
+fn Tx.strict(mut me: Tx) needs { realm.sql.Database } fails { Fault } {
+    if me.alone { fail .BadRow }
+    let _ = me.ask(STRICT, [])?
+}
+
+/// Does something that may be refused. Then only this step is undone, and the answer is `.None`. Return messages and
+/// entries of a settlement from the step, and add them only on `.Some`.
+fn Tx.aside<T>(mut me: Tx, step: (mut Tx) -> Result<T, Fault>) -> Option<T>
+    needs { realm.sql.Database, std.sys.Stdio } fails { Fault } {
+    if me.alone { fail .BadRow }
+    let _ = me.ask("SAVEPOINT optional_step", [])?
+    let later = me.later.len()
+    let result: Option<T> = match move step(mut me) {
+        .Ok(value) => .Some(move value)
+        .Err(fault) => {
+            let .Db(error) = fault else { fail move fault }
+            if !local_refusal(error) { fail move fault }
+            me.refused("optional step", error)
+            let _ = me.ask("ROLLBACK TO SAVEPOINT optional_step", [])?
+            me.later.truncate(later)
+            .None
+        }
+    }
+    let _ = me.ask("RELEASE SAVEPOINT optional_step", [])?
+    result
+}
+
+/// Logs a refusal that the answer hides. The line has the state and the fixed statement, never a value.
+fn Tx.refused(me: Tx, what: str, error: realm.sql.Trouble) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$what refused ${state(error)} ${me.last()}")
+}
+
+// Actions
+
+/// The milliseconds since 1970.
+fn clock() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns / 1_000_000, 0).to_u64() }
+
+// Both counts force the complete lock sets, including the case of no players. Read data in later statements so a wait
+// cannot leave us with a stale snapshot.
+const HOLD: str = """
+    WITH receipt AS (INSERT INTO blood.receipts DEFAULT VALUES RETURNING action),
+        held AS MATERIALIZED (SELECT id FROM players WHERE id = ANY ($1::text[]) ORDER BY id COLLATE "C" FOR NO KEY UPDATE),
+        banks AS (SELECT player_id FROM turn_banks WHERE player_id IN (SELECT id FROM held)
+            ORDER BY player_id COLLATE "C" FOR NO KEY UPDATE)
+    SELECT action::text, (SELECT count(*) FROM held), (SELECT count(*) FROM banks) FROM receipt
+    """
+const GUILDS: str = "SELECT id FROM guilds WHERE id = ANY ($1::text[]) ORDER BY id COLLATE \"C\" FOR NO KEY UPDATE"
+const FIND: str = "INSERT INTO blood.receipts(action) VALUES ($1::uuid) ON CONFLICT(action) DO NOTHING RETURNING action::text"
+/// PostgreSQL takes this only before the first read, or from a transaction that is strict already.
+const STRICT: str = "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"
+const MEMBERS: str = "SELECT player_id FROM guild_members WHERE guild_id = ANY ($1::text[])"
+
+/// What the original remembers about a player, see realm/online/SHARED.md in the Rattle repository.
+const COPIES: [str; 4] = ["equipment:stats", "guild:member", "guild:modifiers", "player:zone"]
+
+/// How long an answer waits until the others have forgotten.
+const HASTE: u64 = 250_000_000
+
+/// How long an action has from its admission. Nothing of it begins later, not even its COMMIT.
+const BUDGET: u64 = 15_000_000_000
+
+// The guilds are locked, so this also finds everybody who is about to leave. Whoever joins is one of the players.
+fn copies(mut tx: Tx, players: [str], guilds: [str]) -> Vec<str> needs { realm.sql.Database } fails { Fault } {
+    let people = players.to_vec()
+    if !guilds.is_empty() {
+        for row in tx.ask(MEMBERS, [.Some(realm.sql.array_of_text(guilds))])?.list {
+            let id = (try row.get_text(0)).ok() ?? .None
+            people.push(id.cloned() ?? fail .BadRow)
+        }
+    }
+    sort(mut people)
+    let out: Vec<str> = []
+    for id in people { for kind in COPIES { out.push("$kind:$id") } }
+    out
+}
+
+fn sort<T: std.Ord + std.Eq>(mut items: Vec<T>) {
+    items.sort()
+    items.dedup()
+}
+
+// Slot locks come first. Each table then needs one statement in the same order as Root.
+fn lock(mut tx: Tx, roots: [Root], due: bool) -> bool needs { realm.sql.Database } fails { Fault } {
+    let seasons: Vec<str> = []
+    let bosses: Vec<str> = []
+    let runs: Vec<str> = []
+    let wheels: Vec<str> = []
+    for root in roots {
+        match root {
+            .Slot(key) => {
+                if due {
+                    let rows = tx.ask("SELECT pg_try_advisory_xact_lock($1::bigint)", [.Some("$key")])?
+                    let row = rows.get(0) ?? fail .BadRow
+                    let free = ((try row.get_bool(0)).ok() ?? .None) ?? fail .BadRow
+                    if !free { return false }
+                } else { let _ = tx.ask("SELECT pg_advisory_xact_lock($1::bigint)", [.Some("$key")])? }
+            }
+            .Season(id) => seasons.push(id.clone())
+            .Boss(id) => bosses.push(id.clone())
+            .Run(id) => runs.push(id.clone())
+            .Wheel(id) => wheels.push(id.clone())
+        }
+    }
+    hold(mut tx, "seasons", seasons, due)? && hold(mut tx, "boss_encounters", bosses, due)? &&
+        hold(mut tx, "guild_expeditions", runs, due)? && hold(mut tx, "roulette_rounds", wheels, due)?
+}
+
+/// False if somebody else holds one of them and nobody waits for that.
+fn hold(mut tx: Tx, table: str, ids: [str], due: bool) -> bool needs { realm.sql.Database } fails { Fault } {
+    if ids.is_empty() { return true }
+    let skip = if due { " SKIP LOCKED" } else { "" }
+    let rows = tx.ask(
+        "SELECT id FROM $table WHERE id = ANY ($$1::text[]) ORDER BY id COLLATE \"C\" FOR NO KEY UPDATE$skip",
+        [.Some(realm.sql.array_of_text(ids))],
+    )?
+    // Regular actions decide what to say when a target is missing.
+    !due || rows.len() == ids.len()
+}
+
+/// How an attempt begins.
+@derive(Copy)
+struct Start { mode: Mode, strict: bool }
+
+/// The answer of one attempt and the number of its receipt, which is empty if there is nothing to save.
+fn body(mut act: realm.acts.Act, start: Start, mut tx: Tx, seed: u32) -> (Done, str)
+    needs { realm.sql.Database, realm.link.Redis, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Fault } {
+    tx.alone = start.mode == .One
+    tx.later.clear()
+    tx.copies.clear()
+    tx.players = act.players()
+    tx.roots.clear()
+    tx.guilds.clear()
+    let receipt = ""
+    match start.mode {
+        .One => ()
+        .Snapshot | .View => { let _ = tx.ask(realm.sql.SNAPSHOT, [])? }
+        .Write => {
+            let _ = tx.ask(realm.sql.BEGIN, [])?
+            if start.strict { let _ = tx.ask(STRICT, [])? }
+            let plan = act.locks(mut tx, clock())?
+            let roots = plan.roots.clone()
+            sort(mut roots)
+            if !lock(mut tx, roots, plan.due)? { return (Done { status: 204, ..std.Default.default<Done>() }, "") }
+            let players = tx.players.clone()
+            realm.carry.extend(mut players, act.roster(mut tx, roots)?)
+            sort(mut players)
+            let held = tx.ask(HOLD, [.Some(realm.sql.array_of_text(players))])?
+            let row = held.get(0) ?? fail .BadRow
+            receipt = ((try row.get_text(0)).ok() ?? .None).cloned() ?? fail .BadRow
+            if receipt.is_empty() { fail .BadRow }
+            let guilds = act.guilds(mut tx, players)?
+            sort(mut guilds)
+            if !guilds.is_empty() { let _ = tx.ask(GUILDS, [.Some(realm.sql.array_of_text(guilds))])? }
+            tx.copies = copies(mut tx, players, guilds)?
+            tx.players = move players
+            tx.roots = move roots
+            tx.guilds = move guilds
+        }
+    }
+    tx.now = clock()
+    tx.rng = Draw { x: seed, count: 0 }
+    let result = try act.run(mut tx)
+    let saves = !receipt.is_empty() && (result is .Ok(done) && (done.status < 300 || done.save_refusal))
+    if !saves { tx.tell_undone() }
+    let done = result?
+    if !saves {
+        done.live.clear()
+        receipt = ""
+    }
+    if done.status >= 300 { tx.later.clear() }
+    (move done, move receipt)
+}
+
+fn restart(mut act: realm.acts.Act, start: Start, mut tx: Tx, seed: u32) -> (Done, str)
+    needs { realm.sql.Database, realm.link.Redis, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Fault } {
+    let _ = tx.ask(realm.sql.ROLLBACK, [])?
+    body(mut act, start, mut tx, seed)?
+}
+
+fn reply(error: realm.sql.Trouble) -> realm.online.desk.Reply {
+    match error {
+        .Lost => .Lost
+        .Refused(code) => if code == "40001" || code == "40P01" { .Clash } else if code == "55P03" || code == "57014" { .Slow } else {
+            .Refused
+        }
+    }
+}
+
+// A read-only snapshot must restart as a write, and `Tx.strict` restarts too. An unsent statement is an error of ours.
+fn local_refusal(error: realm.sql.Trouble) -> bool {
+    match error {
+        .Refused(code) => !code.is_empty() && code != "25006" && code != "25001" && reply(error) == .Refused
+        .Lost => false
+    }
+}
+
+fn refused_with(result: Result<(Done, str), Fault>, code: str) -> bool { result is .Err(.Db(.Refused(c))) && c == code }
+
+/// Ends a transaction that is still open, or the connection if it can't be ended.
+fn Tx.undo(mut me: Tx) needs { realm.sql.Database } {
+    if me.is_open() && (try me.say(realm.sql.ROLLBACK, [])).is_err() { me.drop_link() }
+}
+
+/// Nothing of this transaction can have been saved.
+fn Tx.tell_undone(mut me: Tx) { if me.step.take() is .Some(step) { step.undo() } }
+
+/// If Redis is slow, the order stays in the queue and the answer goes out.
+fn Tx.forget_all(mut me: Tx) needs { realm.link.Redis } {
+    if me.copies.is_empty() { return }
+    let words: Vec<Vec<u8>> = [std.bytes.of_str("DEL")]
+    for key in me.copies { words.push(std.bytes.of_str(key)) }
+    me.copies.clear()
+    if (try realm.link.Redis.ask(words, HASTE)).is_err() { realm.link.Redis.send(move words) }
+}
+
+fn Tx.committed(mut me: Tx) needs { realm.link.Redis, std.sys.Stdio } {
+    me.step = .None
+    me.forget_all()
+    for step in move std.mem.take(mut me.later) { step.carry_out() }
+}
+
+/// Does one action. `since` is its admission on the clock that only goes forward.
+fn perform(mut act: realm.acts.Act, mut tx: Tx, since: u64) -> Done
+    needs { realm.sql.Database, realm.link.Redis, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Failure } {
+    tx.end = since + BUDGET
+    tx.outside = true
+    tx.now = clock()
+    let early = try act.enter(mut tx)
+    tx.outside = false
+    let result: Result<Done, Failure> = match move early {
+        .Ok(.None) => {
+            let result = try attempt(mut act, mut tx)
+            // Even a failed reconnect can follow a commit made inside run.
+            if result is .Err(failure) && act.may_have_saved() { result = .Err(Failure { why: .Unknown, ..failure.clone() }) }
+            act.leave(!(result is .Err(failure) && failure.why == .Unknown))
+            result
+        }
+        .Ok(.Some(done)) => .Ok(move done)
+        .Err(failure) => .Err(move failure)
+    }
+    if tx.is_open() || !tx.lasting() { tx.drop_link() }
+    result?
+}
+
+fn Tx.lasting(me: Tx) -> bool {
+    match me.link {
+        .Some(link) => link.lasting
+        .None => true
+    }
+}
+
+fn attempt(mut act: realm.acts.Act, mut tx: Tx) -> Done
+    needs { realm.sql.Database, realm.link.Redis, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Failure } {
+    let seed = act.seed()
+    let start = Start { mode: act.mode(), strict: false }
+    let failure = Failure.new(.Busy, "late", "")
+    for tries in 0u32..3 {
+        if std.sys.Clock.now() >= tx.end { break }
+        if (try tx.connect()) is .Err(error) {
+            failure = Failure.new(.Busy, state(error), "connect")
+            continue
+        }
+        let result = try body(mut act, start, mut tx, seed)
+        // The database has refused a write in a snapshot. Nothing has happened yet, so this is the same try.
+        if start.mode == .View && refused_with(result, "25006") {
+            start.mode = .Write
+            result = try restart(mut act, start, mut tx, seed)
+        }
+        // The same for `Tx.strict` after the first read. The draws are the same again.
+        if !start.strict && refused_with(result, "25001") {
+            start = Start { mode: .Write, strict: true }
+            result = try restart(mut act, start, mut tx, seed)
+        }
+        let slow: Option<Failure> = .None
+        if result is .Err(.Db(error)) && start.mode == .Write && reply(error) == .Slow && act.as_saved() {
+            slow = .Some(Failure.new(.Busy, state(error), tx.last()))
+            start.mode = .Snapshot
+            result = try restart(mut act, start, mut tx, seed)
+        }
+        let step: realm.online.desk.Step = .Body
+        let said: realm.online.desk.Reply = .Done
+        let saved: Option<(Done, str)> = .None
+        match move result {
+            .Ok((done, receipt)) => {
+                if receipt.is_empty() {
+                    if start.mode != .One { tx.undo() }
+                    return done
+                }
+                match try tx.say(realm.sql.COMMIT, []) {
+                    .Ok(_) => {
+                        tx.committed()
+                        return done
+                    }
+                    .Err(error) => {
+                        failure = Failure.new(.Busy, state(error), tx.last())
+                        step = .Commit
+                        said = reply(error)
+                        saved = .Some((move done, move receipt))
+                    }
+                }
+            }
+            .Err(fault) => {
+                let word = ""
+                match fault {
+                    .Db(error) => {
+                        said = reply(error)
+                        word = state(error)
+                    }
+                    .Replan => {
+                        said = .Clash
+                        word = "replan"
+                    }
+                    .BadRow => {
+                        said = .Refused
+                        word = "row"
+                    }
+                }
+                failure = if slow is .Some(first) && said == .Slow { first.clone() } else { Failure.new(.Busy, word, tx.last()) }
+            }
+        }
+        if said == .Lost { tx.drop_link() }
+        tx.undo()
+        let next = realm.online.desk.after(step, said, tries)
+        if saved is .Some((done, receipt)) {
+            if next == .Ask { next = settle(receipt, tries, tx.end) }
+            if next == .Saved {
+                tx.committed()
+                return done.clone()
+            }
+            // A question that stays open leaves the changes possible.
+            if next == .Ask {
+                tx.step = .None
+                tx.forget_all()
+            } else { tx.tell_undone() }
+        }
+        match next {
+            .Again => {
+                // Give the other transaction a chance to take the row we just released. Reacquiring it immediately can
+                // recreate the same deadlock on every try.
+                if failure.state == "40P01" { pause(20_000_000, tx.end) }
+            }
+            .Busy => break
+            .Ask => fail Failure { why: .Unknown, ..failure }
+            _ => fail Failure { why: .Broken, ..failure }
+        }
+    }
+    fail failure
+}
+
+/// Waits so many nanoseconds, but not longer than until the end.
+fn pause(time: u64, end: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.nanos(std.num.min(time, end.saturating_sub(std.sys.Clock.now()))))
+}
+
+// The unique index waits for the first insertion even when there are no player rows. Never commit the probe. A failed
+// search can only lead to another search.
+fn settle(receipt: str, tries: u32, end: u64) -> realm.online.desk.Next needs { realm.sql.Database, std.sys.Clock } {
+    let time: u64 = 20_000_000
+    while std.sys.Clock.now() < end {
+        let probe = Tx.new()
+        probe.end = end
+        probe.outside = false
+        let found = try {
+            probe.connect()?
+            let _ = probe.say(realm.sql.BEGIN, [])?
+            probe.say(FIND, [.Some(receipt.clone())])?.is_empty()
+        }
+        let said: realm.online.desk.Reply = match found {
+            .Ok(saved) => if saved { .Done } else { .Missing }
+            .Err(error) => reply(error)
+        }
+        probe.undo()
+        probe.close()
+        let next = realm.online.desk.after(.Receipt, said, tries)
+        if next != .Ask { return next }
+        pause(time, end)
+        time = std.num.min(time * 2, 1_000_000_000)
+    }
+    .Ask
+}

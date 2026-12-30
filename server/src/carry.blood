@@ -34,6 +34,17 @@ fn list<T: std.Clone>(xs: [T]) -> Vec<T> { xs.to_vec() }
 
 fn same<T: std.Eq>(a: [T], b: [T]) -> bool { a == b }
 
+/// The first item and all others.
+fn split_first<T: std.Clone>(xs: [T]) -> Option<(T, Vec<T>)> {
+    if xs.len() == 0 { .None } else { .Some((xs[0].clone(), xs[1..].to_vec())) }
+}
+
+fn queue<T>(move v: Vec<T>) -> std.VecDeque<T> {
+    let out = std.VecDeque.new<T>()
+    for x in move v { out.push_back(move x) }
+    out
+}
+
 fn contains<T: std.Eq>(xs: [T], x: T) -> bool {
     for y in xs { if y == x { return true } }
     false
@@ -52,6 +63,13 @@ fn remove<T: std.Clone>(mut v: Vec<T>, i: u64) -> T {
     let x = v[i].clone()
     let _ = v.try_remove(i)
     x
+}
+
+/// The last item takes the free place.
+fn swap_remove<T: std.Clone>(mut v: Vec<T>, i: u64) -> T {
+    let n = v.len() - 1
+    v.swap(i, n)
+    remove(mut v, n)
 }
 
 fn resize<T: std.Clone>(mut v: Vec<T>, n: u64, move x: T) {
@@ -74,6 +92,19 @@ fn binary_search<T: std.Ord>(xs: [T], x: T) -> u64 fails { Place } {
 }
 
 /// The first of the smallest items.
+fn binary_search_by<T>(xs: [T], order: (T) -> Ordering) -> u64 fails { Place } {
+    let (lo, hi): (u64, u64) = (0, xs.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match order(xs[mid]) {
+            .Equal => return mid
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+        }
+    }
+    fail Place { place: lo }
+}
+
 fn min_by_key<T, K: std.Ord>(xs: [T], key: (T) -> K) -> Option<view T> {
     let best: Option<view T> = .None
     for x in xs {
@@ -241,6 +272,7 @@ fn u64_to_u32(x: u64) -> u32 fails { Unreadable } { if x <= 0xffff_ffff { x.to_u
 fn u64_to_i32(x: u64) -> i32 fails { Unreadable } { if x <= 0x7fff_ffff { x.to_i32() } else { fail Unreadable {} } }
 fn u32_to_i32(x: u32) -> i32 fails { Unreadable } { if x <= 0x7fff_ffff { x.to_i32() } else { fail Unreadable {} } }
 fn i32_to_u32(x: i32) -> u32 fails { Unreadable } { if x >= 0 { x.to_u32() } else { fail Unreadable {} } }
+fn i32_to_u64(x: i32) -> u64 fails { Unreadable } { if x >= 0 { x.to_u64() } else { fail Unreadable {} } }
 fn i64_to_u64(x: i64) -> u64 fails { Unreadable } { if x >= 0 { x.to_u64() } else { fail Unreadable {} } }
 fn i64_to_u32(x: i64) -> u32 fails { Unreadable } { if x >= 0 && x <= 0xffff_ffff { x.to_u32() } else { fail Unreadable {} } }
 fn i64_to_i32(x: i64) -> i32 fails { Unreadable } { if x >= -0x8000_0000 && x <= 0x7fff_ffff { x.to_i32() } else { fail Unreadable {} } }
@@ -249,6 +281,14 @@ fn saturating_add_u8(a: u8, b: u8) -> u8 { std.num.min(a.to_u32() + b.to_u32(), 
 fn saturating_sub_u8(a: u8, b: u8) -> u8 { if a > b { a - b } else { 0 } }
 
 /// Rounds towards minus infinity for a positive `b`, as Rust's `div_euclid` does.
+fn saturating_neg_i32(x: i32) -> i32 { if x == std.i32.MIN { std.i32.MAX } else { -x } }
+fn saturating_neg_i64(x: i64) -> i64 { if x == std.i64.MIN { std.i64.MAX } else { -x } }
+
+fn div_ceil_u64(a: u64, b: u64) -> u64 { a / b + if a % b == 0 { 0 } else { 1 } }
+
+fn div_euclid_i32(a: i32, b: i32) -> i32 { div_euclid_i64(a.to_i64(), b.to_i64()).to_i32() }
+fn rem_euclid_i32(a: i32, b: i32) -> i32 { rem_euclid_i64(a.to_i64(), b.to_i64()).to_i32() }
+
 fn div_euclid_i64(a: i64, b: i64) -> i64 {
     let q = a / b
     if a % b >= 0 { q } else if b > 0 { q - 1 } else { q + 1 }
@@ -269,10 +309,20 @@ fn to_be_bytes_u64(x: u64) -> [u8; 8] {
     [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
 }
 
+fn to_be_bytes_i64(x: i64) -> [u8; 8] { to_be_bytes_u64(x.to_u64()) }
+
 fn to_le_bytes_i32(x: i32) -> [u8; 4] {
     let u = x.to_u32()
     [u.to_u8(), (u >> 8).to_u8(), (u >> 16).to_u8(), (u >> 24).to_u8()]
 }
+
+fn from_be_bytes_u16(b: [u8; 2]) -> u16 { b[0].to_u16() << 8 | b[1].to_u16() }
+
+fn from_be_bytes_u64(b: [u8; 8]) -> u64 {
+    from_be_bytes_u32([b[0], b[1], b[2], b[3]]).to_u64() << 32 | from_be_bytes_u32([b[4], b[5], b[6], b[7]]).to_u64()
+}
+
+fn from_be_bytes_i64(b: [u8; 8]) -> i64 { from_be_bytes_u64(b).to_i64() }
 
 fn from_be_bytes_u32(b: [u8; 4]) -> u32 {
     (b[0].to_u32() << 24) | (b[1].to_u32() << 16) | (b[2].to_u32() << 8) | b[3].to_u32()
@@ -286,6 +336,13 @@ fn from_le_bytes_u64(b: [u8; 8]) -> u64 {
 
 fn bytes_3(b: [u8]) -> [u8; 3] fails { Unreadable } { if b.len() == 3 { [b[0], b[1], b[2]] } else { fail Unreadable {} } }
 
+fn bytes_16(b: [u8]) -> [u8; 16] fails { Unreadable } {
+    if b.len() != 16 { fail Unreadable {} }
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 { out[i] = b[i] }
+    out
+}
+
 fn parse_u8(s: str) -> u8 fails { Unreadable } { std.num.parse_u8(s) ?? fail Unreadable {} }
 fn parse_u16(s: str) -> u16 fails { Unreadable } { std.num.parse_u16(s) ?? fail Unreadable {} }
 fn parse_u32(s: str) -> u32 fails { Unreadable } { std.num.parse_u32(s) ?? fail Unreadable {} }
@@ -293,6 +350,11 @@ fn parse_u64(s: str) -> u64 fails { Unreadable } { std.num.parse_u64(s) ?? fail 
 fn parse_i32(s: str) -> i32 fails { Unreadable } { std.num.parse_i32(s) ?? fail Unreadable {} }
 fn parse_i64(s: str) -> i64 fails { Unreadable } { std.num.parse_i64(s) ?? fail Unreadable {} }
 fn parse_f64(s: str) -> f64 fails { Unreadable } { std.num.parse_f64(s) ?? fail Unreadable {} }
+
+fn parse_u8_radix(s: str, radix: u32) -> u8 fails { Unreadable } {
+    let x = parse_u32_radix(s, radix)?
+    if x <= 0xff { x.to_u8() } else { fail Unreadable {} }
+}
 
 fn parse_u32_radix(s: str, radix: u32) -> u32 fails { Unreadable } {
     let x = std.num.parse_u64_radix(s, radix.to_u8()) ?? fail Unreadable {}
@@ -357,6 +419,8 @@ fn char_is_ascii_alphanumeric(c: std.text.Char) -> bool { char_is_ascii_digit(c)
 fn char_to_ascii_uppercase(c: std.text.Char) -> std.text.Char { if c >= 'a' && c <= 'z' { std.text.Char(c - 32) } else { c } }
 
 fn char_to_ascii_lowercase(c: std.text.Char) -> std.text.Char { if c >= 'A' && c <= 'Z' { std.text.Char(c + 32) } else { c } }
+
+fn char_is_control(c: std.text.Char) -> bool { c < 0x20 || c >= 0x7f && c < 0xa0 }
 
 fn char_len_utf8(c: std.text.Char) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 } }
 
@@ -452,6 +516,62 @@ fn trim_start(s: str) -> str { trim_start_matches(s, { c => std.text.is_whitespa
 
 fn trim_end(s: str) -> str { trim_end_matches(s, { c => std.text.is_whitespace(c) }) }
 
+/// Each letter with a capital form of more than one letter, followed by that form.
+const LONGER: str = """
+    ßSS ŉʼN ǰJ\u{30c} ΐΙ\u{308}\u{301} ΰΥ\u{308}\u{301} ևԵՒ ẖH\u{331} ẗT\u{308} ẘW\u{30a} ẙY\u{30a} ẚAʾ
+    ὐΥ\u{313} ὒΥ\u{313}\u{300} ὔΥ\u{313}\u{301} ὖΥ\u{313}\u{342} ᾀἈΙ ᾁἉΙ ᾂἊΙ ᾃἋΙ ᾄἌΙ ᾅἍΙ ᾆἎΙ ᾇἏΙ ᾈἈΙ ᾉἉΙ ᾊἊΙ ᾋἋΙ
+    ᾌἌΙ ᾍἍΙ ᾎἎΙ ᾏἏΙ ᾐἨΙ ᾑἩΙ ᾒἪΙ ᾓἫΙ ᾔἬΙ ᾕἭΙ ᾖἮΙ ᾗἯΙ ᾘἨΙ ᾙἩΙ ᾚἪΙ ᾛἫΙ ᾜἬΙ ᾝἭΙ ᾞἮΙ ᾟἯΙ ᾠὨΙ ᾡὩΙ ᾢὪΙ ᾣὫΙ ᾤὬΙ ᾥὭΙ ᾦὮΙ
+    ᾧὯΙ ᾨὨΙ ᾩὩΙ ᾪὪΙ ᾫὫΙ ᾬὬΙ ᾭὭΙ ᾮὮΙ ᾯὯΙ ᾲᾺΙ ᾳΑΙ ᾴΆΙ ᾶΑ\u{342} ᾷΑ\u{342}Ι ᾼΑΙ ῂῊΙ ῃΗΙ ῄΉΙ ῆΗ\u{342} ῇΗ\u{342}Ι
+    ῌΗΙ ῒΙ\u{308}\u{300} ΐΙ\u{308}\u{301} ῖΙ\u{342} ῗΙ\u{308}\u{342} ῢΥ\u{308}\u{300} ΰΥ\u{308}\u{301} ῤΡ\u{313}
+    ῦΥ\u{342} ῧΥ\u{308}\u{342} ῲῺΙ ῳΩΙ ῴΏΙ ῶΩ\u{342} ῷΩ\u{342}Ι ῼΩΙ ﬀFF ﬁFI ﬂFL ﬃFFI ﬄFFL ﬅST ﬆST ﬓՄՆ ﬔՄԵ ﬕՄԻ
+    ﬖՎՆ ﬗՄԽ
+    """
+
+/// Everything that is longer in capitals included.
+fn upper(s: str) -> str {
+    if s.is_ascii() { return s.upper() }
+    let out = ""
+    for c in s.chars() {
+        let long: Option<str> = .None
+        if c >= 0x80 && std.text.upper_char(c) == c {
+            for word in words(LONGER) {
+                let key = std.text.scalar_at(word, 0)
+                if key == c { long = .Some(word[char_len_utf8(c)..].clone()) }
+            }
+        }
+        if long is .Some(text) { out.push(text) } else { out.push_char(std.text.upper_char(c)) }
+    }
+    out
+}
+
+/// A capital sigma at the end of a word becomes the small one for that place.
+fn lower(s: str) -> str {
+    if s.is_ascii() { return s.lower() }
+    let out = ""
+    for (i, c) in s.char_indices() {
+        if c == 0x130 { out.push("i\u{307}") } else if c == 0x3a3 {
+            let ends = cased([x for x in reversed(s[..i])]) && !cased([x for x in s[i + 2..].chars()])
+            out.push_char(if ends { std.text.Char(0x3c2) } else { std.text.Char(0x3c3) })
+        } else { out.push_char(std.text.lower_char(c)) }
+    }
+    out
+}
+
+fn reversed(s: str) -> Vec<std.text.Char> {
+    let out = [c for c in s.chars()]
+    out.reverse()
+    out
+}
+
+/// Whether the first of these that isn't a mark or an apostrophe has a large and a small form.
+fn cased(letters: [std.text.Char]) -> bool {
+    for c in letters {
+        if c >= 0x300 && c < 0x370 || c == '\'' || c == '.' || c == ':' || c == 0xad || c == 0xb7 || c == 0x2019 { continue }
+        return std.text.upper_char(c) != c || std.text.lower_char(c) != c
+    }
+    false
+}
+
 /// The words between spaces as Unicode knows them.
 fn words(s: str) -> Vec<str> {
     let out: Vec<str> = []
@@ -484,3 +604,35 @@ fn utf16(s: str) -> Vec<u16> {
     }
     out
 }
+
+// Times
+
+/// A length of time, in nanoseconds.
+@derive(Copy, Eq, Ord, Show, Default)
+struct Span { ns: u64 }
+
+fn Span.from_secs(seconds: u64) -> Span { Span { ns: seconds.saturating_mul(1_000_000_000) } }
+fn Span.from_millis(ms: u64) -> Span { Span { ns: ms.saturating_mul(1_000_000) } }
+fn Span.as_secs(me: Span) -> u64 { me.ns / 1_000_000_000 }
+fn Span.as_millis(me: Span) -> u64 { me.ns / 1_000_000 }
+fn Span.checked_sub(me: Span, other: Span) -> Option<Span> { if me.ns >= other.ns { .Some(Span { ns: me.ns - other.ns }) } else { .None } }
+
+/// Milliseconds are 128 bits wide in Rust, but ours always fit.
+fn u128_to_u64(x: u64) -> u64 fails { Unreadable } { x }
+
+/// A moment on the clock that only goes forward.
+@derive(Copy, Eq, Ord, Show, Default)
+struct Instant { ns: u64 }
+
+fn Instant.now() -> Instant needs { std.sys.Clock } { Instant { ns: std.sys.Clock.now() } }
+fn Instant.elapsed(me: Instant) -> Span needs { std.sys.Clock } { Instant.now().saturating_duration_since(me) }
+fn Instant.saturating_duration_since(me: Instant, before: Instant) -> Span { Span { ns: me.ns.saturating_sub(before.ns) } }
+fn Instant.checked_add(me: Instant, more: Span) -> Option<Instant> {
+    let .Ok(ns) = try me.ns.checked_add(more.ns) else { return .None }
+    .Some(Instant { ns })
+}
+
+fn sleep(time: Span) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.nanos(time.ns)) }
+
+/// One line on stderr.
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
