@@ -730,10 +730,32 @@ class Infer:
             return True
         if want.k == "fn" and strip(have).k == "fn":
             return w.unify(strip(have), want)
+        self.by_trait(node, have, want)
         ok = w.unify(have, want)
         if not ok:
             self.error(node, f"{show(have)} where {show(want)} is expected ({node.k})")
         return ok
+
+    def by_trait(self, node, have, want):
+        """Finds the values inside a fresh Option or Result that become something known by its trait."""
+        w = self.w
+        have, want = w.norm(have), w.norm(want)
+        if have.k != "adt" or want.k != "adt" or have.d is not want.d or have.d.name not in ("Option", "Result", "Box"):
+            return
+        if have.d.name == "Box":
+            if w.norm(want.a[0]).k == "dyn" and w.norm(have.a[0]).k not in ("dyn", "var"):
+                self.as_dyn(node, w.norm(have.a[0]))
+        elif node.k == "block" and node.tail is not None:
+            self.by_trait(node.tail, have, want)
+        elif node.k == "if" and node.other is not None:
+            self.by_trait(node.then, have, want)
+            self.by_trait(node.other, have, want)
+        elif node.k == "match":
+            for a in node.arms:
+                self.by_trait(a.body, have, want)
+        elif node.k == "call" and node.f.k == "path" and node.args and node.f.segs[-1][0] in ("Some", "Ok", "Err"):
+            i = int(node.f.segs[-1][0] == "Err")
+            self.by_trait(node.args[0], have.a[i], want.a[i])
 
     def as_dyn(self, node, t):
         """Notes where a concrete type becomes something that is known by its trait."""
@@ -1247,6 +1269,8 @@ class Infer:
                 w.unify(shape, step)
                 if is_adt(shape, "Slice"):
                     w.unify(shape.a[0], step.a[0])
+            elif is_adt(shape, "Range") and step.k == "range":
+                w.unify(shape.a[0], step.a[0])
         names.update(w.generic_types(item.gen, item.where, Scope(mod, names, me), True))
         sc = Scope(mod, names, me)
         for g, t in zip(item.gen, e.gen or []):

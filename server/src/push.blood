@@ -52,7 +52,7 @@ fn send(mut tx: realm.works.Tx, message: realm.push.pure.Message, audience: () -
     if Push.public_key().is_none() { return }
     let (kind, payload) = message.payload()
     let job: Job = .Select { note: Note.new(kind, move payload), audience: audience(), cursor: "" }
-    try { tx.after_commit(.Push([move job]))? } catch { _ => () }
+    tx.after_commit(.Push([move job]))
 }
 
 fn player(mut tx: realm.works.Tx, message: realm.push.pure.Message, id: str) needs { Push, std.sys.Clock } {
@@ -82,7 +82,7 @@ fn finish(mut tx: realm.works.Tx, message: realm.push.pure.Message, roster: () -
         for device in devices { jobs.push(.Post { note: note.clone(), device: device.clone() }) }
     }
     jobs.push(.Select { note: move note, audience: .Players(move players), cursor: "" })
-    tx.after_commit(.Push(move jobs))?
+    tx.after_commit(.Push(move jobs))
 }
 
 // A due boss can be saved even when the surrounding request is refused. Such a commit keeps the live messages but

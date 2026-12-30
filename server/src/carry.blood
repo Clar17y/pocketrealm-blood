@@ -57,6 +57,14 @@ fn contains<T: std.Eq>(xs: [T], x: T) -> bool {
 
 fn extend<T: std.Clone>(mut v: Vec<T>, xs: [T]) { for x in xs { v.push(x.clone()) } }
 
+/// The item at this place, to keep. For lists of any type, whose items nobody can copy through a view.
+fn pick<T: std.Clone>(xs: [T], i: u64) -> Option<T> { if i < xs.len() { .Some(xs[i].clone()) } else { .None } }
+
+/// A list with exactly so many items.
+fn exactly<T>(move xs: Vec<T>, n: u64) -> Vec<T> fails { Unreadable } {
+    if xs.len() == n { xs } else { fail Unreadable {} }
+}
+
 fn append<T: std.Storable>(mut v: Vec<T>, mut more: Vec<T>) { v.append_move(std.mem.take(mut more)) }
 
 fn insert<T>(mut v: Vec<T>, i: u64, move x: T) {
@@ -188,6 +196,8 @@ struct TreeMap<K, V> { keys: Vec<K>, vals: Vec<V> }
 
 fn TreeMap.new<K, V>() -> TreeMap<K, V> { TreeMap { keys: [], vals: [] } }
 
+impl<K, V> std.Default for TreeMap<K, V> { fn default() -> TreeMap<K, V> { TreeMap { keys: [], vals: [] } } }
+
 /// Where a key is.
 fn TreeMap.spot<K: std.Ord, V>(m: TreeMap<K, V>, key: K) -> Option<u64> { (try binary_search(m.keys, key)).ok() }
 
@@ -243,12 +253,24 @@ fn TreeMap.remove<K: std.Ord, V>(mut m: TreeMap<K, V>, key: K) -> Option<V> {
     }
 }
 
+/// Keeps the entries that pass.
+fn TreeMap.retain<K, V>(mut m: TreeMap<K, V>, stays: (K, V) -> bool) {
+    let i: u64 = 0
+    while i < m.keys.len() {
+        if stays(m.keys[i], m.vals[i]) { i += 1 } else {
+            let _ = m.keys.try_remove(i)
+            let _ = m.vals.try_remove(i)
+        }
+    }
+}
+
 fn TreeMap.clear<K, V>(mut m: TreeMap<K, V>) {
     m.keys.clear()
     m.vals.clear()
 }
 
 /// How often each name is in use.
+@derive(Default)
 struct Tally { counts: std.Map<str, u64> }
 
 fn Tally.new() -> Tally { Tally { counts: std.Map.new() } }
@@ -271,6 +293,8 @@ fn Tally.end(mut me: Tally, name: str) {
 struct TreeSet<T> { items: Vec<T> }
 
 fn TreeSet.new<T>() -> TreeSet<T> { TreeSet { items: [] } }
+
+impl<T> std.Default for TreeSet<T> { fn default() -> TreeSet<T> { TreeSet { items: [] } } }
 
 fn TreeSet.has<T: std.Ord>(s: TreeSet<T>, x: T) -> bool { (try binary_search(s.items, x)).is_ok() }
 
@@ -544,7 +568,7 @@ fn trim_start_matches(s: str, cut: (std.text.Char) -> bool) -> str {
         if !cut(c) { break }
         from += char_len_utf8(c)
     }
-    s[from..]
+    s[from..].clone()
 }
 
 fn trim_end_matches(s: str, cut: (std.text.Char) -> bool) -> str {
@@ -554,28 +578,26 @@ fn trim_end_matches(s: str, cut: (std.text.Char) -> bool) -> str {
         i += char_len_utf8(c)
         if !cut(c) { to = i }
     }
-    s[..to]
+    s[..to].clone()
 }
 
 fn trim_matches(s: str, cut: (std.text.Char) -> bool) -> str { trim_end_matches(trim_start_matches(s, cut), cut) }
 
-fn trim_end_text(s: str, end: str) -> str {
-    let to = s.len()
-    while end.len() > 0 && s[..to].ends_with(end) { to -= end.len() }
-    s[..to]
-}
-
-/// Spaces as Unicode knows them, not only the ASCII ones.
 fn trim_start_text(s: str, start: str) -> str {
     let from: u64 = 0
-    while !start.is_empty() && from + start.len() <= s.len() && std.bytes.of_str(s)[from..from + start.len()] == std.bytes.of_str(start)[..] {
-        from += start.len()
-    }
+    while !start.is_empty() && s[from..].starts_with(start) { from += start.len() }
     s[from..].clone()
+}
+
+fn trim_end_text(s: str, end: str) -> str {
+    let to = s.len()
+    while !end.is_empty() && s[..to].ends_with(end) { to -= end.len() }
+    s[..to].clone()
 }
 
 fn trim_text(s: str, cut: str) -> str { trim_end_text(trim_start_text(s, cut), cut) }
 
+/// Spaces as Unicode knows them, not only the ASCII ones.
 fn trim(s: str) -> str { trim_matches(s, { c => std.text.is_whitespace(c) }) }
 
 fn trim_start(s: str) -> str { trim_start_matches(s, { c => std.text.is_whitespace(c) }) }

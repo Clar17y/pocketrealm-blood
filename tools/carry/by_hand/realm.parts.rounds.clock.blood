@@ -58,9 +58,11 @@ shareable service Queue {
 @derive(Default)
 struct Jobs { scanning: bool, jobs: std.Map<str, Retry> }
 
+fn no_jobs() -> std.sync.Shared<std.sync.Mutex<Jobs>> { std.sync.Shared.new_mutex(Jobs.default()) }
+
 layer Queue.Live: Queue {
-    let bosses_due: std.sync.Shared<std.sync.Mutex<Jobs>> = std.sync.Shared.new_mutex(Jobs.default())
-    let runs_due: std.sync.Shared<std.sync.Mutex<Jobs>> = std.sync.Shared.new_mutex(Jobs.default())
+    let bosses_due: std.sync.Shared<std.sync.Mutex<Jobs>> = no_jobs()
+    let runs_due: std.sync.Shared<std.sync.Mutex<Jobs>> = no_jobs()
 
     fn begin(bosses: bool) -> bool {
         if bosses { bosses_due.with_mutex({ mut q => q.begin() }) } else { runs_due.with_mutex({ mut q => q.begin() }) }
@@ -90,7 +92,7 @@ fn Jobs.begin(mut me: Jobs) -> bool {
 
 fn Jobs.reserve(mut me: Jobs, due: realm.carry.TreeSet<str>, now: realm.carry.Instant) -> Vec<str> {
     let gone: Vec<str> = []
-    for (id, job) in me.jobs { if !job.open && !due.has(id) { gone.push(id.clone()) } }
+    me.jobs.for_each({ id, job => if !job.open && !due.has(id) { gone.push(id.clone()) } })
     for id in gone { let _ = me.jobs.remove(id) }
     let free: Vec<str> = []
     for id in due.items {

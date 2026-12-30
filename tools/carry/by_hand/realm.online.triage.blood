@@ -17,7 +17,9 @@ layer Triage.Live: Triage {
 
 fn configure(url: str) needs { Triage } { Triage.set(url) }
 
-fn created(mut tx: realm.works.Tx, ticket: realm.rows.support.support_tickets.SupportTicket) needs { Triage } {
+fn created(
+    mut tx: realm.works.Tx, ticket: realm.rows.support.support_tickets.SupportTicket,
+) needs { Triage } fails { realm.works.Fault } {
     if Triage.url() is .None { return }
     tx.after_commit(.Triage(realm.online.triage.pure.webhook(realm.online.triage.pure.Card {
         public_id: ticket.public_id.clone(), title: ticket.title.clone(), privacy: ticket.privacy.clone(),

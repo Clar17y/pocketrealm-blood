@@ -1,12 +1,11 @@
 """Writes a module of Rattle's rules in Blood, from its typed tree."""
 
 import re
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 from base import (
-    apart, gives_names,
-    KNOWN, NUMS, PLAIN, Hidden, Stuck, V, braces, brief, cat, full, group, indent, is_never, is_ref, is_unit, nodes, notes, peel, plain,
-    quote, variant, width, word,
+    KNOWN, NUMS, PLAIN, STORED, Apart, Hidden, Stuck, V, apart, braces, brief, can_fail, cat, full, gives_names, group, indent, is_never,
+    is_param, is_ref, is_unit, nodes, notes, peel, plain, quote, variant, width, word,
 )
 from chains import Chains, leaves
 from change import DESK, Changes
@@ -33,12 +32,6 @@ def crash(item, e):
     return Stuck(item, f"CRASH {type(e).__name__} {e} at {at.name}:{at.lineno}")
 
 
-def is_param(t):
-    """Whether a type is `&dyn ToParam`."""
-    t = strip(t)
-    return t.k == "dyn" and [d.name for d in t.d] == ["ToParam"]
-
-
 class Writer(Speller, Changes, Lenses, Chains, Library):
     def __init__(self, world):
         super().__init__(world)
@@ -49,7 +42,9 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         self.ret = UNIT
         self.extra = []
         self.fn_name = None
-        self.lifted = {}
+        self.lifted, self.own_inner = {}, {}
+        self.from_view = False
+        self.gives_result = False
         self.after = []
         # What a changed cell means for its function: (function, number of the parameter), 0 for `self`.
         self.changes = set()
@@ -66,6 +61,10 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         # Structs with a reference to something to change, and what they change in the present function.
         self.lenses, self.lens, self.lens_from, self.lens_own, self.lens_users = {}, {}, {}, None, set()
         self.looking = False
+        # Literals that say their type, because their place doesn't. Loops that count the items they change.
+        self.loud, self.counting, self.items = set(), set(), set()
+        # Names of which something later still looks at a part.
+        self.looked_at = set()
         # Which pattern gives a name that can be seen now, and what the names in the text of a local stood for.
         self.other_names, self.visible, self.meant, self.renamed = {}, {}, {}, []
         self.restart()
@@ -115,6 +114,19 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         finally:
             self.visible = kept
 
+    @contextmanager
+    def captured(self):
+        """Inside a closure that stays one, nothing from outside can be given away, only copied."""
+        def look(v):
+            return V(v.t, "lent" if v.how == "mine" else v.how, v.ty, v.p, [look(x) for x in v.parts] if v.parts is not None else None, v.bare,
+                     v.loose, v.seen)
+        kept = {local: v for local, v in self.vars.items() if v.how != "closure"}
+        self.vars.update((local, look(v)) for local, v in kept.items())
+        try:
+            yield
+        finally:
+            self.vars.update(kept)
+
     def still_shown(self, local):
         """A closure that is written out gives its names to more lines than in Rust. One that hides another needs a new name."""
         for name, p in self.meant.get(local, {}).items():
@@ -137,7 +149,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
     def owned(self, v, move=True):
         """The value itself, to keep."""
         if v.parts is not None and v.t is None:
-            return "(" + ", ".join(self.owned(x) for x in v.parts) + ")"
+            return "(" + ", ".join(self.in_tuple(x) for x in v.parts) + ")"
         t = v.t
         if v.how in ("lent", "mut", "mine", "view", "views") and self.to_change(v.ty):
             raise Stuck(None, "a copy of something to change")
@@ -148,6 +160,9 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
                 return f"(try {full(t)}).ok()"
             return self.tried(v)
         if v.how in ("view", "views"):
+            if v.t.startswith(f"{KIT}.at(") and strip(self.payload(v.ty)).k == "param":
+                # Blood can't copy something of any type out of a view.
+                return v.t.replace(".at(", ".pick(", 1)
             return self.paren(v, ATOM) + ".cloned()"
         if v.seen and v.how == "lent":
             return self.copied(v)
@@ -171,10 +186,15 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
     def copied(self, v):
         """A copy of a value that stays where it is."""
         if self.blood_copy(v.ty):
-            return v.t
+            return self.paren(v, ATOM) + ".to_owned()" if v.seen is True and v.how == "lent" and strip(v.ty).k != "prim" else v.t
         if strip(v.ty).k == "slice":
             return f"{KIT}.list({brief(v.t)})"
-        return self.paren(v, ATOM) + (".to_owned()" if v.seen and v.how == "lent" else ".clone()")
+        return self.paren(v, ATOM) + (".to_owned()" if v.seen is True and v.how == "lent" else ".clone()")
+
+    def in_tuple(self, v):
+        """A part of a tuple. Here even a number has to be said to be no view."""
+        t = self.owned(v)
+        return t + ".to_owned()" if v.seen is True and v.how == "lent" and t == v.t and v.ty is not None and self.blood_copy(v.ty) else t
 
     def lent(self, v):
         """The value to look at only."""
@@ -194,9 +214,16 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             return f"try {full(v.t)}"
         if v.how == "held":
             return v.t
-        if v.loose:
+        if v.loose and self.can_fail(v.t):
             return "try " + (v.t if v.t.startswith("{") else "{ " + v.t + " }")
         return variant("Result", "Ok") + f"({self.owned(v)})"
+
+    def can_fail(self, text):
+        """Whether a `try` around a text has something to catch.
+
+        A question to a stored Result leaves a function that gives a Result itself, whatever stands around it.
+        """
+        return can_fail(text if self.gives_result else text.replace(STORED, ""))
 
     def fail_text(self, v, ty=None):
         """`fail` with an error value of Rattle's type."""
@@ -324,6 +351,10 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         while True:
             try:
                 return self.whole_fn(f, name, owner)
+            except Apart as e:
+                if e.p in self.counting:
+                    raise Stuck(f, "two parts of one item in one call") from e
+                self.counting.add(e.p)
             except Hidden as e:
                 if e.p in self.other_names:
                     raise Stuck(f, f"the name {e.name} hides another") from e
@@ -341,6 +372,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         head, first = self.header(f, name, owner)
         value, error = self.result_of(f.ret_ty)
         self.ret, self.fails = value, error
+        self.gives_result = is_adt(short(value), "Result")
         mode = "try" if error is not None else "unit" if is_unit(value) else "own"
         try:
             lines = first + self.lines(f.body, mode)
@@ -353,7 +385,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
 
     def finish_text(self, text):
         """Parts that nobody names get a `_`, or a name after all if somebody asks for them."""
-        text = brief(text)
+        text = brief(text).replace(STORED, "")
         for m in sorted(set(re.findall(r"\bunnamed\d+x\b", text))):
             text = re.sub(rf"\b{m}\b", "_" if len(re.findall(rf"\b{m}\b", text)) == 1 else self.fresh("other", "rest"), text)
         return text
@@ -463,6 +495,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             if all(x is not item for x, _ in self.extra):
                 self.extra.append((item, name))
             self.vars[item.local] = V(name, "temp", item.local.ty)
+            self.own_inner[item.local] = item
             return []
         if item.k in ("structdef", "enumdef"):
             # It stands among the items of the module.
@@ -507,14 +540,25 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         if p.k == "pbind":
             made = self.built_let(s, p)
             if made is not None:
+                if p.local in self.vars and self.vars[p.local].how == "views":
+                    self.still_looks("\n".join(made))
                 return made
             v = self.ex(s.init)
             return self.let_bind(p, v, s)
         v = self.ex(s.init)
         return self.bind(p, v, s)
 
+    def still_looks(self, text):
+        """Remembers the names of which a part stays in use."""
+        self.looked_at |= set(re.findall(r"(?<![\w.])(?:r#)?[a-z_]\w*(?![\w(])", text))
+
     def let_bind(self, p, v, s=None):
         """Lines for `let name = value`."""
+        if v.t is not None and v.how == "lent" and short(p.local.ty).k == "fn" and any(
+                self.vars.get(x) is v or self.vars.get(x) is not None and self.vars[x].t == v.t for x in self.params):
+            # A function that was handed over can only be called, so this is another name for it.
+            self.vars[p.local] = v
+            return []
         name = self.let_name(p)
         seen = False
         t = p.local.ty
@@ -529,6 +573,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         elif v.how == "view":
             if is_ref(strip(v.ty).a[0]) and not p.mut:
                 text, how = v.t, "views"
+                self.still_looks(text)
                 self.hold(p.local, V(name, "views", t))
                 return [f"let {name} = {brief(text)}"]
             text, how = self.owned(v), "mine"
@@ -576,7 +621,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         after = self.take_after()
         how = "move " if v.how == "mine" and self.moves(p) else ""
         value = self.owned(v) if v.t is None else v.t
-        return [f"let {text} = {how}{brief(value)} else {other}"] + self.unless(conds, other) + after
+        return [f"let {text} = {how}{full(value)} else {other}"] + self.unless(conds, other) + after
 
     def unless(self, conds, other):
         """Questions as statements that leave where one of them fails. The names they give are there afterwards."""
@@ -1042,10 +1087,9 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             return self.changing_match(n, mode)
         v = self.scrutinee(n.e, None)
         mine = v.how in ("mine", "temp") and any(self.moves(a.pat) for a in n.arms)
-        text = brief(self.owned(v)) if v.parts is not None and v.t is None else brief(v.t)
+        text = full(self.owned(v) if v.parts is not None and v.t is None else v.t)
         if v.how == "mine" and mine:
             text = "move " + text
-        text = full(text)
         if "{" in re.sub(r'"(?:\\.|[^"\\])*"', "", text) and not text.startswith("("):
             text = f"({text})"
         rows = []
@@ -1239,7 +1283,16 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         return self.pattern(q, False, conds)
 
     def pattern(self, p, mine, conds, v=None):
-        """The Blood pattern. Conditions it cannot say itself go to `conds`."""
+        """The Blood pattern for a value `v`. Conditions it cannot say itself go to `conds`."""
+        if v is None:
+            return self.pattern_text(p, mine, conds, v)
+        old, self.from_view = self.from_view, bool(v.seen)
+        try:
+            return self.pattern_text(p, mine, conds, v)
+        finally:
+            self.from_view = old
+
+    def pattern_text(self, p, mine, conds, v):
         k = p.k
         if k == "pref":
             return self.pattern(p.p, mine, conds, v)
@@ -1255,7 +1308,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             how = "mine" if mine and not is_ref(t) and not self.rust_copy(t) else "lent"
             if p.mode == "mut":
                 raise Stuck(p, "changing through a pattern")
-            v = V(name, how, t)
+            v = V(name, how, t, seen="part" if self.from_view and how == "lent" else False)
             if p.mut:
                 self.after.append(f"let {name} = {self.owned(v)}")
                 v = V(name, "mine", t)
@@ -1304,6 +1357,8 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
                     inner = [f"{n}: {self.pattern(x, mine, conds)}" for n, x in zip(names, items) if x is not None and x.k != "pwild"]
                     return head + " { " + ", ".join(inner + [".."]) + " }"
                 items = self.spread(p.items, len(d.node.items))
+                if d.name == "Err" and d.owner.mod.pkg.name == "std" and self.is_plain_error(p.items[0].ty):
+                    return head + f"({self.error_pattern(plain(p.items[0]), conds)})"
                 return head + "(" + ", ".join("_" if x is None else self.pattern(x, mine, conds) for x in items) + ")"
             inner = []
             for name, x in p.fields:
@@ -1322,6 +1377,25 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             self.after += binds
             return name
         raise Stuck(p, f"pattern {k}")
+
+    def is_plain_error(self, t):
+        """Whether an error is a text or number, for which Blood has a struct."""
+        try:
+            return self.error(t)[1] is not None
+        except Stuck:
+            return False
+
+    def error_pattern(self, p, conds):
+        """The pattern for a plain error. Blood keeps it in a struct, so the name stands for its only field."""
+        if p.k in ("pwild", "prest"):
+            return "_"
+        if p.k == "pbind" and p.sub is None:
+            name = self.let_name(p)
+            self.hold(p.local, self.error_name(p.ty, name))
+            return name
+        name = self.fresh("e", "why")
+        conds.append(self.in_words(p, self.error_name(p.ty, name).t))
+        return name
 
     def ex_const(self, p):
         names = [s for s, _ in p.path.segs]
@@ -1430,6 +1504,8 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
     def x_num(self, n):
         if strip(n.ty).d == "u128":
             raise Stuck(n, "128-bit numbers")
+        if n in self.loud:
+            return V(self.suffixed(n), "temp", n.ty)
         text = self.number(n, n.ty)
         return V(text, "temp", n.ty, bare=True)
 
@@ -1443,6 +1519,23 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             name = NUMS.get(t.d, t.d)
             return ("-" if neg else "") + self.number(x, t) + name
         return None
+
+    def say_types(self, n):
+        """The first item of a list says the types of its numbers, for a place that says nothing about them."""
+        first = peel(n.items[0]) if n.items else None
+        for x in [] if first is None else first.items if first.k == "tuple" else [first]:
+            x = peel(x)
+            x = peel(x.e) if x.k == "unary" and x.op == "-" else x
+            if x.k == "num":
+                self.loud.add(x)
+
+    def said(self, text, t):
+        """A choice between literals with a type at the first one."""
+        t = strip(t)
+        if t.d == "char":
+            return re.sub(r"((?:\{|=>) )('(?:\\.|[^'\\])+')(?= \}|\n)", r"\1std.text.Char(\2)", text)
+        name = NUMS.get(t.d, t.d)
+        return re.sub(r"((?:\{|=>) -?[\d_.]+)(?= \}|\n| \})", lambda m: m.group(1) + name, text, count=1)
 
     def x_str(self, n):
         return V(quote(ours(n.value)), "temp", n.ty)
@@ -1737,14 +1830,22 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             ca, cb = strip(n.l.ty), strip(n.r.ty)
             if {ca.k, cb.k} & {"slice", "array"} or cat(ca) == "vec":
                 if op in ("==", "!="):
+                    x, y = (self.whole(v) if v.seen and v.how == "lent" else t for v, t in ((a, x), (b, y)))
                     t = f"{KIT}.same({x}, {brief(y)})"
                     return V(t if op == "==" else "!" + t, "temp", n.ty, ATOM if op == "==" else SIGN)
+            if (a.how == "views") != (b.how == "views"):
+                # A part that is looked at isn't comparable with a value.
+                x, y = (brief(self.paren(V(self.owned(v), "temp", v.ty), 4)) if v.how == "views" else t for v, t in ((a, x), (b, y)))
             return V(f"{x} {op} {brief(y)}", "temp", n.ty, p)
         mixed = op in ("&", "|", "^", "<<", ">>")
         x = self.paren(a, ATOM if mixed and a.p not in (p,) else p)
         y = self.paren(b, ATOM if mixed else p + 1)
-        if op in ("<<", ">>") and b.bare is False and strip(n.r.ty).k == "prim" and strip(n.r.ty).d[0] == "i":
-            y = f"{y}.to_u32()"
+        if op in ("<<", ">>") and not b.bare:
+            # A bare number would take the type of the count. Only unsigned counts of a plain place widen by themselves.
+            x = self.suffixed(n.l) or x
+            have, want = (NUMS.get(strip(z.ty).d, strip(z.ty).d) for z in (n.r, n.l))
+            if have != want and ("i" in have[0] + want[0] or int(have[1:]) > int(want[1:]) or y.endswith(")") and not y.startswith("(")):
+                y = f"{y}.to_{want}()"
         return V(f"{brief(x)} {op} {brief(y)}", "temp", n.ty, p, bare=a.bare and b.bare)
 
     def holds_is(self, n):
@@ -1755,7 +1856,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         if v.parts is not None and v.t is None or v.how in ("view", "fail"):
             v = V(self.owned(v), "temp", v.ty, ATOM)
         t = v.t if typed else full(v.t)
-        return f"({t})" if v.p < p else t
+        return f"({t})" if v.p < p or t.startswith("try ") else t
 
     def joined(self, n):
         """The texts that are joined with `+`, in order."""
@@ -1792,7 +1893,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
 
     def closure_text(self, n, params=None):
         """A closure as an argument."""
-        with self.scope():
+        with self.scope(), self.captured():
             return self.closure_lines(n)
 
     def closure_lines(self, n):
@@ -1816,22 +1917,36 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             names.append(how + name)
             first += self.bind(q, V(name, "mut" if how == "mut " else "mine" if how else "lent", t))
         value, error = self.result_of(n.ret_ty)
-        old = self.ret, self.fails
-        self.ret, self.fails = value, error
+        old = self.ret, self.fails, self.gives_result
+        self.ret, self.fails, self.gives_result = value, error, error is not None
         kept = self.open, self.loops
         self.open, self.loops = [], []
-        lines = first + self.lines(n.body, "try" if error is not None else "unit" if is_unit(value) else "own")
+        early = error is not None and leaves(n.body, False)
+        with self.captured() if early else nullcontext():
+            lines = self.lines(n.body, "try" if error is not None else "unit" if is_unit(value) else "own")
         self.open, self.loops = kept
-        self.ret, self.fails = old
         head = "{ " + (", ".join(names) + " =>" if names else "=>")
         if error is not None:
-            if leaves(n.body, False):
+            if early:
                 lines = [f"{KIT}.now<{self.ty(value)}>({{ =>\n{indent(chr(10).join(lines))}\n}})"]
-            lines = ["try " + braces(lines, 88)]
+            lines = first + lines
+            if lines and cat(value) == "own":
+                # The place may say nothing about the type.
+                lines[-1] = full(lines[-1])
+            lines = ["try " + braces(lines, 88)] if self.can_fail("\n".join(lines)) else self.fine(lines, value)
+        else:
+            lines = first + lines
+        self.ret, self.fails, self.gives_result = old
         text = "\n".join(lines)
         if "\n" not in text and width(text) < 90:
             return head + (" " + text if text else " ()") + " }"
         return head + "\n" + indent(text) + "\n}"
+
+    def fine(self, lines, value):
+        """The lines of something that gives a Result but can't fail."""
+        if is_unit(value):
+            return lines + [variant("Result", "Ok") + "(())"]
+        return lines[:-1] + [variant("Result", "Ok") + f"({lines[-1]})"]
 
     def x_struct(self, n):
         d = n.target
@@ -1907,7 +2022,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             t = full(v.t) if v.t.startswith("\ue000") else v.t
             return f"{t}?"
         if v.how == "held":
-            return self.paren(v, ATOM) + "?"
+            return self.paren(v, ATOM) + "?" + STORED
         return self.owned(v, move=False)
 
     def trying(self, n):
@@ -1973,7 +2088,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             finally:
                 self.looking = False
         if t.k == "dyn" and t.a:
-            return brief(self.owned(self.changed(self.ex(a), a.ty, t.a[0], a)))
+            return brief(self.owned(self.changed(self.ex(a), self.before(a), t.a[0], a)))
         if is_param(t) and not is_param(a.ty):
             return brief(self.param(self.ex(a), a.ty))
         if a.k == "closure":
@@ -1995,9 +2110,25 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
                 return "mut " + n
             return "mut " + brief(v.t)
         v = self.ex(a)
-        if self.conv(t) == "move ":
+        if self.conv(t) == "move " or v.seen in (True, "in") and v.how == "lent" and cat(v.ty) == "str":
+            # A function that keeps the text it gets can't have a view of it.
             return brief(self.owned(v))
-        return self.arg(v)
+        return self.whole(v) if strip(t).k == "slice" else self.arg(v)
+
+    def before(self, n):
+        """The type of an argument that the call turns into another one. A choice has it in its branches."""
+        n = peel(n)
+        while strip(n.ty).k == "dyn" and strip(n.ty).a and n.k in ("match", "if", "block"):
+            x = n.arms[0].body if n.k == "match" else n.then if n.k == "if" else n.tail
+            if x is None:
+                break
+            n = peel(x)
+        return n.ty
+
+    def whole(self, v):
+        """A list for a place that takes a slice. A view of a list doesn't turn into one by itself."""
+        t = self.arg(v)
+        return t + "[..]" if v.seen is True and v.how == "lent" and not t.endswith("]") else t
 
     def outcome(self, text, t):
         """What a call gives."""
@@ -2024,8 +2155,13 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
                 ins = short(local.ty)
                 while ins.k == "ref":
                     ins = short(ins.a[0])
-                args = self.lens_argument(ins.a[:-1], n.args) + self.arguments(n.args, ins.a[:-1])
-                return self.given_by(group(f"{v.t}(", args, ")"), n.ty)
+                own = self.own_inner.get(local)
+                args = self.lens_argument(ins.a[:-1], n.args) + self.arguments(n.args, ins.a[:-1], own)
+                text = group(f"{v.t}(", args, ")")
+                if own is None:
+                    return self.given_by(text, n.ty)
+                self.call(v.t)
+                return self.outcome(text, n.ty)
             if getattr(f, "convert", None):
                 return self.conversion(n, f)
             d = getattr(f, "target", None)
@@ -2117,6 +2253,9 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             else:
                 base = self.copied(recv)
         args = self.lens_argument([n.e.ty] + list(n.params), [n.e] + n.args, fn) + self.arguments(n.args, n.params, fn)
+        if me.mut or (fn, 0) in self.changes:
+            fixed = self.one_item([("mut " + base, False, False)] + self.handed)[1:]
+            args = args[:len(args) - len(fixed)] + fixed
         name = self.own_name(n.impl, fn)
         self.call(self.method_name(n.impl, fn))
         v = self.outcome(group(f"{base}.{name}(", args, ")"), n.ty)

@@ -2,7 +2,9 @@
 
 import re
 
-from base import LINE, PLAIN, Stuck, V, braces, brief, cat, full, indent, is_ref, is_unit, nodes, peel, plain, variant, width, word
+from base import (
+    LINE, PLAIN, STORED, Stuck, V, braces, brief, cat, full, indent, is_ref, is_unit, nodes, peel, plain, variant, width, word,
+)
 from infer import UNIT, Ty, is_adt, ref, short, strip
 from spell import KIT
 from syntax import Node
@@ -22,6 +24,8 @@ class Seq:
 
     def __init__(self, item=None, head=None, count=None, at=None, text=None, kind="lent"):
         self.item, self.head, self.count, self.at, self.text, self.kind = item, head, count, at, text, kind
+        # Whether the list is only a view, so that its items belong to somebody else too.
+        self.seen = False
 
 
 def leaves(body, result=False):
@@ -161,13 +165,14 @@ class Chains:
     def at_once(self, f, mode):
         """A closure body that returns early, as a closure that is called at once."""
         value, error = self.result_of(f.ret_ty)
-        keep = self.ret, self.fails
-        self.ret, self.fails = value, error
+        keep = self.ret, self.fails, self.gives_result
+        self.ret, self.fails, self.gives_result = value, error, False
         opened = self.open, self.loops
         self.open, self.loops = [], []
-        lines = self.lines(f.body, "try" if error is not None else "own")
+        with self.captured():
+            lines = self.lines(f.body, "try" if error is not None else "own")
         self.open, self.loops = opened
-        self.ret, self.fails = keep
+        self.ret, self.fails, self.gives_result = keep
         t = f"{KIT}.now<{self.ty(value)}>({{ =>\n{indent(chr(10).join(lines))}\n}})"
         return V(t, "fail" if error is not None else "temp", f.ret_ty)
 
@@ -255,7 +260,7 @@ class Chains:
         if q is not None and q.k == "pbind" and q.sub is None:
             name = self.let_name(q)
             return name, V(name, how, t, seen=seen)
-        if not seen and q is not None and q.k == "ptuple" and strip(t).k == "tup" and all(x.k != "prest" for x in q.items):
+        if seen is not True and q is not None and q.k == "ptuple" and strip(t).k == "tup" and all(x.k != "prest" for x in q.items):
             inner = strip(t).a
             names, parts = [], []
             for x, s in zip(q.items, inner):
@@ -265,7 +270,7 @@ class Chains:
                     names.append(self.unnamed())
                     parts.append(V(names[-1], "lent", s))
                     continue
-                name, v = self.item_names(x, s, h)
+                name, v = self.item_names(x, s, h, seen=seen)
                 names.append(name)
                 parts.append(v)
             return "(" + ", ".join(names) + ")", V(None, how, t, parts=parts)
@@ -300,7 +305,7 @@ class Chains:
         none = lambda: [self.none(t)]
         if name in ("as_ref", "as_deref", "as_deref_mut", "as_mut", "copied", "cloned"):
             if name in ("copied", "cloned") and o.how in ("view", "views"):
-                return V(self.paren(o, 20) + ".cloned()", "temp", t)
+                return V(self.owned(o), "temp", t)
             how = "lent" if o.how == "mine" else o.how
             return V(o.t, how, t, o.p, o.parts, o.bare, o.loose, o.seen)
         if name in ("is_some", "is_none"):
@@ -334,6 +339,9 @@ class Chains:
                     return lines + self.kept(v)
             return self.opt_text(self.opt_value(o, self.some, other), t)
         if name == "flatten":
+            if o.how == "temp" and o.seen:
+                # What was read from a row: the text in it, or nothing, or no such place.
+                return V(f"{self.paren(o, 2)} ?? .None", "view", t, 0)
             return self.opt_text(self.opt_value(o, self.kept, none), t)
         if name == "zip":
             b = n.args[0]
@@ -419,14 +427,28 @@ class Chains:
 
     def caught(self, v, rows):
         """`try { v } catch { … }`."""
-        if v.how == "held" and not re.fullmatch(r"[\w.#\[\]]+", v.t):
-            # The failures on the way to a finished result are not the ones to catch.
-            name = self.fresh("got", "outcome")
-            self.pre.append(f"let {name} = {brief(full(v.t))}")
-            v = V(name, "held", v.ty)
+        if v.how == "held":
+            # The failures on the way to a finished result are not the ones to catch, and where a function gives a Result
+            # no `try` can keep the ones inside it from leaving. So both cases are looked at.
+            m = re.fullmatch(r"(?s)\{ (\w+) => (.*) \}", rows)
+            value = self.result_of(v.ty)[0]
+            return self.both_cases(v, m.group(1), m.group(2), value)
         body = self.raised(v)
+        if self.gives_result and STORED in body:
+            raise Stuck(None, "a stored Result inside something that is caught")
         body = body if body.startswith("{") and v.p == 0 and v.t == body else "{ " + body + " }" if "\n" not in body else "{\n" + indent(body) + "\n}"
-        return f"try {brief(body)} catch {rows}"
+        return f"try {body} catch {rows}"
+
+    def both_cases(self, v, error, bad, value, good=None):
+        """A match on a stored Result."""
+        x = self.fresh("x", "it", "value")
+        mine = not self.blood_copy(value)
+        if good is None:
+            good = lambda v: self.kept(v)
+        ok = self.row(".Ok(_)", ["()"]) if is_unit(value) else self.row(f".Ok({x})", good(V(x, "mine" if mine else "lent", value)))
+        head = full(v.t)
+        head = "move " + head if re.fullmatch(r"(r#)?\w+", head) else self.paren(v, 1)
+        return f"match {head} " + "{\n" + indent(f"{ok}\n.Err({error}) => {bad}") + "\n}"
 
     def catching(self, f, error, mode="own", fail=False):
         """The arm of a `catch` that hands the error to a function."""
@@ -446,7 +468,7 @@ class Chains:
             lines = lines + [self.raised(w)]
         else:
             lines = lines + self.kept(w)
-        return "{ " + brief(self.row(name, lines)) + " }"
+        return "{ " + self.row(name, lines) + " }"
 
     def try_method(self, n, value, error):
         """Methods that give a Result, with failures raised. None: nothing special."""
@@ -550,6 +572,8 @@ class Chains:
         if o.how == "temp":
             return V(f"{left} ?? {text}", "temp", value, 0, loose=True)
         if o.how in ("view", "views"):
+            if strip(value).k == "param":
+                return V(f"{self.owned(o)} ?? {text}", "temp", value, 0, loose=True)
             return V(f"{left} ?? {text}", "lent", value, 0, loose=True, seen=True)
         if self.blood_copy(value):
             return V(f"{left} ?? {text}", "temp", value, 0, loose=True)
@@ -570,10 +594,12 @@ class Chains:
                 t = self.raised(w)
                 if w.how == "never":
                     return lines + [t]
+                if self.gives(w) == "view":
+                    t = self.owned(V(t, "view", self.result_of(w.ty)[0] if w.ty is not None and is_adt(w.ty, "Result") else w.ty))
                 return lines + [variant(self.whole_type(value), "Some") + f"({brief(t) if w.p or w.how == 'fail' else t})"]
             return V(self.opt_case(inner.e, yes, none, self.first_param(f))[0], "temp", value, 0, bare=True, loose=True)
         o = self.option(n.e)
-        return V(self.opt_value(o, lambda v: [variant(self.whole_type(value), "Some") + f"({v.t}?)"], none)[0], "temp", value, 0, bare=True, loose=True)
+        return V(self.opt_value(o, lambda v: [variant(self.whole_type(value), "Some") + f"({v.t}?{STORED})"], none)[0], "temp", value, 0, bare=True, loose=True)
 
     def m_res(self, n, name):
         """The methods of Result that give something else."""
@@ -586,7 +612,7 @@ class Chains:
                 return V(f"({text}).{name}()", "temp", t)
             if name == "err" and self.error(have)[1] is not None:
                 raise Stuck(n, "err() of a wrapped error")
-            return V(f"{text}.{name}()", "temp", t)
+            return V(f"{text}.{name}()", "temp", t, seen=v.how == "fail" and v.seen)
         if name in ("unwrap_or", "unwrap_or_default"):
             v = self.inside(n.e)
             d = self.ex(n.args[0]) if name == "unwrap_or" else V(self.default(t), "temp", t, bare=True)
@@ -619,6 +645,14 @@ class Chains:
         if name == "transpose":
             v = self.inside(n.e)
             raise Stuck(n, "Result.transpose")
+        if name == "map" and self.bare(n.e).k in ("try", "path"):
+            v = self.inside(n.e)
+            if v.how == "held":
+                def good(x):
+                    lines, w = self.apply(n.args[0], [x])
+                    return lines + [variant("Result", "Ok") + f"({brief(self.owned(w))})"]
+                bad = variant("Result", "Err") + "(move e)"
+                return V(self.both_cases(v, "e", bad, self.result_of(n.e.ty)[0], good), "held", t, 0, bare=True)
         if name in ("map", "map_err", "and_then", "or_else", "cloned", "copied", "as_ref", "as_deref"):
             return self.stored(n)
         raise Stuck(n, f"Result.{name} as a stored value")
@@ -793,17 +827,33 @@ class Chains:
             mark = ""
             if kind == "mine":
                 mark = "move "
+                if v.bare or not text.endswith((")", ")?")) or "??" in text:
+                    # Only a list with a name or the result of a call can give its items away.
+                    name = self.fresh("items", "list")
+                    self.pre.append(f"let {name}: Vec<{self.ty(item)}> = {text}")
+                    return self.list_seq(V(name, "mine", v.ty), item, kind)
             s = Seq(item, mark + text, None, None, text, kind)
             s.fresh = v
             return s
         how = kind if kind == "mut" else "lent"
-        return Seq(item, mark + text, f"{text}.len()", lambda i: V(f"{text}[{i}]", how, item), text, kind)
+        if kind == "lent" and text in self.looked_at:
+            # A loop over the name alone would take the list, but something still looks at a part of it.
+            s = Seq(item, f"{text}[..]", f"{text}.len()", lambda i: V(f"{text}[{i}]", how, item), text, kind)
+        else:
+            s = Seq(item, mark + text, f"{text}.len()", lambda i: V(f"{text}[{i}]", how, item), text, kind)
+        s.seen = bool(v.seen) and v.how == "lent"
+        return s
 
     def source(self, n):
         """Where the items come from, if nothing happens to them."""
         n = self.bare(n)
         t = short(n.ty)
         c = cat(t)
+        q = n
+        while q.k == "ref":
+            q = self.bare(q.e)
+        if q.k == "array":
+            self.say_types(q)
         if n.k == "range":
             item = short(t).a[0] if t.k == "range" else n.lo.ty
             lo = brief(self.paren(self.ex(n.lo), 8)) if n.lo is not None else "0"
@@ -1107,11 +1157,13 @@ class Chains:
 
     def walked(self, s, body, wish):
         q = plain(wish) if wish is not None else None
-        if s.head is not None:
+        if s.head is not None and not (q in self.counting and s.at is not None and s.count is not None):
+            if s.kind == "mut" and q is not None:
+                self.items.add(q)
             how = s.kind if s.kind in ("mut", "mine") else "lent"
             if s.kind == "temp" and not self.rust_copy(s.item):
                 how = "mine"
-            names, v = self.item_names(q, s.item, how)
+            names, v = self.item_names(q, s.item, how, seen="in" if s.seen else False)
             return [f"for {names} in {s.head} " + braces(body(v))]
         if s.count is None:
             raise Stuck(None, "an endless loop")

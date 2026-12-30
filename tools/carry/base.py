@@ -14,9 +14,16 @@ WORDS = set(
 )
 
 # Names that every Blood file knows without a path. Locals must not hide the lower-case ones.
-KNOWN = {"Vec", "Box", "Option", "Result", "Map", "Set", "Ordering", "NotFound", "Eq", "Copy", "Shared", "Mutex", "Atomic"}
+KNOWN = {"Vec", "Box", "Option", "Result", "Map", "Set", "Ordering", "NotFound", "Eq", "Copy", "Shared", "Mutex", "Atomic",
+         "realm", "std", "pg", "redis", "tls", "crypto"}
 
 NUMS = {"usize": "u64", "isize": "i64"}
+
+
+def is_param(t):
+    """Whether a type is `&dyn ToParam`."""
+    t = strip(t)
+    return t.k == "dyn" and [d.name for d in t.d] == ["ToParam"]
 
 
 class Stuck(Exception):
@@ -66,8 +73,18 @@ class V:
         return f"<{self.how} {self.t!r}: {show(self.ty) if self.ty is not None else '?'}>"
 
 
+class Apart(Exception):
+    """A call changes two parts of a loop's item. Blood allows that only for an item with a number."""
+
+    def __init__(self, p):
+        super().__init__("two parts of one item")
+        self.p = p
+
+
 # A variant whose owner may be left out where the type is known.
 OPEN, SHUT = "\ue000", "\ue001"
+# Behind a `?` that asks something stored. No `try` around it can catch that failure.
+STORED = "\ue400"
 OWNER = re.compile(OPEN + "([^" + SHUT + "]*)" + SHUT)
 
 
@@ -168,6 +185,12 @@ def full(text):
         out.append(c)
         i += 1
     return "".join(out)
+
+
+def can_fail(text):
+    """Whether something in a text can fail that a `try` around it would catch."""
+    text = re.sub(r'"(?:\\.|[^"\\$]|\$(?!\{))*"', "", text.replace("?" + STORED, "").replace("??", ""))
+    return "?" in text or re.search(r"(?<![\w#.])fail\b", text) is not None
 
 
 def width(text):

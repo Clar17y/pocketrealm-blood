@@ -27,6 +27,10 @@ fn keep_balance(period: &str, now: u64, answer: &Done) {}
 
 // One response per validated period. Never hold the process lock while querying the database.
 """),
+        # A guard can't turn whole numbers into fractions.
+        ("""            (Some(exp), Json::Number(n)) if *n == f64::from(*exp) => {}
+""", """            (Some(exp), Json::Number(n)) => if *n != f64::from(*exp) { return None; },
+"""),
         # Nobody records so many samples in a minute that this needs 128 bits.
         ("(u128::from(p).saturating_mul(sorted.len() as u128).saturating_add(99) / 100) as usize",
          "(u64::from(p).saturating_mul(sorted.len() as u64).saturating_add(99) / 100) as usize"),
@@ -214,6 +218,85 @@ pub struct Numbers {"""),
         } };
         if !current {"""),
     ],
+    # The order that somebody changes is taken out of the action and put back. The rest of the action stays readable.
+    ONLINE + "parts/office/src/lib.rt": [
+        ("""    fn run(&self, tx: &mut Tx<'_>) -> Work<Done> {
+        match &self.action {
+            Action::Merge(portion) => portion.run(tx, self),
+""", """    fn run(&mut self, tx: &mut Tx<'_>) -> Work<Done> {
+        if matches!(self.action, Action::Merge(_)) { return self.merge(tx); }
+        match &self.action {
+            Action::Merge(_) => Err(Fault::BadRow),
+"""),
+        ("""impl Office {
+""", """impl Office {
+    fn merge(&mut self, tx: &mut Tx<'_>) -> Work<Done> {
+        let Action::Merge(mut portion) = std::mem::replace(&mut self.action, Action::RouletteStats) else { return Err(Fault::BadRow) };
+        let done = portion.run(tx, self);
+        self.action = Action::Merge(portion);
+        done
+    }
+
+"""),
+    ],
+    ONLINE + "parts/rounds/src/lib.rt": [
+        ("    fn locks(&self, db: &mut Base, as_of: u64) -> Work<Locks> {", "    fn locks(&mut self, db: &mut Base, as_of: u64) -> Work<Locks> {"),
+        ("""        if let Action::Force(attempt) = &self.action {
+            attempt.observe(db)?;
+            roots.push(Root::Run(attempt.id.clone()));
+        }
+""", """        if matches!(self.action, Action::Force(_)) { roots.push(Root::Run(self.observe(db)?)); }
+"""),
+        ("""impl Rounds {
+""", """impl Rounds {
+    /// Lets an attempt look at its raid. Gives the raid.
+    fn observe(&mut self, db: &mut Base) -> Work<String> {
+        let Action::Force(mut attempt) = std::mem::replace(&mut self.action, Action::Fill) else {
+            return Err(onlineworks::Fault::BadRow);
+        };
+        let seen = attempt.observe(db);
+        let id = attempt.id.clone();
+        self.action = Action::Force(attempt);
+        seen?;
+        Ok(id)
+    }
+
+"""),
+    ],
+    # Two halves of one list can't be changed at the same time.
+    "realm/places/src/lib.rt": [
+        ("""    let (prefix, suffix) = out.split_at_mut(early);
+    let one:""", """    let mut prefix = out[..early].to_vec();
+    let mut suffix = out[early..].to_vec();
+    let one:"""),
+        ("""        first, last, prefix, suffix);
+    word
+""", """        first, last, &mut prefix, &mut suffix);
+    prefix.extend(suffix);
+    for i in 0..n { out[i] = prefix[i]; }
+    word
+"""),
+    ],
+    ONLINE + "parts/world/src/site.rt": [
+        ("""    let mut roles = vec![0u32; n];
+    let (pre, end) = roles.split_at_mut(early);
+""", """    let mut roles = vec![0u32; early];
+    let mut end = vec![0u32; n - early];
+"""),
+        ("first, final_room, pre, end);\n", "first, final_room, &mut roles, &mut end);\n    roles.extend(end);\n"),
+    ],
+    ONLINE + "parts/rounds/src/admin.rt": [
+        ("""onlineworks::Root::Run(id) => Some(id), _ => None });
+    if planned.ne(ids.iter()) {""", """onlineworks::Root::Run(id) => Some(id.clone()), _ => None }).collect::<Vec<String>>();
+    if planned != ids {"""),
+    ],
+    ONLINE + "parts/rounds/src/boss_json.rt": [
+        # What a reader gives counts as a part of what it reads, so it is copied.
+        ("for &(key, read) in required { result.push((key.to_string(), read(value.get(key)?)?)); }",
+         "for &(key, read) in required { let item = read(value.get(key)?)?; result.push((key.to_string(), item.clone())); }"),
+        ("if let Some(v) = value.get(key) { result.push((key.to_string(), read(v)?)); }",
+         "if let Some(v) = value.get(key) { let item = read(v)?; result.push((key.to_string(), item.clone())); }"),
+    ],
     # Guards again.
     ONLINE + "parts/discord/src/links.rt": [
         ("            Action::Claim(_) if settings().secret.is_empty() => Mode::One,\n",
@@ -228,7 +311,13 @@ pub struct Numbers {"""),
             "double precision" => if !s.parse::<f64>().map_err(|_| Fault::BadRow)?.is_finite() { return Err(Fault::BadRow); },
 """),
     ],
+    ONLINE + "shared/settle/src/lib.rt": [
+        # The names lie in the same item as the book that is changed.
+        ("    for (book, members) in &mut books {\n", "    for i in 0..books.len() {\n        let (book, members) = &mut books[i];\n"),
+        ("if *amount > 0 { book.count(kind, *amount)?; }", "if *amount > 0 { let kind = kind.to_string(); book.count(&kind, *amount)?; }"),
+    ],
     ONLINE + "shared/growth/src/lib.rt": [
+        ("Some(Json::Number(n)) if *n > u32::MAX as f64 => Err(Fault::BadRow),", "Some(Json::Number(n)) if *n > 4_294_967_295.0 => Err(Fault::BadRow),"),
         ("""        Json::Object(fields) if fields.iter().all(|(_, v)| matches!(v, Json::Number(_))) => fields,
 """, """        Json::Object(fields) => if fields.iter().all(|(_, v)| matches!(v, Json::Number(_))) { fields } else { Vec::new() },
 """),

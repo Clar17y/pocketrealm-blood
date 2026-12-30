@@ -6,7 +6,7 @@ A value inside a variant can't be changed in place either: the variant is taken 
 
 import re
 
-from base import Stuck, V, braces, brief, cat, group, is_never, is_ref, is_unit, nodes, plain, variant, word
+from base import Apart, Stuck, V, braces, brief, cat, group, is_never, is_ref, is_unit, nodes, plain, variant, word
 from infer import UNIT, Ty, short, strip
 from program import Def
 from spell import ATOMS, CONNECTION, ROOT
@@ -327,9 +327,14 @@ class Changes:
             v = self.place_of(n)
         if v is None:
             raise Stuck(p, "changing through a pattern")
-        asked = self.blank(p)
-        if asked != "_" and not self.always(p):
-            conds.append(f"{brief(v.t)} is {brief(asked)}")
+        parts = [(v.t, p)]
+        if p.k == "ptuple":
+            # Blood asks for one part after another.
+            parts = [(f"{brief(v.t)}.{i}", plain(x)) for i, x in enumerate(self.spread(p.items, len(strip(p.ty).a))) if x is not None]
+        for text, x in parts:
+            asked = self.blank(x)
+            if asked != "_" and not self.always(x):
+                conds.append(f"{brief(text)} is {brief(asked)}")
         take, put = self.open_up(v, p)
         return conds, take, put
 
@@ -422,7 +427,7 @@ class Changes:
     def arguments(self, args, params, fn=None, first=1):
         """The arguments of a call. What the callee changes behind a shared reference goes along with `mut`."""
         alone = self.beside(params)
-        out = []
+        out, handed = [], []
         for i, (a, t) in enumerate(zip(args, params)):
             if alone and self.is_side(t):
                 continue
@@ -430,8 +435,33 @@ class Changes:
                 v = self.ex(a)
                 self.mark(a)
                 out.append("mut " + brief(v.t))
+            else:
+                out.append(self.argument(a, t))
+            handed.append((out[-1], self.blood_copy(t), cat(t) == "str"))
+        self.handed = handed
+        return self.one_item(handed)
+
+    def one_item(self, handed):
+        """A call can change one part of a loop's item, but not together with another part that isn't just a number.
+
+        Texts are copied then. For anything else the loop has to count.
+        """
+        out = [x[0] for x in handed]
+        for i, (text, _, _) in enumerate(handed):
+            m = re.match(r"mut ((?:r#)?\w+)\.", text)
+            p = self.visible.get(m.group(1)) if m else None
+            if p not in self.items:
+                m = re.match(r"mut ([\w.#]+\[[^\[\]]+\])\.", text)
+                for j, (x, _, is_text) in enumerate(handed if m else []):
+                    if i != j and is_text and x.startswith(m.group(1) + "."):
+                        out[j] = x + ".clone()" if not x.endswith(".clone()") else x
                 continue
-            out.append(self.argument(a, t))
+            for j, (x, copy, is_text) in enumerate(handed):
+                if i == j or not re.match(rf"(?:mut )?{re.escape(m.group(1))}\b", x) or copy and not x.startswith("mut "):
+                    continue
+                if not is_text or x.startswith("mut "):
+                    raise Apart(p)
+                out[j] = x + ".clone()" if not x.endswith(".clone()") else x
         return out
 
     def role(self, n):

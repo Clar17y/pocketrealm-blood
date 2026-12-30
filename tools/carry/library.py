@@ -2,7 +2,7 @@
 
 import re
 
-from base import NUMS, Stuck, V, braces, brief, cat, full, group, is_ref, is_unit, notes, peel, plain, quote, variant
+from base import NUMS, Stuck, V, braces, brief, cat, full, group, is_param, is_ref, is_unit, notes, peel, plain, quote, variant
 from infer import INTS, UNIT, Ty, is_adt, ref, short, show, strip
 from spell import ATOMS, KIT, ONCE, ROOT, SLOTS, ours
 from syntax import Node
@@ -154,6 +154,9 @@ class Library:
     def own_from(self, v, a, b, n):
         """A `From` of Rattle's own."""
         d = strip(b).d
+        if strip(a).k == "adt" and strip(a).d.name == "Trouble" and v.t is not None and v.t.startswith(f"\ue000{self.name(strip(a).d)}\ue001"):
+            # A new one, not one that came from a failed call.
+            return V(variant(self.path_of(b), "Db") + f"({brief(v.t)})", "temp", b, bare=True)
         if strip(a).k == "adt" and self.error(a) == self.error(b):
             # Two names for one type in Blood.
             return V(v.t, v.how, b, v.p, v.parts, v.bare, v.loose, v.seen)
@@ -193,11 +196,13 @@ class Library:
             el = strip(a).a[0]
             if cat(el) == "own" and strip(el).d is strip(b).d:
                 return head("List", self.owned(v))
-            return head("List", f"{j}.list_of_{self.short_name(el)}({brief(self.lent(v))})")
+            return head("List", f"{j}.list_of_{self.short_name(el)}({self.whole(v)})")
         if x == "opt":
             el = short(strip(a)).a[0]
             if v.how == "temp" and brief(v.t) == ".None":
                 return V(variant(j, "Null"), "temp", b, bare=True)
+            if cat(el) == "own" and strip(el).d is strip(b).d and v.parts is None and v.how != "fail":
+                return V(f"{full(self.paren(V(self.owned(v), 'temp', a, v.p if v.how == 'temp' else 20), 1))} ?? {variant(j, 'Null')}", "temp", b, 0)
             lines = self.opt_value(v, lambda w: self.kept(self.to_json(w, el, b)), lambda: [variant(j, "Null")])
             return self.opt_text(lines, b)
         raise Stuck(None, f"{show(a)} as Json")
@@ -246,6 +251,8 @@ class Library:
         raise Stuck(n, f"{show(t)} as text with {how!r}")
 
     def hole(self, v):
+        if v.bare and v.p == 0 and v.how == "temp" and cat(v.ty) == "int":
+            return "${" + self.said(full(v.t), v.ty) + "}"
         t = brief(self.lent(v))
         return f"${t}" if re.fullmatch(r"[a-z_][A-Za-z0-9_]*", t) else "${" + full(self.lent(v)) + "}"
 
@@ -257,17 +264,24 @@ class Library:
             p, q = NUMS.get(x.d, x.d), NUMS.get(y.d, y.d)
             return V(f"{KIT}.{p}_to_{q}({brief(self.lent(v))})", "fail", b, 20)
         if y is not None and y.k == "array" and cat(a) == "vec":
+            if strip(x.a[0]).d != "u8":
+                return V(f"{KIT}.exactly({brief(self.owned(v))}, {y.d})", "fail", b, 20)
             return V(f"{KIT}.bytes_{y.d}({brief(self.lent(v))})", "fail", b, 20)
         raise Stuck(n, f"{show(a)} try_into {show(b)}")
 
     def compared(self, n):
-        a, b = self.ex(n.e), self.ex(n.args[0])
         c = cat(n.e.ty)
+        if c == "iter":
+            a, b = (self.gather(x, self.item_type(x), "items", "list") for x in (n.e, n.args[0]))
+            return V(f"std.slice.cmp({a}, {b})", "temp", n.ty)
+        a, b = self.ex(n.e), self.ex(n.args[0])
         if c == "vec":
-            t = f"std.slice.cmp({brief(self.lent(a))}, {brief(self.lent(b))})"
+            t = f"std.slice.cmp({self.whole(a)}, {self.whole(b)})"
         elif c in ("tuple", "opt", "own"):
             raise Stuck(n, f"order of {c}")
         else:
+            if a.bare and c == "int" and peel(n.e).k in ("if", "match"):
+                a = V(self.said(a.t, a.ty), "temp", a.ty, a.p)
             t = f"{self.int_base(n.e, a) if c == 'int' else self.base(a)}.cmp({brief(self.lent(b))})"
         if n.name == "partial_cmp":
             t = variant("Option<Ordering>", "Some") + f"({t})"
@@ -474,7 +488,7 @@ class Library:
             c = peel(n.args[0])
             if c.k == "char":
                 return V(f"{b}.push({quote(c.value if isinstance(c.value, str) else chr(c.value))})", "temp", UNIT)
-            return V(f"{b}.push_char({self.a(n)})", "temp", UNIT)
+            return V(f"{b}.push_char({self.said(self.a(n), c.ty) if c.k in ('if', 'match') else self.a(n)})", "temp", UNIT)
         if name == "write_str":
             return V(f"{b}.push({self.a(n)})", "temp", UNIT)
         if name == "clear":
@@ -499,7 +513,7 @@ class Library:
 
     def m_vec(self, n, name, v):
         t = n.ty
-        s = brief(self.lent(v))
+        s = self.whole(v)
         b = self.base(v)
         vec = self.is_vec(v) if v.ty is not None else False
         if name in ("as_slice", "as_mut_slice", "as_ref", "into_boxed_slice", "into_vec", "as_mut"):
@@ -511,6 +525,8 @@ class Library:
         if name == "is_empty":
             return V(f"{b}.is_empty()", "temp", t)
         if name == "push":
+            if is_param(strip(n.e.ty).a[0]):
+                return V(f"{b}.push({brief(self.param(self.ex(n.args[0]), n.args[0].ty))})", "temp", UNIT)
             return V(f"{b}.push({self.k(n)})", "temp", UNIT)
         if name in ("first", "last"):
             return V(f"{KIT}.{name}({s})", "view", t)
@@ -541,7 +557,7 @@ class Library:
             return V(f"{KIT}.append(mut {b}, mut {other})", "temp", UNIT)
         if name == "join":
             if vec:
-                return V(f"std.text.join({s}, {self.a(n)})", "temp", t)
+                return V(f"std.text.join({brief(self.lent(v))}, {self.a(n)})", "temp", t)
             return V(f"std.text.join({KIT}.list({s}), {self.a(n)})", "temp", t)
         if name == "concat":
             return V(f"{KIT}.concat({s})", "temp", t)
@@ -664,6 +680,8 @@ class Library:
         if t.k == "adt" and t.d.name == "Reverse":
             a, b = k.parts2 if hasattr(k, "parts2") else (k, m)
             return f"{self.base(m)}.cmp({brief(self.lent(k))})".replace("\ue100", "")
+        if k.bare and cat(t) == "int" and re.match(r"(match|if) ", k.t):
+            k = V(self.said(k.t, t), "temp", t, k.p)
         return f"{self.base(k)}.cmp({brief(self.lent(m))})"
 
     def iterator(self, n):
@@ -703,6 +721,8 @@ class Library:
 
     def m_map(self, n, name, v):
         t = n.ty
+        if v.how in ("temp", "fail") and name in ("insert", "remove", "pop_first", "pop_last", "clear", "retain", "extend"):
+            v = self.named(self.owned(v), v.ty if v.how == "temp" else self.result_of(v.ty)[0], "found", "all_of")
         b = self.base(v)
         if name == "get":
             return V(f"{b}.get({self.a(n)})", "view", t)
@@ -719,7 +739,9 @@ class Library:
         if name == "entry":
             return V(f"{b}\ue200{self.k(n)}", "entry", t)
         if name == "retain":
-            return V(f"{b}.retain({self.closure_text(self.callee(n.args[0]))})", "temp", UNIT)
+            # The test only looks at the values.
+            test = re.sub(r"^\{ (\w+), mut ", r"{ \1, ", self.closure_text(self.callee(n.args[0])))
+            return V(f"{b}.retain({test})", "temp", UNIT)
         if name in ("first_key_value", "last_key_value"):
             i = "0" if name[0] == "f" else f"{b}.keys.len() - 1"
             raise Stuck(n, f"map.{name} {i}")
@@ -896,7 +918,7 @@ class Library:
                 raise Stuck(None, f"{show(t)} as an SQL parameter")
             if kind == "whole":
                 kind = NUMS.get(strip(el).d, strip(el).d)
-            return some(f"{ROOT}.sql.array_of_{kind}({brief(self.lent(v))})").t
+            return some(f"{ROOT}.sql.array_of_{kind}({self.whole(v)})").t
         if s.k == "adt" and s.d.mod.pkg.name != "std":
             return f"{self.path_of(s)}.to_param({brief(self.lent(v))})"
         raise Stuck(None, f"{show(t)} as an SQL parameter")
