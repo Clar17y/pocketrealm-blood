@@ -1096,7 +1096,7 @@ class Writer(Speller, Changes, Chains, Library):
         if is_adt(t, "Result"):
             v = self.trying(n)
             if v.how == "held":
-                return v
+                return v if re.fullmatch(r"[\w.#\[\]]+", brief(v.t)) else V(v.t, "temp", t, v.p, None, v.bare)
             text = self.tried(v)
             return V(f"({text})" if "{" in text else text, "temp", t, 0 if "{" not in text else ATOM)
         q = n
@@ -1759,6 +1759,9 @@ class Writer(Speller, Changes, Chains, Library):
                 v = self.ex(n.args[0])
                 if v.ty is None:
                     v.ty = n.args[0].ty
+                if v.how in ("held", "fail"):
+                    # A result inside a result stays one.
+                    return V(self.owned(v), "temp", v.ty, 0, None, v.bare)
                 return v
             if name == "Err":
                 e = self.ex(n.args[0])
@@ -1775,7 +1778,7 @@ class Writer(Speller, Changes, Chains, Library):
         if k == "unary" and n.op == "*" or k == "ref":
             return self.trying(n.e)
         v = self.ex(n)
-        if value is not None and v.how in ("temp", "lent", "mine", "mut") and not v.loose and v.ty is not None and is_adt(strip(v.ty), "Result"):
+        if value is not None and v.how in ("temp", "lent", "mine", "mut") and v.ty is not None and is_adt(strip(v.ty), "Result"):
             text = v.t if v.how in ("temp", "mine") or self.blood_copy(v.ty) else self.copied(v)
             return V(text, "held", v.ty, v.p if text == v.t else ATOM, None, v.bare)
         return v

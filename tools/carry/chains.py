@@ -405,6 +405,11 @@ class Chains:
 
     def caught(self, v, rows):
         """`try { v } catch { … }`."""
+        if v.how == "held" and not re.fullmatch(r"[\w.#\[\]]+", v.t):
+            # The failures on the way to a finished result are not the ones to catch.
+            name = self.fresh("got", "outcome")
+            self.pre.append(f"let {name} = {brief(full(v.t))}")
+            v = V(name, "held", v.ty)
         body = self.raised(v)
         body = body if body.startswith("{") and v.p == 0 and v.t == body else "{ " + body + " }" if "\n" not in body else "{\n" + indent(body) + "\n}"
         return f"try {brief(body)} catch {rows}"
@@ -454,14 +459,14 @@ class Chains:
                 return v
             have = short(strip_refs(n.e.ty)).a[1]
             q = self.first_param(f)
-            if self.callee(f).k == "closure" and (q is None or q.k == "pwild") and v.how == "fail":
+            if self.callee(f).k == "closure" and (q is None or q.k == "pwild") and v.how in ("fail", "held"):
                 old = self.fresh_pre()
                 lines, w = self.apply(f, [V("_", "lent", have)])
                 lines = self.pre + lines
                 self.pre = old
                 text = self.fail_text(w)
                 text = brief(text) if not lines else braces(lines + [text], 0)
-                return V(f"{full(v.t)} ?? {text}", "temp", value, 0, loose=True)
+                return V(f"{self.if_ok(v)} ?? {text}", "temp", value, 0, loose=True)
             if v.how != "fail" and v.how != "held" and not v.loose:
                 return v
             return V(self.caught(v, self.catching(f, have, fail=True)), "temp", value, 0, bare=True, loose=True)
@@ -487,6 +492,12 @@ class Chains:
             v = self.trying(n.e)
             return v
         return None
+
+    def if_ok(self, v):
+        """What stands before `??`."""
+        if v.how == "fail":
+            return full(v.t)
+        return f"({brief(self.owned(v))}).ok()"
 
     def stored(self, n):
         """A Result worked out by a chain, as a value to keep."""
@@ -571,7 +582,7 @@ class Chains:
             d = self.ex(n.args[0]) if name == "unwrap_or" else V(self.default(t), "temp", t, bare=True)
             text = brief(self.owned(d, move=False))
             if v.how in ("fail", "held"):
-                return V(f"{full(v.t)} ?? {text}", "temp", t, 0)
+                return V(f"{self.if_ok(v)} ?? {text}", "temp", t, 0)
             return V(self.caught(v, "{ _ => " + text + " }"), "temp", t, 0, bare=True)
         if name == "unwrap_or_else":
             v = self.inside(n.e)
