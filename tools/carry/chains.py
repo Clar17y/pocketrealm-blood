@@ -305,8 +305,8 @@ class Chains:
             return self.opt_default(n, name, o)
         if name in ("is_some_and", "is_none_or"):
             return self.opt_question(n, name, o)
-        if name == "ok_or" or name == "ok_or_else":
-            raise Stuck(n, "ok_or as a stored value")
+        if name in ("ok_or", "ok_or_else", "transpose"):
+            return self.stored(n)
         if name == "take":
             return V(f"{self.paren(o, 20)}.take()", "temp", t)
         if name == "replace":
@@ -483,10 +483,14 @@ class Chains:
             v = self.inside(n.e)
             have = short(strip_refs(n.e.ty)).a[1]
             return V(self.caught(v, self.catching(n.args[0], have, "try")), "temp", value, 0, bare=True, loose=True)
-        if name in ("cloned", "copied", "as_ref"):
+        if name in ("cloned", "copied", "as_ref", "as_deref"):
             v = self.trying(n.e)
             return v
         return None
+
+    def stored(self, n):
+        """A Result worked out by a chain, as a value to keep."""
+        return V(self.tried(self.inside(n)), "held", n.ty, 0)
 
     def once(self, v, f):
         """A computed value for a closure: named unless it is used once."""
@@ -510,7 +514,7 @@ class Chains:
         spot = self.spot_of(n.e)
         if spot is not None:
             cond, place = spot
-            self.pre.append(f"if {self.negated(cond)} " + braces(why()))
+            self.pre += self.unless([cond], braces(why()))
             return place
         o = self.option(n.e)
         lines = why()
@@ -594,6 +598,8 @@ class Chains:
         if name == "transpose":
             v = self.inside(n.e)
             raise Stuck(n, "Result.transpose")
+        if name in ("map", "map_err", "and_then", "or_else", "cloned", "copied", "as_ref", "as_deref"):
+            return self.stored(n)
         raise Stuck(n, f"Result.{name} as a stored value")
 
     # -- places in lists and maps that can be changed ---------------------------------------------------
@@ -788,6 +794,8 @@ class Chains:
                     item = ref(item, bool(n.mut))
                 return self.list_seq(self.ex(n.e), item, "mut" if n.mut else "lent") if c in ("vec",) else inner
             return inner
+        if n.k == "method" and n.name == "iter" and is_adt(strip(n.e.ty), "Rows"):
+            return self.source(n.e)
         if n.k == "method" and self.is_library(n):
             name = n.name
             r = cat(n.e.ty)
@@ -820,7 +828,7 @@ class Chains:
                 return got
             if r == "map" and name in ("keys", "values", "values_mut", "into_keys", "into_values"):
                 return self.map_seq(n)
-            if r == "str":
+            if r == "str" and c == "iter":
                 return self.text_seq(n)
             if r == "vec" and name in ("windows", "chunks", "chunks_exact"):
                 v = self.steady(self.ex(n.e), "all_of", "list")

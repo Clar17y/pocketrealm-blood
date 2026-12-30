@@ -57,7 +57,8 @@ def acts_text(writer, impls):
         args = ", ".join(("mut " if p.startswith("mut ") else "") + p.replace("mut ", "").split(":")[0] for p in split(params))
         node = ("act", name)
         writer.names[f"{writer.here}.Act.{name}"] = node
-        writer.calls[node] = {f"{writer.space(d.mod)}.{d.name}.{name}" for d, f in fns.items() if f is not None}
+        called = {imp.me_ty.d: writer.own_name(imp, fns[imp.me_ty.d]) for _, imp in impls if fns[imp.me_ty.d] is not None}
+        writer.calls[node] = {f"{writer.space(d.mod)}.{d.name}.{x}" for d, x in called.items()}
         head = f"fn Act.{name}({'mut ' if changes else ''}me: Act{', ' + params if params else ''})"
         head += f" -> {value}" if value else ""
         head += f"\ue300{len(writer.heads)}\ue300"
@@ -68,7 +69,7 @@ def acts_text(writer, impls):
             d = imp.me_ty.d
             f = fns[d]
             own = f is not None
-            call = f"x.{name}({args})" if own else default
+            call = f"x.{called[d]}({args})" if own else default
             if not changes:
                 asks = "x" if "x." in call else "_"
                 rows.append(f".{writer.acts[d]}({asks}) => {call}{'?' if own and error else ''}")

@@ -171,7 +171,8 @@ class World:
                 item = next((a.ty for a in args or [] if a.k == "bind"), None)
                 return self.iter(self.ty(item, sc) if item else Var())
             traits = [d for b in n.bounds for d in self.prog.path(sc.mod, [s for s, _ in b.segs], "type") if d.k == "trait"]
-            return Ty("dyn", [], traits)
+            # What becomes a T counts as a T: the caller turns it into one.
+            return Ty("dyn", [self.ty(args[0], sc)] if name == "Into" and args else [], traits)
         if k == "ptr":
             return ref(self.ty(n.ty, sc), n.mut)
         if k == "assoc":
@@ -194,6 +195,8 @@ class World:
             for d in self.prog.path(sc.mod, [s for s, _ in n.segs], "value"):
                 if d.k == "const" and d.node.value is not None:
                     return self.count(d.node.value, Scope(d.mod))
+        if n.k == "as":
+            return self.count(n.e, sc)
         if n.k == "binary":
             a, b = self.count(n.l, sc), self.count(n.r, sc)
             if isinstance(a, int) and isinstance(b, int):

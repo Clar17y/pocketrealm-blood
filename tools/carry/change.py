@@ -117,7 +117,7 @@ class Changes:
         if p is None or p.k in ("pwild", "prest") or p.k == "pbind" and p.sub is None:
             return "_"
         if p.k == "ptuple":
-            return "(" + ", ".join(self.blank(x) for x in self.spread(p.items, len(p.ty.a))) + ")"
+            return "(" + ", ".join(self.blank(x) for x in self.spread(p.items, len(self.tys(p)))) + ")"
         if p.k == "por":
             return " | ".join(self.blank(x) for x in p.alts)
         if p.k in ("pts", "pstruct") and p.target.k == "variant":
@@ -144,9 +144,9 @@ class Changes:
             return self.bind(p, v), []
         if p.k == "ptuple":
             take, put = [], []
-            for i, x in enumerate(self.spread(p.items, len(p.ty.a))):
+            for i, x in enumerate(self.spread(p.items, len(self.tys(p)))):
                 if x is not None:
-                    a, b = self.open_up(self.part(v, str(i), p.ty.a[i]), x)
+                    a, b = self.open_up(self.part(v, str(i), self.tys(p)[i]), x)
                     take, put = take + a, b + put
             return take, put
         if p.k not in ("pts", "pstruct") or p.target.k != "variant":
@@ -207,6 +207,21 @@ class Changes:
 
     def opened(self, n, p):
         """A pattern that changes what it looks at: conditions, lines that take it apart, lines that put it back."""
+        q, p = self.bare(n), plain(p)
+        if q.k == "tuple" and p.k == "ptuple":
+            conds, take, put = [], [], []
+            for x, y in zip(q.items, self.spread(p.items, len(q.items))):
+                y = plain(y) if y is not None else None
+                if y is None or y.k == "pwild":
+                    continue
+                if self.changing(y):
+                    a, b, c = self.opened(x, y)
+                else:
+                    v = self.scrutinee(x, y)
+                    a, b = self.ask(y, v if v.t is None else self.settled(v), False)
+                    c = []
+                conds, take, put = conds + a, take + b, c + put
+            return conds, take, put
         spot = self.spot(n, p)
         conds = []
         if spot is not None:

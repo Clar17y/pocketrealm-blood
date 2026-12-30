@@ -3,6 +3,7 @@
 import re
 
 from base import (
+    apart, gives_names,
     KNOWN, NUMS, Stuck, V, braces, brief, cat, full, group, indent, is_never, is_ref, is_unit, nodes, notes, peel, plain,
     quote, variant, width, word,
 )
@@ -113,7 +114,7 @@ class Writer(Speller, Changes, Chains, Library):
         if v.how in ("view", "views"):
             return self.paren(v, ATOM) + ".cloned()"
         if v.how == "held":
-            return ("move " if move else "") + t
+            return ("move " if move and re.fullmatch(r"(r#)?\w+", t) else "") + t
         if self.blood_copy(v.ty):
             return t
         if v.how == "mine":
@@ -385,8 +386,7 @@ class Writer(Speller, Changes, Chains, Library):
             self.vars[item.local] = V(name, "temp", item.local.ty)
             return []
         if item.k in ("structdef", "enumdef"):
-            if all(x is not item for x, _ in self.extra):
-                self.extra.append((item, item.name))
+            # It stands among the items of the module.
             return []
         raise Stuck(item, f"inner {item.k}")
 
@@ -404,6 +404,8 @@ class Writer(Speller, Changes, Chains, Library):
             self.vars[p.local].t = s.init
             return []
         if p.k == "pwild":
+            if s.init.k == "mac" and s.init.name in ("write", "writeln"):
+                return self.effect(s.init)
             v = self.ex(s.init)
             if v.how == "fail":
                 return [f"let _ = {self.tried(v)}"]
@@ -480,10 +482,10 @@ class Writer(Speller, Changes, Chains, Library):
                 self.pre.append(f"let {n} = {brief(v.t)}")
                 v = V(n, "mine", v.ty)
             conds, binds = self.slice_parts(p, v)
-            return [f"if !({' && '.join(conds)}) " + self.branch(s.other, "unit")] + binds
+            return self.unless(conds, self.branch(s.other, "unit")) + binds
         if self.changing(p):
             conds, take, put = self.opened(s.init, p)
-            lines = [f"if {self.negated(' && '.join(conds))} " + self.branch(s.other, "unit")] if conds else []
+            lines = self.unless(conds, self.branch(s.other, "unit"))
             if put:
                 self.open.append(put)
             return lines + take
@@ -493,8 +495,30 @@ class Writer(Speller, Changes, Chains, Library):
         text = self.pattern(p, v.how in ("mine", "temp"), conds)
         after = self.take_after()
         how = "move " if v.how == "mine" and self.moves(p) else ""
-        checks = [f"if {self.negated(' && '.join(conds))} {other}"] if conds else []
-        return [f"let {text} = {how}{brief(v.t)} else {other}"] + checks + after
+        value = self.owned(v) if v.t is None else v.t
+        return [f"let {text} = {how}{brief(value)} else {other}"] + self.unless(conds, other) + after
+
+    def unless(self, conds, other):
+        """Questions as statements that leave where one of them fails. The names they give are there afterwards."""
+        out, together = [], []
+
+        def ask():
+            if together:
+                out.append(f"if {self.negated(' && '.join(together))} {other}")
+                together.clear()
+        for c in [x for text in conds for x in apart(text)]:
+            m = re.fullmatch(r"(?s)(.*?) is (.*)", c)
+            if m and gives_names(m.group(2)):
+                ask()
+                out.append(f"let {m.group(2)} = {m.group(1)} else {other}")
+            else:
+                together.append(c)
+        ask()
+        return out
+
+    def tys(self, p):
+        """The types of the parts of a tuple pattern."""
+        return strip(p.ty).a
 
     def take_after(self):
         got, self.after = self.after, []
@@ -526,8 +550,8 @@ class Writer(Speller, Changes, Chains, Library):
                 return []
             return self.let_bind(p, v, s)
         if k == "ptuple":
-            tys = strip(v.ty).a if v.ty is not None and strip(v.ty).k == "tup" else p.ty.a
-            items = self.spread(p.items, len(p.ty.a))
+            tys = strip(v.ty).a if v.ty is not None and strip(v.ty).k == "tup" else self.tys(p)
+            items = self.spread(p.items, len(self.tys(p)))
             if v.parts is not None:
                 out = []
                 for x, y in zip(items, v.parts):
@@ -555,7 +579,7 @@ class Writer(Speller, Changes, Chains, Library):
             out = []
             for i, x in enumerate(items):
                 if x is not None:
-                    out += self.bind(x, self.part(v, str(i), p.ty.a[i]))
+                    out += self.bind(x, self.part(v, str(i), self.tys(p)[i]))
             return out
         if k == "pslice":
             out = []
@@ -969,7 +993,8 @@ class Writer(Speller, Changes, Chains, Library):
         return out
 
     def range_only(self, p):
-        return all(plain(x).k in ("prange", "plit") or plain(x).k == "ppath" and getattr(plain(x), "const", None) is not None for x in p.alts)
+        alts = p.alts if p.k == "por" else [p]
+        return all(plain(x).k in ("prange", "plit") or plain(x).k == "ppath" and getattr(plain(x), "const", None) is not None for x in alts)
 
     def needs_condition(self, p):
         p = plain(p)
@@ -991,10 +1016,10 @@ class Writer(Speller, Changes, Chains, Library):
             return self.slice_parts(p, v, places)
         if p.k == "ptuple":
             conds, binds = [], []
-            for i, x in enumerate(self.spread(p.items, len(p.ty.a))):
+            for i, x in enumerate(self.spread(p.items, len(self.tys(p)))):
                 if x is None:
                     continue
-                part = v.parts[i] if v.parts is not None and v.t is None else self.part(v, str(i), p.ty.a[i])
+                part = v.parts[i] if v.parts is not None and v.t is None else self.part(v, str(i), self.tys(p)[i])
                 c, b = self.ask(x, part, places)
                 conds += c
                 binds += b
@@ -1116,7 +1141,7 @@ class Writer(Speller, Changes, Chains, Library):
             self.hold(p.local, v)
             return name
         if k == "ptuple":
-            items = self.spread(p.items, len(p.ty.a))
+            items = self.spread(p.items, len(self.tys(p)))
             return "(" + ", ".join("_" if x is None else self.pattern(x, mine, conds) for x in items) + ")"
         if k == "plit":
             return self.literal(p, conds)
@@ -1234,7 +1259,7 @@ class Writer(Speller, Changes, Chains, Library):
         pre, self.pre = self.pre, old
         body = self.repeated(n.body, first)
         if pre:
-            return ["loop " + braces(pre + [f"if {self.negated(cond)} {{ break }}"] + body)]
+            return ["loop " + braces(pre + self.unless([cond], "{ break }") + body)]
         return [f"while {cond} " + braces(body)]
 
     # -- expressions -----------------------------------------------------------------------------------------------
@@ -1353,7 +1378,8 @@ class Writer(Speller, Changes, Chains, Library):
             if not isinstance(count, int):
                 raise Stuck(n, "array of unknown size")
             return V(group("[", [x] * count, "]"), "temp", n.ty, bare=True)
-        return V(f"[{x}; {brief(self.ex(n.n).t)}]", "temp", n.ty, bare=True)
+        count = short(n.ty).d
+        return V(f"[{x}; {count if isinstance(count, int) else brief(self.ex(n.n).t)}]", "temp", n.ty, bare=True)
 
     def x_ref(self, n):
         v = self.ex(n.e)
@@ -1443,7 +1469,16 @@ class Writer(Speller, Changes, Chains, Library):
             return f"{self.path_of(me)}.{self.from_name(f.param_tys[0])}"
         if trait is not None and self.is_connection(me):
             return f"{trait.lower()}_{word(f.name)}"
-        return f"{self.path_of(me)}.{word(f.name)}"
+        return f"{self.path_of(me)}.{self.own_name(imp, f)}"
+
+    def own_name(self, imp, f):
+        """The name of a method. One that a trait asks for gives way to one that the type has under the same name."""
+        if imp.trait is not None:
+            key = self.w.key(self.me_of(imp))
+            for other, item, _ in self.w.methods.get(key, {}).get(f.name, ()):
+                if other.trait is None and item is not f:
+                    return f"{imp.trait.segs[-1][0].lower()}_{f.name}"
+        return word(f.name)
 
     def x_field(self, n):
         b = self.ex(n.e)
@@ -1491,6 +1526,11 @@ class Writer(Speller, Changes, Chains, Library):
         return V("!" + t, "temp", n.ty, SIGN)
 
     def x_as(self, n):
+        t = strip(n.to)
+        if is_adt(t, "Box") and strip(t.a[0]).k == "dyn":
+            role = Node("given", n.pos, as_dyn=strip(n.e.ty).a[0])
+            role.ty = n.ty
+            return self.as_role(self.ex(n.e), role)
         return self.cast(self.ex(n.e), n.to)
 
     def cast(self, v, to):
@@ -1697,7 +1737,7 @@ class Writer(Speller, Changes, Chains, Library):
             t = full(v.t) if v.t.startswith("\ue000") else v.t
             return f"{t}?"
         if v.how == "held":
-            return f"{v.t}.clone()?" if False else f"{v.t}?"
+            return self.paren(v, ATOM) + "?"
         return self.owned(v, move=False)
 
     def trying(self, n):
@@ -1723,17 +1763,25 @@ class Writer(Speller, Changes, Chains, Library):
             if name == "Err":
                 e = self.ex(n.args[0])
                 return V(self.fail_text(e, error if error is not None and short(error).k != "var" else n.args[0].ty), "never", value, 0, loose=True)
-        if k == "return":
+        if k in ("return", "break", "continue"):
             return self.ex(n)
-        if k in ("break", "continue"):
-            return self.ex(n)
+        if k == "call" and value is not None and n.f.k == "path" and self.is_closure(getattr(n.f, "local", None)):
+            lines, v = self.apply(n.f, [self.ex(a) for a in n.args], "try")
+            return V(braces(lines + [self.raised(v)], 0), "temp", value, 0, bare=True, loose=True) if lines else v
         if k == "method":
             got = self.try_method(n, value, error)
             if got is not None:
                 return got
         if k == "unary" and n.op == "*" or k == "ref":
             return self.trying(n.e)
-        return self.ex(n)
+        v = self.ex(n)
+        if value is not None and v.how in ("temp", "lent", "mine", "mut") and not v.loose and v.ty is not None and is_adt(strip(v.ty), "Result"):
+            text = v.t if v.how in ("temp", "mine") or self.blood_copy(v.ty) else self.copied(v)
+            return V(text, "held", v.ty, v.p if text == v.t else ATOM, None, v.bare)
+        return v
+
+    def is_closure(self, local):
+        return local is not None and local in self.vars and self.vars[local].how == "closure"
 
     # -- calls ----------------------------------------------------------------------------------------------------------
 
@@ -1744,6 +1792,8 @@ class Writer(Speller, Changes, Chains, Library):
     def argument(self, a, t):
         """One argument for a parameter of type t."""
         t = short(t)
+        if t.k == "dyn" and t.a:
+            return brief(self.owned(self.changed(self.ex(a), a.ty, t.a[0], a)))
         if is_param(t) and not is_param(a.ty):
             return brief(self.param(self.ex(a), a.ty))
         if a.k == "closure":
@@ -1865,7 +1915,7 @@ class Writer(Speller, Changes, Chains, Library):
             else:
                 base = self.copied(recv)
         args = self.arguments(n.args, n.params, fn)
-        name = word(fn.name)
+        name = self.own_name(n.impl, fn)
         self.call(self.method_name(n.impl, fn))
         return self.outcome(group(f"{base}.{name}(", args, ")"), n.ty)
 

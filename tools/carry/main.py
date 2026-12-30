@@ -45,7 +45,8 @@ def load(rattle, made, label="//realm/online/app:online", tests=()):
 
 def modules(prog):
     """What is carried over: everything but tests, hand-written packages and the start of the program."""
-    return [m for m in prog.modules if m.pkg.name not in ("std", "online") and not m.tests and not by_hand(m) and not getattr(m.pkg, "missing", False)]
+    return [m for m in prog.modules if m.pkg.name not in ("std", "online") and not m.tests and "tests" not in m.path and not by_hand(m)
+            and not getattr(m.pkg, "missing", False)]
 
 
 def read(path):

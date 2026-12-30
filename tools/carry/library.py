@@ -3,7 +3,7 @@
 import re
 
 from base import NUMS, Stuck, V, braces, brief, cat, full, group, is_ref, is_unit, notes, peel, plain, quote, variant
-from infer import INTS, UNIT, Ty, is_adt, short, show, strip
+from infer import INTS, UNIT, Ty, is_adt, ref, short, show, strip
 from spell import ATOMS, KIT, ONCE, SLOTS
 from syntax import Node
 
@@ -120,6 +120,11 @@ class Library:
         """`to_string`, `into` and their like."""
         x, y = cat(a), cat(b)
         sa, sb = strip(a), strip(b)
+        if sa.k == "dyn" and sa.a:
+            # Whoever called has turned it into the wanted type.
+            return V(v.t, v.how, b, v.p, v.parts, v.bare, v.loose)
+        if x == "vec" and y == "deque":
+            return V(f"{KIT}.queue({brief(self.owned(v))})", "temp", b)
         if y == "str":
             if x == "str":
                 return V(v.t, v.how, b, v.p, None, v.bare, v.loose)
@@ -141,6 +146,9 @@ class Library:
     def own_from(self, v, a, b, n):
         """A `From` of Rattle's own."""
         d = strip(b).d
+        if strip(a).k == "adt" and self.error(a) == self.error(b):
+            # Two names for one type in Blood.
+            return V(v.t, v.how, b, v.p, v.parts, v.bare, v.loose)
         for m in {d.mod, getattr(strip(a).d, "mod", None)} - {None}:
             for imp in m.impls:
                 if imp.trait is None or imp.trait.segs[-1][0] != "From" or getattr(imp, "me_ty", None) is None:
@@ -407,6 +415,8 @@ class Library:
             return V(None, "temp", t, parts=[V(f"{brief(w.t)}[..{brief(i.t)}]", "lent", two[0]), V(f"{brief(w.t)}[{brief(i.t)}..]", "lent", two[1])])
         if name == "parse":
             kind = strip(short(t).a[0])
+            if kind.k != "prim":
+                raise Stuck(n, f"parse into {show(kind)}")
             return V(f"{KIT}.parse_{NUMS.get(kind.d, kind.d)}({s})", "fail", t, 20)
         if name in ("trim", "trim_start", "trim_end"):
             return V(f"{KIT}.{name}({s})", "temp", t)
@@ -526,11 +536,17 @@ class Library:
         if name in ("sort_by", "sort_unstable_by", "sort_by_key", "sort_unstable_by_key"):
             f = self.callee(n.args[0])
             key = "sort_by_key" if name.endswith("key") else "sort_by"
-            if f.k != "closure":
-                raise Stuck(n, "an order by name")
             if key == "sort_by_key":
+                if f.k != "closure":
+                    raise Stuck(n, "an order by name")
                 return self.sorted_by_key(n, f, b, vec)
-            text = self.closure_text(f)
+            if f.k == "closure":
+                text = self.closure_text(f)
+            else:
+                item = ref(strip(n.e.ty).a[0])
+                x, y = self.fresh("a", "left"), self.fresh("b", "right")
+                lines, w = self.apply(f, [V(x, "lent", item), V(y, "lent", item)])
+                text = f"{{ {x}, {y} => {brief(self.text(self.scoped(lines, w)))} }}"
             if vec:
                 return V(f"{b}.{key}({text})", "temp", UNIT)
             return V(f"std.slice.{key}(mut {b}, {text})", "temp", UNIT)
@@ -709,9 +725,12 @@ class Library:
             start = brief(self.owned(self.ex(n.args[0])))
         else:
             lines, w = self.apply(n.args[0], [])
-            if lines:
-                raise Stuck(n, "or_insert_with with lines")
             start = brief(self.owned(w))
+            if lines:
+                k, at = self.fresh("key", "name"), self.fresh("at", "place", "slot")
+                self.pre += [f"let {k} = {key}", f"if !{m}.has({k}) " + braces(lines + [f"{m}.put({k}.clone(), {start})"]),
+                             f"let .Some({at}) = {m}.spot({k}) else {{ assert false }}"]
+                return V(f"{m}.vals[{at}]", "mut", n.ty)
         del change
         at = self.fresh("at", "place", "slot")
         self.pre.append(f"let {at} = {m}.slot({key}, {start})")
@@ -752,6 +771,9 @@ class Library:
             return V(f"{b}.get({self.a(n)})", "view", t)
         if name in ("len", "is_empty", "clear"):
             return V(f"{b}.{name}()", "temp", t)
+        if name == "extend":
+            self.pre += self.each(n.args[0], lambda x: [f"{b}.push_back({brief(self.owned(x))})"])
+            return V("()", "temp", UNIT)
         raise Stuck(n, f"deque.{name}")
 
     def m_ordering(self, n, name, v):
@@ -761,9 +783,7 @@ class Library:
             return V(f"{b}.then({self.a(n)})", "temp", t)
         if name == "then_with":
             lines, w = self.apply(n.args[0], [])
-            if lines:
-                raise Stuck(n, "then_with with lines")
-            return V(f"{b}.then({brief(self.lent(w))})", "temp", t)
+            return V(f"{b}.then({brief(self.lent(self.scoped(lines, w)))})", "temp", t)
         if name == "reverse":
             return V(f"{b}.reverse()", "temp", t)
         op = {"is_lt": "== .Less", "is_gt": "== .Greater", "is_eq": "== .Equal", "is_ne": "!= .Equal", "is_le": "!= .Greater", "is_ge": "!= .Less"}.get(name)
@@ -869,6 +889,10 @@ class Library:
         d = getattr(f, "target", None)
         owner = getattr(f, "owner", None)
         t = n.ty
+        if getattr(f, "std_value", None):
+            m = Node("method", n.pos, e=n.args[0], name=name, gen=None, args=[], std=name)
+            m.ty = t
+            return self.library_method(m)
         if fn is not None and getattr(fn, "me", None) is not None and n.args:
             m = Node("method", n.pos, e=n.args[0], name=name, gen=None, args=list(n.args[1:]))
             m.ty, m.fn, m.fn_mod = t, fn, fn.mod if hasattr(fn, "mod") else f.fn_mod if hasattr(f, "fn_mod") else None
@@ -919,6 +943,9 @@ class Library:
                 return self.bounded(m)
             if name == "drop":
                 return V("()", "temp", UNIT)
+            if name == "sleep" and where == "thread":
+                self.call(KIT + ".sleep")
+                return V(f"{KIT}.sleep({self.a(n)})", "temp", UNIT)
             if name == "from_utf8":
                 return V(f"std.text.from_utf8_slice({self.a(n)})", "fail", t, 20)
             if name == "from_u32" or name == "from_digit":
@@ -1053,12 +1080,17 @@ class Library:
             b.ty = Ty("prim", [], "bool")
             return V(f"assert {brief(self.x_binary(b).t)}", "temp", UNIT, 0)
         if name in ("write", "writeln"):
+            to = peel(n.items[0])
+            if to.k == "call" and to.f.k == "path" and to.f.segs[-1][0] in ("stderr", "stdout"):
+                self.call(KIT + ".say")
+                return V(f"{KIT}.say({self.format_text(n, n.holes)})", "temp", UNIT)
             target = brief(self.ex(n.items[0]).t)
             return V(f"{target}.push({self.format_text(n, n.holes, chr(92) + 'n' if name == 'writeln' else '')})", "temp", t)
         if name in ("eprintln", "println"):
+            self.call(KIT + ".say")
             return V(f"{KIT}.say({self.format_text(n, n.holes)})", "temp", UNIT)
-        if name in ("concat", "stringify"):
-            return V(quote(n.value), "temp", t)
+        if name == "stringify" and len(n.items) == 1 and n.items[0].k == "path":
+            return V(quote("::".join(s for s, _ in n.items[0].segs)), "temp", t)
         raise Stuck(n, f"macro {name}!")
 
     def match_question(self, n):

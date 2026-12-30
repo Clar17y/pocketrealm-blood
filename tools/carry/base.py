@@ -96,6 +96,8 @@ def braces(lines, limit=76):
 def group(head, items, close, limit=LINE):
     """`head(a, b, c)`, over several lines when it is long."""
     one = head + ", ".join(items) + close
+    if not items:
+        return one
     if "\n" not in one:
         if width(one) <= limit:
             return one
@@ -104,8 +106,6 @@ def group(head, items, close, limit=LINE):
         first, last = items[:-1], items[-1]
         if not any("\n" in x for x in first) and width(head + ", ".join(first)) <= limit - 20 and last[:1] in "{[(" or len(items) == 1:
             return one
-    if not items:
-        return one
     rows, row = [], ""
     for x in items:
         if "\n" in x or width(x) > limit - 30:
@@ -123,6 +123,42 @@ def group(head, items, close, limit=LINE):
     if row:
         rows.append(row)
     return head + "\n" + indent("\n".join(rows)) + "\n" + close
+
+
+def apart(text):
+    """The questions of a text joined by `&&`, as far as they are not inside brackets or texts."""
+    out, depth, last, i, inside = [], 0, 0, 0, False
+    while i < len(text):
+        c = text[i]
+        if inside:
+            if c == "\\":
+                i += 1
+            elif c == '"':
+                inside = False
+        elif c == '"':
+            inside = True
+        elif c == "'" and re.match(r"'(\\.[^']*|[^'])'", text[i:]):
+            i += re.match(r"'(\\.[^']*|[^'])'", text[i:]).end() - 1
+        elif c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        elif depth == 0 and text.startswith(" || ", i):
+            return [text]
+        elif depth == 0 and text.startswith(" && ", i):
+            out.append(text[last:i])
+            last = i + 4
+            i += 3
+        i += 1
+    return out + [text[last:]]
+
+
+def gives_names(pattern):
+    """Whether a finished pattern binds anything."""
+    t = re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.[^\']*|[^\'])\'', "", pattern)
+    t = re.sub(r"[\w#]*\.[\w.#]+", "", t)
+    t = re.sub(r"\b\w+: ", "", t)
+    return re.search(r"\b(?!true\b|false\b)(r#)?[a-z]\w*", t) is not None
 
 
 def quote(s):

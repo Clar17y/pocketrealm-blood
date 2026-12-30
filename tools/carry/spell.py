@@ -105,7 +105,7 @@ class Speller:
             return not t.d
         if t.k == "tup":
             return all(self.rust_copy(x) for x in t.a)
-        if t.k == "array":
+        if t.k == "array" or t.k == "dyn" and t.a:
             return self.rust_copy(t.a[0])
         if t.k == "adt":
             if t.d.name in ("Option", "Result", "Ordering", "Instant", "Duration", "Int", "Float") and t.d.mod.pkg.name == "std":
@@ -118,7 +118,7 @@ class Speller:
         t = strip(t)
         if t.k == "prim":
             return t.d != "str"
-        if t.k in ("tup", "array"):
+        if t.k in ("tup", "array") or t.k == "dyn" and t.a:
             return all(self.blood_copy(x) for x in t.a)
         if t.k == "adt":
             if cat(t) in ("opt", "ordering") or cat(t) in SLOTS or t.d.name == "Box":
@@ -166,6 +166,8 @@ class Speller:
         if k == "never":
             return "()"
         if k == "dyn":
+            if t.a:
+                return self.ty(t.a[0], param)
             for d in t.d:
                 if d.name in ROLES:
                     return ROLES[d.name]
