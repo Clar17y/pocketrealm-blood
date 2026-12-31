@@ -293,6 +293,86 @@ test "players and early roots have different keys" {
     }
 }
 
+/// What a worker needs besides the board.
+layer Working = {
+    Around, realm.pretend.Diary.Live, realm.post.Post.Live, realm.names.Names.Direct, crypto.Unaudited, tls.Disabled, std.sys.Dns.Live,
+    std.sys.Net.Live, std.sys.Poll.Live,
+}
+
+/// Waits until this holds, and at most ten seconds.
+fn wait(is_done: () -> bool) needs { std.sys.Clock } {
+    for _ in 0..5_000 {
+        if is_done() { return }
+        rest(2)
+    }
+    assert false
+}
+
+test "whoever still waits when the server stops gets an answer as soon as the database is back" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, Working, realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("test"),
+        Board.Live(Settings { workers: 1 }),
+    } {
+        let listener = realm.pretend.port()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { realm.sql.Database.Live(realm.pretend.way(listener)?) } {
+            scope {
+                // The first two connections break at once.
+                let database: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    realm.pretend.serve(listener, [
+                        realm.pretend.Rule { begins: realm.sql.SETTINGS.clone(), reply: .Cut, times: 2 },
+                        realm.works.rule(realm.works.HOLD, realm.pretend.one("receipt")),
+                    ])
+                }
+                assert put(realm.works.unsubscribe(), to(1))
+                Board.close()
+                work()
+                assert Notebook.read() == [(1, 200, true)]
+                assert Board.finished()
+                database.cancel()
+            }
+        }
+        // When nobody waits any more it goes home without a database.
+        let nobody = realm.pretend.port()?
+        let nowhere = realm.pretend.way(nobody) ?? { assert false }
+        std.sys.Net.close_quiet(move nobody)
+        provide { realm.sql.Database.Live(nowhere) } { work() }
+    }
+}
+
+test "only an answer shows that the database is there" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, Working, realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("test"),
+        Board.Live(Settings { workers: 1 }),
+    } {
+        let listener = realm.pretend.port()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { realm.sql.Database.Live(realm.pretend.way(listener)?) } {
+            scope {
+                let database: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    realm.pretend.serve(listener, [realm.works.rule(realm.works.HOLD, realm.pretend.one("receipt"))])
+                }
+                let worker: std.tasks.Task<(), std.tasks.NoError> = fork { work() }
+                wait({ => Board.beat().is_some() })
+                std.sys.Clock.Test.advance(std.time.seconds(20))
+                // This one is too late, so the worker refuses it without a question to the database.
+                assert put_since(0, realm.works.unsubscribe(), to(1))
+                let answers: Vec<(u64, u16, bool)> = []
+                wait({ => {
+                    answers.append_move(Notebook.read())
+                    !answers.is_empty()
+                } })
+                assert answers == [(1, 503, true)] && Board.beat() == .Some(20 * SECOND)
+                assert put(realm.works.unsubscribe(), to(2))
+                Board.close()
+                worker.join_ok()
+                assert Notebook.read() == [(2, 200, true)] && Board.beat() == .Some(0)
+                database.cancel()
+            }
+        }
+    }
+}
+
 test "the board knows its workers and the last answer of the database" {
     provide { Around, realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("test"), Board.Live(Settings { workers: 2 }) } {
         assert Board.connected() == 0 && Board.beat().is_none() && !Board.finished()

@@ -18,7 +18,10 @@ fn asks(host: str, reply: realm.pretend.web.Reply, limit: u64) -> (str, u64)
     let port = std.sys.Net.local_port(listener) ?? { assert false }
     let since = std.sys.Clock.now()
     let text = scope {
-        let task: std.tasks.Task<(), std.tasks.NoError> = fork { realm.pretend.web.serve(listener, [reply.clone()]) }
+        let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            // Only our side can have a slow connection.
+            provide { std.sys.Net.Live } { realm.pretend.web.serve(listener, [reply.clone()]) }
+        }
         let text = asks_port(host, port, limit)
         task.cancel()
         text
@@ -101,6 +104,37 @@ test "no service holds anybody up for longer than allowed" {
             let (text, millis) = asks(realm.pretend.web.HOST, reply, 500)
             assert text == "none"
             assert millis >= 500 && millis < 3_000
+        }
+    }
+}
+
+/// A connection that takes nothing at the first two tries, and gives twenty bytes in a millisecond.
+layer Slow: std.sys.Net needs { std.sys.Net, std.sys.Clock } {
+    let tries: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from_: u64) -> u64 fails { std.sys.IoError } {
+        if tries.fetch_add(1, .SeqCst) % 3 != 2 { fail std.sys.io(.WouldBlock, "socket") }
+        std.sys.Net.send_from(fd, tx, from_)?
+    }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Clock.sleep(std.time.millis(1))
+        std.sys.Net.recv_upto(fd, mut into, std.num.min(max, 20))?
+    }
+    ..
+}
+
+@timeout(ms: 60000)
+test "a slow connection has its whole time and no more" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, Wide, At(1), Trust.Live(realm.pretend.web.trusts(realm.pretend.web.AUTHORITY)),
+    } {
+        provide { Slow } {
+            let (text, _) = asks(realm.pretend.web.HOST, .Say(OK.clone()), 20_000)
+            assert text == "200 ok"
+            // Here something waits at every look, so nobody ever has to wait for more.
+            let (text, millis) = asks(realm.pretend.web.HOST, .Flood("HTTP/1.1 200 OK\r\n\r\n"), 500)
+            assert text == "none"
+            assert millis >= 500 && millis < 2_000
         }
     }
 }

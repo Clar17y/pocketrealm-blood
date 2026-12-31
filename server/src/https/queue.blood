@@ -20,7 +20,7 @@ enum Put { Done, Full, Stopped }
 /// What waits and what runs.
 struct Line<T> {
     limits: Limits,
-    waiting: Vec<(Turn, T)>,
+    waiting: std.VecDeque<(Turn, T)>,
     running: Vec<Turn>,
     is_over: bool,
     full: u64,
@@ -28,7 +28,7 @@ struct Line<T> {
 }
 
 fn Line.new<T>(limits: Limits) -> Line<T> {
-    Line<T> { limits, waiting: [], running: [], is_over: false, full: 0, discarded: 0 }
+    Line<T> { limits, waiting: std.VecDeque.new<(Turn, T)>(), running: [], is_over: false, full: 0, discarded: 0 }
 }
 
 fn Line.put<T>(mut me: Line<T>, move turn: Turn, move job: T) -> Put {
@@ -40,7 +40,7 @@ fn Line.put<T>(mut me: Line<T>, move turn: Turn, move job: T) -> Put {
         me.full += 1
         return .Full
     }
-    me.waiting.push((move turn, move job))
+    me.waiting.push_back((move turn, move job))
     .Done
 }
 
@@ -54,7 +54,7 @@ fn belongs(turn: Turn, to: u64) -> bool {
 /// How many jobs of a note nobody has finished.
 fn Line.left<T>(me: Line<T>, note: u64) -> u64 {
     let count: u64 = me.running.count({ turn => belongs(turn, note) })
-    for job in me.waiting { if belongs(job.0, note) { count += 1 } }
+    for i in 0..me.waiting.len() { if me.waiting.get(i) is .Some(job) && belongs(job.0, note) { count += 1 } }
     count
 }
 
@@ -73,7 +73,8 @@ fn Line.take<T>(mut me: Line<T>) -> Option<(Turn, T)> {
     let blocked: Set<str> = Set.new()
     let found: Option<u64> = .None
     for i in 0..me.waiting.len() {
-        let fits = match me.waiting[i].0 {
+        let .Some(job) = me.waiting.get(i) else { break }
+        let fits = match job.0 {
             .Free => true
             .After(note) => me.left(note) <= me.limits.behind
             .Keyed { player, service, .. } => blocked.insert(player.clone()) && !me.is_busy(player, service)
@@ -83,7 +84,11 @@ fn Line.take<T>(mut me: Line<T>) -> Option<(Turn, T)> {
             break
         }
     }
-    let (turn, job) = realm.carry.remove(mut me.waiting, found?)
+    // Those in front of it only step aside. Thousands can stand behind it.
+    let earlier: Vec<(Turn, T)> = []
+    for _ in 0..found? { if me.waiting.pop_front() is .Some(job) { earlier.push(move job) } }
+    let (turn, job) = me.waiting.pop_front()?
+    while earlier.try_pop() is .Some(job) { me.waiting.push_front(move job) }
     me.running.push(turn.clone())
     .Some((move turn, move job))
 }
@@ -107,7 +112,7 @@ fn Line.done<T>(mut me: Line<T>, turn: Turn) {
 fn Line.stop<T>(mut me: Line<T>) {
     me.is_over = true
     me.discarded += me.waiting.len()
-    me.waiting = []
+    me.waiting.clear()
 }
 
 /// A line that several tasks share.

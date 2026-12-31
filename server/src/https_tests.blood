@@ -81,6 +81,11 @@ test "long, broken and cut answers" {
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}x\r\n0\r\n\r\n", "\n", "",
     ] { assert response(broken, 1048576).is_none() }
     assert response("HTTP/1.1 204\r\n\r\n", LARGEST).is_some()
+    // These two never have a body, so nobody waits for one.
+    for (status, header) in [(204u16, "Content-Length: 5"), (304, "Content-Length: 5"), (304, "Transfer-Encoding: chunked"), (304, "A: b")] {
+        let answer = response("HTTP/1.1 $status Word\r\n$header\r\n\r\n", LARGEST) ?? { assert false }
+        assert answer.status == status && answer.body.is_empty()
+    }
 }
 
 fn address(text: str) -> std.sys.IpAddr { std.sys.IpAddr.parse(text) ?? { assert false } }
@@ -105,6 +110,7 @@ layer Answers(found: Option<Vec<str>>): realm.names.Names needs { realm.pretend.
         found.clone()
     }
     fn work(kind: realm.names.Kind) {}
+    fn more() -> bool { false }
 }
 
 fn addresses(host: Host, found: Option<Vec<str>>) -> Option<Vec<std.sys.IpAddr>> needs { Road, realm.pretend.Diary } {

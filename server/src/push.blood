@@ -6,6 +6,8 @@ const SECOND: u64 = 1_000_000_000
 shareable service Push {
     /// `.None` on a server without keys of its own. Then all of this does nothing.
     fn public_key() -> Option<str>;
+    /// For the next note.
+    fn number() -> u64;
     /// False if there is no place left, or if the server stops.
     fn put(move job: Job) -> bool;
     /// Waits for a job that can begin.
@@ -24,8 +26,10 @@ layer Push.Live(key: Option<str>): Push {
     let desk: realm.https.queue.Desk<Job> = no_jobs()
     defer end_jobs(move desk)
     let slow: std.sync.Shared<std.sync.Mutex<Slow>> = nobody()
+    let notes: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
 
     fn public_key() -> Option<str> { key.clone() }
+    fn number() -> u64 { notes.fetch_add(1, .SeqCst) }
     fn put(move job: Job) -> bool { key.is_some() && desk.put(job.turn(), move job) == .Done }
     fn take() -> (realm.https.queue.Turn, Job) { desk.take() }
     fn done(turn: realm.https.queue.Turn) { desk.done(turn) }
@@ -94,8 +98,8 @@ struct Note {
     number: u64,
 }
 
-fn Note.new(kind: realm.push.pure.Kind, move payload: Vec<u8>) -> Note needs { std.sys.Clock } {
-    Note { kind, payload: move payload, number: std.sys.Clock.now() }
+fn Note.new(kind: realm.push.pure.Kind, move payload: Vec<u8>) -> Note needs { Push } {
+    Note { kind, payload: move payload, number: Push.number() }
 }
 
 enum Job {
@@ -114,22 +118,20 @@ fn Job.turn(me: Job) -> realm.https.queue.Turn {
 
 fn public_key() -> Option<str> needs { Push } { Push.public_key() }
 
-fn send(mut tx: realm.works.Tx, message: realm.push.pure.Message, audience: () -> Audience)
-    needs { Push, std.sys.Clock } {
+fn send(mut tx: realm.works.Tx, message: realm.push.pure.Message, audience: () -> Audience) needs { Push } {
     if Push.public_key().is_none() { return }
     let (kind, payload) = message.payload()
     let job: Job = .Select { note: Note.new(kind, move payload), audience: audience(), cursor: "" }
     tx.after_commit(.Push([move job]))
 }
 
-fn player(mut tx: realm.works.Tx, message: realm.push.pure.Message, id: str) needs { Push, std.sys.Clock } {
+fn player(mut tx: realm.works.Tx, message: realm.push.pure.Message, id: str) needs { Push } {
     send(mut tx, message, { => .Players([id.clone()]) })
 }
 
 /// The devices of bots disappear with them in this very transaction, so they are read before the commit.
 fn finish(mut tx: realm.works.Tx, message: realm.push.pure.Message, roster: () -> Vec<str>)
-    needs { Push, realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.sql.Database, realm.works.Log, std.sys.Clock,
-        std.sys.Stdio }
+    needs { Push, realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.sql.Database, realm.works.Log, std.sys.Stdio }
     fails { realm.works.Fault } {
     if Push.public_key().is_none() { return }
     let (kind, payload) = message.payload()
@@ -175,7 +177,7 @@ fn defeat(mut live: Vec<realm.works.Live>, name: str, id: str, move players: rea
 }
 
 /// Takes the messages for devices out before the rest reaches a connection.
-fn take(event: realm.works.Live) -> bool needs { Push, std.sys.Clock } {
+fn take(event: realm.works.Live) -> bool needs { Push } {
     let (kind, audience): (realm.push.pure.Kind, Audience) = if event.event == APPEARED { (.Appeared, .All) } else {
         if event.event != KILLED { return false }
         let .Room(id) = event.to else { return false }

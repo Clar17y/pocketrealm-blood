@@ -34,6 +34,8 @@ struct Waiting {
     open: bool,
 }
 
+fn Waiting.is_over(me: Waiting) -> bool { !me.open && me.jobs.is_empty() }
+
 /// How many of these waiting jobs have this key, counted up to `most`.
 fn Waiting.count(me: Waiting, key: u64, most: u64) -> u64 {
     let found: u64 = 0
@@ -58,6 +60,8 @@ shareable service Board {
     /// Takes nothing new. What waits is still done.
     fn close()
     fn is_open() -> bool
+    /// Closed, and nobody waits any more.
+    fn is_over() -> bool
     /// A worker has got a connection, or has lost it.
     fn joined()
     fn left()
@@ -112,7 +116,7 @@ layer Board.Live(settings: Settings): Board needs { std.sys.Clock } {
                     waiting.busy.append_move(move keys)
                     found = (try waiting.jobs.remove(i)).ok()
                 }
-                (move found, !waiting.jobs.is_empty(), !waiting.open && waiting.jobs.is_empty())
+                (move found, !waiting.jobs.is_empty(), waiting.is_over())
             })
             if found.is_some() {
                 // There may be work for somebody else, who has slept through the last call.
@@ -167,6 +171,7 @@ layer Board.Live(settings: Settings): Board needs { std.sys.Clock } {
     }
 
     fn is_open() -> bool { kept.with_mutex({ mut waiting => waiting.open }) }
+    fn is_over() -> bool { kept.with_mutex({ mut waiting => waiting.is_over() }) }
 
     fn joined() { let _ = connections.fetch_add(1, .SeqCst) }
     fn left() { let _ = connections.fetch_sub(1, .SeqCst) }
@@ -266,7 +271,9 @@ fn work()
                 Board.joined()
                 Board.alive()
             } else {
-                if !Board.is_open() { break }
+                // Whoever still waits when the server stops gets an answer: from the database if it comes back, and otherwise
+                // from the sweep.
+                if Board.is_over() { break }
                 std.sys.Clock.sleep(std.time.nanos(pause))
                 pause = std.num.min(pause * 2, 2_000_000_000)
                 continue
@@ -275,9 +282,10 @@ fn work()
         let .Some(job) = Board.take() else { break }
         let late = std.Box.view(job).expired(std.sys.Clock.now(), Board.settings().patience)
         let Job { act, keys, since, tell, .. } = std.Box.into_inner(move job)
+        tx.heard = false
         let result: Result<realm.works.Done, realm.works.Failure> =
             if late { .Err(realm.app.late()) } else { try realm.works.perform(mut act, mut tx, since) }
-        if tx.link is .None { Board.left() } else { Board.alive() }
+        if tx.link is .None { Board.left() } else if tx.heard { Board.alive() }
         // First the action gives back what it holds, then somebody hears of it. Until then its keys stay busy.
         act.over()
         realm.app.tell.told(move tell, move act, move result)

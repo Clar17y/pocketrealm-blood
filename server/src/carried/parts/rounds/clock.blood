@@ -108,8 +108,10 @@ shareable service Queue {
     /// False if the last scan of this kind isn't over.
     fn begin(bosses: bool) -> bool;
     fn end(bosses: bool);
-    /// Those of the due rounds that may be tried now. Jobs that are neither open nor due are forgotten.
-    fn reserve(bosses: bool, due: realm.carry.TreeSet<str>, now: realm.carry.Instant) -> Vec<str>;
+    /// Forgets the jobs that are neither open nor due.
+    fn keep(bosses: bool, due: realm.carry.TreeSet<str>);
+    /// Whether this due round may be tried now.
+    fn reserve(bosses: bool, id: str, now: realm.carry.Instant) -> bool;
     /// Gives the seconds until the next try, if this one failed.
     fn finish(bosses: bool, id: str, status: u16, now: realm.carry.Instant) -> Option<u64>;
 }
@@ -131,9 +133,12 @@ layer Queue.Live: Queue {
             runs_due.with_mutex({ mut q => q.scanning = false })
         }
     }
-    fn reserve(bosses: bool, due: realm.carry.TreeSet<str>, now: realm.carry.Instant) -> Vec<str> {
-        if bosses { bosses_due.with_mutex({ mut q => q.reserve(due, now) }) } else {
-            runs_due.with_mutex({ mut q => q.reserve(due, now) })
+    fn keep(bosses: bool, due: realm.carry.TreeSet<str>) {
+        if bosses { bosses_due.with_mutex({ mut q => q.keep(due) }) } else { runs_due.with_mutex({ mut q => q.keep(due) }) }
+    }
+    fn reserve(bosses: bool, id: str, now: realm.carry.Instant) -> bool {
+        if bosses { bosses_due.with_mutex({ mut q => q.reserve(id, now) }) } else {
+            runs_due.with_mutex({ mut q => q.reserve(id, now) })
         }
     }
     fn finish(bosses: bool, id: str, status: u16, now: realm.carry.Instant) -> Option<u64> {
@@ -149,17 +154,17 @@ fn Jobs.begin(mut me: Jobs) -> bool {
     free
 }
 
-fn Jobs.reserve(mut me: Jobs, due: realm.carry.TreeSet<str>, now: realm.carry.Instant) -> Vec<str> {
+fn Jobs.keep(mut me: Jobs, due: realm.carry.TreeSet<str>) {
     let gone: Vec<str> = []
     me.jobs.for_each({ id, job => if !job.open && !due.has(id) { gone.push(id.clone()) } })
     for id in gone { let _ = me.jobs.remove(id) }
-    let free: Vec<str> = []
-    for id in due.items {
-        let job = me.jobs.remove(id) ?? Retry.default()
-        if job.reserve(now) { free.push(id.clone()) }
-        me.jobs.insert(id.clone(), move job)
-    }
-    free
+}
+
+fn Jobs.reserve(mut me: Jobs, id: str, now: realm.carry.Instant) -> bool {
+    let job = me.jobs.remove(id) ?? Retry.default()
+    let is_free = job.reserve(now)
+    me.jobs.insert(id.clone(), move job)
+    is_free
 }
 
 fn Jobs.finish(mut me: Jobs, id: str, status: u16, now: realm.carry.Instant) -> Option<u64> {
@@ -179,23 +184,24 @@ fn scan(bosses: bool) -> Option<realm.acts.Act> needs { Queue } {
     .Some(.Scan(Scan { bosses, check: .None, ids: realm.carry.TreeSet.new() }))
 }
 
-/// The clock's scan is over. Gives the due rounds to play now. Whoever takes them calls `played` for each.
-fn scanned(bosses: bool, found: Option<realm.carry.TreeSet<str>>, seed: u32) -> Vec<(str, realm.acts.Act)>
+/// The clock's scan is over. `play` gets one due round after another and calls `played` once it is over. No other scan of
+/// this kind begins before the last one has its place on the board, because it could take that place away.
+fn scanned(bosses: bool, found: Option<realm.carry.TreeSet<str>>, seed: u32, play: (str, move realm.acts.Act) -> ())
     needs { Queue, realm.works.Log, std.sys.Clock, std.sys.Stdio } {
-    let out: Vec<(str, realm.acts.Act)> = []
     match found {
         .Some(due) => {
+            Queue.keep(bosses, due)
             let draw = seed
-            for id in Queue.reserve(bosses, due, realm.carry.Instant.now()) {
+            for id in due.items {
+                if !Queue.reserve(bosses, id, realm.carry.Instant.now()) { continue }
                 let action: realm.parts.rounds.Action = if bosses { .BossClock(id.clone()) } else { .RaidClock(id.clone()) }
-                out.push((id.clone(), realm.parts.rounds.clock(move action, draw)))
+                play(id, realm.parts.rounds.clock(move action, draw))
                 draw = realm.wilds.next(draw)
             }
         }
         .None => report(kind(bosses), "scan", 500, 1)
     }
     Queue.end(bosses)
-    out
 }
 
 /// The board has no place for the scan.

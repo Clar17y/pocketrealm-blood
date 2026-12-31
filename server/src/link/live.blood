@@ -16,6 +16,8 @@ const NOTICES: u64 = 2_000_000_000
 const LONGEST: u64 = 4_000_000_000
 /// For what still waits when the server stops.
 const FAREWELL: u64 = 1_000_000_000
+/// So long the end of the listening task takes at most. It looks ten times in a second.
+const PARTING: u64 = 300_000_000
 /// Whoever has less time for a connection or a question may fail although Redis is well.
 const ENOUGH: u64 = 100_000_000
 /// For a new listening connection until it hears everything.
@@ -225,7 +227,7 @@ fn enter(config: redis.Config, address: str, end: u64) -> Result<Line, Trouble> 
                 let why: Trouble = match try exchange(mut line, [std.bytes.of_str("AUTH"), move password], end) {
                     .Ok(answer) => {
                         if answer == .Text(std.bytes.of_str("OK")) && is_quiet(mut line, end) { return .Ok(move line) }
-                        .Broken
+                        if std.sys.Clock.now() >= end { .Late } else { .Broken }
                     }
                     .Err(.Refused(code)) => .Password(code.clone())
                     .Err(why) => why.clone()
@@ -645,6 +647,7 @@ layer Live(config: redis.Config, secret: [u8; 32]): realm.link.Redis needs { Wir
     let drawn: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let heard: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let over: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let listening: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
 
     fn ask(words: [Vec<u8>], within: u64) -> realm.link.Answer fails { realm.link.Away } { question(config, pool, words, within)? }
     fn send(move words: Vec<Vec<u8>>) { put(queue, news, move words) }
@@ -657,10 +660,15 @@ layer Live(config: redis.Config, secret: [u8; 32]): realm.link.Redis needs { Wir
         std.text.to_hex(realm.crypto.sha256(text)[..].to_vec())
     }
     fn deliver(own: str) { send_all(config, pool, queue, news, heard, own) }
+    fn listens(yes: bool) { listening.store(yes, .SeqCst) }
     fn hears() { heard.store(std.sys.Clock.now(), .SeqCst) }
     fn is_over() -> bool { over.load(.SeqCst) }
+    fn part() {
+        over.store(true, .SeqCst)
+        let end = std.sys.Clock.now().saturating_add(PARTING)
+        while listening.load(.SeqCst) && std.sys.Clock.now() < end { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
     fn stop() {
-        // The others wait for answers of everybody who listens. So that connection ends first.
         over.store(true, .SeqCst)
         finish(queue, news)
     }
@@ -791,11 +799,13 @@ fn listen(config: redis.Config, pattern: str, channels: [str])
             let since = std.sys.Clock.now()
             let why: Trouble = match move try join(config, pattern, channels) {
                 .Ok(client) => {
+                    realm.link.Redis.listens(true)
                     realm.link.Redis.hears()
                     if std.mem.replace(mut away, false) { realm.app.warn("Messages come from Redis again.") }
                     Listener.joined()
                     let why = hear(mut client)
                     client.close()
+                    realm.link.Redis.listens(false)
                     why
                 }
                 .Err(why) => why.clone()

@@ -22,11 +22,16 @@ shareable service Redis {
     fn token() -> str;
     /// The work of the sending task. It ends when the server stops. `own` is a channel that only this server listens to.
     fn deliver(own: str);
+    /// The listening task has a connection that hears everything, or has lost it.
+    fn listens(yes: bool);
     /// The listening task has heard something.
     fn hears();
     /// Whether nobody listens any more, because the server stops.
     fn is_over() -> bool;
-    /// Stops listening and gives the notices that still wait one second. The server is over after that.
+    /// Stops listening. The other servers wait for an answer of everybody who listens, so after this somebody has to look
+    /// once more at what has come.
+    fn part();
+    /// Gives the notices that still wait one second. The server is over after that.
     fn stop();
 }
 
@@ -37,8 +42,10 @@ layer Redis.Absent: Redis {
     fn publish_now(channel: str, body: [u8]) {}
     fn token() -> str { "" }
     fn deliver(own: str) {}
+    fn listens(yes: bool) {}
     fn hears() {}
     fn is_over() -> bool { true }
+    fn part() {}
     fn stop() {}
 }
 

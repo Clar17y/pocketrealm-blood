@@ -234,6 +234,69 @@ test "whoever has asked before the signal to stop still gets the answer" {
     }
 }
 
+/// Another server asks who is there, just before this one stops listening.
+layer Asked: realm.link.Redis needs { realm.link.Redis, realm.app.inbox.Inbox } {
+    fn part() {
+        let question = "{\"uid\":\"two\",\"requestId\":\"two-1\",\"type\":5,\"opts\":{\"rooms\":[\"r\"],\"except\":[]}}"
+        match realm.online.live.others.heard("me", "socket.io-request#/#", realm.carry.bytes(question)) {
+            .Some(heard) => realm.app.inbox.Inbox.answer(.Heard(realm.app.messages.LEAST, heard.clone()))
+            .None => assert false
+        }
+        realm.link.Redis.part()
+    }
+    ..
+}
+
+@timeout(ms: 20000)
+test "whoever asks before the server stops listening gets an answer" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, realm.board.Board.Live(realm.board.Settings { workers: 1 }),
+        realm.app.passwords.Passwords.Live(1), realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("me"), realm.pretend.Redis(false, false),
+        Quiet,
+    } {
+        let (listener, port) = gate()?
+        scope {
+            let server: std.tasks.Task<u8, std.tasks.NoError> = fork { provide { Asked } { runs(listener) } }
+            let client = call(port, LIVE)
+            assert hear(client, "}").starts_with("HTTP/1.1 200 ")
+            std.sys.Signals.Test.inject(.Term)
+            go_home()
+            assert server.join_ok() == 0
+            assert realm.pretend.Diary.read().any({ line => line.contains("socket.io-response#/#two#") })
+            realm.door.drop_socket(client)
+        }
+    }
+}
+
+/// Nobody ends the program here.
+layer NoExit: std.sys.Process needs { std.sys.Process, realm.pretend.Diary } {
+    fn exit(code: u8) { realm.pretend.Diary.note("exit $code") }
+    ..
+}
+
+/// Lookups that go home at once.
+layer NoNames: realm.names.Names needs { realm.pretend.Diary } {
+    fn find(name: str, kind: realm.names.Kind, end: u64) -> Option<Vec<str>> { .None }
+    fn work(kind: realm.names.Kind) { realm.pretend.Diary.note("lookups") }
+    fn more() -> bool { false }
+}
+
+test "the program ends itself, because a lookup may never end" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, realm.pretend.Diary.Live, realm.pretend.Voice, NoExit, NoNames, std.sys.SystemProcess,
+        std.sys.Stdio.Null,
+    } {
+        assert with_lookups(2, { => Result<u8, realm.carry.Why>.Ok(7) }) == 7
+        let said = realm.pretend.Diary.read()
+        said.sort()
+        assert said == ["exit 7", "lookups", "lookups"]
+        assert with_lookups(1, { => Result<u8, realm.carry.Why>.Err(realm.carry.Why { text: "a reason" }) }) == 2
+        let said = realm.pretend.Diary.read()
+        said.sort()
+        assert said == ["a reason", "exit 2", "lookups"]
+    }
+}
+
 @timeout(ms: 20000)
 test "the server doesn't wait for longer than twenty seconds until it stops" {
     provide {

@@ -21,21 +21,28 @@ layer Chairs.Live: Chairs {
     fn leave() { taken.with_mutex({ mut n => n = n.saturating_sub(1) }) }
 }
 
-/// The number of each round that this server is drawing, once its transaction has it. Gone again if the transaction is.
+/// What each draw of this server has drawn, once its transaction has it. Gone again if the transaction is. Two draws of one
+/// round can be under way when the lock of the first one has run out, so each has a name of its own.
 shareable service Drawn {
-    fn note(round: str, number: i32);
-    fn take(round: str) -> Option<i32>;
+    /// A name for the next draw.
+    fn next() -> u64;
+    fn note(draw: u64, number: i32);
+    fn take(draw: u64) -> Option<i32>;
 }
 
 layer Drawn.Live: Drawn {
-    let numbers: std.sync.Shared<std.sync.Mutex<std.Map<str, i32>>> = std.sync.Shared.new_mutex(std.Map.new())
+    let last: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let numbers: std.sync.Shared<std.sync.Mutex<std.Map<u64, i32>>> = std.sync.Shared.new_mutex(std.Map.new())
 
-    fn note(round: str, number: i32) { numbers.with_mutex({ mut all => all.insert(round.clone(), number) }) }
-    fn take(round: str) -> Option<i32> { numbers.with_mutex({ mut all => all.remove(round) }) }
+    fn next() -> u64 { last.fetch_add(1, .SeqCst) }
+    fn note(draw: u64, number: i32) { numbers.with_mutex({ mut all => all.insert(draw, number) }) }
+    fn take(draw: u64) -> Option<i32> { numbers.with_mutex({ mut all => all.remove(draw) }) }
 }
 
 /// A round that this server has to draw, because it got the lock. Nobody gives that lock back: it runs out by itself.
 struct Draw {
+    /// Its name in `Drawn`.
+    name: u64,
     round: Round,
     /// The exact text of `current_round`, if the round is on the table. Only then may others hear the result,
     /// because a website settles the bets that it shows with every result it hears.
@@ -45,21 +52,21 @@ struct Draw {
     news: bool,
 }
 
-fn Draw.new(move round: Round, move table: Option<Vec<u8>>, last: Option<Vec<u8>>) -> Draw {
+fn Draw.new(move round: Round, move table: Option<Vec<u8>>, last: Option<Vec<u8>>) -> Draw needs { Drawn } {
     let news = table.is_some() && !(last is .Some(phase) && phase[..] == b"result")
-    Draw { round: move round, table: move table, news }
+    Draw { name: Drawn.next(), round: move round, table: move table, news }
 }
 
 /// Remembers the number until the end of this try.
 fn Draw.note(me: Draw, mut tx: realm.works.Tx, result: i32) needs { Drawn } fails { realm.works.Fault } {
-    Drawn.note(me.round.id, result)
-    tx.if_undone(.Number(me.round.id.clone()))?
+    Drawn.note(me.name, result)
+    tx.if_undone(.Number(me.name))?
 }
 
 /// After the transaction. If nobody knows how it ended, the lock keeps others away for longer than the round stays
 /// on the table, so an original can't draw it again.
 fn Draw.finish(me: Draw, store: realm.link.Store, known: bool) needs { Drawn, realm.link.Redis } {
-    let drawn = Drawn.take(me.round.id)
+    let drawn = Drawn.take(me.name)
     if !known { return }
     let .Some(result) = drawn else { return }
     let .Some(table) = me.table else { return }

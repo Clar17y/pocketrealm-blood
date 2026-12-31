@@ -65,6 +65,7 @@ They share the database and the Redis. Accounts, items, chat and fights are the 
 5. Say something in the world chat on both websites. Both have to show it. If they don't, compare the `REDIS_URL` of both. A
    Rattle server also needs `SHARED_WORLD=1`.
 
-It keeps up to 4,096 visitors, each with an open file, and has about 20 threads, or 36 with browser push. A pinned note is forgotten
-when a server restarts. The page [One world, several servers](https://github.com/Clar17y/PocketRealm-Rattle/blob/main/realm/online/SHARED.md)
-of the Rattle server lists what else stays on one website.
+It keeps up to 4,096 visitors, each with an open file, and has about 20 threads, or 37 with browser push and up to 93 while a
+name server doesn't answer. A pinned note is forgotten when a server restarts. The page
+[One world, several servers](https://github.com/Clar17y/PocketRealm-Rattle/blob/main/realm/online/SHARED.md) of the Rattle server
+lists what else stays on one website.

@@ -140,15 +140,15 @@ enum Later {
 enum Undo {
     /// A step of a raid or at a boss, in the book of orders.
     Step { key: str, round: i32 },
-    /// The number of a round of the roulette.
-    Number(str),
+    /// What a draw of the roulette has drawn, with the name of the draw.
+    Number(u64),
 }
 
 /// The transaction is over. Nobody hears of what was undone.
 fn Undo.end(me: Undo, undone: bool) needs { realm.parts.rounds.orders.Book, realm.parts.office.wheel.Drawn } {
     match me {
         .Step { key, round } => realm.parts.rounds.orders.Book.done(key, round, undone)
-        .Number(round) => if undone { let _ = realm.parts.office.wheel.Drawn.take(round) }
+        .Number(draw) => if undone { let _ = realm.parts.office.wheel.Drawn.take(draw) }
     }
 }
 
@@ -169,6 +169,9 @@ fn Later.carry_out(move me: Later)
 /// The transaction of an action, or its connection without one.
 linear struct Tx {
     link: Option<realm.sql.Link>,
+    /// Whether the database has answered a statement since somebody last set this back. A refusal doesn't count, because it
+    /// can come from this program: whoever has too little time left never asks.
+    heard: bool,
     /// When the action has to be over, on the clock that only goes forward.
     end: u64,
     /// Outside of the action's transaction. Each statement is saved at once and may run twice.
@@ -189,7 +192,7 @@ linear struct Tx {
 
 fn Tx.new() -> Tx {
     Tx {
-        link: .None, end: 0, outside: true, alone: false, later: [], undo: .None, copies: [], now: 0,
+        link: .None, heard: false, end: 0, outside: true, alone: false, later: [], undo: .None, copies: [], now: 0,
         rng: Draw { x: 0, count: 0 }, roots: [], players: [], guilds: [],
     }
 }
@@ -245,6 +248,7 @@ fn Tx.say(mut me: Tx, statement: str, values: [Option<str>]) -> realm.sql.Rows
     link.end = me.end
     let answer = try realm.sql.Database.ask(mut link, statement, values)
     me.put_link(.Some(move link))
+    if answer.is_ok() { me.heard = true }
     answer?
 }
 

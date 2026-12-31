@@ -37,6 +37,20 @@ test "a slow service holds up neither the others nor the order of a player" {
     assert line.discarded == 1 && line.full == 0
 }
 
+test "whoever goes leaves the others in their places" {
+    let line: Line<str> = Line.new<str>(Limits { places: 10, each: 1 })
+    assert line.put(keyed("a", "busy"), "1") == .Done
+    let first = next(mut line, "1")
+    for (player, service, job) in [("b", "busy", "2"), ("c", "busy", "3"), ("d", "busy", "4"), ("e", "other", "5"), ("f", "busy", "6")] {
+        assert line.put(keyed(player, service), job.clone()) == .Done
+    }
+    // The three before this one wait for their service.
+    line.done(next(mut line, "5"))
+    line.done(first)
+    for job in ["2", "3", "4", "6"] { line.done(next(mut line, job)) }
+    assert line.take().is_none() && line.running.is_empty()
+}
+
 // In place of Rattle's realm.https.tests.bounded_queue, realm.push.tests.queue_capacity.
 test "a line has only so many places, and none after its end" {
     let line: Line<u64> = Line.new<u64>(Limits { places: 2 })

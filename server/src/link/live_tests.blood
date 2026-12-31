@@ -688,6 +688,47 @@ test "a listener that has lost its connection begins again" {
     }
 }
 
+/// Notes when the listening task has a connection and when not.
+layer Noted: realm.link.Redis needs { realm.link.Redis, realm.pretend.Diary } {
+    fn listens(yes: bool) {
+        realm.pretend.Diary.note("listens $yes")
+        realm.link.Redis.listens(yes)
+    }
+    ..
+}
+
+test "whoever stops first waits for the end of the listener" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, Script.Live, NoTrust, realm.memory.Memory, realm.names.Names.Direct, tls.Disabled,
+        realm.pretend.Diary.Live, realm.pretend.Voice, realm.pretend.NoBell, realm.app.inbox.Inbox.Live("one"), std.sys.Clock.Live,
+        std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Null,
+    } {
+        let listener = realm.pretend.port()?
+        defer std.sys.Net.close_quiet(move listener)
+        let config = way(listener)?
+        provide { Live(config, [7; 32]) } {
+            scope {
+                let redis: std.tasks.Task<(), std.tasks.NoError> = fork { serve(listener) }
+                let (pattern, channels) = realm.online.live.others.channels("one")
+                let ear: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    provide { Noted } { provide { realm.app.messages.Ear("one") } { listen(config, pattern, channels) } }
+                }
+                assert realm.pretend.told_until("listens true").ends_with("listens true")
+                assert !realm.link.Redis.is_over()
+                realm.link.Redis.part()
+                // After this nobody can hear anything that the last look would miss.
+                assert realm.link.Redis.is_over() && realm.pretend.told() == "listens false"
+                ear.join_ok()
+                // Now nobody listens, so it costs no time.
+                let since = std.sys.Clock.now()
+                realm.link.Redis.part()
+                assert std.sys.Clock.now() - since < PARTING
+                redis.cancel()
+            }
+        }
+    }
+}
+
 test "the start waits for a Redis that begins at the same time" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, World } {
         let listener = realm.pretend.port()?
@@ -716,6 +757,7 @@ test "the start waits for a Redis that begins at the same time" {
 layer Addresses(all: Vec<str>): realm.names.Names {
     fn find(name: str, kind: realm.names.Kind, end: u64) -> Option<Vec<str>> { .Some(all.clone()) }
     fn work(kind: realm.names.Kind) {}
+    fn more() -> bool { false }
 }
 
 /// Whether the Redis at one of these addresses lets us in within two seconds.
@@ -756,6 +798,32 @@ test "a silent address leaves time for the next one" {
             say("AUTH", "-WRONGPASS pw\r\n")
             assert enters(config, ["127.0.0.1", "127.0.0.2"]) == .Err(.Password("WRONGPASS"))
             assert std.sys.Clock.Test.reading() == 3 * SECOND
+            redis.cancel()
+        }
+    }
+}
+
+/// So much time passes until somebody reads the answer.
+layer Tardy: std.sys.Net needs { std.sys.Net, std.sys.Clock.TestControl } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } {
+        let count = std.sys.Net.recv_upto(fd, mut into, max)?
+        std.sys.Clock.Test.advance(std.time.seconds(3))
+        count
+    }
+    ..
+}
+
+test "an address that lets us in too late is not a broken one" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World } {
+        let listener = realm.pretend.port()?
+        defer std.sys.Net.close_quiet(move listener)
+        let config = way(listener)?
+        scope {
+            let redis: std.tasks.Task<(), std.tasks.NoError> = fork { provide { std.sys.Net.Live } { serve(listener) } }
+            say("AUTH", "+OK\r\n:1\r\n")
+            assert enters(config, ["127.0.0.1"]) == .Err(.Broken)
+            say("AUTH", "+OK\r\n:1\r\n")
+            assert (provide { Tardy } { enters(config, ["127.0.0.1"]) }) == .Err(.Late)
             redis.cancel()
         }
     }

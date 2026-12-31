@@ -94,6 +94,33 @@ test "a note reaches all devices, page after page" {
 }
 
 @timeout(ms: 60000)
+test "a page and its devices share a connection" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, Wide, realm.push.Push.Live(.Some("key")),
+        realm.https.Trust.Live(realm.pretend.web.trusts(realm.pretend.web.AUTHORITY)),
+    } {
+        let new = realm.pretend.Rule { begins: realm.sql.SETTINGS.clone(), reply: .Rows([]), word: "new" }
+        let lines = sends([new.clone()], [answers(201), answers(201)], .Any, 3)
+        assert lines == ["new", "page", "devices", "POST /d1", "POST /d2"]
+        // The second try has a connection of its own, and the devices come from that one.
+        let lines = sends([new.clone(), page_is(.Refused("57P03"), 1)], [answers(201), answers(201)], .Any, 3)
+        assert lines == ["new", "page", "new", "page", "devices", "POST /d1", "POST /d2"]
+    }
+}
+
+test "every note has its own number" {
+    provide { realm.push.Push.Live(.Some("key")) } {
+        let first = realm.push.Note.new(.Appeared, [])
+        let second = realm.push.Note.new(.Appeared, [])
+        assert first.number != second.number
+        // The pages of the second one don't wait for the devices of the first one.
+        assert !realm.https.queue.belongs(realm.push.Job.turn(.Post { note: move first, device: somebody() }), second.number)
+    }
+}
+
+fn somebody() -> realm.push.Device { realm.push.Device { player: "", id: "", endpoint: "", service: "", p256dh: "", auth: "" } }
+
+@timeout(ms: 60000)
 test "what doesn't arrive stands in the log, unless the device is gone" {
     provide {
         std.tasks.Tasks = std.tasks.PoolTasks, Wide, realm.push.Push.Live(.Some("key")),

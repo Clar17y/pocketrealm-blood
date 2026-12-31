@@ -1,5 +1,9 @@
 const TWICE: str = "INSERT INTO rattle.example(id,n) VALUES(1,0)"
 
+/// What the trial hears of if it is undone.
+const STEP: u64 = 1
+const ACTION: u64 = 2
+
 /// A step that the database refuses leaves the rest of the action as it was. What begins with `>` is meant for the trial.
 fn Example.aside(me: Example, mut tx: realm.works.Tx, attempt: u64) -> realm.works.Done
     needs { realm.works.Log, realm.sql.Database, realm.parts.rounds.orders.Book, realm.parts.office.wheel.Drawn, std.sys.Stdio }
@@ -11,14 +15,14 @@ fn Example.aside(me: Example, mut tx: realm.works.Tx, attempt: u64) -> realm.wor
         let refused = tx.aside({ mut tx => try {
             let _ = tx.ask("UPDATE rattle.example SET n = n + 10 WHERE id = 1", [])?
             tx.after_commit(.Say("> wrong delivery"))
-            tx.if_undone(.Number("step"))?
+            tx.if_undone(.Number(STEP))?
             let _ = tx.ask(TWICE, [])?
             "wrong result"
         } })?
         assert refused.is_none()
     }
     tx.after_commit(.Say("> saved once"))
-    tx.if_undone(.Number("action"))?
+    tx.if_undone(.Number(ACTION))?
     if me.name == "aside" {
         // What was asked for before this step stays.
         let refused = tx.aside({ mut tx => try {

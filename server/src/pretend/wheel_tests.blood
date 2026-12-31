@@ -191,7 +191,7 @@ fn drawn(table: Option<str>, number: Option<i32>) -> Draw needs { Drawn, realm.p
     let last = realm.pretend.Keys.get(SHOWN).map({ move phase => bytes(phase) })
     let table = table.clone()
     let draw = Draw.new(round("r", 60_000), table.map({ move text => bytes(text) }), last)
-    if number is .Some(number) { Drawn.note("r", number) }
+    if number is .Some(number) { Drawn.note(draw.name, number) }
     draw
 }
 
@@ -242,6 +242,25 @@ test "without a certain end the lock stays" {
         assert realm.pretend.told() == ""
         assert realm.pretend.Keys.get(ROUND) == .Some(table.clone())
         assert realm.pretend.Keys.get("roulette:lock:r") == .Some("1")
+    }
+}
+
+test "two draws of one round keep their numbers apart" {
+    let (redis, table) = (realm.link.Store {}, text("r", 60_000))
+    provide { World, realm.parts.rounds.orders.Book.Live } {
+        realm.pretend.Keys.put(ROUND, table)
+        // The lock of the first one has run out while its transaction is still under way. The second one ends without a number.
+        let first = drawn(.Some(table.clone()), .Some(5))
+        let second = drawn(.Some(table.clone()), .None)
+        second.finish(redis, true)
+        assert realm.pretend.told() == "" && realm.pretend.Keys.get(LAST).is_none()
+        // The end of the one says nothing about the other.
+        Drawn.note(second.name, 7)
+        realm.works.Undo.Number(second.name).end(true)
+        first.finish(redis, true)
+        assert realm.pretend.Keys.get(LAST) == .Some(round("r", 60_000).text(.Some(5)))
+        // Both are forgotten now.
+        assert Drawn.take(first.name).is_none() && Drawn.take(second.name).is_none()
     }
 }
 

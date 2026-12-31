@@ -7,7 +7,12 @@ namespace realm.names
 @derive(Copy, Eq)
 enum Kind { Own, Foreign }
 
-/// So long the last addresses can stand in for a lookup that takes too long, in nanoseconds.
+/// So many names of players the server looks up at a time. A name server that never answers keeps a task for up to half a
+/// minute, much longer than a notification waits for it. This is enough if all of them meet only such names.
+const MOST: u64 = 64
+
+/// So long the last addresses can stand in for a lookup that takes too long, in nanoseconds. Services outside get them too.
+/// Whoever is there now has to show the right certificate in any case.
 const KNOWN: u64 = 30_000_000_000
 /// Whoever has less time for a connection may fail although everything is well.
 const ENOUGH: u64 = 100_000_000
@@ -28,6 +33,8 @@ struct Lookup {
     found: Vec<str>,
     ended: Option<u64>,
     took: u64,
+    /// The last answer came when nobody waited any more.
+    is_unread: bool,
 }
 
 /// Whether the last result may still count.
@@ -44,15 +51,18 @@ fn Lookup.end(mut me: Lookup, move found: Vec<str>, now: u64) {
     }
     me.begun = .None
     me.is_taken = false
+    me.is_unread = me.waiting == 0
     me.count += 1
 }
 
-struct Book { lookups: Vec<Lookup> }
+/// `tasks` is the number of those that look up names of players.
+@derive(Default)
+struct Book { lookups: Vec<Lookup>, tasks: u64 }
 
 fn Book.place(mut me: Book, name: str, kind: Kind) -> u64 {
     if me.lookups.find_index({ x => x.kind == kind && x.name == name }) is .Some(i) { return i }
     me.lookups.push(Lookup {
-        name: name.clone(), kind, waiting: 0, begun: .None, is_taken: false, count: 0, found: [], ended: .None, took: 0,
+        name: name.clone(), kind, waiting: 0, begun: .None, is_taken: false, count: 0, found: [], ended: .None, took: 0, is_unread: false,
     })
     me.lookups.len() - 1
 }
@@ -63,11 +73,15 @@ struct Wait { kind: Kind, count: u64, spare: u64 }
 
 /// A new answer always comes first, because the host may have moved. But if the last one took longer than this question
 /// can wait, or if the new one has been under way for so long, it gets only half of the time, and then the last one counts.
+/// An answer that came between two questions counts for the next one at once, as if that one had waited for it.
 /// The second part says that a task has something to do.
 fn Book.ask(mut me: Book, name: str, kind: Kind, now: u64, end: u64) -> (Wait, bool) {
     let i = me.place(name, kind)
     me.lookups[i].waiting += 1
     let is_new = me.lookups[i].begun.is_none()
+    if std.mem.replace(mut me.lookups[i].is_unread, false) && is_new && me.lookups[i].is_known(now) {
+        return (Wait { kind, count: me.lookups[i].count - 1, spare: 0 }, false)
+    }
     if is_new { me.lookups[i].begun = .Some(now) }
     let left = end.saturating_sub(now)
     let took = std.num.max(me.lookups[i].took, now.saturating_sub(me.lookups[i].begun ?? now))
@@ -116,11 +130,20 @@ fn Book.end(mut me: Book, name: str, kind: Kind, move found: Vec<str>, now: u64)
     me.tidy(i)
 }
 
+/// Whether a name of a player finds no free task. Then this counts one more.
+fn Book.grows(mut me: Book) -> bool {
+    let is_short = me.tasks < me.lookups.count({ x => x.kind == .Foreign && x.begun.is_some() })
+    if is_short { me.tasks += 1 }
+    is_short
+}
+
 shareable service Names {
     /// Every address of a host. An empty list says that nobody knows the name, `.None` that there is no answer in time.
     fn find(name: str, kind: Kind, end: u64) -> Option<Vec<str>>;
     /// Looks up names of this kind until somebody cancels the task.
     fn work(kind: Kind);
+    /// Waits until the names of players need one more task. False if somebody cancels the wait.
+    fn more() -> bool;
 }
 
 layer Names.Live: Names needs { std.sys.Clock, std.sys.Dns } {
@@ -130,11 +153,16 @@ layer Names.Live: Names needs { std.sys.Clock, std.sys.Dns } {
     defer end_signals(move own)
     let foreign: std.sync.Channel<bool> = signals()
     defer end_signals(move foreign)
+    let short: std.sync.Channel<bool> = signals()
+    defer end_signals(move short)
 
     fn find(name: str, kind: Kind, end: u64) -> Option<Vec<str>> {
         let start = std.sys.Clock.now()
         let (wait, is_new) = book.with_mutex({ mut book => book.ask(name, kind, start, end) })
-        if is_new { let _ = if kind == .Own { own.try_send(true) } else { foreign.try_send(true) } }
+        if is_new {
+            let _ = if kind == .Own { own.try_send(true) } else { foreign.try_send(true) }
+            if kind == .Foreign { let _ = short.try_send(true) }
+        }
         let nap = SHORTEST
         let found: Option<Vec<str>> = loop {
             let now = std.sys.Clock.now()
@@ -165,18 +193,37 @@ layer Names.Live: Names needs { std.sys.Clock, std.sys.Dns } {
             }
         }
     }
+
+    fn more() -> bool {
+        while !(book.with_mutex({ mut book => book.grows() })) { if (try short.recv()).is_err() { return false } }
+        true
+    }
 }
 
-fn no_book() -> std.sync.Shared<std.sync.Mutex<Book>> { std.sync.Shared.new_mutex(Book { lookups: [] }) }
+/// Looks up the names of players, with one more task whenever a name finds all of them busy, up to `most`.
+fn work_for_players(most: u64) needs { Names, std.tasks.Tasks } {
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u64..most {
+            if !Names.more() { break }
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { Names.work(.Foreign) }
+            tasks.push_linear(move task)
+        }
+        for task in move tasks { task.join_ok() }
+    }
+}
+
+fn no_book() -> std.sync.Shared<std.sync.Mutex<Book>> { std.sync.Shared.new_mutex(Book.default()) }
 
 fn signals() -> std.sync.Channel<bool> { std.sync.Channel.new<bool>(16) }
 
 fn end_signals(move news: std.sync.Channel<bool>) { std.sync.Channel.release(move news) }
 
-/// For the start and for short commands, when there are no tasks yet. Whoever asks looks the name up and waits.
+/// For short commands without other tasks. Whoever asks looks the name up and waits as long as it takes.
 layer Names.Direct: Names needs { std.sys.Dns } {
     fn find(name: str, kind: Kind, end: u64) -> Option<Vec<str>> { .Some(std.sys.Dns.resolve(name) ?? []) }
     fn work(kind: Kind) {}
+    fn more() -> bool { false }
 }
 
 /// All addresses of a host in the settings, which may be an address itself. None if there is no answer until `end`.

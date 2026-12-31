@@ -110,16 +110,16 @@ fn Request.run(me: Request, mut tx: realm.works.Tx) -> realm.works.Done
 
 /// What the owner of the server has set for the bot.
 shareable service Links {
+    /// Only the first time counts.
     fn set(new: Settings);
     fn settings() -> Settings;
 }
 
 layer Links.Live: Links {
-    let kept: std.sync.Shared<std.sync.Mutex<Settings>> =
-        std.sync.Shared.new_mutex(Settings { secret: "", web: "", rankings: 0 })
+    let kept: std.sync.Shared<std.sync.Mutex<Option<Settings>>> = std.sync.Shared.new_mutex(Option<Settings>.None)
 
-    fn set(new: Settings) { kept.with_mutex({ mut s => s = new.clone() }) }
-    fn settings() -> Settings { kept.with_mutex({ mut s => s.clone() }) }
+    fn set(new: Settings) { kept.with_mutex({ mut s => if s.is_none() { s = .Some(new.clone()) } }) }
+    fn settings() -> Settings { kept.with_mutex({ mut s => s.clone() }) ?? Settings { secret: "", web: "", rankings: 0 } }
 }
 
 fn settings() -> Settings needs { Links } { Links.settings() }

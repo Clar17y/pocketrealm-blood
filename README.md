@@ -46,8 +46,9 @@ They are those of the Rattle server (`realm/online/HOSTING.md` there), with thes
 - `channel_binding=require` in `DATABASE_URL` is refused, because Blood's package for PostgreSQL lacks it. Remove that option from
   an address that Neon shows. The server still checks the certificate and the name of the host.
 - Each worker needs a thread of its own. If the system gives too few, the server says so and doesn't start. Browser push takes
-  16 more threads, 8 of them only to look up names.
-- The server keeps more open files for itself, 184 with the usual settings. Under a low limit it takes fewer visitors.
+  17 more threads, and up to 56 others while a name server doesn't answer.
+- The server keeps more open files for itself, about 190 with the usual settings and 128 more with browser push. Under a low
+  limit it takes fewer visitors.
 
 Encrypted connections speak TLS 1.3 only, like those of the Rattle server. The package behind them uses AWS-LC, but nobody has
 audited the package itself yet, and the same holds for the P-256 code that push messages need.

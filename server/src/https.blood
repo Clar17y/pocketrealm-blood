@@ -153,7 +153,7 @@ fn Reading.header(mut me: Reading, line: str) fails { Broken } {
     me.headers.push((move key, move value))
 }
 
-/// What follows the headers.
+/// What follows the headers. An answer that says 204 or 304 has no body, whatever it says about the length.
 fn Reading.next(mut me: Reading) -> Stage fails { Broken } {
     if me.status >= 100 && me.status < 200 {
         if me.status == 101 || me.interim >= INTERIM || me.is_chunked || me.length.is_some() { fail Broken {} }
@@ -163,8 +163,9 @@ fn Reading.next(mut me: Reading) -> Stage fails { Broken } {
     }
     match me.length {
         .Some(_) if me.is_chunked => fail Broken {}
+        _ if me.status == 204 || me.status == 304 => .Done
         .Some(length) => .Whole(length)
-        .None => if me.is_chunked { .Size } else if me.status == 204 { .Done } else { .Open }
+        .None => if me.is_chunked { .Size } else { .Open }
     }
 }
 
@@ -301,6 +302,16 @@ fn wait(mut poller: std.sys.Poller, fd: i32, writes: bool, end: u64) -> bool nee
     } catch { _ => false }
 }
 
+/// Hears nothing after the end. The package for encryption reads on by itself as long as something comes that is not for us,
+/// so whoever always has something to say could keep a task for ever.
+layer Until(end: u64): std.sys.Net needs { std.sys.Net, std.sys.Clock } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } {
+        if std.sys.Clock.now() >= end { fail std.sys.io(.TimedOut, "answer") }
+        std.sys.Net.recv_upto(fd, mut into, max)?
+    }
+    ..
+}
+
 /// A socket that never holds anybody up, and what watches it.
 fn watch(fd: std.os.Fd) -> Option<std.sys.Poller> needs { std.sys.Net, std.sys.Poll } {
     if (try std.sys.Net.set_nonblocking(fd, true)).is_err() { return .None }
@@ -342,22 +353,32 @@ fn Host.shake(me: Host, move fd: std.os.Fd, mut poller: std.sys.Poller, end: u64
     }
 }
 
+/// Sends what still waits in the stream. False if that takes too long.
+fn is_flushed(mut line: tls.io.Stream, mut poller: std.sys.Poller, end: u64) -> bool needs { Road, tls.Tls } {
+    let raw = line.borrow_fd().raw_fd()
+    while line.wants_write() {
+        match line.flush() {
+            .Done => ()
+            .Pending => if !wait(mut poller, raw, true, end) { return false }
+            .Failed { .. } => return false
+        }
+    }
+    true
+}
+
 /// Sends everything and reads the answer.
 fn talk(move stream: tls.io.Stream, mut poller: std.sys.Poller, head: str, body: [u8], end: u64) -> Option<Answer>
     needs { Road, tls.Tls } {
     let raw = stream.borrow_fd().raw_fd()
     let reading = Reading.new(LARGEST)
-    let (line, sent) = stream.write_pair(head, body)
-    let is_sent = sent is .Moved { .. }
+    // The stream takes nothing new before the last words of the handshake are out.
+    let (line, is_sent): (tls.io.Stream, bool) = if !is_flushed(mut stream, mut poller, end) { (move stream, false) } else {
+        let (line, sent) = stream.write_pair(head, body)
+        (move line, sent is .Moved { .. })
+    }
     let (line, is_read): (tls.io.Stream, bool) = if !is_sent { (move line, false) } else {
         loop (line: tls.io.Stream = move line) {
-            if line.wants_write() {
-                match line.flush() {
-                    .Done => continue(move line)
-                    .Pending => if wait(mut poller, raw, true, end) { continue(move line) } else { break (move line, false) }
-                    .Failed { .. } => break (move line, false)
-                }
-            }
+            if !is_flushed(mut line, mut poller, end) { break (move line, false) }
             let plain = std.bytes.Bytes.new()
             let (line, flow) = line.read(mut plain)
             match flow {
@@ -408,13 +429,14 @@ fn Host.exchange(me: Host, ask: Ask, limit: realm.carry.Span, transfer: Option<r
             .None
         }
         .Some(poller) => {
-            let answer: Option<Answer> = match move me.shake(move fd, mut poller, end) {
+            let opened: Option<tls.io.Stream> = provide { Until(end) } { me.shake(move fd, mut poller, end) }
+            let answer: Option<Answer> = match move opened {
                 .Some(stream) => {
                     let end = match transfer {
                         .Some(time) => std.sys.Clock.now().saturating_add(time.ns)
                         .None => end
                     }
-                    talk(move stream, mut poller, head, ask.body, end)
+                    provide { Until(end) } { talk(move stream, mut poller, head, ask.body, end) }
                 }
                 .None => .None
             }
