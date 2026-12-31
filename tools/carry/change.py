@@ -6,7 +6,7 @@ A value inside a variant can't be changed in place either: the variant is taken 
 
 import re
 
-from base import Apart, Stuck, V, braces, brief, cat, group, is_never, is_ref, is_unit, nodes, plain, variant, word
+from base import Apart, Early, Stuck, V, braces, brief, cat, group, is_never, is_ref, is_unit, nodes, plain, variant, word
 from infer import UNIT, Ty, short, strip
 from program import Def
 from spell import ATOMS, CONNECTION, ROOT
@@ -50,6 +50,37 @@ def leaves_loop(body):
                 return True
             todo.extend(v for _, v in x.parts())
     return False
+
+
+STEP = r"\.(?:r#)?\w+|\[[^\[\]]*\]"
+
+
+def without_texts(text):
+    """Blood code without comments and texts, but with what stands in the holes of the texts."""
+    holes = lambda m: '""' + " ".join(re.findall(r"\$\{[^}]*|\$\w+", m.group(0)))
+    return re.sub(r"//[^\n]*", "", re.sub(r'(?s)""".*?"""|"(?:\\.|[^"\\])*"', holes, text))
+
+
+def uses(text, place):
+    """Whether some code looks at a place, at something inside it or at the whole that it is a part of."""
+    head = re.match(r"(?:r#)?\w+", place).group(0)
+    own = re.findall(STEP, place[len(head):])
+    for m in re.finditer(rf"(?<![\w.#]){re.escape(head)}(?![\w#]|:)((?:{STEP})*)(\()?", without_texts(text)):
+        steps = re.findall(STEP, m.group(1))
+        if m.group(2) and steps:
+            steps.pop()
+        if all(a == b or a[0] == b[0] == "[" for a, b in zip(own, steps)):
+            return True
+    return False
+
+
+class Out(list):
+    """The lines that put back what was taken out. `at` is the statement that is being written meanwhile."""
+
+    def __init__(self, lines):
+        super().__init__(lines)
+        self.places = [m.group(1) for x in lines for m in re.finditer(r"(?:^|\{ )((?:r#)?\w[^={}\n]*?) = ", x, re.M)]
+        self.back, self.at = False, None
 
 
 class Changes:
@@ -284,7 +315,7 @@ class Changes:
         self.hold(p.local, V(name, "mut", p.local.ty))
         value = name if self.blood_copy(t) else "move " + name
         rows = [f"{'_' if i == len(s.chosen) - 1 else i} => {{ {x.place} = {value} }}" for i, x in enumerate(s.chosen)]
-        self.open.append([f"match {which} " + braces(rows, 0)])
+        self.open.append(Out([f"match {which} " + braces(rows, 0)]))
         return [f"let ({which}, {name}): (u64, {self.ty(t)}) = {text}"]
 
     def lends(self, n):
@@ -340,7 +371,30 @@ class Changes:
 
     def leaving(self, depth):
         """The lines that put back everything that was taken out since then."""
-        return [x for group in reversed(self.open[depth:]) for x in group]
+        return [x for group in reversed(self.open[depth:]) if not group.back for x in group]
+
+    def ready(self, s, level):
+        """Before a statement: the lines that put back what it needs as a whole."""
+        out = []
+        for group in reversed(self.open[level:]):
+            group.at = s
+            if not group.back and any((s, x) in self.early for x in group.places):
+                out += group
+                group.back = True
+        return out
+
+    def in_place(self, lines, count):
+        """The lines of a statement, if everything that it uses is in its place. Otherwise the function starts again."""
+        for group in self.open[:count]:
+            if group.back:
+                continue
+            # Before a statement that leaves, the part is put back already.
+            own = {x.strip() for text in group for x in text.split("\n")}
+            text = "\n".join(x for text in lines for x in text.split("\n") if x.strip() not in own)
+            for x in group.places:
+                if uses(text, x):
+                    raise Early(group.at, x)
+        return lines
 
     def closed(self, out, depth, mode, unit=False):
         """The end of a block that has taken something out. The value of the block is worked out before it goes back."""
@@ -362,8 +416,9 @@ class Changes:
     def guarded(self, first, n, mode):
         """The lines behind a condition, with what the condition took apart put together at the end."""
         depth = len(self.open)
-        self.open += self.puts
+        self.open += [Out(x) for x in self.puts]
         self.puts = []
+        self.level = depth
         return first + self.finish(self.lines(n, mode), depth, n, mode)
 
     def finish(self, out, depth, n, mode):
@@ -570,4 +625,4 @@ class Changes:
         return getattr(t, "name", None)
 
 
-__all__ = ["Changes", "DESK"]
+__all__ = ["Changes", "DESK", "Out"]

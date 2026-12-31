@@ -498,7 +498,7 @@ class Library:
         if name in ("reserve", "shrink_to_fit"):
             return V("()", "temp", UNIT)
         if name == "extend":
-            self.pre += self.each(n.args[0], lambda x: [f"{b}.push_char({brief(self.lent(x))})" if cat(x.ty) == "char" else f"{b}.push({brief(self.lent(x))})"])
+            self.pre += self.each(n.args[0], lambda x: [f"{b}.push_char({self.said(brief(self.lent(x)), x.ty)})" if cat(x.ty) == "char" else f"{b}.push({brief(self.lent(x))})"])
             return V("()", "temp", UNIT)
         if name in ("chars", "bytes", "split", "lines", "char_indices", "split_whitespace", "rsplit", "splitn", "encode_utf16", "split_ascii_whitespace"):
             return self.iterator(n)

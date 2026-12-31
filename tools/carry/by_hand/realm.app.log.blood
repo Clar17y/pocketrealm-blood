@@ -1,0 +1,15 @@
+namespace realm.app.log
+
+fn configure() needs { realm.works.Log, std.sys.Env, std.sys.Stdio } fails { realm.carry.Why } {
+    let usual = if std.sys.Env.var("NODE_ENV") == .Some("production") { "info" } else { "debug" }
+    let name = realm.app.settings.read("LOG_LEVEL", usual)?
+    let names: Vec<str> = ["trace", "debug", "info", "warn", "error", "fatal", "silent"]
+    realm.works.Log.set(names.find_index({ it => it == name }) ??
+        fail realm.carry.Why { text: "LOG_LEVEL needs trace, debug, info, warn, error, fatal or silent." })
+}
+
+fn Trace.write(me: Trace, status: u16, code: str, failure: Option<realm.works.Failure>)
+    needs { realm.works.Log, std.sys.Clock, std.sys.Stdio } {
+    if !realm.works.enabled(realm.works.ERROR) { return }
+    say(realm.carry.trim_end(me.line(realm.works.clock(), status, code, failure)))
+}

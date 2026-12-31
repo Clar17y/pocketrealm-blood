@@ -7,6 +7,20 @@ with its head tells the translation about its types.
 ONLINE = "realm/online/"
 
 EDITS = {
+    ONLINE + "app/src/entry.rt": [
+        # Functions that can fail can't stand in a list. The owners are asked one after another.
+        ("""fn action(parts: &[Part], route: &Route,""", """fn action(route: &Route,"""),
+        ("""    if let Some(part) = parts.iter().find(|part| (part.handles)(route)) {
+        if let Some(action) = (part.route)(route, &input, claims, id, seed)? { return Ok(action); }
+    }
+""", ""),
+        ("let act = action(PARTS, a.route,", "let act = action(a.route,"),
+        # Blood doesn't let a borrowed text go to a function that keeps a copy.
+        ("""            let sender = a.claims.as_ref().ok_or_else(internal)?;
+            return Ok(Dispatch::Do(onlinehall::refused_log(sender, guild,""", """            let guild = guild.clone();
+            let sender = a.claims.as_ref().ok_or_else(internal)?;
+            return Ok(Dispatch::Do(onlinehall::refused_log(sender, &guild,"""),
+    ],
     ONLINE + "parts/office/src/admin.rt": [
         # The answers of the last ten minutes belong to a service.
         ("""        if let Ok(cache) = BALANCES.lock() {
@@ -126,6 +140,27 @@ fn middle(token: &[u8]) -> Option<&[u8]> {
 fn authenticate("""),
         ("token.split(|b| *b == b'.').nth(1)?", "middle(token)?"),
         ("let seconds: u64 = (*end).cast();", "let seconds: u64 = *end as u64;"),
+    ],
+    # A link that is about to change is taken out of its session. It has to be back when the session goes on.
+    ONLINE + "live/src/transport.rt": [
+        ("let Some(link) = &mut self.link else { return Err(1002); };", "let Some(link) = &self.link else { return Err(1002); };"),
+        ("""                    link.probe = true;
+                    link.send(frames::TEXT, b"3probe", ctx);
+""", """                    link.send(frames::TEXT, b"3probe", ctx);
+                    if let Some(link) = &mut self.link { link.probe = true; }
+"""),
+        ("            let result = match link.reader.read(bytes) {\n", "            let read = link.reader.read(bytes);\n            let result = match read {\n"),
+        ("""                    link.held = if control {
+                        link.held.saturating_add(n).saturating_sub(message.bytes.len().saturating_add(6))
+                    } else { 0 };
+""", """                    if let Some(link) = &mut self.link {
+                        link.held = if control {
+                            link.held.saturating_add(n).saturating_sub(message.bytes.len().saturating_add(6))
+                        } else { 0 };
+                    }
+"""),
+        ("                    link.held = link.held.saturating_add(bytes.len());\n",
+         "                    if let Some(link) = &mut self.link { link.held = link.held.saturating_add(bytes.len()); }\n"),
     ],
     ONLINE + "live/src/others.rt": [
         ("Some((*it).cast())", "Some(*it as u64)"),

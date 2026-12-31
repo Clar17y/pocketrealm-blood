@@ -24,11 +24,16 @@ ATOMS = {"AtomicBool": "bool", "AtomicU64": "u64", "AtomicUsize": "u64", "Atomic
 HOMES = {
     "realm/json": "json", "realm/online/works": "works", "realm/online/base": "sql",
     "realm/online/link": "link", "realm/online/door": "door", "realm/online/https": "https",
-    "realm/online/limits/waits": "waits", "realm/online/push": "push", "realm/online/mail": "post", "realm/foreign/openrattle/postgres": "sql", "realm/foreign/openrattle/crypto": "crypto",
+    "realm/online/limits/waits": "waits", "realm/online/push": "push", "realm/online/mail": "post",
+    "realm/foreign/openrattle/postgres": "sql", "realm/foreign/openrattle/crypto": "crypto", "realm/online/app": "app",
 }
 
 # Modules of these packages that are carried over all the same.
-CARRIED = {"realm/online/link": ("address", "queue"), "realm/online/door": ("wire",)}
+CARRIED = {"realm/online/link": ("address", "queue"), "realm/online/door": ("wire",),
+           "realm/online/app": ("entry", "log", "chat", "messages", "schedule", "settings")}
+
+# The hand-written modules of these packages keep their own names too.
+WHOLE = {"realm/online/app"}
 
 # Packages whose folder has the same name as another one.
 OWN_NAMES = {"chamber": "chamber", "discorddesk": "parts.discord.rules"}
@@ -62,7 +67,7 @@ def namespace(mod):
     else:
         d = d.split("/public/", 1)[-1]
         if d in HOMES:
-            own = mod.path[1:2] if set(mod.path[1:2]) & set(CARRIED.get(d, ())) else []
+            own = mod.path[1:2] if d in WHOLE or set(mod.path[1:2]) & set(CARRIED.get(d, ())) else []
             return ".".join([ROOT, HOMES[d], *map(word, own)])
         parts = d.split("/")
     parts = [x for x in parts if x]

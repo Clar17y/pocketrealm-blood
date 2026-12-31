@@ -1,0 +1,71 @@
+/// The connections to Redis.
+namespace realm.link.live
+
+/// One connection for each command.
+layer Plain(config: redis.Config): realm.link.Redis
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let secret: str = fresh()
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn ask(words: [Vec<u8>], within: u64) -> realm.link.Answer fails { realm.link.Away } { asked(config, words, within)? }
+    fn send(move words: Vec<Vec<u8>>) { let _ = try asked(config, words, realm.link.PATIENCE) }
+    fn publish_now(channel: str, body: [u8]) {
+        let words: Vec<Vec<u8>> = [std.bytes.of_str("PUBLISH"), std.bytes.of_str(channel), body.to_vec()]
+        let _ = try asked(config, words, realm.link.PATIENCE)
+    }
+    fn token() -> str {
+        let text = std.bytes.of_str(secret)
+        text.push_u64_be(count.fetch_add(1, .SeqCst))
+        std.text.to_hex(realm.crypto.sha256(text)[..].to_vec())
+    }
+}
+
+/// What nobody can guess in the names of this program's locks. Without random numbers the time has to do.
+fn fresh() -> str needs { std.sys.Clock, std.sys.Random } {
+    match try realm.crypto.array_32() {
+        .Ok(bytes) => std.text.to_hex(bytes[..].to_vec())
+        .Err(_) => "${std.sys.Clock.now()}"
+    }
+}
+
+fn asked(config: redis.Config, words: [Vec<u8>], within: u64) -> realm.link.Answer
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { realm.link.Away } {
+    provide { realm.sql.Until(std.sys.Clock.now().saturating_add(within)) } {
+        try { once(config, words)? } catch { _ => fail realm.link.Away {} }
+    }
+}
+
+fn once(config: redis.Config, words: [Vec<u8>]) -> realm.link.Answer
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { redis.Error, realm.link.Away } {
+    let client = redis.Client.connect(config)?
+    let args: Vec<redis.Arg> = [redis.Arg.Bytes(word.clone()) for word in words]
+    let value = try client.cmd(args)
+    client.close()
+    read(value?)?
+}
+
+fn read(move value: redis.Value) -> realm.link.Answer fails { realm.link.Away } {
+    match move value {
+        .Null => .Nothing
+        .SimpleString(text) => .Text(std.bytes.of_str(text))
+        .Int(number) => .Number(number)
+        .Bulk(bytes) => .Text(move bytes)
+        .Array(values) => {
+            let list: Vec<realm.link.Answer> = []
+            for value in move values { list.push(read(move value)?) }
+            .List(move list)
+        }
+        _ => fail realm.link.Away {}
+    }
+}
+
+/// How this program signs in. All waits get their limits from `ask`, but the package needs numbers other than zero for
+/// that.
+fn config(address: realm.link.address.Address) -> redis.Config {
+    redis.Config {
+        host: address.host.clone(), port: address.port, password: address.password.clone(), protocol: .Resp2,
+        tls: if address.secure { .Require } else { .Disable }, connect_timeout_ms: 5_000, read_timeout_ms: 5_000, write_timeout_ms: 5_000,
+    }
+}

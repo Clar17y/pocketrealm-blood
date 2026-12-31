@@ -165,14 +165,14 @@ needs {
     }
 }
 
-// Blood's package waits for an answer as long as it takes, so this ends the wait. The package then gives up the
-// connection.
-priv layer Until(end: u64): std.sys.Poll needs { std.sys.Poll, std.sys.Clock } {
+/// Blood's packages for PostgreSQL and Redis wait for an answer as long as it takes, so this ends the wait. The package
+/// then gives up the connection.
+layer Until(end: u64): std.sys.Poll needs { std.sys.Poll, std.sys.Clock } {
     fn wait(
         mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>,
     ) -> u64 fails { std.sys.IoError } {
         let now = std.sys.Clock.now()
-        if now >= end { fail std.sys.io(.TimedOut, "database") }
+        if now >= end { fail std.sys.io(.TimedOut, "answer") }
         std.sys.Poll.wait(mut p, mut out, .Some(std.num.min(timeout_ns ?? end - now, end - now)))?
     }
     ..

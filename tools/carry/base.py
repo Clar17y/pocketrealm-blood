@@ -81,6 +81,23 @@ class Apart(Exception):
         self.p = p
 
 
+class Lent(Exception):
+    """A view was found with the help of something that is given away while the view is still in use. In Blood such a
+    view counts as one of both, so it has to be a copy."""
+
+    def __init__(self, p):
+        super().__init__("a view of something that is given away")
+        self.p = p
+
+
+class Early(Exception):
+    """A value is used while a part of it is taken out. The part has to be back in its place before that statement."""
+
+    def __init__(self, at, place):
+        super().__init__(f"{place} is used while a part of it is taken out")
+        self.at, self.place = at, place
+
+
 # A variant whose owner may be left out where the type is known.
 OPEN, SHUT = "\ue000", "\ue001"
 # Behind a `?` that asks something stored. No `try` around it can catch that failure.

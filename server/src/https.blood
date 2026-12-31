@@ -1,0 +1,25 @@
+/// The addresses of services outside. The calls to them follow with the first area that needs one.
+namespace realm.https
+
+/// Where a service may live. A browser names its push service itself, so that has to be a public place.
+@derive(Copy, Eq)
+enum Reach { Any, Public }
+
+/// An address, or a name that a certificate can have.
+fn valid_host(host: str) -> bool {
+    if (try std.sys.IpAddr.parse(host)).is_ok() { return true }
+    let name = realm.carry.bytes(host)
+    if name.is_empty() || name.len() > 253 { return false }
+    if !std.slice.all(name, { c => std.text.is_ascii_alnum(c) || c == '-' || c == '.' || c == '_' }) { return false }
+    // An address in one of its short forms is not a name.
+    if host.contains(".") && std.slice.all(name, { c => std.text.is_ascii_digit(c) || c == '.' }) { return false }
+    for label in std.text.split(host, ".") { if label.is_empty() || label.len() > 63 { return false } }
+    true
+}
+
+fn valid_url(url: str) -> bool {
+    match realm.online.https.pure.endpoint(url) {
+        .Some(place) => valid_host(place.1)
+        .None => false
+    }
+}

@@ -72,17 +72,12 @@ fn insert<T>(mut v: Vec<T>, i: u64, move x: T) {
     assert done
 }
 
-fn remove<T: std.Clone>(mut v: Vec<T>, i: u64) -> T {
-    let x = v[i].clone()
-    let _ = v.try_remove(i)
-    x
-}
+fn remove<T>(mut v: Vec<T>, i: u64) -> T { v.try_remove(i) ?? { assert false } }
 
 /// The last item takes the free place.
-fn swap_remove<T: std.Clone>(mut v: Vec<T>, i: u64) -> T {
-    let n = v.len() - 1
-    v.swap(i, n)
-    remove(mut v, n)
+fn swap_remove<T>(mut v: Vec<T>, i: u64) -> T {
+    v.swap(i, v.len() - 1)
+    v.try_pop() ?? { assert false }
 }
 
 fn resize<T: std.Clone>(mut v: Vec<T>, n: u64, move x: T) {
@@ -119,40 +114,29 @@ fn binary_search_by<T>(xs: [T], order: (T) -> Ordering) -> u64 fails { Place } {
 }
 
 fn min_by_key<T, K: std.Ord>(xs: [T], key: (T) -> K) -> Option<view T> {
-    let best: Option<view T> = .None
-    for x in xs {
-        if best is .Some(b) && key(x).cmp(key(b)) != .Less { continue }
-        best = .Some(x)
-    }
-    best
+    let best: u64 = 0
+    for i in 0..xs.len() { if key(xs[i]).cmp(key(xs[best])) == .Less { best = i } }
+    at(xs, best)
 }
 
 /// The last of the largest items.
 fn max_by_key<T, K: std.Ord>(xs: [T], key: (T) -> K) -> Option<view T> {
-    let best: Option<view T> = .None
-    for x in xs {
-        if best is .Some(b) && key(x).cmp(key(b)) == .Less { continue }
-        best = .Some(x)
-    }
-    best
+    let best: u64 = 0
+    for i in 0..xs.len() { if key(xs[i]).cmp(key(xs[best])) != .Less { best = i } }
+    at(xs, best)
 }
 
 fn min_by<T>(xs: [T], order: (T, T) -> Ordering) -> Option<view T> {
-    let best: Option<view T> = .None
-    for x in xs {
-        if best is .Some(b) && order(x, b) != .Less { continue }
-        best = .Some(x)
-    }
-    best
+    let best: u64 = 0
+    for i in 0..xs.len() { if order(xs[i], xs[best]) == .Less { best = i } }
+    at(xs, best)
 }
 
+/// The last of the largest items.
 fn max_by<T>(xs: [T], order: (T, T) -> Ordering) -> Option<view T> {
-    let best: Option<view T> = .None
-    for x in xs {
-        if best is .Some(b) && order(x, b) == .Less { continue }
-        best = .Some(x)
-    }
-    best
+    let best: u64 = 0
+    for i in 0..xs.len() { if order(xs[i], xs[best]) != .Less { best = i } }
+    at(xs, best)
 }
 
 fn list_starts_with<T: std.Eq>(xs: [T], start: [T]) -> bool {
@@ -201,7 +185,7 @@ impl<K, V> std.Default for TreeMap<K, V> { fn default() -> TreeMap<K, V> { TreeM
 /// Where a key is.
 fn TreeMap.spot<K: std.Ord, V>(m: TreeMap<K, V>, key: K) -> Option<u64> { (try binary_search(m.keys, key)).ok() }
 
-fn TreeMap.get<K: std.Ord, V>(m: TreeMap<K, V>, key: K) -> Option<view V> {
+fn TreeMap.get<K: std.Ord, V>(m: TreeMap<K, V>, key: K) -> Option<view V> from { m } {
     match m.spot(key) {
         .Some(i) => .Some(m.vals[i])
         .None => .None
@@ -386,6 +370,8 @@ fn from_be_bytes_i64(b: [u8; 8]) -> i64 { from_be_bytes_u64(b).to_i64() }
 fn from_be_bytes_u32(b: [u8; 4]) -> u32 {
     (b[0].to_u32() << 24) | (b[1].to_u32() << 16) | (b[2].to_u32() << 8) | b[3].to_u32()
 }
+
+fn from_le_bytes_u32(b: [u8; 4]) -> u32 { from_be_bytes_u32([b[3], b[2], b[1], b[0]]) }
 
 fn from_le_bytes_u64(b: [u8; 8]) -> u64 {
     let x: u64 = 0

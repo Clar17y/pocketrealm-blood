@@ -4,11 +4,11 @@ import re
 from contextlib import contextmanager, nullcontext
 
 from base import (
-    KNOWN, NUMS, PLAIN, STORED, Apart, Hidden, Stuck, V, apart, braces, brief, can_fail, cat, full, gives_names, group, indent, is_never,
+    KNOWN, NUMS, PLAIN, STORED, Apart, Early, Hidden, Lent, Stuck, V, apart, braces, brief, can_fail, cat, full, gives_names, group, indent, is_never,
     is_param, is_ref, is_unit, nodes, notes, peel, plain, quote, variant, width, word,
 )
 from chains import Chains, leaves
-from change import DESK, Changes
+from change import DESK, Changes, Out
 from infer import FLOATS, INTS, UNIT, Scope, Ty, is_adt, ref, short, show, size, strip
 from lens import Lenses
 from library import Library
@@ -54,7 +54,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         self.params = {}
         self.roots = {}
         # Values that are taken apart to change them, with the lines that put them back.
-        self.open, self.puts, self.loops = [], [], []
+        self.open, self.puts, self.loops, self.level = [], [], [], None
         self.acts = {}
         # The hand-written functions of the present module, with the names of the parameters that they change.
         self.by_hand = {}
@@ -63,6 +63,8 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         self.looking = False
         # Literals that say their type, because their place doesn't. Loops that count the items they change.
         self.loud, self.counting, self.items = set(), set(), set()
+        # Patterns of names that have to be copies, and the views of the present function with the names in their text.
+        self.kept_apart, self.found, self.early = set(), [], set()
         # Names of which something later still looks at a part.
         self.looked_at = set()
         # Which pattern gives a name that can be seen now, and what the names in the text of a local stood for.
@@ -252,7 +254,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         self.taken = set(self.other_names.values())
         self.hiding = set()
         self.visible, self.meant = {}, {}
-        self.params, self.roots, self.open, self.puts, self.loops = {}, {}, [], [], []
+        self.params, self.roots, self.open, self.puts, self.loops, self.found, self.level = {}, {}, [], [], [], [], None
         self.lens, self.lens_from, self.lens_own, self.looking = {}, {}, None, False
         self.lens_sources(f)
         for n in nodes(f):
@@ -355,6 +357,12 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
                 if e.p in self.counting:
                     raise Stuck(f, "two parts of one item in one call") from e
                 self.counting.add(e.p)
+            except Lent as e:
+                self.kept_apart.add(e.p)
+            except Early as e:
+                if e.at is None or (e.at, e.place) in self.early:
+                    raise Stuck(f, str(e)) from e
+                self.early.add((e.at, e.place))
             except Hidden as e:
                 if e.p in self.other_names:
                     raise Stuck(f, f"the name {e.name} hides another") from e
@@ -381,7 +389,12 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         except Stuck as e:
             e.stub = brief(head) + " { assert false }"
             raise
-        return self.finish_text(head + " " + braces(lines, 88))
+        text = self.finish_text(head + " " + braces(lines, 88))
+        for p, name, names in self.found:
+            at = re.search(rf"\blet {re.escape(name)}\b", text)
+            if at and any(re.search(rf"\bmove {re.escape(x)}\b", text[at.end():]) for x in names):
+                raise Lent(p)
+        return text
 
     def finish_text(self, text):
         """Parts that nobody names get a `_`, or a name after all if somebody asks for them."""
@@ -406,20 +419,24 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             return self.body_lines(n, mode)
 
     def body_lines(self, n, mode):
-        if n.k != "block":
-            return self.value_lines(n, mode)
-        out = []
         depth = len(self.open)
+        level, self.level = depth if self.level is None else self.level, None
+        if n.k != "block":
+            return self.ready(n, level) + self.in_place(self.value_lines(n, mode), depth)
+        out = []
         for i, s in enumerate(n.stmts):
             if getattr(s, "gap", False) and out:
                 out.append("")
             notes(s, out)
-            out += self.stmt(s)
+            out += self.ready(s, level)
+            count = len(self.open)
+            out += self.in_place(self.stmt(s), count)
         if n.tail is not None:
             if getattr(n.tail, "gap", False) and out:
                 out.append("")
             notes(n.tail, out)
-            out += self.value_lines(n.tail, mode)
+            out += self.ready(n.tail, level)
+            out += self.in_place(self.value_lines(n.tail, mode), len(self.open))
         out = self.finish(out, depth, n, mode)
         notes(Node("last", 0, notes=n.last), out)
         return out
@@ -552,6 +569,16 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         """Remembers the names of which a part stays in use."""
         self.looked_at |= set(re.findall(r"(?<![\w.])(?:r#)?[a-z_]\w*(?![\w(])", text))
 
+    def looks(self, p, name, text):
+        """Remembers a view that a call with several arguments has found, for `Lent`."""
+        text = brief(text)
+        inside = re.search(r"\((.*)\)", text, re.S)
+        found = lambda s: set(re.findall(r"(?<![\w.\"])(?:r#)?[a-z_]\w*(?![\w(])", s))
+        names = found(inside.group(1)) if inside else set()
+        # With only one name in it the view can come from nothing else.
+        if names and len(found(text) - {ROOT}) > 1:
+            self.found.append((p, name, names))
+
     def let_bind(self, p, v, s=None):
         """Lines for `let name = value`."""
         if v.t is not None and v.how == "lent" and short(p.local.ty).k == "fn" and any(
@@ -571,7 +598,8 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             else:
                 text, how = self.tried(v), "held"
         elif v.how == "view":
-            if is_ref(strip(v.ty).a[0]) and not p.mut:
+            if is_ref(strip(v.ty).a[0]) and not p.mut and p not in self.kept_apart:
+                self.looks(p, name, v.t)
                 text, how = v.t, "views"
                 self.still_looks(text)
                 self.hold(p.local, V(name, "views", t))
@@ -583,10 +611,11 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             self.hold(p.local, V(v.t, "mut", t, v.p))
             return []
         elif v.how in ("lent", "mut"):
-            if p.mut or not is_ref(t) and not self.blood_copy(t):
+            if p.mut or p in self.kept_apart or not is_ref(t) and not self.blood_copy(t):
                 text, how = self.owned(v), "mine"
             else:
                 text, how, seen = v.t, "lent", v.seen
+                self.looks(p, name, text)
         elif v.how == "mine":
             text, how = self.owned(v), "mine"
         else:
@@ -612,7 +641,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             conds, take, put = self.opened(s.init, p)
             lines = self.unless(conds, self.branch(s.other, "unit"))
             if put:
-                self.open.append(put)
+                self.open.append(Out(put))
             return lines + take
         v = self.scrutinee(s.init, p)
         other = self.branch(s.other, "unit")
@@ -1086,9 +1115,10 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         if any(self.changing(a.pat) for a in n.arms):
             return self.changing_match(n, mode)
         v = self.scrutinee(n.e, None)
-        mine = v.how in ("mine", "temp") and any(self.moves(a.pat) for a in n.arms)
+        named = v.how == "mine" or v.how == "held" and re.fullmatch(r"(?:r#)?\w+", brief(v.t)) is not None
+        mine = (named or v.how == "temp") and any(self.moves(a.pat) for a in n.arms)
         text = full(self.owned(v) if v.parts is not None and v.t is None else v.t)
-        if v.how == "mine" and mine:
+        if named and mine:
             text = "move " + text
         if "{" in re.sub(r'"(?:\\.|[^"\\])*"', "", text) and not text.startswith("("):
             text = f"({text})"

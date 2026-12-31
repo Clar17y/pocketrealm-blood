@@ -1577,7 +1577,7 @@ class Chains:
         elif c == "str":
             item = self.item_type(n.e)
             if cat(item) == "char":
-                put = lambda v: f"{got}.push_char({brief(self.lent(v))})"
+                put = lambda v: f"{got}.push_char({self.said(brief(self.lent(v)), item)})"
             else:
                 put = lambda v: f"{got}.push({brief(self.lent(v))})"
         elif c == "map":
