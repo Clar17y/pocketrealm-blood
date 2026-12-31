@@ -1,0 +1,22 @@
+/// Only a complete result goes to standard output.
+fn export(args: [str]) needs { realm.app.Program, realm.https.Calendar, std.sys.Host, crypto.Crypto, tls.Tls } fails { realm.carry.Why } {
+    let failed = realm.carry.Why { text: FAILED.clone() }
+    let (route, input) = options(args)?
+    let act = (realm.parts.office.route(route, input, .None, "tickets", 0) ?? fail failed) ?? fail failed
+    if act.mode() != .Snapshot { fail failed }
+    let done = realm.app.manual(move act, FAILED)?
+    if done.status != 200 { fail failed }
+    realm.app.command.print(done.body) ?? fail realm.carry.Why { text: "Cannot write tickets to stdout." }
+}
+
+fn run(args: [str]) -> u8 needs { realm.app.Program, realm.https.Calendar, std.sys.Host, crypto.Crypto, tls.Tls } {
+    try {
+        export(args)?
+        0
+    } catch {
+        why => {
+            realm.app.log.say(why.text)
+            1
+        }
+    }
+}

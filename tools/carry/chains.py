@@ -863,7 +863,9 @@ class Chains:
             count = hi if lo == "0" else f"{hi} - {lo}"
             if n.closed:
                 count = f"{hi} + 1" if lo == "0" else f"{hi} + 1 - {lo}"
-            if strip(item).k == "prim" and strip(item).d not in ("u64", "usize"):
+            if re.fullmatch(r"\d+", lo) and re.fullmatch(r"\d+", hi):
+                count = f"{int(hi) + bool(n.closed) - int(lo)}u64"
+            elif strip(item).k == "prim" and strip(item).d not in ("u64", "usize"):
                 count = f"({count}).to_u64()" if " " in count else f"{count}.to_u64()"
             head = f"{lo}{'..=' if n.closed else '..'}{hi}"
             if re.fullmatch(r"[\d_]+", lo) and re.fullmatch(r"[\d_]+", hi):
@@ -956,9 +958,9 @@ class Chains:
     def counted(self, i, lo, item):
         """The value of a range at place i."""
         name = self.ty(item)
-        at = i if name == "u64" else f"{i}.to_{name}()"
+        at = i if name == "u64" else f"{self.wrapped(i)}.to_{name}()"
         if lo == "0":
-            return V(at, "temp", item, 20)
+            return V(at, "temp", item, 8 if name == "u64" and " " in i else 20)
         return V(f"{lo} + {at}", "temp", item, 8)
 
     def pairs_seq(self, v, key, val, change):

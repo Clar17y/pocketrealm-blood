@@ -35,8 +35,9 @@ KINDS = re.compile(r"^(?:@\S+\s+)*(?:pub |priv )*(?:fn|struct|enum|const|type|tr
 PLACE = re.compile(r"^// In place of Rattle's ([^\n]+)\.$", re.M)
 CALL = re.compile(r"\brealm\.[\w.#]+(?=\()")
 MEMORY = ROOT + ".memory.Memory"
-# The tables that the servers of this kind have beside those of the game. They share them, so there is only one text.
-TABLES = "realm/online/app/src/sql/receipts.sql"
+# Statements that Rattle keeps in files of their own, for example those that create the tables which all servers of this
+# kind share. Each becomes a constant with the name of its file.
+STATEMENTS = "realm/online/app/src/sql"
 
 
 def by_hand(mod):
@@ -257,6 +258,15 @@ def write_all(world, mods, stubs=False, notes=None):
     return writer, texts, stuck, need
 
 
+def statements(folder):
+    """The SQL files of this folder as constants."""
+    out = []
+    for name in sorted(os.listdir(folder)):
+        text = read(os.path.join(folder, name)).replace("$", "$$").rstrip()
+        out.append(f'const {name.removesuffix(".sql").upper()}: str = """\n{text}\n"""\n')
+    return "\n".join(out)
+
+
 def named(space, names):
     return any(space == x or x.endswith("*") and space.startswith(x[:-1]) for x in names)
 
@@ -286,8 +296,7 @@ def main():
     print(f"read {len(mods)} modules in {time.time() - t:.0f} s", flush=True)
     t = time.time()
     writer, texts, stuck, _ = write_all(world, mods, a.stubs, a.notes)
-    tables = read(os.path.join(a.rattle, TABLES)).replace("$", "$$").rstrip()
-    texts[ROOT + ".app.receipts"] = f'const TABLES: str = """\n{tables}\n"""\n'
+    texts[ROOT + ".app.statements"] = statements(os.path.join(a.rattle, STATEMENTS))
     for space, text in texts.items():
         if a.names and not named(space, a.names):
             continue

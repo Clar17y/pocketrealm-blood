@@ -77,7 +77,7 @@ fn trouble(error: redis.Error, opening: bool, late: bool) -> Trouble {
         .Server(refusal) => if opening { .Password(code(refusal)) } else { .Refused(code(refusal)) }
         .Auth(_) => .Password("ERR")
         .Timeout(_) => .Late
-        .Tls(_) => .Untrusted
+        .Tls(_) => if opening { .Untrusted } else { .Broken }
         .Io(_) => if late { .Late } else if opening { .Nobody } else { .Broken }
         _ => .Broken
     }
@@ -141,6 +141,11 @@ fn start(config: redis.Config) -> [u8; 32] needs { Wire, realm.https.Trust, real
         if !is_early || end.saturating_sub(std.sys.Clock.now()) <= 500 * MILLI { fail cannot(why.text()) }
         std.sys.Clock.sleep(std.time.millis(500))
     }
+}
+
+/// Asks once for its version.
+fn look(config: redis.Config) -> (u32, u32) needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls } fails { realm.carry.Why } {
+    greet(config, std.sys.Clock.now().saturating_add(START)) catch { why => fail cannot(why.text()) }
 }
 
 fn cannot(why: str) -> realm.carry.Why { realm.carry.Why { text: "Cannot use the Redis of REDIS_URL. $why" } }

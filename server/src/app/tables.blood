@@ -41,18 +41,18 @@ fn schema() needs { realm.sql.Database, std.sys.Clock, std.sys.Stdio } fails { r
 
 fn checked(mut base: realm.works.Tx) needs { realm.sql.Database, std.sys.Stdio } fails { realm.carry.Why } {
     base.connect() catch {
-        error => fail realm.carry.Why { text: "Cannot connect to DATABASE_URL for the schema check. ${reason(error)}" }
+        _ => fail realm.carry.Why { text: "Cannot connect to DATABASE_URL for the schema check. ${realm.sql.Database.why()}" }
     }
     // One round trip and one implicit transaction, including the lock, even on a remote database. Rattle takes the same lock.
-    let install = "DO $$install$$ BEGIN PERFORM pg_advisory_xact_lock(73829104::bigint);\n${realm.app.receipts.TABLES}\nEND; $$install$$"
+    let install = "DO $$install$$ BEGIN PERFORM pg_advisory_xact_lock(73829104::bigint);\n${realm.app.statements.RECEIPTS}\nEND; $$install$$"
     if (try base.ask(install, [])).is_err() {
         fail realm.carry.Why {
-            text: unbuilt(mut base) ?? "Cannot install missing private tables. Their statements are in server/src/app/receipts.blood."
+            text: unbuilt(mut base) ?? "Cannot install missing private tables. Their statements are in server/src/app/statements.blood."
         }
     }
     for (what, rest) in CHECKS {
         if (try base.ask("EXPLAIN INSERT INTO rattle.$rest", [])).is_err() {
-            fail realm.carry.Why { text: "Check $what. The right form is in server/src/app/receipts.blood." }
+            fail realm.carry.Why { text: "Check $what. The right form is in server/src/app/statements.blood." }
         }
     }
     let differences = realm.rows.catalog.check(mut base) ?? fail realm.carry.Why { text: "Cannot check the game tables." }
@@ -62,21 +62,10 @@ fn checked(mut base: realm.works.Tx) needs { realm.sql.Database, std.sys.Stdio }
     }
 }
 
-/// Why nobody could sign in at the database.
-fn reason(error: realm.sql.Trouble) -> str {
-    match error {
-        .Lost => "It doesn't answer."
-        .Refused("28P01" | "28000") => "It refuses this user or this password."
-        .Refused("3D000") => "It has no database of this name."
-        .Refused("53300") => "It has no place for another connection."
-        .Refused(code) => "It refuses with $code."
-    }
-}
-
 /// The refusal of the database has only a code. Say which index it was about.
 fn unbuilt(mut base: realm.works.Tx) -> Option<str> needs { realm.sql.Database, std.sys.Stdio } {
     let missing = (try base.ask(UNBUILT, [])).ok()?
     if missing.is_empty() { return .None }
     for row in missing.list { realm.app.log.say("Missing index ${((try row.get_text(0)).ok() ?? .None)?}.") }
-    .Some("Only the owner of a table can build its index. Have the owner of the game tables build these two, as in server/src/app/receipts.blood.")
+    .Some("Only the owner of a table can build its index. Have the owner of the game tables build these two, as in server/src/app/statements.blood.")
 }

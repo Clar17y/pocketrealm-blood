@@ -1,0 +1,59 @@
+/// Looks at Redis and at the database without changing anything. The exit code is 0 if a server could begin here, 1 if
+/// the content of the database is wrong, and 2 if something can't be reached or read.
+fn run() -> u8
+    needs { realm.https.Calendar, std.sys.Host, crypto.Crypto, tls.Tls } fails { realm.carry.Why } {
+    let address = realm.app.settings.database(.None, false)?
+    let shared = realm.app.settings.shared(false)?
+    let trusted = realm.app.trusted(shared)? ?? tls.TrustStore.new()
+    provide { realm.https.Trust.Live(trusted), realm.names.Names.Direct } {
+        // A Redis that does not answer must not hide what is wrong in the database.
+        let is_well = match try realm.link.live.look(realm.link.live.config(shared)) {
+            .Ok((major, minor)) => {
+                realm.app.command.print("Redis ${major}.$minor answers.\n")?
+                true
+            }
+            .Err(why) => {
+                realm.app.log.say(why.text)
+                false
+            }
+        }
+        let source = realm.app.source(address, 0)?
+        source.limits.statement = 60_000
+        provide { realm.sql.Database.Live(source) } {
+            let base = realm.works.Tx.new()
+            base.end = std.u64.MAX
+            let result = try looked(mut base)
+            base.close()
+            if !result? { return 1 }
+        }
+        realm.app.command.print("Database check passed.\n")?
+        if is_well { 0 } else { 2 }
+    }
+}
+
+fn looked(mut base: realm.works.Tx) -> bool needs { realm.sql.Database, std.sys.Stdio } fails { realm.carry.Why } {
+    base.connect() catch {
+        _ => fail realm.carry.Why { text: "Cannot connect to DATABASE_URL for the check. ${realm.sql.Database.why()}" }
+    }
+    inspect(mut base) ?? fail realm.carry.Why { text: "Database check incomplete. Check the schema and read permissions." }
+}
+
+// Bound each result even for a world with more than 100,000 players.
+// The only query fragments are constants and generated column lists.
+fn scan(mut base: realm.works.Tx, query: str, check: (realm.sql.Row) -> Result<Option<str>, realm.works.Fault>) -> bool
+    needs { realm.sql.Database, std.sys.Stdio } fails { realm.works.Fault } {
+    let _ = base.ask("DECLARE inspection NO SCROLL CURSOR FOR $query", [])?
+    let is_clean = true
+    loop {
+        let batch = base.ask("FETCH FORWARD 256 FROM inspection", [])?
+        if batch.is_empty() { break }
+        for row in batch.list {
+            if check(row)? is .Some(issue) {
+                let _ = try realm.app.command.print("$issue ${realm.json.write(.Text(text(row, 0)?))}\n")
+                is_clean = false
+            }
+        }
+    }
+    let _ = base.ask("CLOSE inspection", [])?
+    is_clean
+}

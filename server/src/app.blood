@@ -17,7 +17,14 @@ layer Program = { realm.memory.Memory, realm.app.entry.Visits.Live, realm.app.sc
 /// requests, and it refuses every database but the one for comparisons.
 fn run(fixed: bool) -> u8 needs { realm.door.System, realm.https.Calendar, std.sys.Host, std.tasks.Tasks, crypto.Crypto, tls.Tls } {
     provide { Program } {
-        try { started(fixed)? } catch {
+        try {
+            let words = realm.app.command.words()
+            // The program for comparisons has only one command, and it gets another database than its own only by mistake.
+            if words.is_empty() || fixed && words[0] != "tickets" { started(fixed)? } else {
+                if fixed { let _ = realm.app.settings.database(.Some(LAB), false)? }
+                realm.app.command.run(words)?
+            }
+        } catch {
             why => {
                 realm.app.log.say(why.text)
                 2
@@ -35,12 +42,7 @@ fn started(fixed: bool) -> u8
     let only: Option<str> = if fixed { .Some(LAB.clone()) } else { .None }
     if fixed { warn("The clock stands still. This program is only for comparisons.") }
     let config = realm.app.settings.load(only)?
-    // Only encrypted connections need them. Whoever has one complains if they are missing.
-    let trusted = realm.https.read_authorities(realm.app.settings.read("SSL_CERT_FILE", AUTHORITIES)?)
-    if trusted.is_none() && config.address.secure { fail realm.carry.Why { text: "Cannot read trusted authorities for DATABASE_URL." } }
-    if trusted.is_none() && config.shared.secure {
-        fail realm.link.live.cannot("Cannot read the trusted authorities of SSL_CERT_FILE.")
-    }
+    let trusted = trusted(config.shared)?
     let services = services(config.outside, fixed, trusted.is_some())?
     provide { realm.https.Trust.Live(trusted.clone() ?? tls.TrustStore.new()) } { prepared(config, services, fixed)? }
 }
@@ -51,11 +53,12 @@ fn prepared(config: realm.app.settings.Config, services: Services, fixed: bool) 
     fails { realm.carry.Why } {
     realm.parts.awards.kept.keep(config.rankings)
     let limits = room(config)?
-    let source = source(config.address, config.kept)
+    let source = source(config.address, config.kept)?
     let shared = realm.link.live.config(config.shared)
     let secret = provide { realm.names.Names.Direct } {
         // Before the first change of the database.
         let secret = realm.link.live.start(shared)?
+        if realm.works.enabled(realm.works.INFO) { realm.app.log.say("This server shares its world with others.") }
         provide { realm.sql.Database.Live(source.clone()) } { realm.app.tables.schema()? }
         secret
     }
@@ -159,8 +162,28 @@ fn room(config: realm.app.settings.Config) -> realm.door.Limits
     realm.door.Limits { clients, address: config.each, openings }
 }
 
-fn source(address: realm.storage.client.address.Address, kept: u64) -> realm.sql.Source {
+/// The certificates of those who may vouch for Redis and for services outside. Whoever needs one can't do without.
+fn trusted(shared: realm.link.address.Address) -> Option<tls.TrustStore>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { realm.carry.Why } {
+    let trusted = realm.https.read_authorities(realm.app.settings.read("SSL_CERT_FILE", AUTHORITIES)?)
+    if trusted.is_none() && shared.secure { fail realm.link.live.cannot("Cannot read the trusted authorities of SSL_CERT_FILE.") }
+    trusted
+}
+
+/// The database of these settings. It has its own list of those who may vouch for it.
+fn source(address: realm.storage.client.address.Address, kept: u64) -> realm.sql.Source needs { std.sys.Fs } fails { realm.carry.Why } {
+    if address.bound {
+        fail realm.carry.Why {
+            text: "Leave channel_binding=require out of DATABASE_URL. The PostgreSQL package of this server can't do that. It always checks the certificate and the name of the host."
+        }
+    }
+    let roots = tls.TrustStore.new()
+    if address.secure {
+        roots = realm.https.read_authorities(address.authorities) ??
+            fail realm.carry.Why { text: "Cannot read trusted authorities for DATABASE_URL." }
+    }
     realm.sql.Source {
+        roots: move roots,
         place: pg.Config {
             host: address.host.clone(), port: address.port, user: address.user.clone(), password: address.password.clone(),
             database: address.database.clone(), sslmode: if address.secure { .VerifyFull } else { .Disable },

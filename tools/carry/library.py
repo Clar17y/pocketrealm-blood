@@ -1,6 +1,6 @@
 """Calls to Rust's library and its macros, said with Blood's library or the small `realm.carry` module."""
 
-import re
+import os, re
 
 from base import NUMS, Stuck, V, braces, brief, cat, full, group, is_param, is_ref, is_unit, notes, peel, plain, quote, variant
 from infer import INTS, UNIT, Ty, is_adt, ref, short, show, strip
@@ -462,7 +462,9 @@ class Library:
             p = self.needle(n.args[0])
             if p is None:
                 return V(f"{KIT}.replace_chars({s}, {self.char_test(n.args[0])}, {self.a(n, 1)})", "temp", t)
-            return V(f"{b}.replace({p}, {self.a(n, 1)})", "temp", t)
+            # The new text of a view counts as a part of it.
+            own = brief(self.owned(v)) if v.seen is True and v.how == "lent" else b
+            return V(f"{own}.replace({p}, {self.a(n, 1)})", "temp", t)
         if name == "replacen":
             return V(f"{KIT}.replacen({s}, {self.must(n, self.needle(n.args[0]))}, {self.a(n, 1)}, {self.a(n, 2)})", "temp", t)
         if name == "repeat":
@@ -1140,6 +1142,8 @@ class Library:
             return V(f"{KIT}.say({self.format_text(n, n.holes)})", "temp", UNIT)
         if name == "stringify" and len(n.items) == 1 and n.items[0].k == "path":
             return V(quote("::".join(s for s, _ in n.items[0].segs)), "temp", t)
+        if name == "include_str" and str(n.items[0].value).endswith(".sql"):
+            return V(f"{ROOT}.app.statements.{os.path.basename(n.items[0].value)[:-4].upper()}", "place", t)
         raise Stuck(n, f"macro {name}!")
 
     def match_question(self, n):

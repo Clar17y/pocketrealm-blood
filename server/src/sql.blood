@@ -110,7 +110,12 @@ struct Limits {
 }
 
 /// Where new connections come from.
-struct Source { place: pg.Config, limits: Limits }
+struct Source {
+    place: pg.Config,
+    limits: Limits,
+    /// Who may vouch for the server. Empty for a connection without encryption.
+    roots: tls.TrustStore,
+}
 
 /// One connection. Closing it ends it, and the database rolls back what is open. All times are those of
 /// `std.sys.Clock.now`.
@@ -149,12 +154,12 @@ shareable service Database {
     /// never inside it.
     fn ask(mut link: Link, statement: str, values: [Option<str>]) -> Rows fails { Trouble };
     fn close(move link: Link);
+    /// Tries a connection once more and says in words why there is none. For a start that failed.
+    fn why() -> str;
 }
 
 layer Database.Live(source: Source): Database
-needs {
-    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, realm.https.Trust, realm.names.Names, crypto.Crypto, tls.Tls
-} {
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, realm.names.Names, crypto.Crypto, tls.Tls } {
     fn open(end: Option<u64>) -> Link fails { Trouble } { connect(source, end)? }
     fn ask(mut link: Link, statement: str, values: [Option<str>]) -> Rows fails { Trouble } {
         say(mut link, statement, values)?
@@ -163,6 +168,7 @@ needs {
         let Link { line, .. } = move link
         line.close()
     }
+    fn why() -> str { why(source) }
 }
 
 /// Blood's packages for PostgreSQL and Redis wait for an answer as long as it takes, so this ends the wait. The package
@@ -197,10 +203,41 @@ const SETTINGS: str = """
         set_config('TimeZone', 'UTC', false), set_config('extra_float_digits', '3', false)
     """
 
+/// The name of what is wrong, without a value of the address.
+fn why(source: Source) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, realm.names.Names, crypto.Crypto, tls.Tls } {
+    let error = match move dial(source.place, source.roots) {
+        .Ok(line) => {
+            line.close()
+            return "The connection broke after the sign-in, or there was no answer in time."
+        }
+        .Err(error) => error
+    }
+    match error {
+        .Server(e) => match e.code {
+            "28P01" => "The database refuses this user or password."
+            "28000" => "The database doesn't let this user in. The role needs LOGIN, and pg_hba.conf has to allow this host, with or without encryption."
+            "3D000" => "There is no database of this name."
+            code => "The database refuses with the code $code."
+        }
+        .Io(_) => "Nobody answers at its host and port, or nobody knows the name of the host."
+        .Tls("server refused SSL/TLS connection") => "The database there has no encryption."
+        .Tls(_) => "The encryption failed. The certificate has to fit the host and the trusted authorities."
+        .Protocol(_) | .Codec(_) => "Its host and port answer, but not as PostgreSQL does."
+        .Closed => "The connection broke during the sign-in."
+        .Auth(what) | .Unsupported(what) | .Config(what) => "The sign-in failed: $what."
+    }
+}
+
+fn dial(place: pg.Config, roots: tls.TrustStore) -> Result<pg.Conn, pg.Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, realm.names.Names, crypto.Crypto, tls.Tls } {
+    provide { realm.names.Known(std.sys.Clock.now() + place.connect_timeout_ms * MS) } {
+        try pg.connect_with_roots(place, roots.clone())
+    }
+}
+
 fn connect(source: Source, end: Option<u64>) -> Link
-    needs {
-        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, realm.https.Trust, realm.names.Names, crypto.Crypto, tls.Tls
-    } fails { Trouble } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, realm.names.Names, crypto.Crypto, tls.Tls } fails { Trouble } {
     let Limits { statement, lock, idle } = source.limits
     let place = source.place.clone()
     let timeout = (statement + 500) * MS
@@ -212,9 +249,9 @@ fn connect(source: Source, end: Option<u64>) -> Link
         place.connect_timeout_ms = std.num.min(place.connect_timeout_ms, left / 3 / MS)
         timeout = std.num.min(timeout, left / 2)
     }
-    let roots = realm.https.authorities(!(place.sslmode is .Disable))
-    let line = provide { realm.names.Known(std.sys.Clock.now() + place.connect_timeout_ms * MS) } {
-        try { pg.connect_with_roots(place, move roots)? } catch { e => fail trouble(e) }
+    let line = match move dial(place, source.roots) {
+        .Ok(line) => line
+        .Err(error) => fail trouble(error)
     }
     let link = Link { line: move line, timeout, end: end ?? std.u64.MAX, lasting: timeout == full, said: "" }
     let ready = try say(mut link, SETTINGS, [.Some("$statement"), .Some("$lock"), .Some("$idle")])

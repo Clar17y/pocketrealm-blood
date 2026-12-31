@@ -30,7 +30,7 @@ HOMES = {
 
 # Modules of these packages that are carried over all the same.
 CARRIED = {"realm/online/link": ("address", "queue"), "realm/online/door": ("wire",),
-           "realm/online/app": ("entry", "log", "chat", "messages", "schedule", "settings")}
+           "realm/online/app": ("check", "entry", "link", "log", "chat", "messages", "schedule", "settings", "tickets")}
 
 # The hand-written modules of these packages keep their own names too.
 WHOLE = {"realm/online/app"}
