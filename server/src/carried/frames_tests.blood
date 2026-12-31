@@ -7,12 +7,12 @@ test "every split with an interleaved ping" {
         let reader = realm.frames.Reader.new(3)
         let events: Vec<(u8, Vec<u8>)> = []
         for block in [realm.carry.list(wire[..split]), realm.carry.list(wire[split..])] {
-            let block = realm.carry.list(block)
+            let block = block[..]
             while !block.is_empty() {
                 let (n, event) = realm.carry.sure((try reader.read(block)).ok())
                 assert n > 0
                 if event is .Some(event) { events.push((event.kind, event.bytes.clone())) }
-                block = realm.carry.list(block[n..])
+                block = block[n..]
             }
         }
         assert realm.carry.same(events, [(realm.frames.PING, []), (realm.frames.TEXT, [0xe2, 0x82, 0xac])])

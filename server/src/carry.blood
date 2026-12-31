@@ -609,11 +609,12 @@ const LONGER: str = """
 /// Everything that is longer in capitals included.
 fn upper(s: str) -> str {
     if s.is_ascii() { return s.upper() }
+    let table = words(LONGER)
     let out = ""
     for c in s.chars() {
         let long: Option<str> = .None
         if c >= 0x80 && std.text.upper_char(c) == c {
-            for word in words(LONGER) {
+            for word in table {
                 let key = std.text.scalar_at(word, 0)
                 if key == c { long = .Some(word[char_len_utf8(c)..].clone()) }
             }
@@ -627,29 +628,28 @@ fn upper(s: str) -> str {
 fn lower(s: str) -> str {
     if s.is_ascii() { return s.lower() }
     let out = ""
+    // Whether the last letter before this one that isn't a mark has a large and a small form.
+    let follows = false
     for (i, c) in s.char_indices() {
         if c == 0x130 { out.push("i\u{307}") } else if c == 0x3a3 {
-            let ends = cased([x for x in reversed(s[..i])]) && !cased([x for x in s[i + 2..].chars()])
-            out.push_char(if ends { std.text.Char(0x3c2) } else { std.text.Char(0x3c3) })
+            out.push_char(if follows && !cased(s[i + 2..]) { std.text.Char(0x3c2) } else { std.text.Char(0x3c3) })
         } else { out.push_char(std.text.lower_char(c)) }
+        if !mark(c) { follows = two_forms(c) }
     }
     out
 }
 
-fn reversed(s: str) -> Vec<std.text.Char> {
-    let out = [c for c in s.chars()]
-    out.reverse()
-    out
-}
-
-/// Whether the first of these that isn't a mark or an apostrophe has a large and a small form.
-fn cased(letters: [std.text.Char]) -> bool {
-    for c in letters {
-        if c >= 0x300 && c < 0x370 || c == '\'' || c == '.' || c == ':' || c == 0xad || c == 0xb7 || c == 0x2019 { continue }
-        return std.text.upper_char(c) != c || std.text.lower_char(c) != c
-    }
+/// Whether the first letter that isn't a mark has a large and a small form. It never looks further than that.
+fn cased(s: str) -> bool {
+    for c in s.chars() { if !mark(c) { return two_forms(c) } }
     false
 }
+
+fn mark(c: std.text.Char) -> bool {
+    c >= 0x300 && c < 0x370 || c == '\'' || c == '.' || c == ':' || c == 0xad || c == 0xb7 || c == 0x2019
+}
+
+fn two_forms(c: std.text.Char) -> bool { std.text.upper_char(c) != c || std.text.lower_char(c) != c }
 
 /// The words between spaces as Unicode knows them.
 fn words(s: str) -> Vec<str> {

@@ -105,142 +105,10 @@ fn push(mut out: Vec<u8>, value: realm.json.Json) {
     }
 }
 
-// ---- Reading
-
-/// A whole number in one, two, four or eight bytes, the highest first.
-fn read_natural(bytes: [u8], size: u32) -> Option<(u64, Vec<u8>)> {
-    if size == 1 && bytes.len() >= 1 {
-        let a = bytes[0]
-        let rest = bytes[1..]
-        .Some((realm.carry.from_be_bytes_u64([0, 0, 0, 0, 0, 0, 0, a]), realm.carry.list(rest)))
-    } else if size == 2 && bytes.len() >= 2 {
-        let a = bytes[0]
-        let b = bytes[1]
-        let rest = bytes[2..]
-        .Some((realm.carry.from_be_bytes_u64([0, 0, 0, 0, 0, 0, a, b]), realm.carry.list(rest)))
-    } else if size == 4 && bytes.len() >= 4 {
-        let a = bytes[0]
-        let b = bytes[1]
-        let c = bytes[2]
-        let d = bytes[3]
-        let rest = bytes[4..]
-        .Some((realm.carry.from_be_bytes_u64([0, 0, 0, 0, a, b, c, d]), realm.carry.list(rest)))
-    } else if size == 8 && bytes.len() >= 8 {
-        let a = bytes[0]
-        let b = bytes[1]
-        let c = bytes[2]
-        let d = bytes[3]
-        let e = bytes[4]
-        let f = bytes[5]
-        let g = bytes[6]
-        let h = bytes[7]
-        let rest = bytes[8..]
-        .Some((realm.carry.from_be_bytes_u64([a, b, c, d, e, f, g, h]), realm.carry.list(rest)))
-    } else { .None }
-}
-
 /// The same in so many bytes with a sign, which is their highest bit.
 fn signed(value: u64, size: u32) -> i64 {
     let free = 64u32.saturating_sub(size.saturating_mul(8)) % 64
     realm.carry.from_be_bytes_i64(realm.carry.to_be_bytes_u64(value << free)) >> free.to_i64()
-}
-
-fn read_list(bytes: [u8], count: u64, depth: u32, mut left: u32) -> Option<(realm.json.Json, Vec<u8>)> {
-    let items: Vec<realm.json.Json> = []
-    let rest = realm.carry.list(bytes)
-    let missing = count
-    while missing > 0 {
-        let (item, more) = read_value(rest, depth, mut left)?
-        items.push(move item)
-        rest = realm.carry.list(more)
-        missing -= 1
-    }
-    .Some((.List(move items), realm.carry.list(rest)))
-}
-
-fn read_map(bytes: [u8], count: u64, depth: u32, mut left: u32) -> Option<(realm.json.Json, Vec<u8>)> {
-    let members: Vec<(str, realm.json.Json)> = []
-    let rest = realm.carry.list(bytes)
-    let missing = count
-    while missing > 0 {
-        // A name is a text, never a list or a map.
-        let (.Text(name), more) = read_value(rest, 0, mut left)? else { return .None }
-        // In [server, packet, rooms], packet.data[1] holds a whole table of bets. Charge one place
-        // per flat bet (a map and up to five names and values). Never extend a nested array's budget.
-        let (item, more): (realm.json.Json, Vec<u8>) = if depth == DEEPEST.saturating_sub(4) && name is "bets" | "winningBets" && realm.carry.first(more) is .Some(0xdc | 0xdd) {
-            let budget = left.saturating_mul(11)
-            let (bets, tail) = read_value(more, 2, mut budget)?
-            let .List(items) = bets else { return .None }
-            if items.len() > MOST.to_u64() { return .None }
-            if (!std.slice.all(items, { bet => match bet { .Object(fields) if fields.len() <= 5 => true, _ => false } })) {
-                return .None
-            }
-            left = (try (try left.checked_sub(items.len().to_u32())).ok()?.checked_sub(1)).ok()?
-            (move bets, realm.carry.list(tail))
-        } else { read_value(more, depth, mut left)? }
-        members.push((move name, move item))
-        rest = realm.carry.list(more)
-        missing -= 1
-    }
-    .Some((.Object(move members), realm.carry.list(rest)))
-}
-
-/// `depth` more lists and maps may stand around each other, and `left` more values in the whole body. Bytes, dates
-/// and the short float are refused, because no message of the game has them.
-fn read_value(bytes: [u8], depth: u32, mut left: u32) -> Option<(realm.json.Json, Vec<u8>)> {
-    left = (try left.checked_sub(1)).ok()?
-    if !(bytes.len() >= 1) { return .None }
-    let mark = bytes[0]
-    let rest = bytes[1..]
-    let mark = mark
-    let low = (mark % 32).to_u64()
-    match mark {
-        n if n >= 0 && n <= 0x7f => .Some((.Number(mark.to_f64()), realm.carry.list(rest)))
-        at if at >= 0x80 && at <= 0x8f => read_map(rest, low, (try depth.checked_sub(1)).ok()?, mut left)
-        it if it >= 0x90 && it <= 0x9f => read_list(rest, low % 16, (try depth.checked_sub(1)).ok()?, mut left)
-        n2 if n2 >= 0xa0 && n2 <= 0xbf => {
-            let (text, rest) = read_text(rest, low)?
-            .Some((.Text(move text), realm.carry.list(rest)))
-        }
-        0xc0 => .Some((.Null, realm.carry.list(rest)))
-        0xc2 => .Some((.Flag(false), realm.carry.list(rest)))
-        0xc3 => .Some((.Flag(true), realm.carry.list(rest)))
-        0xcb => {
-            let (bits, rest) = read_natural(rest, 8)?
-            .Some((.Number(std.f64.from_bits(bits)), realm.carry.list(rest)))
-        }
-        n3 if n3 >= 0xcc && n3 <= 0xcf => {
-            let (value, rest) = read_natural(rest, 1u32 << (mark % 4))?
-            .Some((.Number(from_natural(value)), realm.carry.list(rest)))
-        }
-        n4 if n4 >= 0xd0 && n4 <= 0xd3 => {
-            let size = 1u32 << (mark % 4)
-            let (value, rest) = read_natural(rest, size)?
-            .Some((.Number(from_whole(signed(value, size))), realm.carry.list(rest)))
-        }
-        n5 if n5 >= 0xd9 && n5 <= 0xdb => {
-            let (size, rest) = read_natural(rest, 1u32 << (mark - 0xd9))?
-            let (text, rest) = read_text(rest, size)?
-            .Some((.Text(move text), realm.carry.list(rest)))
-        }
-        0xdc | 0xdd => {
-            let (count, rest) = read_natural(rest, 2u32 << (mark % 2))?
-            read_list(rest, count, (try depth.checked_sub(1)).ok()?, mut left)
-        }
-        0xde | 0xdf => {
-            let (count, rest) = read_natural(rest, 2u32 << (mark % 2))?
-            read_map(rest, count, (try depth.checked_sub(1)).ok()?, mut left)
-        }
-        n6 if n6 >= 0xe0 && n6 <= 0xff => { .Some((.Number(from_whole(signed(mark.to_u64(), 1))), realm.carry.list(rest))) }
-        _ => .None
-    }
-}
-
-/// The value, if the bytes are exactly one.
-fn read(bytes: [u8]) -> Option<realm.json.Json> {
-    let left = MOST
-    let (value, rest) = read_value(bytes, DEEPEST, mut left)?
-    if rest.is_empty() { .Some(move value) } else { .None }
 }
 
 // By hand, from tools/carry/by_hand.
@@ -257,8 +125,96 @@ fn push_number(mut out: Vec<u8>, value: f64) {
     }
 }
 
-fn read_text(bytes: [u8], size: u64) -> Option<(str, Vec<u8>)> {
-    if size > bytes.len() { return .None }
-    let .Ok(text) = try std.text.from_utf8_slice(bytes[..size]) else { return .None }
-    .Some((move text, realm.carry.list(bytes[size..])))
+// Rattle gives the rest of the bytes back with every value. Here a place in them moves on, so nothing is copied.
+
+/// A whole number in so many bytes, the highest first.
+fn read_natural(bytes: [u8], mut at: u64, size: u64) -> Option<u64> {
+    if size > bytes.len() - at { return .None }
+    let value: u64 = 0
+    for i in at..at + size { value = (value << 8) | bytes[i].to_u64() }
+    at += size
+    .Some(value)
+}
+
+fn read_text(bytes: [u8], mut at: u64, size: u64) -> Option<str> {
+    if size > bytes.len() - at { return .None }
+    let .Ok(text) = try std.text.from_utf8_slice(bytes[at..at + size]) else { return .None }
+    at += size
+    .Some(move text)
+}
+
+fn read_list(bytes: [u8], mut at: u64, count: u64, depth: u32, mut left: u32) -> Option<realm.json.Json> {
+    let depth = (try depth.checked_sub(1)).ok()?
+    let items: Vec<realm.json.Json> = []
+    for _ in 0..count { items.push(read_value(bytes, mut at, depth, mut left)?) }
+    .Some(.List(move items))
+}
+
+fn read_map(bytes: [u8], mut at: u64, count: u64, depth: u32, mut left: u32) -> Option<realm.json.Json> {
+    let depth = (try depth.checked_sub(1)).ok()?
+    let members: Vec<(str, realm.json.Json)> = []
+    for _ in 0..count {
+        // A name is a text, never a list or a map.
+        let .Text(name) = read_value(bytes, mut at, 0, mut left)? else { return .None }
+        // In [server, packet, rooms], packet.data[1] holds a whole table of bets. Charge one place
+        // per flat bet (a map and up to five names and values). Never extend a nested array's budget.
+        let is_table = depth == DEEPEST - 4 && name is "bets" | "winningBets" && at < bytes.len() && bytes[at] is 0xdc | 0xdd
+        let item: realm.json.Json = if is_table {
+            let budget = left.saturating_mul(11)
+            let bets = read_value(bytes, mut at, 2, mut budget)?
+            let .List(items) = bets else { return .None }
+            if (items.len() >= left.to_u64() || !items.all({ bet => bet is .Object(fields) && fields.len() <= 5 })) { return .None }
+            left -= items.len().to_u32() + 1
+            bets
+        } else { read_value(bytes, mut at, depth, mut left)? }
+        members.push((move name, move item))
+    }
+    .Some(.Object(move members))
+}
+
+/// `depth` more lists and maps may stand around each other, and `left` more values in the whole body. Bytes, dates
+/// and the short float are refused, because no message of the game has them.
+fn read_value(bytes: [u8], mut at: u64, depth: u32, mut left: u32) -> Option<realm.json.Json> {
+    if left == 0 || at >= bytes.len() { return .None }
+    left -= 1
+    let mark = bytes[at]
+    at += 1
+    let low = (mark % 32).to_u64()
+    if mark < 0x80 { return .Some(.Number(mark.to_f64())) }
+    if mark < 0x90 { return read_map(bytes, mut at, low, depth, mut left) }
+    if mark < 0xa0 { return read_list(bytes, mut at, low % 16, depth, mut left) }
+    if mark < 0xc0 { return .Some(.Text(read_text(bytes, mut at, low)?)) }
+    if mark >= 0xe0 { return .Some(.Number(from_whole(signed(mark.to_u64(), 1)))) }
+    match mark {
+        0xc0 => .Some(.Null)
+        0xc2 => .Some(.Flag(false))
+        0xc3 => .Some(.Flag(true))
+        0xcb => .Some(.Number(std.f64.from_bits(read_natural(bytes, mut at, 8)?)))
+        0xcc | 0xcd | 0xce | 0xcf => .Some(.Number(from_natural(read_natural(bytes, mut at, 1u64 << (mark % 4))?)))
+        0xd0 | 0xd1 | 0xd2 | 0xd3 => {
+            let size = 1u32 << (mark % 4)
+            .Some(.Number(from_whole(signed(read_natural(bytes, mut at, size.to_u64())?, size))))
+        }
+        0xd9 | 0xda | 0xdb => {
+            let size = read_natural(bytes, mut at, 1u64 << (mark - 0xd9))?
+            .Some(.Text(read_text(bytes, mut at, size)?))
+        }
+        0xdc | 0xdd => {
+            let count = read_natural(bytes, mut at, 2u64 << (mark % 2))?
+            read_list(bytes, mut at, count, depth, mut left)
+        }
+        0xde | 0xdf => {
+            let count = read_natural(bytes, mut at, 2u64 << (mark % 2))?
+            read_map(bytes, mut at, count, depth, mut left)
+        }
+        _ => .None
+    }
+}
+
+/// The value, if the bytes are exactly one.
+fn read(bytes: [u8]) -> Option<realm.json.Json> {
+    let at: u64 = 0
+    let left = MOST
+    let value = read_value(bytes, mut at, DEEPEST, mut left)?
+    if at == bytes.len() { .Some(move value) } else { .None }
 }

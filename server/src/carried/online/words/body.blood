@@ -49,7 +49,7 @@ fn Body.finish_line(mut me: Body, used: u64) fails { realm.carry.Code } {
 
 /// Append only payload. The caller keeps the suffix starting at the returned offset.
 fn Body.feed(mut me: Body, bytes: [u8], mut out: Vec<u8>) -> (u64, bool) fails { realm.carry.Code } {
-    let rest = realm.carry.list(bytes)
+    let rest = bytes[..]
     while rest.len() >= 1 {
         let byte = rest[0]
         let more = rest[1..]
@@ -58,8 +58,8 @@ fn Body.feed(mut me: Body, bytes: [u8], mut out: Vec<u8>) -> (u64, bool) fails {
             .Data => {
                 let take = std.num.min(me.left, rest.len())
                 if !fits(out.len(), take, me.bound) { fail realm.carry.Code { code: 413 } }
-                realm.carry.extend(mut out, realm.carry.between(rest, 0, take) ?? fail realm.carry.Code { code: 400 })
-                rest = realm.carry.between(rest, take, rest.len()) ?? fail realm.carry.Code { code: 400 }
+                realm.carry.extend(mut out, rest[..take])
+                rest = rest[take..]
                 me.left = me.left.saturating_sub(take)
                 if me.left == 0 { me.step = if me.chunked { .Cr } else { .Done } }
                 continue
@@ -80,7 +80,7 @@ fn Body.feed(mut me: Body, bytes: [u8], mut out: Vec<u8>) -> (u64, bool) fails {
                 }
             }
         }
-        rest = realm.carry.list(more)
+        rest = more
     }
     (bytes.len().saturating_sub(rest.len()), me.step == .Done)
 }

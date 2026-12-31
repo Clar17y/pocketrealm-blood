@@ -23,6 +23,8 @@ NEEDS = "\ue300"
 ATOM = 20
 SIGN = 15
 COMPARED = 3
+# A piece of a list or text at the end of a value.
+PIECE = re.compile(r"\[[^\[\]]*\.\.[^\[\]]*\]$")
 
 
 def crash(item, e):
@@ -273,6 +275,9 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         self.visible, self.meant = {}, {}
         self.params, self.roots, self.open, self.puts, self.loops, self.found, self.level = {}, {}, [], [], [], [], None
         self.lens, self.lens_from, self.lens_own, self.looking = {}, {}, None, False
+        # Names for a piece of a list, and those of them that move on. As long as every new value is such a piece too,
+        # nothing is copied.
+        self.pieces, self.sliding = set(), {}
         self.lens_sources(f)
         for n in nodes(f):
             if n.k == "pbind":
@@ -322,8 +327,10 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
                 held = "mut" if how == "mut " else "mine" if how == "move " else "lent"
                 self.hold(p.local, V(n, held, t))
                 if p.mut and how == "":
-                    first.append(f"let {n} = {self.copied(V(n, 'lent', t))}")
-                    self.hold(p.local, V(n, "mine", t))
+                    v = V(n, "lent", t)
+                    slides = self.can_slide(p)
+                    first.append(f"let {n} = {self.whole_piece(v) if slides else self.copied(v)}")
+                    self.hold(p.local, V(n, "lent" if slides else "mine", t))
                 continue
             seen += 1
             if p.k == "pwild" or p.k == "pbind":
@@ -625,11 +632,15 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             self.hold(p.local, V(v.t, "mut", t, v.p))
             return []
         elif v.how in ("lent", "mut"):
-            if p.mut or p in self.kept_apart or not is_ref(t) and not self.blood_copy(t):
+            if p.mut and v.how == "lent" and self.can_slide(p):
+                text, how = self.whole_piece(v), "lent"
+            elif p.mut or p in self.kept_apart or not is_ref(t) and not self.blood_copy(t):
                 text, how = self.owned(v), "mine"
             else:
                 text, how, seen = v.t, "lent", v.seen
                 self.looks(p, name, text)
+                if PIECE.search(text):
+                    self.pieces.add(name)
         elif v.how == "mine":
             text, how = self.owned(v), "mine"
         else:
@@ -644,6 +655,17 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             how = "lent"
         self.hold(p.local, V(name, how, t, seen=seen))
         return [f"let {name}{mark} = {brief(text)}"]
+
+    def can_slide(self, p):
+        """Whether a name stands for a piece of a list and may move on, as in `rest = &rest[1..]`."""
+        t = p.local.ty
+        if p in self.kept_apart or not is_ref(t) or strip(t).k != "slice":
+            return False
+        self.sliding[p.local] = p
+        return True
+
+    def whole_piece(self, v):
+        return v.t if PIECE.search(v.t) else self.paren(v, ATOM) + "[..]"
 
     def let_else(self, s, p):
         if p.k == "pslice":
@@ -985,7 +1007,12 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         left = self.place(n.l)
         v = self.ex(n.r)
         if n.op == "=":
-            return [f"{left} = {brief(self.owned(v))}"]
+            slides = self.sliding.get(getattr(n.l, "local", None))
+            if slides is None:
+                return [f"{left} = {brief(self.owned(v))}"]
+            if v.how != "lent" or not (v.t in self.pieces or PIECE.search(v.t)):
+                raise Lent(slides)
+            return [f"{left} = {brief(v.t)}"]
         op = n.op[:-1]
         if is_adt(strip(n.l.ty), "Instant", "Duration"):
             return [f"{left} = {left}.{'plus' if op == '+' else 'minus'}({brief(self.lent(v))})"]

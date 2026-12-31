@@ -87,9 +87,10 @@ layer Bell.Live: Bell needs { std.os.EpollSys } fails { std.os.Errno } {
     let raw: i32 = open_bell()?
     let kept: std.sync.Shared<std.sync.Mutex<Vec<(Ticket, Answer)>>> = no_answers()
     fn answer(ticket: Ticket, move answer: Answer) {
+        let slot: Option<Answer> = .Some(move answer)
         // Somebody has already rung for the others.
         let first = kept.with_mutex({ mut list =>
-            list.push((ticket, answer.clone()))
+            if slot.take() is .Some(answer) { list.push((ticket, move answer)) }
             list.len() == 1
         })
         if first { strike(raw) }

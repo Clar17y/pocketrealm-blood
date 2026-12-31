@@ -265,6 +265,23 @@ fn crowd(count: u64, size: u64) -> Vec<u8> {
     std.bytes.of_str("{\"requestId\":\"q\",\"sockets\":[$people]}")
 }
 
+@timeout(ms: 3000)
+test "long texts in many small pieces take no longer than their length" {
+    let head = realm.online.words.head(b"POST / HTTP/1.1\x0d\x0ahost: a\x0d\x0atransfer-encoding: chunked")?
+    let body = realm.online.words.body.Body.new(head, 100_000)?
+    let out: Vec<u8> = []
+    let wire = std.text.repeat("1\r\nx\r\n", 100_000)
+    assert (try body.feed(realm.carry.bytes(wire), mut out)) == .Ok((wire.len(), false)) && out.len() == 100_000
+
+    let names: realm.json.Json = .List(Vec.filled<realm.json.Json>(19_999, .Text(std.text.repeat("a", 50))))
+    let message = realm.online.link.wire.tests.packed(names)
+    assert realm.online.link.wire.pack.read(message) == .Some(move names)
+
+    let letters: Vec<u8> = []
+    realm.base64.push_base64(mut letters, Vec.filled<u8>(300_000, 7), realm.base64.URL)
+    assert letters.len() == 400_000 && realm.base64.read_base64(letters, realm.base64.URL) == .Some(Vec.filled<u8>(300_000, 7))
+}
+
 // In place of Rattle's realm.online.link.wire.tests.depth_number_and_length_have_an_end.
 test "depth number and length have an end" {
     for level in [realm.carry.list<u8>(b"\x91"), realm.carry.list<u8>(b"\x81\xa1n")] {

@@ -271,6 +271,14 @@ test "large and small letters beyond ASCII" {
     assert upper("straße") == "STRASSE" && upper("ﬁn ŉ") == "FIN ʼN" && upper("äöü") == "ÄÖÜ" && upper("ΐ") == "\u{399}\u{308}\u{301}"
     assert lower("ÄÖÜ") == "äöü" && lower("İ") == "i\u{307}"
     assert lower("ΟΔΟΣ") == "οδος" && lower("Σ") == "σ" && lower("ΣΑΣ ΣΑ") == "σας σα" && lower("ΑΣ.") == "ας."
+    assert lower("Α.Σ") == "α.ς" && lower("ΑΣ'Α") == "ασ'α" && lower(".Σ") == ".σ" && lower("1Σ") == "1σ" && lower("ΑΣ1") == "ας1"
+}
+
+@timeout(ms: 2000)
+test "a long text with many of the letters that depend on their neighbours takes no longer than others" {
+    let sigmas = lower(std.text.repeat("Σ", 50_000))
+    assert sigmas.len() == 100_000 && sigmas.starts_with("σσ") && sigmas.ends_with("σς")
+    assert upper(std.text.repeat("ß", 50_000)) == std.text.repeat("S", 100_000)
 }
 
 test "times don't pass their ends" {

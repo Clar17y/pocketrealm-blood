@@ -126,6 +126,11 @@ impl World {
          "pub fn write(&self, answer: &Answer, last: bool, rest: u64, now: u64) -> Vec<u8> {"),
         ("        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());\n", ""),
     ],
+    # A piece that may be missing is a copy in Blood, one that is always there isn't.
+    ONLINE + "words/src/body.rt": [
+        ("out.extend_from_slice(rest.get(..take).ok_or(400u16)?);", "out.extend_from_slice(&rest[..take]);"),
+        ("rest = rest.get(take..).ok_or(400u16)?;", "rest = &rest[take..];"),
+    ],
     ONLINE + "link/src/queue.rt": [
         ("while words.len() <= BATCH_KEYS && let Some(key) = self.keys.pop_first() { words.push(key); }",
          "first_keys(&mut self.keys, &mut words);"),
@@ -155,6 +160,7 @@ fn authenticate("""),
 """, """                    link.send(frames::TEXT, b"3probe", ctx);
                     if let Some(link) = &mut self.link { link.probe = true; }
 """),
+        ("bytes = bytes.get(n..).unwrap_or_default();", "bytes = &bytes[n.min(bytes.len())..];"),
         ("            let result = match link.reader.read(bytes) {\n", "            let read = link.reader.read(bytes);\n            let result = match read {\n"),
         ("""                    link.held = if control {
                         link.held.saturating_add(n).saturating_sub(message.bytes.len().saturating_add(6))

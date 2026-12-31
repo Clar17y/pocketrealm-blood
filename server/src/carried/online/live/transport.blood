@@ -300,7 +300,7 @@ fn Session.websocket(
 }
 
 fn Session.bytes(mut me: Session, bytes: [u8], mut ctx: realm.online.live.Context) {
-    let bytes = realm.carry.list(bytes)
+    let bytes = bytes[..]
     let count: u64 = 0
     while !bytes.is_empty() && !me.done {
         let most = me.longest()
@@ -316,7 +316,7 @@ fn Session.bytes(mut me: Session, bytes: [u8], mut ctx: realm.online.live.Contex
         let result: Result<(), realm.carry.Code> = match move read {
             .Ok((n, .Some(message))) if n > 0 && count < realm.online.live.BATCH => {
                 count = count.saturating_add(1)
-                bytes = realm.carry.between(bytes, n, bytes.len()) ?? []
+                bytes = bytes[std.num.min(n, bytes.len())..]
                 // A control frame can stand between the parts of a message. It has six bytes before its own.
                 let control = message.kind is realm.frames.CLOSE | realm.frames.PING | realm.frames.PONG
                 if me.link is .Some(_) {
