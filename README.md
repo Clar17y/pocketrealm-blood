@@ -16,7 +16,7 @@ each behind its own address and each in its own language: the original in TypeSc
 | `server/src` | Everything else, written by hand: the web server, the connections to PostgreSQL and Redis, workers, mail, payments, push |
 | `tools/carry` | The translation program, in Python. `by_hand` has the pieces that it can't translate |
 | `tools/lab` | Runs this server against recordings of the original, together with another server on one world, and through Rattle's trials |
-| `tools/docker` | The Blood compiler as a Docker image, and the surroundings of some tests |
+| `tools/docker` | The Blood compiler as a Docker image, the image for a host, and the surroundings of some tests |
 | `deps` | Downloads, not in Git |
 
 There are two programs. `realm.main` is the server for players. `realm.standstill.main` is for comparisons only: its clock
@@ -34,6 +34,8 @@ docker run --rm -v "$PWD/server:/work" blood-tools:0.0.28 blood build realm.main
 
 The program needs Linux on x86-64 with glibc, so it doesn't start in an Alpine image. A build takes under a minute on 16
 threads. `blood check` finds nearly every mistake faster, but only the build checks everything.
+
+[HOSTING.md](HOSTING.md) shows how to make a small image of the server alone and start it beside the other servers.
 
 ## Settings
 

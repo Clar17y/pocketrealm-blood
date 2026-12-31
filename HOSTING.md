@@ -1,0 +1,66 @@
+# Host this server
+
+**No server has run this outside of our tests yet.** There the image below played on a network without internet, with an
+encrypted PostgreSQL 16 and an encrypted Redis 7.4, beside a Rattle server on the same world.
+
+This page has only what is special here. The [page of the Rattle server](https://github.com/Clar17y/PocketRealm-Rattle/blob/main/realm/online/HOSTING.md)
+has the rest: the database with its roles, every setting, the proxy, payments, mail, the bot and the log. This server takes the
+same settings and writes the same lines, except for the [differences](README.md#settings) in the README.
+
+## Build the image
+
+Build the compiler first, see [Build](README.md#build). Then, from the root of this repository:
+
+```bash
+docker build -t realm-blood -f tools/docker/Dockerfile.hosting server
+```
+
+The image holds the program, the C library, the public certificates of the base image and the licences, together 25 MB. It has no
+shell. Build it again from a newer base image now and then, because the certificates get old.
+
+The program needs a processor with AVX2, such as an Intel Haswell, an AMD Zen or a newer one. For an older one add
+`--build-arg CPU=generic`. We have tried that build too, but only on a newer processor.
+
+## Play in a world that is already open
+
+Each server has an address of its own, such as `blood.example.org` beside `rattle.example.org`, and a website that was built for it.
+They share the database and the Redis. Accounts, items, chat and fights are the same on all of them.
+
+1. Prepare the database as the Rattle page says. If the world is older than the shared numbers, follow the order in its section
+   "From a version without the shared numbers", for all servers together.
+2. Write the settings into a file that only you can read, one `NAME=value` per line and without quotes. These are enough to
+   start:
+
+   ```
+   NODE_ENV=production
+   HOST=0.0.0.0
+   DATABASE_URL=postgresql://realm_game:PASSWORD@db.example.org/realm?sslmode=verify-full
+   REDIS_URL=rediss://:PASSWORD@redis.example.org:6379
+   JWT_SECRET=...
+   CORS_ORIGINS=https://blood.example.org
+   APP_URL=https://blood.example.org
+   TRUST_PROXY=1
+   ```
+
+   `JWT_SECRET` has at least 32 characters. It can be that of the other servers or another one.
+
+   `REDIS_URL` has to be the Redis of the other servers. With another one winning bets can be paid twice, and what happens on one
+   website doesn't reach the others. A copy of the world for a test needs an empty Redis of its own.
+3. Look at the world without changing it. The first line has to be `Redis 7.4 answers.` with your version, and the exit code 0.
+
+   ```bash
+   docker run --rm --env-file blood.env realm-blood check
+   ```
+4. Start it. Only the proxy may reach its port 4000, so publish none.
+
+   ```bash
+   docker run -d --name blood --network realm --restart unless-stopped --stop-timeout 30 --ulimit nofile=8192:8192 --env-file blood.env realm-blood
+   ```
+
+   `/health/ready` answers 200 when the database does. `docker stop` lets the server finish what it has begun, for 20 seconds at
+   most. Then it exits with 0.
+5. Say something in the world chat on both websites. Both have to show it.
+
+It keeps up to 4,096 visitors, each with an open file, and has about 20 threads, or 36 with browser push. A pinned note is forgotten
+when a server restarts. The page [One world, several servers](https://github.com/Clar17y/PocketRealm-Rattle/blob/main/realm/online/SHARED.md)
+of the Rattle server lists what else stays on one website.
