@@ -24,14 +24,21 @@ if args.logs:
 os.chdir(args.public)
 sys.path.insert(0, str(args.public))
 from online.sandbox import CommandError
+from online.reference import lab as reference
 from online.together import lab
 
-start = lab.server
+# The original's image has no glibc. The other laboratory runs its programs in this one.
+GLIBC = "swift:6.2-noble"
+start, plain = lab.server, reference.IMAGE
 
 
 def server(docker, kind, port, network, opt):
     """Each site has its own program."""
-    return start(docker, kind, port, network, argparse.Namespace(server=programs.get(port), server_env=opt.server_env))
+    reference.IMAGE = GLIBC if port in programs else plain
+    try:
+        return start(docker, kind, port, network, argparse.Namespace(server=programs.get(port), server_env=opt.server_env))
+    finally:
+        reference.IMAGE = plain
 
 
 lab.server = server
