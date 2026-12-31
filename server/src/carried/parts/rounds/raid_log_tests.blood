@@ -1,6 +1,125 @@
 // Carried over from the Rattle server by tools/carry. Change the rules there, not here.
 namespace realm.parts.rounds.raid_log
 
+test "a second hit and a splash have lines of their own" {
+    let log: Vec<realm.shared.hand.raidfight.Line> = [
+        {
+            let kind = realm.shared.hand.raidfight.ATTACK
+            let what: u32 = 19
+            let whom: u32 = 8
+            let mark = realm.shared.hand.raidfight.CRITICAL
+            realm.shared.hand.raidfight.Line {
+                kind, who: 0, what, whom, amount: 7, rolled: 9, word: 1 << 31, score: 20, avoid: 3, mark,
+            }
+        },
+        {
+            let kind = realm.shared.hand.raidfight.ATTACK
+            let what: u32 = 19
+            let whom: u32 = 8
+            let mark = realm.shared.hand.raidfight.SECOND
+            realm.shared.hand.raidfight.Line {
+                kind, who: 0, what, whom, amount: 7, rolled: 9, word: 1 << 31, score: 20, avoid: 3, mark,
+            }
+        },
+        {
+            let kind = realm.shared.hand.raidfight.ATTACK
+            let what: u32 = 19
+            let whom: u32 = 8
+            let mark = realm.shared.hand.raidfight.CRITICAL + realm.shared.hand.raidfight.SECOND
+            realm.shared.hand.raidfight.Line {
+                kind, who: 0, what, whom, amount: 7, rolled: 9, word: 1 << 31, score: 20, avoid: 3, mark,
+            }
+        },
+        {
+            let kind = realm.shared.hand.raidfight.HELP
+            let what: u32 = 42
+            let whom: u32 = 1
+            let mark: u32 = 0
+            realm.shared.hand.raidfight.Line {
+                kind, who: 0, what, whom, amount: 7, rolled: 9, word: 1 << 31, score: 20, avoid: 3, mark,
+            }
+        },
+        {
+            let kind = realm.shared.hand.raidfight.HELP
+            let what: u32 = 42
+            let whom: u32 = 0
+            let mark = realm.shared.hand.raidfight.SECOND
+            realm.shared.hand.raidfight.Line {
+                kind, who: 0, what, whom, amount: 7, rolled: 9, word: 1 << 31, score: 20, avoid: 3, mark,
+            }
+        },
+        {
+            let kind = realm.shared.hand.raidfight.OUTCOME
+            let what: u32 = 1
+            let whom: u32 = 2
+            let mark: u32 = 0
+            realm.shared.hand.raidfight.Line {
+                kind, who: 0, what, whom, amount: 7, rolled: 9, word: 1 << 31, score: 20, avoid: 3, mark,
+            }
+        },
+    ]
+    let each: [str; 2] = ["Amber", "Birch"]
+    let names: [(str, str); 2] = [{
+        let name = each[0]
+        (std.text.ascii_lower_str(name), name.clone())
+    }, {
+        let name = each[1]
+        (std.text.ascii_lower_str(name), name.clone())
+    }]
+    let told = realm.carry.sure((try logs(realm.shared.hand.raidfight.Report { rounds: 1, seed: 0, log: move log }, 2, 0, 1, names, [])).ok())
+    let attacks: Vec<str> = []
+    for it in {
+        let key = "playerAttacks"
+        match (match told[0].get("phases") {
+            .Some(p) => match p.get(key) {
+                .Some(x) => Option<realm.json.Json>.Some(x.to_owned())
+                .None => Option<realm.json.Json>.None
+            }
+            .None => Option<realm.json.Json>.None
+        }) {
+            .Some(.List(list)) => list.clone()
+            _ => realm.carry.stop<Vec<realm.json.Json>>("this can not happen")
+        }
+    } { attacks.push(realm.parts.encode(it)) }
+    let name = realm.carry.sure((try action(19)).ok()).name
+    assert attacks[0].contains("\"actionLabel\":\"$name\",\"targetMobId\":\"mob-0-1\",\"targetMobName\":")
+    assert attacks[0].contains("\"hitRollValue\":0.5,\"attackerHitScore\":20,\"defenderAvoidScore\":3,\"staminaCost\":")
+    let items: [bool; 2] = [false, true]
+    for i in 0..std.num.min(attacks[1..].len(), items.len()) {
+        let told = attacks[1..][i]
+        let critical = items[i]
+        assert told.contains("\"actionLabel\":\"$name (double hit)\",\"targetMobId\":\"mob-0-1\",\"targetMobName\":")
+        assert told.ends_with(",\"staminaCost\":0,\"manaCost\":0,\"hit\":true,\"crit\":$critical,\"damageRoll\":9,\"totalDamage\":7}")
+        assert std.slice.all(HIT_ROLL, { key => !told.contains(key) })
+    }
+    let healing: Vec<str> = []
+    for x2 in {
+        let key = "healing"
+        match (match told[0].get("phases") {
+            .Some(p) => match p.get(key) {
+                .Some(item) => Option<realm.json.Json>.Some(item.to_owned())
+                .None => Option<realm.json.Json>.None
+            }
+            .None => Option<realm.json.Json>.None
+        }) {
+            .Some(.List(list)) => list.clone()
+            _ => realm.carry.stop<Vec<realm.json.Json>>("this can not happen")
+        }
+    } { healing.push(realm.parts.encode(x2)) }
+    let all_of: [(str, str, str); 2] = [("Heal Ally", "birch", "Birch"), ("Heal Ally (splash)", "amber", "Amber")]
+    assert realm.carry.same(healing, [{
+        let label = all_of[0].0
+        let id = all_of[0].1
+        let name = all_of[0].2
+        "{\"playerId\":\"amber\",\"username\":\"Amber\",\"actionLabel\":\"$label\",\"amountHealed\":7,\"targetPlayerId\":\"$id\",\"targetUsername\":\"$name\"}"
+    }, {
+        let label = all_of[1].0
+        let id = all_of[1].1
+        let name = all_of[1].2
+        "{\"playerId\":\"amber\",\"username\":\"Amber\",\"actionLabel\":\"$label\",\"amountHealed\":7,\"targetPlayerId\":\"$id\",\"targetUsername\":\"$name\"}"
+    }])
+}
+
 test "each member drinks from the own bag" {
     // Two potions of one amount can have different names.
     let bags: [Vec<realm.shared.foes.Bottle>; 2] = [
@@ -61,7 +180,7 @@ test "each member drinks from the own bag" {
     for h in healing {
         labels.push(match (h.get("username").cloned(), h.get("actionLabel").cloned()) {
             (.Some(.Text(who)), .Some(.Text(what))) => "$who: $what"
-            _ => realm.carry.stop("this can not happen")
+            _ => realm.carry.stop<str>("this can not happen")
         })
     }
     assert realm.carry.same(labels, ["Amber: Red Flask", "Birch: Health Potion", "Amber: Health Potion"])

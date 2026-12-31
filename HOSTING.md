@@ -29,8 +29,9 @@ The program needs a processor with AVX2, such as an Intel Haswell, an AMD Zen or
 Each server has an address of its own, such as `blood.example.org` beside `rattle.example.org`, and a website that was built for it.
 They share the database and the Redis. Accounts, items, chat and fights are the same on all of them.
 
-1. Prepare the database as the Rattle page says. If the world is older than the shared numbers, follow the order in its section
-   "From a version without the shared numbers", for all servers together.
+1. Prepare the database as the Rattle page says. If the world is older than the shared numbers or the bonuses of the raid sets,
+   follow the order in its sections "From a version without the shared numbers" and "From a version with the shared numbers", for
+   all servers together.
 2. Write the settings into a file that only you can read, one `NAME=value` per line and without quotes. These are enough to
    start:
 

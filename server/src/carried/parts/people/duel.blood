@@ -32,11 +32,12 @@ struct Bout {
 }
 
 fn Bout.prepare(
-    mut tx: realm.works.Tx, actor: str, target: str, name: str, other: str, hp: u32,
+    mut tx: realm.works.Tx, actor: str, target: str, name: str, other: str, hp: realm.shared.pools.Hp,
 ) -> Bout
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
-    let a = realm.shared.fighters.practice(mut tx, actor)?
-    let b = realm.shared.fighters.practice(mut tx, target)?
+    let a = realm.shared.fighters.practice(mut tx, actor, hp.gear)?
+    let gear = realm.shared.gear.stats(mut tx, target)?
+    let b = realm.shared.fighters.practice(mut tx, target, gear)?
     let left = realm.parts.people.load.kit(a)?
     let right = realm.parts.people.load.kit(b)?
     // An empty hand displays melee, but direct combat uses the strongest skill.
@@ -51,7 +52,8 @@ fn Bout.prepare(
     Bout {
         actor: actor.clone(), target: target.clone(), name: name.clone(), other: other.clone(), left: move left,
         right: move right, style: move a.attack_skill, weapon_skill: move weapon_skill,
-        other_style: move b.attack_skill, start: [hp, a.resources.stamina.current, a.resources.mana.current],
+        other_style: move b.attack_skill,
+        start: [hp.current, a.resources.stamina.current, a.resources.mana.current],
     }
 }
 
@@ -98,7 +100,7 @@ fn spar(
     if realm.shared.pools.debit(mut tx, actor, realm.shared.hand.pvp.SPAR)? is .Err(r) {
         return realm.parts.refused(r, req)
     }
-    let bout = Bout.prepare(mut tx, actor, target, name, other.name, hp.current)?
+    let bout = Bout.prepare(mut tx, actor, target, name, other.name, hp)?
     let (fight, combat, winner) = bout.play(mut tx, true)?
     let left = fight.hp[0]
     let right = fight.hp[1]
@@ -330,7 +332,7 @@ fn attempt(
         "SELECT 1 FROM pvp_matches WHERE attacker_id=$1 AND defender_id=$2\n        AND created_at>=TIMESTAMP 'epoch'+$3::bigint*INTERVAL '1 ms' LIMIT 1",
         [.Some(target.clone()), .Some(actor.clone()), .Some("$since")],
     )?).is_empty()
-    let bout = Bout.prepare(mut tx, actor, target, name, other.name, hp.current)?
+    let bout = Bout.prepare(mut tx, actor, target, name, other.name, hp)?
     if !close {
         return keep(realm.parts.people.err_done(req, 409, "OUT_OF_BRACKET", "Target moved outside your rating bracket"))
     }

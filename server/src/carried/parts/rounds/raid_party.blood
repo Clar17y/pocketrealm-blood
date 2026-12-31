@@ -222,9 +222,11 @@ fn load(
     let bags: Vec<Vec<realm.shared.foes.Bottle>> = []
     let out: Vec<str> = [m.player_id.clone() for m in party]
     let players = realm.parts.rounds.usernames(mut tx, move out)?
+    let numbers = realm.shared.numbers.table.read(mut tx)?
     for m in party {
         names.push((m.player_id.clone(), players.remove(m.player_id) ?? fail .BadRow))
-        let (fighter, template, potions) = realm.parts.rounds.raid_stats.fighter(mut tx, m.player_id, e, first)?
+        let (fighter, template, potions) = realm.parts.rounds.raid_stats.fighter(mut tx, m.player_id, e, first, numbers)?
+        let hp = std.num.min(std.num.max(m.current_hp, 0).to_u32(), fighter.stats.cap)
         let found: Option<view realm.shared.hand.raidfight.Foe> = for f in foes {
             if m.target_mob_id == .Some(realm.parts.rounds.raid_log.mob_id(room, f.id)) { break .Some(f) }
         } else { .None }
@@ -241,8 +243,7 @@ fn load(
         let (stock, bag) = realm.shared.foes.stock(known)?
         bags.push(move bag)
         fighters.push(realm.shared.hand.raidfight.Member {
-            fighter: move fighter, slots: realm.parts.rounds.combat.slots(template), stock, target, ally,
-            hp: std.num.min(std.num.max(m.current_hp, 0).to_u32(), 900 + realm.outfit.MAX_HEALTH),
+            fighter: move fighter, slots: realm.parts.rounds.combat.slots(template), stock, target, ally, hp,
             stamina: std.num.clamp(m.current_stamina, 0, 1000).to_f64(),
             mana: std.num.clamp(m.current_mana, 0, 1000).to_f64(),
             threat: if first { 0 } else {
@@ -262,16 +263,17 @@ fn Load.save(
         let id = me.names[i].0
         let m = me.fighters[i]
         let hp = m.hp.to_i32()
+        let most = m.fighter.stats.cap.to_i32()
         let stamina = std.f64.from_bits(m.stamina.to_bits()).to_i32()
         let mana = std.f64.from_bits(m.mana.to_bits()).to_i32()
         let dealt = realm.carry.u64_to_i64(m.dealt) ?? fail .BadRow
         let turn = realm.carry.u32_to_i32(m.turn) ?? fail .BadRow
         let _ = tx.ask(
-            "UPDATE guild_expedition_members SET current_hp=$3::integer,current_stamina=$4::integer,current_mana=$5::integer,\n                total_damage=total_damage+$6::bigint,room_damage=room_damage+$6::bigint,\n                total_healing=total_healing+$7::bigint,room_healing=room_healing+$7::bigint,\n                is_knocked_out=($3::integer=0),target_mob_id=CASE WHEN $3::integer=0 THEN NULL ELSE target_mob_id END,\n                template_round=$8::integer,active_effects=$9::jsonb,threat_value=$10::double precision\n                WHERE expedition_id=$1::text AND player_id=$2::text",
+            "UPDATE guild_expedition_members SET current_hp=$3::integer,current_stamina=$4::integer,current_mana=$5::integer,\n                total_damage=total_damage+$6::bigint,room_damage=room_damage+$6::bigint,\n                total_healing=total_healing+$7::bigint,room_healing=room_healing+$7::bigint,\n                is_knocked_out=($3::integer=0),target_mob_id=CASE WHEN $3::integer=0 THEN NULL ELSE target_mob_id END,\n                template_round=$8::integer,active_effects=$9::jsonb,threat_value=$10::double precision,max_hp=$11::integer\n                WHERE expedition_id=$1::text AND player_id=$2::text",
             [
                 .Some(run.clone()), .Some(id.clone()), .Some("$hp"), .Some("$stamina"), .Some("$mana"), .Some("$dealt"),
                 .Some("${m.healed}"), .Some("$turn"), .Some(realm.parts.encode(effects(m.active)?)),
-                .Some(realm.sql.real(m.threat.to_f64() / 2.0)),
+                .Some(realm.sql.real(m.threat.to_f64() / 2.0)), .Some("$most"),
             ],
         )?
         if sweep && hp == 0 { continue }

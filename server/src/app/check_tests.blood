@@ -74,9 +74,17 @@ test "what is wrong with the content goes to the usual output" {
         // Two numbers outside of their limits, one that is missing, and one that this server doesn't know.
         let rules = tables("")
         rules.push(rows(realm.shared.numbers.table.THERE, [[.Some("1")]]))
-        let values = ["0.5", "12", "16", "23", "-1"]
         let numbers: Vec<Vec<Option<str>>> = [[.Some("OTHER"), .Some("7")]]
-        for i in 0..values.len() { numbers.push([.Some(realm.shared.numbers.table.KEYS[i].clone()), .Some(values[i].clone())]) }
+        let .Object(usual) = realm.shared.numbers.table.Numbers.default().shown() else { assert false }
+        for (key, value) in usual {
+            let .Number(value) = value else { assert false }
+            match key {
+                "EXPLORATION_CONSTANTS.TRAVEL_AMBUSH_CHANCE_PER_TURN" => numbers.push([.Some(key.clone()), .Some("0.5")])
+                "EQUIPMENT_CONSTANTS.ARMOR_ATTRIBUTE_PER_LEVEL" => numbers.push([.Some(key.clone()), .Some("-1")])
+                "EQUIPMENT_CONSTANTS.WEAPON_ATTRIBUTE_PER_LEVEL" => ()
+                _ => numbers.push([.Some(key.clone()), .Some("$value")])
+            }
+        }
         rules.push(rows(realm.shared.numbers.table.ROWS, move numbers))
         let (is_right, said) = looks(move rules)?
         assert !is_right

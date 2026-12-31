@@ -189,7 +189,7 @@ test "impossible positions are refused" {
             realm.shared.hand.raidfight.advance(room, round, mut foes, mut scratch, 1)?
         }).is_ok()
     }) && ({
-        let m = member(1037)
+        let m = member(1_000_000)
         let round = realm.shared.hand.raidfight.ROUNDS - 1
         let foes: Vec<realm.shared.hand.raidfight.Foe> = [realm.carry.sure((try foe(0, 0)).ok())]
         (try {
@@ -223,7 +223,7 @@ test "impossible positions are refused" {
             realm.shared.hand.raidfight.advance(room, round, mut foes, mut scratch5, 1)?
         }).is_ok()
     }) && !({
-        let m = member(1038)
+        let m = member(1_000_001)
         let round: u32 = 1
         let foes: Vec<realm.shared.hand.raidfight.Foe> = [realm.carry.sure((try foe(0, 0)).ok())]
         (try {
@@ -393,4 +393,137 @@ test "a called enemy has the numbers of the call" {
     let seen: Vec<(u32, u32, u32, u32)> = [(f.id % 8, f.hp, f.own.cap, f.own.low) for f in called]
     seen.sort()
     assert realm.carry.same(seen, [(5, 11, 11, 3), (6, 22, 22, 4)])
+}
+
+test "a counter with four pieces of vanguard works like a taunt" {
+    for taunts in [false, true] {
+        let party: [realm.shared.hand.raidfight.Member; 2] = [member(500), member(500)]
+        party[0].slots = [realm.rotations.plain(realm.shared.hand.raidfight.DEFEND)]
+        party[1].slots = [realm.rotations.plain(realm.shared.hand.raidfight.COUNTER)]
+        party[1].fighter.taunts = taunts
+        let foes: Vec<realm.shared.hand.raidfight.Foe> = [realm.carry.sure((try foe(0, 0)).ok())]
+        let report = realm.carry.sure((try realm.shared.hand.raidfight.advance(
+            realm.shared.hand.raidfight.Room { theme: 0, hazard: false, calls: calls(0) }, 1, mut foes, mut party,
+            9,
+        )).ok())
+        let targets: Vec<u32> = [l.whom for l in report.log if l.kind == realm.shared.hand.raidfight.STRUCK]
+        assert realm.carry.same(targets, [if taunts { 1 } else { 0 }])
+        assert (party[0].threat, party[1].threat) == (0, if taunts { 1000 } else { 0 })
+    }
+}
+
+/// A spider that no single round can fell.
+fn rock() -> realm.shared.hand.raidfight.Foe {
+    realm.shared.hand.raidfight.foe(
+        0,
+        realm.shared.hand.raidfight.Enemy { cap: 100_000, ..realm.carry.sure(realm.shared.hand.raidfight.enemy(0, 0)) },
+    )
+}
+
+fn report(trial: u32) -> realm.shared.hand.raidfight.Report {
+    realm.shared.hand.raidfight.Report { rounds: 1, seed: trial % 204 * 21_000_000, log: [] }
+}
+
+test "a second hit is drawn like the first" {
+    let attack: (u32, u32, u32, u32, u32, u32, f64, f64) = (20, 1, 10, 30, 100, 5, realm.shared.hand.raidfight.fp(0), realm.shared.hand.raidfight.fp(0))
+    for trial in 0u32..200 {
+        let foe = rock()
+        let now = report(trial)
+        let seed = now.seed
+        assert realm.shared.hand.raidfight.twice(3, 9, 0, attack, mut foe, mut now) == 0
+        assert (now.seed, foe.hp, now.log.len()) == (seed, 100_000, 0)
+        let (rolled, hit, mark, last) = realm.shared.hand.raidfight.land(attack, realm.wilds.next(seed))
+        assert realm.shared.hand.raidfight.twice(3, 9, 100, attack, mut foe, mut now) == hit
+        assert (now.seed, foe.hp, now.log.len()) == (last, 100_000 - hit, 1)
+        let l = now.log[0]
+        assert l.kind == realm.shared.hand.raidfight.ATTACK && l.who == 3 && l.what == 9 && l.whom == 0 && l.amount == hit && l.rolled == rolled && l.mark == realm.shared.hand.raidfight.SECOND + mark
+        assert (l.word, l.score, l.avoid) == (0, 0, 0)
+        foe.hp = 0
+        assert realm.shared.hand.raidfight.twice(3, 9, 100, attack, mut foe, mut now) == 0
+        assert (now.seed, now.log.len()) == (last, 1)
+    }
+}
+
+test "a second hit counts but leaves no effect" {
+    let landed: i32 = 0
+    let missed: i32 = 0
+    for action in 0..realm.rotations.data.COUNT {
+        let .Some(effect) = match realm.shared.hand.tactics.data.effect(action) {
+            .Some(e) => if e.debuff && !e.always { Option<realm.shared.hand.tactics.Effect>.Some(e.clone()) } else { Option<realm.shared.hand.tactics.Effect>.None }
+            .None => Option<realm.shared.hand.tactics.Effect>.None
+        } else { continue }
+        for trial in 0u32..30 {
+            let hero = member(125)
+            hero.fighter.stats.accuracy = 30
+            hero.fighter.double = 100
+            let foes: Vec<realm.shared.hand.raidfight.Foe> = [rock()]
+            let now = report(action * 37 + trial)
+            realm.carry.sure((try realm.shared.hand.raidfight.assault(0, action, mut hero, mut foes, mut now)).ok())
+            let hits: Vec<u32> = []
+            for l in now.log {
+                let amount = l.amount
+                if amount > 0 { hits.push(l.amount) }
+            }
+            assert (100_000 - foes[0].hp).to_u64() == hero.dealt
+            let sum: u32 = 0
+            for x in hits { sum += x }
+            let total: u32 = 0
+            for it in hits { total += it }
+            assert (hero.dealt, hero.threat) == (sum.to_u64(), 2 * total.to_i64())
+            if hits.is_empty() {
+                assert (now.log.len(), foes[0].active.len()) == (1, 0)
+                missed += 1
+                continue
+            }
+            landed += 1
+            assert (hits.len(), now.log.len(), foes[0].active.len()) == (2, 2, 1)
+            assert foes[0].active[0].bite == realm.shared.hand.raidfight.lasting(effect.flat, effect.percent, hits[0])
+        }
+    }
+    assert landed > 100 && missed > 0
+}
+
+/// Four members with room for 125 health. The second one heals and gives half of it away.
+fn healing(hps: [u32; 4], action: u32, ally: u32, alone: bool) -> ([u32; 4], Vec<(u32, u32, u32)>) {
+    let party: [realm.shared.hand.raidfight.Member; 4] = [member(hps[0]), member(hps[1]), member(hps[2]), member(hps[3])]
+    party[1].fighter.splash = 50
+    party[1].ally = ally
+    let log: Vec<realm.shared.hand.raidfight.Line> = []
+    realm.carry.sure((try realm.shared.hand.raidfight.mend(1, action, alone, mut party, mut log)).ok())
+    let gained: u32 = 0
+    for l in log { gained += l.amount }
+    assert (party[1].healed, party[1].threat) == (gained.to_i64(), gained.to_i64())
+    assert std.slice.all(log, { l => l.kind == realm.shared.hand.raidfight.HELP && l.who == 1 && l.what == action })
+    let each: [u64; 4] = [0, 1, 2, 3]
+    let out: Vec<(u32, u32, u32)> = [(l.whom, l.amount, l.mark) for l in log]
+    ([{
+        let i = each[0]
+        party[i].hp
+    }, {
+        let i = each[1]
+        party[i].hp
+    }, {
+        let i = each[2]
+        party[i].hp
+    }, {
+        let i = each[3]
+        party[i].hp
+    }], move out)
+}
+
+test "a heal reaches the weakest other member" {
+    let minor = realm.rotations.data.lookup("minor_heal")
+    let items: Vec<([u32; 4], u32, u32, bool, [u32; 4], Vec<(u32, u32, u32)>)> = [
+        ([100u32, 90, 50, 80], realm.shared.hand.raidfight.HEAL_ALLY, 2u32, false, [100u32, 90, 87, 98], [(2, 37, 0), (3, 18, realm.shared.hand.raidfight.SECOND)]),
+        ([100, 30, 50, 80], realm.shared.hand.raidfight.HEAL_ALLY, 2, false, [100, 48, 87, 80], [(2, 37, 0), (1, 18, realm.shared.hand.raidfight.SECOND)]),
+        ([80, 90, 50, 80], realm.shared.hand.raidfight.HEAL_ALLY, 2, false, [98, 90, 87, 80], [(2, 37, 0), (0, 18, realm.shared.hand.raidfight.SECOND)]),
+        ([80, 90, 50, 80], minor, 2, false, [80, 115, 62, 80], [(1, 25, 0), (2, 12, realm.shared.hand.raidfight.SECOND)]),
+        ([120, 125, 50, 125], realm.shared.hand.raidfight.HEAL_ALLY, 2, false, [125, 125, 87, 125], [(2, 37, 0), (0, 5, realm.shared.hand.raidfight.SECOND)]),
+        ([80, 125, 125, 125], realm.shared.hand.raidfight.HEAL_ALLY, 2, false, [98, 125, 125, 125], [(0, 18, realm.shared.hand.raidfight.SECOND)]),
+        ([125, 130, 50, 125], realm.shared.hand.raidfight.HEAL_ALLY, 2, false, [125, 130, 87, 125], [(2, 37, 0)]),
+        ([0, 125, 50, 0], realm.shared.hand.raidfight.HEAL_ALLY, 2, false, [0, 125, 87, 0], [(2, 37, 0)]),
+        ([80, 90, 50, 80], realm.shared.hand.raidfight.HEAL_ALLY, 2, true, [80, 125, 50, 80], [(1, 35, 0)]),
+        ([80, 90, 50, 80], realm.shared.hand.raidfight.REGENERATION, 2, false, [80, 90, 50, 80], []),
+    ]
+    for (hps, action, ally, alone, after, told) in move items { assert healing(hps, action, ally, alone) == (after, move told) }
 }

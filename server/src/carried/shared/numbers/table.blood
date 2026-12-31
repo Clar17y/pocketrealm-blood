@@ -1,12 +1,17 @@
 // Carried over from the Rattle server by tools/carry. Change the rules there, not here.
 namespace realm.shared.numbers.table
 
-/// The ambushes of a road, the levels for the raids of tier 1 to 3, and the points that gear asks for.
-const KEYS: [str; 6] = [
+/// The ambushes of a road, the levels for the raids of tier 1 to 3, the points that gear asks for, and the percentages
+/// of the raid sets.
+const KEYS: [str; 11] = [
     "EXPLORATION_CONSTANTS.TRAVEL_AMBUSH_CHANCE_PER_TURN",
     "EXPEDITION_CONSTANTS.LEVEL_REQUIREMENT_BY_TIER.1", "EXPEDITION_CONSTANTS.LEVEL_REQUIREMENT_BY_TIER.2",
     "EXPEDITION_CONSTANTS.LEVEL_REQUIREMENT_BY_TIER.3", "EQUIPMENT_CONSTANTS.ARMOR_ATTRIBUTE_PER_LEVEL",
-    "EQUIPMENT_CONSTANTS.WEAPON_ATTRIBUTE_PER_LEVEL",
+    "EQUIPMENT_CONSTANTS.WEAPON_ATTRIBUTE_PER_LEVEL", "EXPEDITION_SET_CONSTANTS.VANGUARD_MAX_HP_PERCENT",
+    "EXPEDITION_SET_CONSTANTS.SHARPSHOOTER_CRIT_CHANCE_PERCENT",
+    "EXPEDITION_SET_CONSTANTS.SHARPSHOOTER_DOUBLE_HIT_PERCENT",
+    "EXPEDITION_SET_CONSTANTS.ARCANIST_MANA_REGEN_PERCENT",
+    "EXPEDITION_SET_CONSTANTS.ARCANIST_HEAL_SPLASH_PERCENT",
 ]
 
 const THERE: str = "SELECT 1 WHERE to_regclass('public.game_numbers') IS NOT NULL"
@@ -21,6 +26,7 @@ struct Numbers {
     levels: [u32; 3],
     armor: f64,
     weapon: f64,
+    percents: [u32; 5],
 }
 
 impl std.Default for Numbers {
@@ -29,7 +35,7 @@ impl std.Default for Numbers {
         Numbers {
             chance: 0.04, bar: 171_798_692,
             levels: [realm.raids.least_level(each[0]), realm.raids.least_level(each[1]), realm.raids.least_level(each[2])],
-            armor: 0.0, weapon: 0.0,
+            armor: 0.0, weapon: 0.0, percents: [10, 10, 15, 15, 30],
         }
     }
 }
@@ -47,7 +53,7 @@ fn Numbers.set(mut me: Numbers, key: str, value: f64) -> bool {
             }
             .None => Option<()>.None
         }).is_some()
-        .Some(tier) if tier >= 1 && tier <= 3 => (match realm.shared.numbers.level(value) {
+        .Some(tier) if tier >= 1 && tier <= 3 => (match realm.shared.numbers.whole(value, 1, 95) {
             .Some(level) => {
                 me.levels[tier - 1] = level
                 Option<()>.Some(())
@@ -62,6 +68,13 @@ fn Numbers.set(mut me: Numbers, key: str, value: f64) -> bool {
             me.weapon = value
             true
         }
+        .Some(at) if at >= 6 && at <= 10 => (match realm.shared.numbers.whole(value, 0, 100) {
+            .Some(percent) => {
+                me.percents[at - 6] = percent
+                Option<()>.Some(())
+            }
+            .None => Option<()>.None
+        }).is_some()
         _ => false
     }
 }
@@ -71,20 +84,8 @@ fn Numbers.road(me: Numbers, turns: u32, seed: u32) -> (Vec<u32>, u32) { realm.s
 
 fn Numbers.least_level(me: Numbers, tier: u32) -> u32 { me.levels[std.num.clamp(tier, 1, 3).to_u64() - 1] }
 
-fn Numbers.shown(me: Numbers) -> realm.json.Json {
-    let list: [f64; 3] = [me.levels[0].to_f64(), me.levels[1].to_f64(), me.levels[2].to_f64()]
-    let one = list[0]
-    let two = list[1]
-    let three = list[2]
-    let values: [f64; 6] = [me.chance, one, two, three, me.armor, me.weapon]
-    let out: Vec<(str, realm.json.Json)> = []
-    for i in 0..std.num.min(KEYS.len(), values.len()) {
-        let key = KEYS[i]
-        let value = values[i]
-        out.push((key.clone(), .Number(value)))
-    }
-    .Object(move out)
-}
+/// The percentages of the raid sets, in the order of the page.
+fn Numbers.percents(me: Numbers) -> [u32; 5] { me.percents }
 
 /// The numbers of these rows, and the keys for which the original's number stands in.
 fn numbers(rows: realm.sql.Rows) -> (Numbers, Vec<str>) fails { realm.works.Fault } {
@@ -117,3 +118,16 @@ fn Page.seed(me: Page) -> u32 { 0 }
 
 fn Page.run(me: Page, mut tx: realm.works.Tx) -> realm.works.Done
     needs { realm.sql.Database } fails { realm.works.Fault } { realm.parts.json(200, .Object([("numbers", (read(mut tx)?).shown())])) }
+
+// By hand, from tools/carry/by_hand.
+
+// In place of Rattle's Numbers.shown.
+
+fn Numbers.shown(me: Numbers) -> realm.json.Json {
+    let values: Vec<f64> = [me.chance]
+    for level in me.levels { values.push(level.to_f64()) }
+    values.push(me.armor)
+    values.push(me.weapon)
+    for percent in me.percents { values.push(percent.to_f64()) }
+    .Object([(KEYS[i].clone(), .Number(values[i])) for i in 0..KEYS.len()])
+}

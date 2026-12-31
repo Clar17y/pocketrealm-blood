@@ -1192,15 +1192,18 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
                         raise Stuck(a, "a guard that needs lines of its own")
                     conds.append(g if not conds else f"({g})" if "||" in g else g)
                 guard = " if " + " && ".join(conds) if conds else ""
-                rows += self.arm(a, p + guard, first, mode)
+                rows += self.arm(a, p + guard, first, mode, n.ty)
         return f"match {text} " + "{\n" + indent("\n".join(rows)) + "\n}"
 
-    def arm(self, a, head, first, mode):
+    def arm(self, a, head, first, mode, ty):
         out = []
         notes(a, out)
         body = first + self.lines(a.body, mode)
         if not body:
             return out + [f"{head} => ()"]
+        if mode == "own" and body[-1].startswith(f"{KIT}.stop("):
+            # The place of the `match` doesn't always say which type it has.
+            body[-1] = body[-1].replace("(", f"<{self.ty(ty)}>(", 1)
         simple = len(body) == 1 and not re.match(r"let |[\w.\[\]#]+ [-+*/%]?= |//", body[0])
         if simple and (width(body[0]) + len(head) < 108 or "\n" in body[0]):
             return out + [f"{head} => {body[0]}"]

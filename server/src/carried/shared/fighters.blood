@@ -150,17 +150,21 @@ fn build(
 }
 
 /// combatOrchestrationService.ts:57. A missing allocation is created in this transaction.
+/// The gear comes from the health's reading. A second one could find other values, because a worn item can change at any time.
 fn prepare(
-    mut tx: realm.works.Tx, player: str, requested_skill: Option<str>, max_hp: u32,
+    mut tx: realm.works.Tx, player: str, requested_skill: Option<str>, hp: realm.shared.pools.Hp,
 ) -> Prepared
-    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } { load(mut tx, player, requested_skill, .Some(max_hp))? }
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } { load(mut tx, player, requested_skill, hp.gear, .Some(hp.max))? }
 
 /// trainingService.ts. Town practice excludes potions and guild bonuses.
-fn practice(mut tx: realm.works.Tx, player: str) -> Prepared
-    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } { load(mut tx, player, .None, .None)? }
+fn practice(
+    mut tx: realm.works.Tx, player: str, gear: realm.shared.gear.Stats,
+) -> Prepared
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } { load(mut tx, player, .None, gear, .None)? }
 
 fn load(
-    mut tx: realm.works.Tx, player: str, requested_skill: Option<str>, field_hp: Option<u32>,
+    mut tx: realm.works.Tx, player: str, requested_skill: Option<str>, equipment: realm.shared.gear.Stats,
+    field_hp: Option<u32>,
 ) -> Prepared
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
     let hand = main_hand(mut tx, player)?
@@ -169,7 +173,6 @@ fn load(
         .None => requested_skill.clone()
     }) ?? "melee"
     let progression = realm.shared.growth.progression(mut tx, player)? ?? fail .BadRow
-    let equipment = realm.shared.gear.stats(mut tx, player)?
     let guild: realm.shared.tax.Modifiers = if field_hp.is_some() {
         realm.shared.tax.modifiers(mut tx, player)?
     } else { realm.shared.tax.Modifiers.default() }

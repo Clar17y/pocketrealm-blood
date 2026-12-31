@@ -1011,9 +1011,10 @@ class Parser:
 
     # -- items ------------------------------------------------------------
 
-    def attrs(self):
+    def attrs(self, head=False):
+        """The attributes before an item, or with `head` only those of the whole file."""
         out = []
-        while self.at("#"):
+        while self.at("#") and (not head or self.at("!", 1)):
             self.take()
             self.eat("!")
             self.need("[")
@@ -1026,8 +1027,7 @@ class Parser:
         head = self.tok.notes
         attrs = []
         while self.at("#") and self.at("!", 1):
-            attrs += self.attrs()
-            self.tok.notes = self.tok.notes
+            attrs += self.attrs(head=True)
         while self.tok.k != "end":
             notes, gap = self.tok.notes, self.tok.gap
             a = self.attrs()

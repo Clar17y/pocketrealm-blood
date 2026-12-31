@@ -1,0 +1,85 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.sets.tests
+
+const PAGE: [u32; 5] = [10, 11, 15, 16, 30]
+
+fn wearing(pieces: [(str, u64)]) -> realm.shared.sets.worn.Bonuses {
+    let worn: Vec<str> = []
+    for (set, count) in pieces {
+        let items: Vec<str> = Vec.filled(count, set.clone())
+        for x in move items { worn.push(move x) }
+    }
+    realm.shared.sets.worn.Bonuses.of(worn, PAGE)
+}
+
+test "two pieces give the small bonus and four give both" {
+    let none: realm.shared.sets.worn.Bonuses = realm.shared.sets.worn.Bonuses.default()
+    for set in ["vanguard", "sharpshooter", "arcanist"] {
+        for pieces in [0u64, 1] { assert wearing([(set.clone(), pieces)]) == none }
+        for (few, many) in [(2u64, 3u64), (4, 5)] { assert wearing([(set.clone(), few)]) == wearing([(set.clone(), many)]) }
+    }
+    assert wearing([("vanguard", 2)]) == realm.shared.sets.worn.Bonuses { health: 10, ..none }
+    assert wearing([("vanguard", 4)]) == realm.shared.sets.worn.Bonuses { health: 10, taunts: true, ..none }
+    assert wearing([("sharpshooter", 2)]) == realm.shared.sets.worn.Bonuses { critical: 11, ..none }
+    assert wearing([("sharpshooter", 4)]) == realm.shared.sets.worn.Bonuses { critical: 11, double: 15, ..none }
+    assert wearing([("arcanist", 2)]) == realm.shared.sets.worn.Bonuses { mana: 16, ..none }
+    assert wearing([("arcanist", 4)]) == realm.shared.sets.worn.Bonuses { mana: 16, splash: 30, ..none }
+}
+
+test "only pieces of one set count together" {
+    let mixed = wearing([("vanguard", 2), ("arcanist", 2), ("sharpshooter", 1)])
+    assert mixed == realm.shared.sets.worn.Bonuses { health: 10, mana: 16, ..realm.shared.sets.worn.Bonuses.default() }
+    assert wearing([("vanguard", 1), ("Vanguard", 3), ("", 4), ("silk", 4)]) == realm.shared.sets.worn.Bonuses.default()
+}
+
+test "each of two sets gives what it gives alone" {
+    let sets: [str; 3] = ["vanguard", "sharpshooter", "arcanist"]
+    for (one, other) in [(0u64, 1u64), (0, 2), (1, 2)] {
+        for few in 0u64..=5 {
+            for more in 0..=5 - few {
+                let a = wearing([(sets[one].clone(), few)])
+                let b = wearing([(sets[other].clone(), more)])
+                assert wearing([(sets[other].clone(), more), (sets[one].clone(), few)]) == realm.shared.sets.worn.Bonuses {
+                    health: a.health + b.health, critical: a.critical + b.critical, double: a.double + b.double,
+                    mana: a.mana + b.mana, splash: a.splash + b.splash, taunts: a.taunts || b.taunts,
+                }
+            }
+        }
+    }
+}
+
+test "a part is rounded down" {
+    for (whole, percent, expected) in [
+        (0u32, 10u32, 0u32), (9, 10, 0), (10, 10, 1), (119, 10, 11), (175, 10, 17), (175, 0, 0),
+        (175, 100, 175), (175, 101, 175), (std.u32.MAX, 99, 4_252_017_622),
+        (std.u32.MAX, std.u32.MAX, std.u32.MAX),
+    ] { assert realm.shared.sets.part(whole, percent) == expected }
+    // The other servers calculate with doubles.
+    let items: Vec<u32> = []
+    for x in 0u32..3000 { items.push(x) }
+    for it in [65_535u32, 1_000_000, std.u32.MAX - 1] { items.push(it) }
+    for whole in items {
+        for percent in 0u32..=100 {
+            assert realm.shared.sets.part(whole, percent).to_f64() == (whole.to_f64() * percent.to_f64() / 100.0).floor()
+        }
+    }
+}
+
+test "a hit lands twice below its chance" {
+    let seed: u32 = 27
+    let twice: [u32; 3] = [0; 3]
+    for x in 0i32..20_000 {
+        assert realm.shared.sets.again(0, seed) == (false, seed)
+        let word = realm.wilds.next(seed)
+        assert realm.shared.sets.again(100, seed) == (true, word)
+        let items: [u32; 3] = [1u32, 15, 50]
+        for i in 0..std.num.min(twice.len(), items.len()) {
+            let percent = items[i]
+            let expected = word.to_f64() / 4_294_967_296.0 < percent.to_f64() / 100.0
+            assert realm.shared.sets.again(percent, seed) == (expected, word)
+            twice[i] += (if expected { 1 } else { 0 })
+        }
+        seed = word
+    }
+    assert twice[0] >= 150 && twice[0] < 250 && (twice[1] >= 2850 && twice[1] < 3150) && (twice[2] >= 9800 && twice[2] < 10_200)
+}

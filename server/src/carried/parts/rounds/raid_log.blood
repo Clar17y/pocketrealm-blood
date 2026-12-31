@@ -1,6 +1,8 @@
 // Carried over from the Rattle server by tools/carry. Change the rules there, not here.
 namespace realm.parts.rounds.raid_log
 
+const HIT_ROLL: [str; 4] = ["hitChance", "hitRollValue", "attackerHitScore", "defenderAvoidScore"]
+
 fn mob_id(room: u32, id: u32) -> str {
     if id < realm.shared.hand.raidfight.SUMMONED { "mob-$room-${id / 8}" } else {
         "mob-summon-${id / realm.shared.hand.raidfight.SUMMONED}-${id / 8 % 8}"
@@ -39,16 +41,21 @@ fn attack(
         ])
     }
     let foe = realm.shared.hand.raidfight.enemy(theme, l.whom) ?? fail .BadRow
+    let second = l.mark & realm.shared.hand.raidfight.SECOND != 0
+    let label: str = if second { "${a.name} (double hit)" } else { a.name.clone() }
+    let (stamina, mana): (u32, u32) = if second { (0, 0) } else { (a.stamina, a.mana) }
     let .Object(fields) = realm.json.Json.Object([
         ("entryType", .Text("attack")), ("playerId", .Text(id.clone())), ("username", .Text(name.clone())),
-        ("actionId", .Text(a.id.clone())), ("actionLabel", .Text(a.name.clone())),
+        ("actionId", .Text(a.id.clone())), ("actionLabel", .Text(move label)),
         ("targetMobId", .Text(mob_id(room, l.whom))), ("targetMobName", .Text(foe.name.clone())),
         ("hitChance", .Number(chance(l))), ("hitRollValue", .Number(roll(l))),
         ("attackerHitScore", .Number(l.score.to_f64())), ("defenderAvoidScore", .Number(l.avoid.to_f64())),
-        ("staminaCost", .Number(a.stamina.to_f64())), ("manaCost", .Number(a.mana.to_f64())),
-        ("hit", .Flag(l.amount > 0)), ("crit", .Flag(l.mark == 1)),
+        ("staminaCost", .Number(stamina.to_f64())), ("manaCost", .Number(mana.to_f64())),
+        ("hit", .Flag(l.amount > 0)), ("crit", .Flag(l.mark & realm.shared.hand.raidfight.CRITICAL != 0)),
     ]) else { fail .BadRow }
     let fields = move fields
+    // Nobody rolls whether a second hit lands on its enemy.
+    if second { fields.retain({ it => !realm.carry.contains(HIT_ROLL, it.0) }) }
     if l.amount > 0 {
         fields.push(("damageRoll", .Number(l.rolled.to_f64())))
         fields.push(("totalDamage", .Number(l.amount.to_f64())))
@@ -181,7 +188,8 @@ fn logs(
                     (id.clone(), name.clone(), potion(l.what, (realm.shared.foes.take(bag, l.what, mut drunk[who])?).name, mut lines)?)
                 } else {
                     let (target, other) = player(party, l.whom)?
-                    (target.clone(), other.clone(), (action(l.what)?).name.clone())
+                    let ending: str = if l.mark == realm.shared.hand.raidfight.SECOND { " (splash)" } else { "" }
+                    (target.clone(), other.clone(), "${(action(l.what)?).name}$ending")
                 }
                 phases.healing.push(.Object([
                     ("playerId", .Text(id.clone())), ("username", .Text(name.clone())), ("actionLabel", .Text(move label)),

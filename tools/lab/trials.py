@@ -21,9 +21,11 @@ sys.dont_write_bytecode = True
 WORK = pathlib.Path("/work/run")
 # Rattle's server can be alone in its world, and most trials leave it so. This one always shares it, so it needs a Redis.
 # Some trials put a proxy before the database that waits for the word COMMIT. A kept statement is sent without its words.
+# Blood's package for PostgreSQL has no channel binding, and one trial asks for it like the address of a host.
 # A trial that throws away what the server says would leave us without the reason of a failure.
 LAUNCHER = """#!/bin/sh
 export SHARED_WORLD="${{SHARED_WORLD-1}}" REDIS_URL="${{REDIS_URL-redis://127.0.0.1:6379}}" ALLOW_INSECURE_REDIS="${{ALLOW_INSECURE_REDIS-1}}"
+export ALLOW_UNBOUND_DATABASE="${{ALLOW_UNBOUND_DATABASE-1}}"
 case "$DATABASE_URL" in *@127.0.0.1:5432/*) ;; *) export KEPT_STATEMENTS="${{KEPT_STATEMENTS-0}}" ;; esac
 [ "$(readlink /proc/self/fd/2)" = /dev/null ] && exec 2>>"${{0%/*}}/unread.txt"
 exec /given/{} "$@"
@@ -45,10 +47,9 @@ CHANGES = {
     "awards_kept.py": [(", seasons, payout):", ", seasons):")],
     # The Blood server keeps more files for itself, so with 200 of them it has room for fewer visitors.
     "door.py": [("    few_files(sys.argv[1])\n", ""), ('    trial = Server("./bin/door-probe")\n', "    sys.exit()\n")],
-    # The check looks at Redis first. Blood's package for PostgreSQL has no channel binding.
+    # The check looks at Redis first.
     "hosted.py": [("and not checked.stdout, checked", 'and checked.stdout == "Redis 7.4 answers.\\n", checked'),
-                  ('for line in run.stdout.splitlines()}', 'for line in run.stdout.splitlines() if line != "Redis 7.4 answers."}'),
-                  ("sslmode=verify-full&channel_binding=require&", "sslmode=verify-full&")],
+                  ('for line in run.stdout.splitlines()}', 'for line in run.stdout.splitlines() if line != "Redis 7.4 answers."}')],
     "jobs.py": [("for test in (weekly, retention, check.cleanup, check.periodic, ", "for test in (retention, check.cleanup, ")],
     # The Blood server also hands on what somebody has said while Redis was still confirming the names.
     "link.py": [('        assert not link.heard, link.heard\n        eventually(lambda: link.heard == ["joined"])\n', """

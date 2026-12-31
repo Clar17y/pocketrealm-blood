@@ -26,7 +26,8 @@ fn pack(f: realm.shared.hand.raidfight.Fighter) -> realm.json.Json {
         ("critDamage", .Number(std.f64.from_bits(p.crit_damage.to_bits()))),
         ("stamina", .Number(f.stamina.to_f64())), ("mana", .Number(f.mana.to_f64())),
         ("energy", .Number(std.f64.from_bits(f.energy.to_bits()))),
-        ("magic", .Number(std.f64.from_bits(f.magic.to_bits()))),
+        ("magic", .Number(std.f64.from_bits(f.magic.to_bits()))), ("taunts", .Flag(f.taunts)),
+        ("double", .Number(f.double.to_f64())), ("splash", .Number(f.splash.to_f64())),
     ])
 }
 
@@ -226,12 +227,48 @@ fn unpack(raw: str, attempt: Option<realm.json.Json>) -> Option<realm.shared.han
                 .None => Option<f64>.None
             }
         })?,
+        taunts: data.get("taunts")? == .Flag(true),
+        double: ({
+            let key = "double"
+            match (match data.get(key) {
+                .Some(.Number(n)) => Option<f64>.Some(n)
+                _ => Option<f64>.None
+            }) {
+                .Some(v) => Option<u32>.Some(v.to_u32())
+                .None => Option<u32>.None
+            }
+        })?,
+        splash: ({
+            let key = "splash"
+            match (match data.get(key) {
+                .Some(.Number(n)) => Option<f64>.Some(n)
+                _ => Option<f64>.None
+            }) {
+                .Some(v) => Option<u32>.Some(v.to_u32())
+                .None => Option<u32>.None
+            }
+        })?,
     })
+}
+
+/// The bonuses of the raid sets that somebody wears, and the most health that this player can have in a raid. `most` is
+/// the maximum outside. Broken pieces give nothing.
+fn worn(
+    mut tx: realm.works.Tx, id: str, numbers: realm.shared.numbers.table.Numbers, most: u32,
+) -> (realm.shared.sets.worn.Bonuses, u32) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let sets: Vec<str> = []
+    for row in (tx.ask(
+        "SELECT t.set_id\n        FROM player_equipment e JOIN items i ON i.id=e.item_id JOIN item_templates t ON t.id=i.template_id\n        WHERE e.player_id=$1::text AND t.set_id IS NOT NULL AND COALESCE(i.current_durability,t.max_durability,1)>0",
+        [.Some(id.clone())],
+    )?).list { if realm.rows.common.text(row, 0)? is .Some(x) { sets.push(move x) } }
+    let bonuses = realm.shared.sets.worn.Bonuses.of(sets, numbers.percents())
+    (bonuses, most.saturating_add(realm.shared.sets.part(most, bonuses.health)))
 }
 
 /// Reuse the plan and supplies loaded with fresh stats. Only the stats survive a round.
 fn fighter(
     mut tx: realm.works.Tx, id: str, e: realm.rows.guilds.guild_expeditions.GuildExpedition, first: bool,
+    numbers: realm.shared.numbers.table.Numbers,
 ) -> (realm.shared.hand.raidfight.Fighter, Vec<realm.rows.quests.combat_template_slots.CombatTemplateSlot>, Vec<realm.json.Json>)
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
     let now = tx.now
@@ -256,8 +293,11 @@ fn fighter(
             }
         }
     }
-    let hp = (realm.shared.pools.hp(mut tx, id)? ?? fail .BadRow).max
-    let p = realm.shared.fighters.prepare(mut tx, id, .None, hp)?
+    let whole = realm.shared.pools.hp(mut tx, id)? ?? fail .BadRow
+    let (sets, hp) = worn(mut tx, id, numbers, whole.max)?
+    whole.max = hp
+    let p = realm.shared.fighters.prepare(mut tx, id, .None, whole)?
+    p.equipment.crit_chance += sets.critical.to_f64() / 100.0
     let stats = realm.parts.rounds.combat.stats(
         hp, p.attack_skill, std.num.clamp(p.attack_level, 1, 100).to_u32(), p.progression.attributes,
         p.equipment,
@@ -295,9 +335,11 @@ fn fighter(
             _ => fail .BadRow
         }
     }
+    let mana = p.resources.mana.regen_per_round
     let f = realm.shared.hand.raidfight.Fighter {
         stats: move stats, stamina: p.resources.stamina.max, mana: p.resources.mana.max,
-        energy: p.resources.stamina.regen_per_round, magic: p.resources.mana.regen_per_round,
+        energy: p.resources.stamina.regen_per_round, magic: mana + mana * sets.mana.to_f64() / 100.0,
+        taunts: sets.taunts, double: sets.double, splash: sets.splash,
     }
     if first {
         // No original has played a round of this attempt, so what one keeps is from an earlier attempt. The key can

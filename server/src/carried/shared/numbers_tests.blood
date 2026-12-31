@@ -10,16 +10,25 @@ fn written(value: realm.json.Json) -> str {
 const ARMOR: str = "EQUIPMENT_CONSTANTS.ARMOR_ATTRIBUTE_PER_LEVEL"
 const WEAPON: str = "EQUIPMENT_CONSTANTS.WEAPON_ATTRIBUTE_PER_LEVEL"
 
+const SETS: [str; 5] = [
+    "VANGUARD_MAX_HP", "SHARPSHOOTER_CRIT_CHANCE", "SHARPSHOOTER_DOUBLE_HIT", "ARCANIST_MANA_REGEN",
+    "ARCANIST_HEAL_SPLASH",
+]
+
 fn below(word: u32, chance: f64) -> bool { word.to_f64() / 4_294_967_296.0 < chance }
 
 test "numbers outside the page have no meaning" {
     let above = std.f64.from_bits(0.15f64.to_bits() + 1)
     for chance in [above, 0.5, 1.0, 1e300, std.f64.INFINITY, std.f64.NAN, std.f64.NEG_INFINITY, -5e-324, -0.04] { assert realm.shared.numbers.bar(chance) == .None }
-    for n in 1u32..=95 { assert realm.shared.numbers.level(n.to_f64()) == .Some(n) }
-    for value in [
-        0.0f64, 0.5, 0.999, 1.5, 94.999, 95.5, 96.0, 1e300, std.f64.INFINITY, std.f64.NAN, std.f64.NEG_INFINITY,
-        -1.0, -10.0,
-    ] { assert realm.shared.numbers.level(value) == .None }
+    for (lowest, highest) in [(1u32, 95u32), (0, 100), (7, 7)] {
+        for n in 0u32..=200 {
+            assert realm.shared.numbers.whole(n.to_f64(), lowest, highest) == (if n >= lowest && n <= highest { .Some(n) } else { .None })
+        }
+        for value in [
+            0.5f64, 0.999, 1.5, 7.5, 94.999, 95.5, 99.999, 100.5, 1e300, std.f64.INFINITY, std.f64.NAN,
+            std.f64.NEG_INFINITY, -1.0, -10.0,
+        ] { assert realm.shared.numbers.whole(value, lowest, highest) == .None }
+    }
 }
 
 /// The original draws a fraction and compares it with 0.04. All words near the bar, and one in every 997 others.
@@ -57,7 +66,7 @@ test "a road draws once for each turn" {
 
 test "a reading keeps the original for everything else" {
     let original: realm.shared.numbers.table.Numbers = realm.shared.numbers.table.Numbers.default()
-    let answer = "{\"EXPLORATION_CONSTANTS.TRAVEL_AMBUSH_CHANCE_PER_TURN\":0.04,\"EXPEDITION_CONSTANTS.LEVEL_REQUIREMENT_BY_TIER.1\":10,\"EXPEDITION_CONSTANTS.LEVEL_REQUIREMENT_BY_TIER.2\":16,\"EXPEDITION_CONSTANTS.LEVEL_REQUIREMENT_BY_TIER.3\":23,\"EQUIPMENT_CONSTANTS.ARMOR_ATTRIBUTE_PER_LEVEL\":0,\"EQUIPMENT_CONSTANTS.WEAPON_ATTRIBUTE_PER_LEVEL\":0}"
+    let answer = "{\"EXPLORATION_CONSTANTS.TRAVEL_AMBUSH_CHANCE_PER_TURN\":0.04,\"EXPEDITION_CONSTANTS.LEVEL_REQUIREMENT_BY_TIER.1\":10,\"EXPEDITION_CONSTANTS.LEVEL_REQUIREMENT_BY_TIER.2\":16,\"EXPEDITION_CONSTANTS.LEVEL_REQUIREMENT_BY_TIER.3\":23,\"EQUIPMENT_CONSTANTS.ARMOR_ATTRIBUTE_PER_LEVEL\":0,\"EQUIPMENT_CONSTANTS.WEAPON_ATTRIBUTE_PER_LEVEL\":0,\"EXPEDITION_SET_CONSTANTS.VANGUARD_MAX_HP_PERCENT\":10,\"EXPEDITION_SET_CONSTANTS.SHARPSHOOTER_CRIT_CHANCE_PERCENT\":10,\"EXPEDITION_SET_CONSTANTS.SHARPSHOOTER_DOUBLE_HIT_PERCENT\":15,\"EXPEDITION_SET_CONSTANTS.ARCANIST_MANA_REGEN_PERCENT\":15,\"EXPEDITION_SET_CONSTANTS.ARCANIST_HEAL_SPLASH_PERCENT\":30}"
     assert written(original.shown()) == answer
     let numbers = original
     let ambush = "EXPLORATION_CONSTANTS.TRAVEL_AMBUSH_CHANCE_PER_TURN"
@@ -69,6 +78,9 @@ test "a reading keeps the original for everything else" {
     for (i, value) in [("1", 9.5f64), ("2", 0.0), ("3", 96.0), ("4", 20.0), ("0", 20.0)] { assert !numbers.set("$tier$i", value) }
     for key in [ARMOR.clone(), WEAPON.clone()] {
         for share in [-5e-324f64, 1.0 + std.f64.EPSILON, 22.0, std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY] { assert !numbers.set(key, share) }
+    }
+    for set in SETS {
+        for percent in [-1.0f64, 0.5, 100.5, 101.0, std.f64.NAN, std.f64.INFINITY] { assert !numbers.set("EXPEDITION_SET_CONSTANTS.${set}_PERCENT", percent) }
     }
     assert numbers == original
     assert numbers.set(ambush, 0.03)
@@ -86,9 +98,20 @@ test "a reading keeps the original for everything else" {
         numbers.least_level(n)
     }], [15, 16, 95])
     assert numbers.road(1000, 5) == realm.shared.numbers.road(1000, realm.carry.sure(realm.shared.numbers.bar(0.03)), 5)
-    assert written(numbers.shown()) == answer.replace("0.04", "0.03").replace(":10", ":15").replace(":23", ":95")
+    let changed = answer.replace("0.04", "0.03").replace("TIER.1\":10", "TIER.1\":15").replace(":23", ":95")
+    assert written(numbers.shown()) == changed
     assert numbers.set(ARMOR, 0.75) && numbers.set(WEAPON, 1.0)
-    assert written(numbers.shown()).ends_with("ARMOR_ATTRIBUTE_PER_LEVEL\":0.75,\"EQUIPMENT_CONSTANTS.WEAPON_ATTRIBUTE_PER_LEVEL\":1}")
+    let changed = changed.replace("ARMOR_ATTRIBUTE_PER_LEVEL\":0", "ARMOR_ATTRIBUTE_PER_LEVEL\":0.75").replace("WEAPON_ATTRIBUTE_PER_LEVEL\":0", "WEAPON_ATTRIBUTE_PER_LEVEL\":1")
+    assert written(numbers.shown()) == changed
+    assert realm.carry.same(numbers.percents(), [10, 10, 15, 15, 30])
+    let items: [f64; 5] = [0.0f64, 1.0, 50.0, 99.0, 100.0]
+    for k in 0..std.num.min(SETS.len(), items.len()) {
+        let set = SETS[k]
+        let percent = items[k]
+        assert numbers.set("EXPEDITION_SET_CONSTANTS.${set}_PERCENT", percent)
+    }
+    assert realm.carry.same(numbers.percents(), [0, 1, 50, 99, 100])
+    assert written(numbers.shown()) == changed.replace("HP_PERCENT\":10", "HP_PERCENT\":0").replace("CHANCE_PERCENT\":10", "CHANCE_PERCENT\":1").replace("HIT_PERCENT\":15", "HIT_PERCENT\":50").replace("REGEN_PERCENT\":15", "REGEN_PERCENT\":99").replace("SPLASH_PERCENT\":30", "SPLASH_PERCENT\":100")
 }
 
 /// The points are those of the product of two doubles. In four of these cases it is a bit below the whole number that a person expects.

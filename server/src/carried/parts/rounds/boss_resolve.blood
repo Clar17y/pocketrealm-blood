@@ -400,7 +400,6 @@ fn load_fighter(
 ) -> realm.bossfight.Member needs { realm.sql.Database } fails { realm.works.Fault } {
     let id = p.player_id
     let hp = realm.shared.pools.hp(mut tx, id)? ?? fail .BadRow
-    let gear = realm.shared.gear.stats(mut tx, id)?
     let skill = realm.shared.fighters.main_hand(mut tx, id)? ?? "melee"
     let melee = profile.melee
     let ranged = profile.ranged
@@ -419,7 +418,7 @@ fn load_fighter(
     let plan = realm.parts.rounds.combat.slots(realm.shared.fighters.active_template(mut tx, id)?)
     let form = realm.styles.Form { ranged, magic, broken: 0 }
     let fighter = realm.bossfight.fighter(pools, melee, 0, [0; 12], form, move plan) ?? fail .BadRow
-    fighter.stats = realm.parts.rounds.combat.stats(hp.max, skill, level, a, gear)
+    fighter.stats = realm.parts.rounds.combat.stats(hp.max, skill, level, a, hp.gear)
     let now = realm.bossfight.Carried {
         hp: std.num.min(std.num.max(p.current_hp, 0).to_u32(), 900 + realm.outfit.MAX_HEALTH),
         stamina: std.num.clamp(p.current_stamina, 0, 1000).to_f64(),

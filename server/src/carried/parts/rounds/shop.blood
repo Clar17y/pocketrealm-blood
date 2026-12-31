@@ -3,26 +3,40 @@ namespace realm.parts.rounds.shop
 
 const SLOTS: [str; 5] = ["head", "chest", "gloves", "legs", "boots"]
 
-/// Three sets with a piece for each of `SLOTS`. The bonuses for two and four pieces are only a text.
-struct Set { id: str, names: [str; 5], two: str, four: str }
+/// Three sets with a piece for each of `SLOTS`.
+struct Set { id: str, names: [str; 5] }
 
 const SETS: [Set; 3] = [
     Set {
-        id: "vanguard", two: "+10% max HP", four: "Counter triggers AoE taunt",
+        id: "vanguard",
         names: ["Vanguard Helm", "Vanguard Cuirass", "Vanguard Gauntlets", "Vanguard Greaves", "Vanguard Sabatons"],
     },
     Set {
-        id: "sharpshooter", two: "+10% crit chance", four: "15% double-hit",
+        id: "sharpshooter",
         names: [
             "Sharpshooter Hood", "Sharpshooter Vest", "Sharpshooter Bracers", "Sharpshooter Leggings",
             "Sharpshooter Treads",
         ],
     },
     Set {
-        id: "arcanist", two: "+15% mana regen", four: "Heal splash 30% to lowest HP",
+        id: "arcanist",
         names: ["Arcanist Circlet", "Arcanist Robes", "Arcanist Wraps", "Arcanist Trousers", "Arcanist Slippers"],
     },
 ]
+
+/// The bonuses for two and for four pieces of a set, with the percentages of the table.
+fn promises(set: str, given: [u32; 5]) -> [str; 2] {
+    let health = given[0]
+    let critical = given[1]
+    let double = given[2]
+    let mana = given[3]
+    let splash = given[4]
+    match set {
+        "vanguard" => ["+$health% max HP", "Counter triggers AoE taunt"]
+        "sharpshooter" => ["+$critical% crit chance", "$double% double-hit"]
+        _ => ["+$mana% mana regen", "Heal splash $splash% to lowest HP"]
+    }
+}
 
 struct Piece { set: Set, name: str, slot: str, price: u32 }
 
@@ -91,15 +105,18 @@ fn visit(
     let season = realm.rows.common.text(row, 2)?
     let .Some(id) = buy else {
         let found = templates(mut tx, season)?
+        let percents = (realm.shared.numbers.table.read(mut tx)?).percents()
         // Nobody can buy an item without a template.
         let items: Vec<realm.json.Json> = []
         for piece in pieces() {
             if found.remove(piece.name) is .Some(template) {
+                let list = promises(piece.set.id, percents)
+                let two = list[0].clone()
+                let four = list[1].clone()
                 items.push(.Object([
                     ("id", .Text(piece.id())), ("setId", .Text(piece.set.id.clone())), ("name", .Text(piece.name.clone())),
                     ("slot", .Text(piece.slot.clone())), ("tokenCost", .Number(piece.price.to_f64())),
-                    ("setBonus2pc", .Text(piece.set.two.clone())), ("setBonus4pc", .Text(piece.set.four.clone())),
-                    ("stats", template.stats),
+                    ("setBonus2pc", .Text(move two)), ("setBonus4pc", .Text(move four)), ("stats", template.stats),
                 ]))
             }
         }

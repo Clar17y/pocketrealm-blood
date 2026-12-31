@@ -5,11 +5,8 @@
 FIRST and SECOND are `original`, `later` for the TypeScript server of the commit after `--later`, or the path of a Linux
 program that takes the settings of the Rattle server, such as the one of `realm.main`. FIRST is site `a` on port 4000 and
 SECOND site `b` on port 4001. The scenes treat every program like a Rattle server. All of them take about ten minutes. The
-original has no shared numbers, so it can't play the scene `numbers`. More scenes can come from the folder of `--more`.
-With `--statements` the folder of `--logs` also gets what PostgreSQL has written, with every statement.
-
-The scene `raid` can fail by chance: two Dire Wolves or three Corrupted Treants in the first room beat a healthy party of
-level 40 in one round, on the original too. Then the rest of the scene fails as well, so play it again.
+original has no shared numbers, so it can't play `numbers`, `sets` and `balance`. More scenes can come from the folder of
+`--more`. With `--statements` the folder of `--logs` also gets what PostgreSQL has written, with every statement.
 """
 import argparse, contextlib, os, pathlib, subprocess, sys
 

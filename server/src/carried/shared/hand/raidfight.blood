@@ -110,7 +110,19 @@ struct Enemy {
 struct Deed { name: str, kind: u32, power: u32, magic: bool, sure: bool, heal: u32 }
 
 /// The snapshot of a character that a whole room uses.
-struct Fighter { stats: realm.damage.Player, stamina: u32, mana: u32, energy: f64, magic: f64 }
+struct Fighter {
+    stats: realm.damage.Player,
+    stamina: u32,
+    mana: u32,
+    energy: f64,
+    magic: f64,
+    /// Counter works like Taunt.
+    taunts: bool,
+    /// The chance that a hit lands twice, in percent.
+    double: u32,
+    /// The part of a heal that a second member gets, in percent.
+    splash: u32,
+}
 
 /// One copy of an effect. Its origin is a player's action below 50, an enemy's
 /// deed from 50 on, or a potion from 100 on.
@@ -294,7 +306,7 @@ fn fighter(
     let magic = realm.resources.read_pool(2, form.magic, 0, 0, 0, 0, 0, 0)
     Fighter {
         stats: move stats, stamina: energy.maximum, mana: magic.maximum, energy: energy.combat,
-        magic: magic.combat,
+        magic: magic.combat, taunts: false, double: 0, splash: 0,
     }
 }
 
@@ -441,7 +453,7 @@ fn open(who: u32, mut m: Member, mut log: Vec<Line>) -> Turn {
     }
     turn.stance = turn.action
     if !tired && category(turn.action) == "defensive" { log.push(line(STANCE, who, turn.action)) }
-    if turn.action == TAUNT {
+    if turn.action == TAUNT || turn.action == COUNTER && m.fighter.taunts {
         m.threat = m.threat.saturating_add(TAUNT_THREAT)
         m.taunt = TAUNT_ROUNDS
     }
@@ -483,10 +495,8 @@ fn assault(
             shift(enemy.defence, [foes[i].active.clone()], "defence")
         }
         let word = realm.wilds.next(report.seed)
-        let (rolled, hit, mark, last) = strike(
-            (score, enemy.dodge, hero.low, hero.high, swing.power, armour, hero.crit_chance, hero.crit_damage),
-            report.seed,
-        )
+        let attack: (u32, u32, u32, u32, u32, u32, f64, f64) = (score, enemy.dodge, hero.low, hero.high, swing.power, armour, hero.crit_chance, hero.crit_damage)
+        let (rolled, hit, mark, last) = strike(attack, report.seed)
         report.seed = last
         foes[i].hp = foes[i].hp.saturating_sub(hit)
         total = total.saturating_add(hit)
@@ -494,6 +504,9 @@ fn assault(
             whom: foes[i].id, amount: hit, rolled, word, score, avoid: enemy.dodge, mark,
             ..line(ATTACK, who, action),
         })
+        if hit > 0 {
+            total = total.saturating_add(twice(who, action, m.fighter.double, attack, mut foes[i], mut report))
+        }
         let effect: realm.shared.hand.tactics.Effect = match realm.shared.hand.tactics.data.effect(action) {
             .Some(e) if e.debuff && foes[i].hp > 0 && (hit > 0 || e.always) => e.clone()
             _ => continue
@@ -547,6 +560,8 @@ fn mend(
     if healed.gain > 0 {
         log.push(Line { whom: small(target), amount: healed.gain, ..line(HELP, small(who), action) })
     }
+    if alone { return }
+    splash(who, target, action, healed.requested, mut party, mut log)?
 }
 
 // Buffs begin with the enemies' moves. Rally reaches everyone who stands.
@@ -915,9 +930,9 @@ fn resolve(
 fn within(pool: f64) -> bool { fp(0) <= pool && pool <= fp(1000) }
 
 /// Positions that a round accepts. A pool can start above a lowered maximum,
-/// but nobody has more health than 160 Vitality and the healthiest equipment give.
+/// and gear can give more health than the program knows.
 fn admitted(m: Member) -> bool {
-    m.hp <= 900 + realm.outfit.MAX_HEALTH && within(m.stamina) && within(m.mana) && m.turn > 0 && m.turn < std.u32.MAX && m.taunt <= TAUNT_ROUNDS && -THREAT_LIMIT <= m.threat && m.threat <= THREAT_LIMIT
+    m.hp <= 1_000_000 && within(m.stamina) && within(m.mana) && m.turn > 0 && m.turn < std.u32.MAX && m.taunt <= TAUNT_ROUNDS && -THREAT_LIMIT <= m.threat && m.threat <= THREAT_LIMIT
 }
 
 fn admit(room: Room, round: u32, foes: [Foe], mut party: [Member]) fails { realm.carry.Why } {
@@ -973,4 +988,53 @@ fn sweep(
     }
     store(mut foes, mut party)
     report
+}
+
+/// Marks of an attack, which add up. A splash has the second one.
+const CRITICAL: u32 = 1
+
+const SECOND: u32 = 2
+
+/// A hit can land once more on an enemy that still stands. The second one has its own damage against the same armour
+/// and leaves no effect.
+fn twice(
+    who: u32, action: u32, percent: u32, attack: (u32, u32, u32, u32, u32, u32, f64, f64), mut foe: Foe,
+    mut report: Report,
+) -> u32 {
+    if foe.hp == 0 { return 0 }
+    let (lands, word) = realm.shared.sets.again(percent, report.seed)
+    report.seed = word
+    if !lands { return 0 }
+    let (rolled, hit, mark, last) = land(attack, word)
+    report.seed = last
+    foe.hp = foe.hp.saturating_sub(hit)
+    report.log.push(Line { whom: foe.id, amount: hit, rolled, mark: mark.saturating_add(SECOND), ..line(ATTACK, who, action) })
+    hit
+}
+
+/// A part of a heal goes to the member with the least health, among all who stand and miss some, except the one who was
+/// just healed.
+fn splash(
+    who: u64, healed: u64, action: u32, heal: u64, mut party: [Member], mut log: Vec<Line>,
+) fails { realm.carry.Why } {
+    let share = realm.shared.sets.part(
+        std.num.min(heal, 4_294_967_295).to_u32(),
+        (realm.carry.at(party, who) ?? fail realm.carry.Why { text: LOST.clone() }).fighter.splash,
+    )
+    if share == 0 { return }
+    let hurt: Vec<u32> = []
+    for i in 0..party.len() {
+        let m = party[i]
+        hurt.push(if i != healed && m.hp < m.fighter.stats.cap { m.hp } else { 0 })
+    }
+    let target = realm.support.lowest(0, hurt)
+    if target == 0 { return }
+    let at: u64 = target - 1
+    if !(at < party.len()) { fail realm.carry.Why { text: LOST.clone() } }
+    let gain = std.num.min(share, party[at].fighter.stats.cap.saturating_sub(party[at].hp))
+    party[at].hp = party[at].hp.saturating_add(gain)
+    if !(who < party.len()) { fail realm.carry.Why { text: LOST.clone() } }
+    party[who].healed = party[who].healed.saturating_add(gain.to_i64())
+    party[who].threat = party[who].threat.saturating_add(gain.to_i64())
+    log.push(Line { whom: small(target - 1), amount: gain, mark: SECOND, ..line(HELP, small(who), action) })
 }

@@ -8,6 +8,7 @@ starts the server, PostgreSQL and Redis afresh for each group, so a crash costs 
 
 `ordinary` stands for all suites without outside services, and `services` for those with them. `tickets` is the export of
 support tickets, a command of the program instead of a server. It needs the image of tools/docker/Dockerfile.tickets.
+`later` stands for what a later version of the original has recorded (online/reference/later).
 """
 import argparse, concurrent.futures, pathlib, re, shutil, subprocess, sys, time
 
@@ -34,12 +35,15 @@ parser.add_argument("--public", type=pathlib.Path, default=pathlib.Path("C:/dev/
 parser.add_argument("--game", default="C:/dev/PocketRealm-Rattle/experiment/turns-lab")
 args = parser.parse_args()
 recorded = args.public / "online/reference/recordings"
+later = sorted(p.name.split(".")[0] for p in (args.public / "online/reference/later").glob("*.json.gz"))
 wanted = []
 for name in args.suites:
     if name == "ordinary":
         wanted += ORDINARY
     elif name == "services":
         wanted += sorted({p.name.split(".")[0] for p in recorded.iterdir() if p.name.startswith(SERVICES)})
+    elif name == "later":
+        wanted += later
     else:
         wanted.append(name)
 args.out.mkdir(parents=True, exist_ok=True)
@@ -49,12 +53,14 @@ shutil.copy(args.program, program)
 
 
 def kind(suite):
-    """These need a server with settings of their own."""
-    return suite if suite in ("degraded", "draining", "tickets") else "services" if suite.startswith(SERVICES) else ""
+    """These need a server with settings of their own, or another laboratory."""
+    if suite in ("degraded", "draining", "tickets"):
+        return suite
+    return "services" if suite.startswith(SERVICES) else "later" if suite in later else ""
 
 
 groups = []
-for mode in ("", "degraded", "draining", "tickets", "services"):
+for mode in ("", "later", "degraded", "draining", "tickets", "services"):
     own = [s for s in wanted if kind(s) == mode]
     groups += [(mode, own[i:i + args.g]) for i in range(0, len(own), args.g)]
 
@@ -67,7 +73,7 @@ def run(i, mode, group):
     if mode == "services":
         settings.append("APP_URL=http://127.0.0.1:3002")
         extra.append("--services")
-    lab = ["-c", OTHER_IMAGE] if mode == "tickets" else ["-m", "online.reference.lab"]
+    lab = ["-c", OTHER_IMAGE] if mode == "tickets" else ["-m", "online.reference.later.lab" if mode == "later" else "online.reference.lab"]
     command = [sys.executable, "-B", *lab, "--game", args.game, "--server", str(program.resolve()), *extra]
     for setting in settings:
         command += ["--server-env", setting]
