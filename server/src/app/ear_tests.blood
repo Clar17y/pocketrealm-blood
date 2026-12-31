@@ -80,10 +80,9 @@ fn spoken(size: u64) -> Vec<u8> {
 }
 
 /// So many messages of this length come. Gives how many of them had a place.
-fn fill(mut ear: Ear, messages: Messages, count: u64, size: u64) -> u64
-    needs { realm.app.inbox.Inbox, realm.door.Bell, realm.works.Log, std.sys.Clock, std.sys.Stdio } {
+fn fill(messages: Messages, count: u64, size: u64) -> u64 needs { realm.link.live.Listener, realm.app.inbox.Inbox } {
     let body = spoken(size)
-    for _ in 0..count { ear.heard(realm.online.link.wire.CHAT, body) }
+    for _ in 0..count { realm.link.live.Listener.heard(realm.online.link.wire.CHAT, body) }
     let sum: u64 = 0
     for round in rounds(messages) { sum += round }
     sum
@@ -91,30 +90,29 @@ fn fill(mut ear: Ear, messages: Messages, count: u64, size: u64) -> u64
 
 // In place of Rattle's realm.app.messages.the_ear_never_waits_and_holds_only_so_much.
 test "the ear never waits and holds only so much" {
-    provide { Around, realm.app.inbox.Inbox.Live("one") } {
-        let ear = Ear { name: "one", lost: false }
+    provide { Around, realm.app.inbox.Inbox.Live("one"), Ear("one") } {
         let messages = Messages.new()
         let heard: u64 = 0
-        ear.joined()
+        realm.link.live.Listener.joined()
         assert messages.next(mut heard) is .Some(.Joined)
         // Its own question comes back too. Everything else that it says itself is dropped before it waits, and so is nonsense.
         let requests = "socket.io-request#/#"
-        for id in ["", "\"requestId\":\"one-1\","] { ear.heard(requests, "{\"uid\":\"one\",$id\"type\":5,\"opts\":{\"rooms\":[\"r\"]}}") }
-        ear.heard(realm.online.link.wire.CHAT, "nonsense")
+        for id in ["", "\"requestId\":\"one-1\","] { realm.link.live.Listener.heard(requests, "{\"uid\":\"one\",$id\"type\":5,\"opts\":{\"rooms\":[\"r\"]}}") }
+        realm.link.live.Listener.heard(realm.online.link.wire.CHAT, "nonsense")
         let .Some(.Heard(size, .Echo(id))) = messages.next(mut heard) else { assert false }
         assert size == LEAST && id == "one-1"
         assert messages.next(mut heard).is_none()
         // Whatever is taken out makes room again.
-        assert fill(mut ear, messages, 20_000, 1) == MOST / LEAST
-        assert fill(mut ear, messages, 20, 1_000_000) == 16
-        assert fill(mut ear, messages, 20_000, 1) == MOST / LEAST
+        assert fill(messages, 20_000, 1) == MOST / LEAST
+        assert fill(messages, 20, 1_000_000) == 16
+        assert fill(messages, 20_000, 1) == MOST / LEAST
         // The longest answer has a place beside a thousand messages.
         let body = spoken(1)
-        for _ in 0..1_000 { ear.heard(realm.online.link.wire.CHAT, body) }
+        for _ in 0..1_000 { realm.link.live.Listener.heard(realm.online.link.wire.CHAT, body) }
         let start = "{\"requestId\":\"one-1\",\"sockets\":[],\"rest\":\""
         let long = "$start${std.text.repeat("x", (8 << 20) - start.len() - 2)}\"}"
         assert long.len() == 8 << 20
-        ear.heard("socket.io-response#/#one#", long)
+        realm.link.live.Listener.heard("socket.io-response#/#one#", long)
         let sum: u64 = 0
         for round in rounds(messages) { sum += round }
         assert sum == 1_001
@@ -123,11 +121,10 @@ test "the ear never waits and holds only so much" {
 
 // In place of Rattle's realm.app.messages.others_never_keep_the_thread_for_themselves.
 test "others never keep the task for themselves" {
-    provide { Around, realm.app.inbox.Inbox.Live("one") } {
-        let ear = Ear { name: "one", lost: false }
+    provide { Around, realm.app.inbox.Inbox.Live("one"), Ear("one") } {
         let messages = Messages.new()
         let body = spoken(1)
-        for _ in 0..ROUND + 10 { ear.heard(realm.online.link.wire.CHAT, body) }
+        for _ in 0..ROUND + 10 { realm.link.live.Listener.heard(realm.online.link.wire.CHAT, body) }
         assert rounds(messages) == [ROUND, 10]
         // What this server itself has asked for doesn't count.
         for _ in 0..ROUND + 10 { realm.app.inbox.Inbox.answer(.Joined) }

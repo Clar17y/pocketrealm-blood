@@ -191,7 +191,8 @@ fn source(address: realm.storage.client.address.Address, kept: u64) -> realm.sql
         roots: move roots,
         place: pg.Config {
             host: address.host.clone(), port: address.port, user: address.user.clone(), password: address.password.clone(),
-            database: address.database.clone(), sslmode: if address.secure { .VerifyFull } else { .Disable },
+            // This checks the certificate as strictly as `VerifyFull`, which takes no addresses in place of a name.
+            database: address.database.clone(), sslmode: if address.secure { .Require } else { .Disable },
             connect_timeout_ms: 5_000, max_cached_stmts: kept,
         },
         limits: realm.sql.Limits {},
@@ -287,7 +288,11 @@ fn attend(duty: Duty, shared: redis.Config, services: Services)
         .Watch => realm.board.watch()
         .Ask => realm.app.messages.asking()
         .Send => realm.link.Redis.deliver(realm.online.link.wire.answers(realm.app.inbox.Inbox.name()))
-        .Listen => realm.link.live.listen(shared, realm.app.inbox.Inbox.name())
+        .Listen => {
+            let name = realm.app.inbox.Inbox.name()
+            let (pattern, channels) = realm.online.live.others.channels(name)
+            provide { realm.app.messages.Ear(name) } { realm.link.live.listen(shared, pattern, channels) }
+        }
         .Tick => tick(true)
         .Sweep => tick(false)
         .Find => realm.names.Names.work(.Own)

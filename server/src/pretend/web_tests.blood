@@ -47,13 +47,17 @@ layer Here: realm.names.Names {
     fn work(kind: realm.names.Kind) {}
 }
 
-/// Every connection gets the next reply. The requests stand in the diary, with bars between their lines.
-fn serve(listener: std.os.Fd, replies: [Reply]) needs { realm.pretend.Diary, std.sys.Clock, std.sys.Net, tls.Tls } {
-    let leaf = tls.cert_leaf_p256(HOST, VALIDITY, root(AUTHORITY), AUTHORITY, KEY, [4; 16]) ?? { assert false }
+/// What a service of this name shows to its visitors. All of them get its only certificate, whomever they ask for.
+fn server(name: str) -> tls.Server needs { tls.Tls } {
+    let leaf = tls.cert_leaf_p256(name, VALIDITY, root(AUTHORITY), AUTHORITY, KEY, [4; 16]) ?? { assert false }
     let key = tls.ServerKey.p256(KEY) ?? { assert false }
     let identity = tls.ServerIdentity { chain: [move leaf], key: move key, names: [HOST.clone()] }
-    // Whoever asks for another name gets this certificate too.
-    let server = tls.Tls.open_server(tls.ServerConfig { identities: [move identity], fallback: .Some(0) }) ?? { assert false }
+    tls.Tls.open_server(tls.ServerConfig { identities: [move identity], fallback: .Some(0) }) ?? { assert false }
+}
+
+/// Every connection gets the next reply. The requests stand in the diary, with bars between their lines.
+fn serve(listener: std.os.Fd, replies: [Reply]) needs { realm.pretend.Diary, std.sys.Clock, std.sys.Net, tls.Tls } {
+    let server = server(HOST)
     for reply in replies {
         match move (try std.sys.Net.accept(listener)) {
             .Ok(fd) => meet(move fd, server, reply)

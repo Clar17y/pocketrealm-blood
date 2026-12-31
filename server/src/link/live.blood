@@ -97,11 +97,13 @@ fn read(move value: redis.Value) -> realm.link.Answer fails { Trouble } {
     }
 }
 
-/// How this program signs in. The package needs limits of its own, but each question and each batch has an exact end.
+/// How this program signs in. Each question and each batch has an exact end, so the limits of the package only have to be
+/// long enough for the start.
 fn config(address: realm.link.address.Address) -> redis.Config {
+    let most = START / MILLI
     redis.Config {
         host: address.host.clone(), port: address.port, password: address.password.clone(), protocol: .Resp2,
-        tls: if address.secure { .Require } else { .Disable }, connect_timeout_ms: 5_000, read_timeout_ms: 5_000, write_timeout_ms: 5_000,
+        tls: if address.secure { .Require } else { .Disable }, connect_timeout_ms: most, read_timeout_ms: most, write_timeout_ms: most,
         // An answer has at most 2 MiB, and one text in it 1 MiB. Ask only for the ends of a long fight.
         limits: redis.Limits {
             max_depth: 8, max_aggregate_len: 10_000, max_bulk_len: 1_048_576, max_line_len: 16_384, max_frame_bytes: 2_097_152,
@@ -112,33 +114,73 @@ fn config(address: realm.link.address.Address) -> redis.Config {
 fn arguments(words: [Vec<u8>]) -> Vec<redis.Arg> { [redis.Arg.Bytes(word.clone()) for word in words] }
 
 /// A connection, the number of its socket, and since when it waits for the next question.
-linear struct Line { client: redis.Client, socket: i32, since: u64 }
+linear struct Line {
+    client: redis.Client,
+    socket: i32,
+    secure: bool,
+    since: u64,
+    /// Redis has said more than it was asked for. That would count as its next answer, so nobody may ask here again.
+    surplus: bool,
+}
 
 fn Line.close(move me: Line) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let Line { client, .. } = move me
     client.close()
 }
 
-/// The package keeps its socket to itself. This knows which one it has opened.
-shareable service Socket {
-    fn opened(number: i32);
-    fn number() -> i32;
+/// How much has come since a question went out. The package takes in all that is there, also behind the answer, and keeps
+/// that to itself.
+shareable service Arrived {
+    fn add(count: u64);
+    /// So much of what is still encrypted waits behind the last piece.
+    fn rest(count: u64);
+    fn total() -> u64;
 }
 
-layer Socket.Live: Socket {
-    let last: std.sync.Atomic<i32> = std.sync.Atomic.new(-1)
+layer Arrived.Live: Arrived {
+    let read: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let unread: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
 
-    fn opened(number: i32) { last.store(number, .SeqCst) }
-    fn number() -> i32 { last.load(.SeqCst) }
+    fn add(count: u64) { let _ = read.fetch_add(count, .SeqCst) }
+    fn rest(count: u64) { unread.store(count, .SeqCst) }
+    fn total() -> u64 { read.load(.SeqCst) + unread.load(.SeqCst) }
 }
 
-layer Seen: std.sys.Net needs { std.sys.Net, Socket } {
-    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
-        let fd = std.sys.Net.connect(addr, timeout)?
-        Socket.opened(fd.borrow().raw_fd())
-        fd
+/// Counts what comes out of the socket. Of an encrypted connection only the text behind the encryption counts.
+layer Bare(secure: bool): std.sys.Net needs { std.sys.Net, Arrived } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } {
+        let count = std.sys.Net.recv_upto(fd, mut into, max)?
+        if !secure { Arrived.add(count) }
+        count
     }
     ..
+}
+
+layer Opened: tls.Tls needs { tls.Tls, Arrived } {
+    fn open_record(c: tls.Conn, mut rx: Vec<u8>, mut plain: Vec<u8>, mut tx: Vec<u8>) -> tls.Opened fails { tls.Error } {
+        let before = plain.len()
+        let opened = tls.Tls.open_record(c, mut rx, mut plain, mut tx)?
+        Arrived.add(plain.len() - before)
+        Arrived.rest(rx.len())
+        opened
+    }
+    ..
+}
+
+/// So many bytes a Redis says for this in its older language. A refusal ends the connection anyway.
+fn size(value: redis.Value) -> u64 {
+    match value {
+        .Null => 5
+        .SimpleString(text) => text.len() + 3
+        .Int(number) => "$number".len() + 3
+        .Bulk(bytes) => "${bytes.len()}".len() + bytes.len() + 5
+        .Array(values) => {
+            let sum = "${values.len()}".len() + 3
+            for value in values { sum += size(value) }
+            sum
+        }
+        _ => 0
+    }
 }
 
 /// A new connection that has signed in.
@@ -166,11 +208,32 @@ fn enter(config: redis.Config, address: str, end: u64) -> Result<Line, Trouble> 
     if left == 0 { return .Err(.Late) }
     let config = config.clone()
     config.connect_timeout_ms = left
-    let roots = realm.https.authorities(!(config.tls is .Disable))
-    provide { realm.sql.Until(end), realm.names.One(address.clone()), Socket.Live, Seen } {
-        match move try redis.Client.connect_with_roots(config, move roots) {
-            .Ok(client) => Result<Line, Trouble>.Ok(Line { client: move client, socket: Socket.number(), since: 0 })
-            .Err(error) => .Err(trouble(error, true, std.sys.Clock.now() >= end))
+    let password = std.bytes.of_str(std.mem.take(mut config.password))
+    let secure = !(config.tls is .Disable)
+    let roots = realm.https.authorities(secure)
+    provide { realm.sql.Until(end) } {
+        let opened: Result<Line, Trouble> = provide { realm.names.One(address.clone()), realm.sql.Socket.Live, realm.sql.Seen } {
+            match move try redis.Client.connect_with_roots(config, move roots) {
+                .Ok(client) => .Ok(Line { client: move client, socket: realm.sql.Socket.number(), secure, since: 0, surplus: false })
+                .Err(error) => .Err(trouble(error, true, std.sys.Clock.now() >= end))
+            }
+        }
+        match move opened {
+            .Ok(line) => {
+                if password.is_empty() { return .Ok(move line) }
+                // The package itself would take everything that is no refusal for a yes.
+                let why: Trouble = match try exchange(mut line, [std.bytes.of_str("AUTH"), move password], end) {
+                    .Ok(answer) => {
+                        if answer == .Text(std.bytes.of_str("OK")) && is_quiet(mut line, end) { return .Ok(move line) }
+                        .Broken
+                    }
+                    .Err(.Refused(code)) => .Password(code.clone())
+                    .Err(why) => why.clone()
+                }
+                line.close()
+                .Err(move why)
+            }
+            .Err(why) => .Err(move why)
         }
     }
 }
@@ -203,18 +266,17 @@ fn cannot(why: str) -> realm.carry.Why { realm.carry.Why { text: "Cannot use the
 fn greet(config: redis.Config, end: u64) -> (u32, u32) needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls } fails { Trouble } {
     provide { realm.sql.Until(end) } {
         let line = open(config, end)?
-        let found = try hello(mut line.client, end)
+        let found = try hello(mut line, end)
         line.close()
         found?
     }
 }
 
-fn hello(mut client: redis.Client, end: u64) -> (u32, u32)
+fn hello(mut line: Line, end: u64) -> (u32, u32)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Trouble } {
-    let pong = client.cmd([.Str("PING")]) catch { error => fail trouble(error, false, std.sys.Clock.now() >= end) }
-    if !(pong is .SimpleString("PONG")) { fail .Broken }
-    let info = client.cmd([.Str("INFO"), .Str("server")]) catch { error => fail trouble(error, false, std.sys.Clock.now() >= end) }
-    let .Bulk(info) = info else { fail .Broken }
+    let pong = exchange(mut line, realm.link.command(["PING"]), end)?
+    if pong != .Text(std.bytes.of_str("PONG")) || !is_quiet(mut line, end) { fail .Broken }
+    let .Text(info) = exchange(mut line, realm.link.command(["INFO", "server"]), end)? else { fail .Broken }
     let (major, minor) = version(info) ?? fail .Broken
     if major < 6 || major == 6 && minor < 2 { fail .Old(major, minor) }
     (major, minor)
@@ -303,10 +365,15 @@ fn close_all(move old: Vec<Line>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
 
 /// Redis owes nothing between two commands. Whatever is here would count for the next one, and it may have ended the
 /// connection, for example because it began anew.
-fn is_quiet(mut line: Line, secure: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+fn is_quiet(mut line: Line, end: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if line.surplus { return false }
     if ((try says_nothing(line.socket)).ok() ?? false) { return true }
-    // Inside TLS a ticket for the next connection may come at any time. The package keeps it to itself.
-    secure && (try line.client.cmd([.Str("PING")])) is .Ok(.SimpleString("PONG"))
+    if !line.secure { return false }
+    // Inside TLS a ticket for the next connection may come at any time. The package keeps it to itself. So this asks for a
+    // word that no earlier answer can hold.
+    let word = std.bytes.of_str("${std.sys.Clock.now()}")
+    let is_ours = (try exchange(mut line, [std.bytes.of_str("PING"), word.clone()], end)) == .Ok(.Text(move word))
+    is_ours && !line.surplus
 }
 
 /// Looks without a wait.
@@ -331,7 +398,7 @@ fn take(config: redis.Config, pool: std.sync.Shared<std.sync.Mutex<Pool>>, end: 
             .Resting => fail .Resting
             .Nothing => return open(config, end)?
             .Ready(line) => {
-                if is_quiet(mut line, !(config.tls is .Disable)) { return line }
+                if is_quiet(mut line, end) { return line }
                 line.close()
                 if std.sys.Clock.now() >= end { fail .Late }
             }
@@ -377,7 +444,7 @@ fn question(config: redis.Config, pool: std.sync.Shared<std.sync.Mutex<Pool>>, w
                 fail realm.link.Away {}
             }
         }
-        let answer = try exchange(mut line.client, words, end)
+        let answer = try exchange(mut line, words, end)
         match move answer {
             .Ok(answer) => {
                 give(pool, move line)
@@ -392,9 +459,17 @@ fn question(config: redis.Config, pool: std.sync.Shared<std.sync.Mutex<Pool>>, w
     }
 }
 
-fn exchange(mut client: redis.Client, words: [Vec<u8>], end: u64) -> realm.link.Answer
+/// One question. Its answer counts also if Redis says more than that, but then nobody asks here again.
+fn exchange(mut line: Line, words: [Vec<u8>], end: u64) -> realm.link.Answer
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Trouble } {
-    read(client.cmd(arguments(words)) catch { error => fail trouble(error, false, std.sys.Clock.now() >= end) })?
+    provide { Arrived.Live, Bare(line.secure), Opened } {
+        let value = line.client.cmd(arguments(words)) catch { error => fail trouble(error, false, std.sys.Clock.now() >= end) }
+        let (came, size) = (Arrived.total(), size(value))
+        // The newer language needs less for the same.
+        if came < size { fail .Broken }
+        line.surplus = came > size
+        read(move value)?
+    }
 }
 
 // The notices
@@ -422,7 +497,7 @@ fn publish(
                 return
             }
         }
-        match move try exchange(mut line.client, words, end) {
+        match move try exchange(mut line, words, end) {
             .Ok(_) => give(pool, move line)
             .Err(why) => {
                 line.close()
@@ -474,17 +549,23 @@ fn post(
         batch = queue.with_mutex({ mut queue => queue.batch(now) })
         let pipeline = redis.Pipeline.new()
         for words in batch { pipeline.cmd(arguments(words)) }
-        let why: Trouble = match move try line.client.exec_pipeline(move pipeline) {
+        let (answers, came): (Result<Vec<Result<redis.Value, redis.ServerError>>, redis.Error>, u64) =
+            provide { Arrived.Live, Bare(line.secure), Opened } { (try line.client.exec_pipeline(move pipeline), Arrived.total()) }
+        let why: Trouble = match move answers {
             .Ok(answers) => {
                 let refused: Vec<Vec<Vec<u8>>> = []
-                let why: Option<Trouble> = .None
+                let (why, sum): (Option<Trouble>, u64) = (.None, 0)
                 for i in 0..answers.len() {
-                    if answers[i] is .Err(refusal) {
-                        why = .Some(.Refused(code(refusal)))
-                        refused.push(batch[i].clone())
+                    match answers[i] {
+                        .Ok(value) => { sum += size(value) }
+                        .Err(refusal) => {
+                            why = .Some(.Refused(code(refusal)))
+                            refused.push(batch[i].clone())
+                        }
                     }
                 }
                 let .Some(why) = why else {
+                    line.surplus = came != sum
                     give(pool, move line)
                     return .None
                 }
@@ -614,6 +695,13 @@ fn end_news(move news: std.sync.Channel<()>) { std.sync.Channel.release(move new
 
 // The listening task
 
+/// Who hears what others say. Only the listening task calls it.
+service Listener {
+    /// From now on every message comes, until the connection breaks.
+    fn joined();
+    fn heard(channel: str, body: [u8]);
+}
+
 /// Ends the wait of the listening task soon after the server stops. The package waits a tenth of a second at a time.
 layer Listening: std.sys.Poll needs { std.sys.Poll, realm.link.Redis } {
     fn wait(
@@ -671,14 +759,13 @@ fn join(config: redis.Config, pattern: str, channels: [str]) -> redis.Client nee
 }
 
 /// Hears until the connection ends, and says why it did.
-fn hear(mut client: redis.Client, mut ear: realm.app.messages.Ear) -> Trouble
-    needs { Wire, tls.Tls, realm.link.Redis, realm.app.inbox.Inbox, realm.door.Bell, realm.works.Log, std.sys.Stdio } {
+fn hear(mut client: redis.Client) -> Trouble needs { Wire, tls.Tls, realm.link.Redis, Listener } {
     loop {
         match move try client.next_push() {
             .Ok(items) => {
                 realm.link.Redis.hears()
                 match word(items) {
-                    .Some(.Heard(channel, body)) => ear.heard(channel, body)
+                    .Some(.Heard(channel, body)) => Listener.heard(channel, body)
                     .Some(_) => ()
                     .None => return .Broken
                 }
@@ -690,16 +777,14 @@ fn hear(mut client: redis.Client, mut ear: realm.app.messages.Ear) -> Trouble
     }
 }
 
-/// The listening task. It ends when the server stops. `name` is what this server calls itself.
-fn listen(config: redis.Config, name: str)
-    needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls, realm.link.Redis, realm.app.inbox.Inbox, realm.door.Bell, realm.works.Log, std.sys.Stdio } {
-    let (pattern, channels) = realm.online.live.others.channels(name)
+/// The listening task. It ends when the server stops.
+fn listen(config: redis.Config, pattern: str, channels: [str])
+    needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls, realm.link.Redis, Listener, realm.works.Log, std.sys.Stdio } {
     // The others tell over 1 KiB about each person in a room, all in one text.
     let config = config.clone()
     config.read_timeout_ms = DEAF_MS
     config.limits.max_bulk_len = 8_388_608
     config.limits.max_frame_bytes = 9_437_184
-    let ear = realm.app.messages.Ear { name: name.clone(), lost: false }
     let (pause, away) = (SHORTEST, false)
     provide { Listening } {
         while !realm.link.Redis.is_over() {
@@ -708,8 +793,8 @@ fn listen(config: redis.Config, name: str)
                 .Ok(client) => {
                     realm.link.Redis.hears()
                     if std.mem.replace(mut away, false) { realm.app.warn("Messages come from Redis again.") }
-                    ear.joined()
-                    let why = hear(mut client, mut ear)
+                    Listener.joined()
+                    let why = hear(mut client)
                     client.close()
                     why
                 }

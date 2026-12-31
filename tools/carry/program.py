@@ -103,12 +103,13 @@ def read_builds(root, made=None):
             deps, test_deps = ([full(x, pkg) for m in re.finditer(rf"(?ms)^    {word} = \[(.*?)\]", b)
                                 for x in re.findall(r'"([^"]+)"', m.group(1)) if not x.startswith("@")] for word in ("deps", "test_deps"))
             r = re.search(r'root = "([^"]+)"', b)
+            root_file = r.group(1) if r else "src/main.rt" if m.group(1) == "rattle_binary" else "src/lib.rt"
             place = os.path.join(root, pkg)
             rule = re.search(r'genrule\((.*?)\n\)', text, re.S)
-            if made and rule and not os.path.exists(os.path.join(place, r.group(1) if r else "src/lib.rt")):
+            if made and rule and not os.path.exists(os.path.join(place, root_file)):
                 place = make_sources(root, pkg, rule.group(1), made) or place
             label = f"//{pkg}:{name}"
-            out[label] = Package(name, place, r.group(1) if r else "src/lib.rt", deps, test_deps)
+            out[label] = Package(name, place, root_file, deps, test_deps)
             out[label].label = label
     return out
 

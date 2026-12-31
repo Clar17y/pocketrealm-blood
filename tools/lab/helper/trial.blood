@@ -1,0 +1,356 @@
+/// Single jobs of the server's clock, each at a chosen time, single parts of the rules, and a few more actions that no
+/// request can cause alone. Only Rattle's trials start this program, see tools/lab/trials.py. It stands in for the small
+/// programs that Rattle has for them (`trials` in many of its folders) and gives the same exit codes. Unlike those it takes
+/// its locks in the Redis of its world. tools/lab/helper.py builds it and carries over the actions of those programs.
+namespace realm.trial
+
+const NOON: u64 = 1_781_697_600_000
+/// The first player of a trial's world.
+const FIRST: str = "49b2bb4e-beef-4000-8000-000000000001"
+/// In a world of several servers the week's crowns wait a quarter of an hour for an original.
+const PATIENT: u64 = 900_000
+
+/// The clock of the wall stands at this millisecond.
+layer At(time: u64): std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: time.to_i64() * 1_000_000 } }
+    ..
+}
+
+/// What an action needs besides the database and the time.
+layer Around = { realm.memory.Memory, realm.post.Post.Live }
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide {
+        tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live, std.tasks.Tasks = std.tasks.PoolTasks,
+        realm.names.Names.Direct, realm.https.Calendar.Live, realm.app.Program,
+    } {
+        try {
+            realm.app.log.configure()?
+            let address = realm.app.settings.shared(false)?
+            let trusted = realm.app.trusted(address)? ?? tls.TrustStore.new()
+            let redis = realm.link.live.config(address)
+            let words = realm.app.command.words()
+            provide { realm.https.Trust.Live(trusted) } {
+                if words[0] == "link" { realm.trial.link.run(redis) } else {
+                    let secret = realm.link.live.start(redis)?
+                    let source = realm.app.source(realm.app.settings.database(.Some(realm.app.LAB.clone()), false)?, 0)?
+                    provide {
+                        realm.link.live.Live(redis, secret), realm.sql.Database.Live(source), realm.post.Post.Live, realm.push.Push.Live(.None),
+                    } { run(words) }
+                }
+            }
+            0
+        } catch {
+            why => {
+                realm.app.log.say(why.text)
+                2
+            }
+        }
+    }
+}
+
+/// `awards NOW EXPECTED`, `office NOW [MODE]`, `rounds KIND [repeat]`, `people`, `hero`, `rows COUNT`, `exercise NAME`,
+/// `settle WORKERS`, `goods PLAYER`, `events PLAYER ZONE`, `fighter MODE`, `ground`, `progress PLAYER FAMILY` or `tax`.
+/// `link` needs no database.
+fn run(words: [str])
+    needs { Around, realm.link.Redis, realm.sql.Database, realm.push.Push, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    match words[0] {
+        "awards" => {
+            let now = time(words[1]) + PATIENT
+            provide { At(now) } { awards(now, words[2]) }
+        }
+        "office" => {
+            let now = time(words[1])
+            provide { At(now) } { office(now, if words.len() > 2 { words[2].clone() } else { "" }) }
+        }
+        "rounds" => rounds(words[1], words.len() > 2 && words[2] == "repeat")
+        "people" => people()
+        "hero" => provide { At(NOON) } { hero() }
+        "rows" => realm.trial.rows.run(time(words[1]))
+        "exercise" => realm.trial.exercise.run(words[1])
+        "settle" => provide { At(NOON) } { realm.trial.settle.run(time(words[1])) }
+        "goods" => well(NOON, .BagGearCheck(realm.parts.goods.trials.BagGearCheck { player: words[1].clone(), now_ms: NOON }))
+        "events" => for (phase, seed, hours) in [(0u8, 0xdd97_afc2u32, 0u64), (1, 1, 7), (2, 2, 7)] {
+            well(NOON + hours * 3_600_000, .Exercise(realm.shared.events.trials.Exercise {
+                player: words[1].clone(), zone: words[2].clone(), seed, phase,
+            }))
+        }
+        "fighter" => well(NOON, .Trial(realm.shared.fighters.trials.Trial { players: [FIRST.clone()], settle: words[1] == "settle" }))
+        "ground" => for seed in [0u32, 9, 205, 1, 2] {
+            well(NOON, .GroundVisit(realm.shared.ground.trials.Visit { a: FIRST.clone(), b: seed }))
+        }
+        "progress" => for (step, later) in [(1u32, 0u64), (2, 61_000), (3, 121_000), (4, 121_001), (5, 121_001), (6, 121_001)] {
+            well(NOON + later, .ProgressCase(realm.shared.progress.trials.Case {
+                player: words[1].clone(), family_id: words[2].clone(), step,
+            }))
+        }
+        "tax" => {
+            let four = ["49b2bb4e-beef-4000-8000-00000000000$i" for i in 1..5]
+            well(NOON, .TaxSuite(realm.shared.tax.trials.TaxSuite { players: move four }))
+        }
+        _ => assert false
+    }
+}
+
+fn time(word: str) -> u64 { (try realm.carry.parse_u64(word)).ok() ?? { assert false } }
+
+/// Does one action, as a worker does. `since` is its admission.
+fn since(since: u64, mut act: realm.acts.Act) -> Result<realm.works.Done, realm.works.Failure>
+    needs { Around, realm.link.Redis, realm.sql.Database, realm.push.Push, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let tx = realm.works.Tx.new()
+    let result = try realm.works.perform(mut act, mut tx, since)
+    tx.close()
+    act.over()
+    result
+}
+
+/// The same for one that has to succeed.
+fn done(move act: realm.acts.Act) -> realm.works.Done
+    needs { Around, realm.link.Redis, realm.sql.Database, realm.push.Push, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    match move since(std.sys.Clock.now(), mut act) {
+        .Ok(done) => done
+        .Err(failure) => {
+            std.sys.Stdio.eprintln("failed ${failure.state} ${failure.statement}")
+            assert false
+        }
+    }
+}
+
+/// The same at this time. Its answer has to be 200.
+fn well(time: u64, move act: realm.acts.Act)
+    needs { Around, realm.link.Redis, realm.sql.Database, realm.push.Push, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    provide { At(time) } { assert done(move act).status == 200 }
+}
+
+/// One tick of the weekly crowns and then its pieces. EXPECTED is the number of messages to the world, or `race`, `fault`
+/// or `admit`.
+fn awards(now: u64, expected: str)
+    needs { Around, realm.link.Redis, realm.sql.Database, realm.push.Push, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let once = expected == "race" || expected == "fault" || expected == "admit"
+    // Both plans see the same unfinished work. A stale plan must not save it twice.
+    let plans: Vec<realm.works.Done> = []
+    for _ in 0u32..if once { 1 } else { 2 } { plans.push(done(realm.parts.awards.weekly.weekly_tick(now))) }
+    let (pieces, events, failures) = (0u64, 0u64, 0u64)
+    for plan in plans {
+        let work = realm.parts.awards.weekly.weekly_pieces(plan)
+        if expected == "admit" {
+            assert !work.is_empty()
+            continue
+        }
+        for piece in move work {
+            pieces += 1
+            match move since(std.sys.Clock.now(), mut piece) {
+                .Ok(done) => {
+                    assert done.status == 204
+                    for one in done.live {
+                        assert one.event == "chat:message" && one.json.contains("Weekly crowns awarded!")
+                        events += 1
+                    }
+                }
+                .Err(failure) => {
+                    std.sys.Stdio.eprintln("piece failed ${failure.state} ${failure.statement}")
+                    failures += 1
+                }
+            }
+        }
+    }
+    realm.carry.print("$pieces submissions, $events broadcasts, $failures failures")
+    if expected == "fault" {
+        assert failures == 1 && events == 0
+        return
+    }
+    assert failures == 0
+    if !once { assert events == time(expected) }
+}
+
+/// The wheel, a season's end that comes late, or the minutes of the answers.
+fn office(now: u64, mode: str)
+    needs { Around, realm.link.Redis, realm.sql.Database, realm.push.Push, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if mode == "late" {
+        let admitted = std.sys.Clock.now() - 6_100_000_000
+        let claims = realm.jwt.Claims {
+            player: "49b2bb4e-beef-4000-8000-000000000097", account: "account-97", username: "Admin", role: "admin", name: .None, season: .None,
+        }
+        let (route, _) = realm.api.routes.find(.Post, "/api/v1/admin/seasons/late/merge") ?? { assert false }
+        let act = (realm.parts.office.route_since(route, .Id { id: "late" }, .Some(claims), "late", 0, realm.carry.Instant { ns: admitted }) ??
+            { assert false }) ?? { assert false }
+        let done = since(admitted, mut act).ok() ?? { assert false }
+        assert done.status == 200 && done.body.contains("1 characters remaining")
+        return
+    }
+    // One tick. A round that is due sends its result and its phase, an idle wheel sends nothing.
+    if mode == "retry" || mode == "idle" || mode == "edited" {
+        let done = done(realm.parts.office.casino.due_roulette(1))
+        for name in ["casino:result", "casino:phase"] {
+            assert done.live.count({ one => one.event == name }) == if mode == "idle" { 0u64 } else { 1 }
+        }
+        if mode == "edited" {
+            let result = done.live.find({ one => one.event == "casino:result" }) ?? { assert false }
+            assert std.text.split(result.json, "\"betType\":\"straight\"").len() == 3
+        }
+        return
+    }
+    let fight = "/api/v1/combat/start"
+    for (status, millis) in [(200u16, 10u64), (400, 20), (500, 30)] {
+        realm.parts.office.admin.record_latency("POST", fight, status, realm.carry.Span.from_millis(millis))
+    }
+    realm.parts.office.admin.record_latency("GET", "/api/v1/admin/analytics/latency", 200, realm.carry.Span.from_millis(100))
+    realm.parts.office.admin.record_latency("GET", "/api/v1/combat/sites", 200, realm.carry.Span { ns: 25_600_000 })
+    for path in ["/api/v1/inventory/loot/trial", "/api/v1/pvp/history/trial"] {
+        let (route, _) = realm.api.routes.find(.Get, path) ?? { assert false }
+        realm.parts.office.admin.record_latency("GET", route.path, 404, realm.carry.Span.from_millis(12))
+    }
+    let flush = realm.parts.office.admin.flush_latency(now, 4, 2, 12.5) ?? { assert false }
+    assert realm.parts.office.admin.flush_latency(now, 0, 0, 0.0).is_none()
+    realm.parts.office.admin.record_latency("POST", fight, 200, realm.carry.Span.from_millis(100))
+    let second = realm.parts.office.admin.flush_latency(now, 3, 3, 11.0) ?? { assert false }
+    let results: u64 = 0
+    let acts: Vec<realm.acts.Act> = [realm.parts.office.casino.due_roulette(1), realm.parts.office.casino.due_roulette(2), move flush, move second]
+    for act in move acts {
+        let done = done(act)
+        assert done.status == 204
+        results += done.live.count({ one => one.event == "casino:result" })
+    }
+    assert results == 1
+}
+
+/// The due rounds of the bosses or the raids, or new events and what else is done each hour.
+fn rounds(kind: str, repeat: bool)
+    needs { Around, realm.link.Redis, realm.sql.Database, realm.push.Push, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let start = realm.works.clock()
+    if kind == "boss" || kind == "raid" {
+        for _ in 0u32..if repeat { 3 } else { 1 } { provide { At(start) } { due(kind == "boss") } }
+        return
+    }
+    assert kind == "spawn" || kind == "hour"
+    for elapsed in [0u64, 3_599_999, 3_600_000] {
+        provide { At(start + elapsed) } { assert done(realm.parts.rounds.spawn_job(0xdd97_afc2)).status == 204 }
+        if kind == "spawn" { return }
+        let next: u64 = if elapsed < 3_600_000 { 3_600_000 } else { 7_200_000 }
+        assert until() == .Some("${start + next}")
+    }
+}
+
+/// Until when nobody looks for accounts whose premium has ended.
+fn until() -> Option<str> needs { realm.sql.Database, std.sys.Clock } {
+    let tx = realm.works.Tx.new()
+    tx.end = std.sys.Clock.now() + realm.works.BUDGET
+    let rows = try tx.ask("SELECT until_ms::text FROM rattle.cooldowns WHERE subject='accounts:premium'", [])
+    tx.close()
+    let row = rows.ok()?.get(0)?
+    (try row.get_text(0)).ok()?.cloned()
+}
+
+/// Looks for due rounds and plays them, as `realm.app.tell.told` has them done.
+fn due(bosses: bool)
+    needs { Around, realm.link.Redis, realm.sql.Database, realm.push.Push, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let act = realm.parts.rounds.clock.scan(bosses) ?? { assert false }
+    let tx = realm.works.Tx.new()
+    let well = (try realm.works.perform(mut act, mut tx, std.sys.Clock.now())).is_ok()
+    tx.close()
+    let found: Option<realm.carry.TreeSet<str>> = match move act {
+        .Scan(scan) => if well { .Some(move scan.ids) } else { .None }
+        _ => .None
+    }
+    for (id, round) in move realm.parts.rounds.clock.scanned(bosses, found, 0) {
+        let status: u16 = match since(std.sys.Clock.now(), mut round) {
+            .Ok(done) => done.status
+            .Err(_) => 500
+        }
+        realm.parts.rounds.clock.played(bosses, id, status)
+    }
+}
+
+/// Chat from a live connection, and who of the friends is there.
+fn people() needs { Around, realm.link.Redis, realm.sql.Database, realm.push.Push, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let wolves: str = ""
+    for _ in 0u32..101 { wolves.push("\u{1f43a}") }
+    assert said(NOON, "world", "world", "\u{80}").is_empty()
+    assert said(NOON, "world", "world", wolves).is_empty()
+    chats(NOON, "zone", "zone:away", "NOT_IN_CHANNEL")
+    chats(NOON, "guild", "guild:away", "NOT_IN_CHANNEL")
+    chats(NOON, "zone", "zone:here", "")
+    chats(NOON, "guild", "guild:here", "")
+    chats(NOON, "world", "world", "")
+    chats(NOON + 999, "zone", "zone:here", "RATE_LIMITED")
+    chats(NOON + 1_000, "zone", "zone:here", "")
+    chats(NOON + 1_999, "world", "world", "RATE_LIMITED")
+    chats(NOON + 2_000, "world", "world", "")
+    let (route, _) = realm.api.routes.find(.Get, "/api/v1/friends") ?? { assert false }
+    for online in [false, true, false] {
+        let here: Vec<str> = []
+        if online { here.push("49b2bb4e-beef-4000-8000-000000000192") }
+        realm.shared.news.set_online_players(here)
+        let act = (realm.parts.people.route(route, .Empty, .Some(actor()), "test", 0) ?? { assert false }) ?? { assert false }
+        provide { At(NOON + 2_000) } {
+            let value = realm.json.read(realm.carry.bytes(done(act).body)) ?? { assert false }
+            assert value.get("friends") is .Some(.List(friends)) && friends.len() == 1 && friends[0].get("isOnline") == .Some(.Flag(online))
+        }
+    }
+}
+
+fn actor() -> realm.jwt.Claims {
+    realm.jwt.Claims {
+        player: "49b2bb4e-beef-4000-8000-000000000191", account: "account-191", username: "Trial191", role: "player", season: .None, name: .None,
+    }
+}
+
+/// What goes out after somebody has said this.
+fn said(time: u64, kind: str, channel: str, message: str) -> Vec<realm.works.Live>
+    needs { Around, realm.link.Redis, realm.sql.Database, realm.push.Push, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let value: realm.json.Json = .Object([
+        ("channelType", .Text(kind.clone())), ("channelId", .Text(channel.clone())), ("message", .Text(message.clone())),
+    ])
+    let act = realm.parts.people.chat("s", actor(), "chat:send", value, 0) ?? { assert false }
+    provide { At(time) } {
+        let done = done(act)
+        assert done.status == 204
+        done.live
+    }
+}
+
+/// The room gets the message, or the sender this error.
+fn chats(time: u64, kind: str, channel: str, error: str)
+    needs { Around, realm.link.Redis, realm.sql.Database, realm.push.Push, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let events = said(time, kind, channel, "\u{1} Hello\u{7f}")
+    assert events.len() == 1
+    let value = realm.json.read(realm.carry.bytes(events[0].json)) ?? { assert false }
+    if !error.is_empty() {
+        assert events[0].to == .Socket("s") && events[0].event == "chat:error"
+        assert value.get("code") == .Some(.Text(error.clone()))
+        return
+    }
+    assert events[0].to == .Room("chat:$channel") && events[0].event == "chat:message"
+    assert value.get("message") == .Some(.Text(" Hello")) && value.get("title") == .Some(.Text("Champion"))
+}
+
+/// Services that no request reaches by themselves: experience, pools and buffs.
+fn hero() needs { realm.sql.Database, std.sys.Clock } {
+    let tx = realm.works.Tx.new()
+    tx.end = std.sys.Clock.now() + realm.works.BUDGET
+    tx.now = NOON
+    let result = try practice(mut tx)
+    tx.close()
+    assert result.is_ok()
+}
+
+fn practice(mut tx: realm.works.Tx) needs { realm.sql.Database, std.sys.Clock } fails { realm.works.Fault } {
+    let who = "49b2bb4e-beef-4000-8000-000000000509"
+    let _ = tx.ask(realm.sql.BEGIN, [])?
+    let _ = tx.ask("SELECT id FROM players WHERE id=$1::text FOR NO KEY UPDATE", [.Some(who.clone())])?
+    let a = realm.shared.growth.grant_skill_xp(mut tx, who, "melee", 64, .None)?
+    assert a.new_level == 2 && a.new_total_xp == 80 && a.skill_points_gained == 0 && a.character_level_after == 1
+    let b = realm.shared.growth.grant_skill_xp(mut tx, who, "melee", 190, .Some(0.0))?
+    assert b.new_level == 3 && b.new_total_xp == 270 && b.skill_points_gained == 1 && b.character_level_after == 2
+    realm.shared.pools.set_all(mut tx, who, 85.75, 12.5, -7.0)?
+    realm.shared.pools.set_hp(mut tx, who, 42.5)?
+    let pool = realm.shared.pools.hp(mut tx, who)? ?? fail .BadRow
+    assert pool.current == 42
+    let buffs = realm.shared.growth.combat_buffs(mut tx, who)?
+    assert realm.shared.growth.badges(buffs)?.len() == 1
+    realm.shared.growth.consume_combat(mut tx, who, mut buffs, true)?
+    assert realm.shared.growth.badges(buffs)?.is_empty()
+    realm.shared.pools.enter_recovering(mut tx, who, 100)?
+    assert tx.rng.count == 0
+    let _ = tx.ask(realm.sql.COMMIT, [])?
+}

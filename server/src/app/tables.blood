@@ -40,9 +40,7 @@ fn schema() needs { realm.sql.Database, std.sys.Clock, std.sys.Stdio } fails { r
 }
 
 fn checked(mut base: realm.works.Tx) needs { realm.sql.Database, std.sys.Stdio } fails { realm.carry.Why } {
-    base.connect() catch {
-        _ => fail realm.carry.Why { text: "Cannot connect to DATABASE_URL for the schema check. ${realm.sql.Database.why()}" }
-    }
+    base.first() catch { why => fail realm.carry.Why { text: "Cannot connect to DATABASE_URL for the schema check. ${why.text}" } }
     // One round trip and one implicit transaction, including the lock, even on a remote database. Rattle takes the same lock.
     let install = "DO $$install$$ BEGIN PERFORM pg_advisory_xact_lock(73829104::bigint);\n${realm.app.statements.RECEIPTS}\nEND; $$install$$"
     if (try base.ask(install, [])).is_err() {

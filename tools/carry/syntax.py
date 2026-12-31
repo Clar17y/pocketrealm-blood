@@ -1092,6 +1092,7 @@ class Parser:
                 while not self.eat(")"):
                     self.take()
         node = self.item_body(pos)
+        node.end = self.toks[self.i - 1].end
         node.public = public
         node.attrs = attrs
         return node

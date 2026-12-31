@@ -166,7 +166,7 @@ fn Messages.publish(me: Messages, move channel: str, move body: Vec<u8>) needs {
 
 // By hand, from tools/carry/by_hand.
 
-// In place of Rattle's Shared.revoke, helpers, Messages.question.
+// In place of Rattle's Shared.revoke, helpers, Messages.question, Ear.joined, Ear.heard.
 
 /// Sends the live messages of an action on their way, those for devices and those for open pages.
 fn send(move batch: Vec<realm.works.Live>)
@@ -179,26 +179,30 @@ fn send(move batch: Vec<realm.works.Live>)
 }
 
 /// The ear of the listening task. It never waits. If too much waits already, a message is lost, as in a break of the connection.
-struct Ear { name: str, lost: bool }
-
-fn Ear.joined(me: Ear) needs { realm.app.inbox.Inbox, realm.door.Bell } {
-    realm.app.inbox.Inbox.answer(.Joined)
-    realm.door.Bell.ring()
-}
-
-fn Ear.heard(mut me: Ear, channel: str, body: [u8])
+layer Ear(name: str): realm.link.live.Listener
     needs { realm.app.inbox.Inbox, realm.door.Bell, realm.works.Log, std.sys.Clock, std.sys.Stdio } {
-    match move realm.online.live.others.heard(me.name, channel, body) {
-        .Some(heard) => {
-            let size = std.num.max(body.len(), LEAST)
-            let is_full = realm.app.inbox.Inbox.held() + size > MOST
-            if begins(mut me.lost, is_full) { realm.app.log.Trace.background("-", "others").crowded() }
-            if is_full { return }
-            realm.app.inbox.Inbox.hold(size)
-            realm.app.inbox.Inbox.answer(.Heard(size, move heard))
-            realm.door.Bell.ring()
+    let lost: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn joined() {
+        realm.app.inbox.Inbox.answer(.Joined)
+        realm.door.Bell.ring()
+    }
+
+    fn heard(channel: str, body: [u8]) {
+        match move realm.online.live.others.heard(name, channel, body) {
+            .Some(heard) => {
+                let size = std.num.max(body.len(), LEAST)
+                let is_full = realm.app.inbox.Inbox.held() + size > MOST
+                let was_lost = lost.load(.SeqCst)
+                lost.store(is_full, .SeqCst)
+                if is_full && !was_lost { realm.app.log.Trace.background("-", "others").crowded() }
+                if is_full { return }
+                realm.app.inbox.Inbox.hold(size)
+                realm.app.inbox.Inbox.answer(.Heard(size, move heard))
+                realm.door.Bell.ring()
+            }
+            .None => ()
         }
-        .None => ()
     }
 }
 

@@ -80,6 +80,8 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
     def restart(self):
         """Before every round over all modules."""
         self.heads, self.calls, self.names, self.errands, self.count = [], {}, {}, [], 0
+        # The originals of what is written by hand, as (module, name, item).
+        self.left = []
         self.renamed = []
 
     # -- names of locals ---------------------------------------------------------
@@ -1609,7 +1611,8 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             x = peel(todo.pop())
             if x.k == "array":
                 self.loud.add(x)
-            todo += x.items[:1] if x.k == "array" else x.items if x.k == "tuple" else [x.e] if x.k == "repeat" or x.k == "unary" and x.op == "-" else [x.l] if x.k == "binary" else []
+            todo += x.items[:1] if x.k == "array" else x.items if x.k == "tuple" else [x.e] if x.k == "repeat" or x.k == "unary" and x.op == "-" else [x.l] if x.k == "binary" else (
+                [x.then.tail] if x.k == "if" and x.then.tail is not None else [])
             if x.k == "num":
                 self.loud.add(x)
 
@@ -2322,6 +2325,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             name = self.fn_name_of(f)
             if n.args and n.args[-1].k == "closure" and name == DESK + ".job":
                 return self.errand(n)
+            name += self.told_types(f)
             me = getattr(f.fn, "me", None) is not None
             args = self.arguments(n.args, n.params, f.fn, 0 if me else 1)
             more = self.lens_argument(n.params, n.args, f.fn)
@@ -2333,6 +2337,13 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             args = [self.argument(a, t) for a, t in zip(n.args, ins.a[:-1])]
             return self.given_by(group(f"({v.t})(", args, ")"), n.ty)
         raise Stuck(n, f"call of {f.k}")
+
+    def told_types(self, f):
+        """The types that a call names because nothing else in it shows them."""
+        names = [g[0] for g in f.fn.gen if g[2] is None]
+        if not f.segs[-1][1] or {x.segs[0][0] for _, t in f.fn.params for x in nodes(t) if x.k == "path"}.issuperset(names):
+            return ""
+        return "<" + ", ".join(self.ty(f.fn_scope.generics[x]) for x in names) + ">"
 
     def given_by(self, text, t):
         """What a closure or a stored function gives. It never fails, it gives a Result."""
@@ -2441,6 +2452,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
                 me = self.path_of(imp.me_ty)
                 name = f"{me}.{trait}"
                 if name in skip:
+                    self.left.append((mod, name, imp))
                     return
                 rows = []
                 for item in imp.items:
@@ -2459,7 +2471,9 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
                 name = f"{self.path_of(imp.me_ty)}.{trait}"
             except Stuck:
                 name = trait
-            if name not in skip:
+            if name in skip:
+                self.left.append((mod, name, imp))
+            else:
                 out.append((name, imp, Stuck(imp, f"{trait} of {name}")))
             return
         for item in imp.items:
@@ -2484,6 +2498,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         if any("cfg(test)" in a for a in attrs) and "test" not in attrs:
             return
         if name in skip:
+            self.left.append((self.current, name, item))
             if item.k == "fn":
                 self.told(item, self.by_hand.get(name, ()))
             return

@@ -109,9 +109,9 @@ struct Session {
 }
 
 fn Session.answer(mut me: Session, mut rules: Vec<Rule>, statement: str, values: str) -> Reply needs { Diary } {
-    // This belongs to every new connection.
-    if statement == realm.sql.SETTINGS { return .Rows([]) }
     let rule = std.slice.find_index(rules, { rule => rule.times > 0 && statement.starts_with(rule.begins) && values.contains(rule.value) })
+    // This belongs to every new connection.
+    if statement == realm.sql.SETTINGS && rule is .None { return .Rows([]) }
     let word = if rule is .Some(i) { rules[i].word.clone() } else { "" }
     Diary.note(if word.is_empty() { brief(statement) } else { word })
     let last = std.mem.replace(mut me.last, statement.clone())

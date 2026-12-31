@@ -1,7 +1,7 @@
 """What Rattle's code says differently before it is carried over, because Blood has no word for what stands there.
 
-Each old text has to be there exactly once. A function that is called here and not in Rattle stands in `by_hand`; the line
-with its head tells the translation about its types.
+Each old text has to be there exactly once, or as often as a third entry says. A function that is called here and not in
+Rattle stands in `by_hand`; the line with its head tells the translation about its types.
 """
 
 ONLINE = "realm/online/"
@@ -450,6 +450,23 @@ pub fn area(room: &Json, theme: u32, callable: &[Json]) -> Work<raid::Room> {
 """, """        Json::Object(fields) => if fields.iter().all(|(_, v)| matches!(v, Json::Number(_))) { fields } else { Vec::new() },
 """),
     ],
+    # This trial counts its questions. Its connection is that of an action here, and a layer counts.
+    ONLINE + "rows/trials/src/main.rt": [
+        ("""struct Trial { base: Base, now: u64, writes: usize }
+
+impl Session for Trial {
+    fn now(&self) -> u64 { self.now }
+    fn ask(&mut self, sql: &str, args: &[&dyn ToParam]) -> Work<Rows> {
+        self.writes = self.writes.saturating_add(1);
+        Ok(self.base.ask(sql, args)?)
+    }
+}
+""", """use onlineworks::Tx as Trial;
+
+fn asked(_: &Trial) -> usize { 0 }
+"""),
+        ("db.writes", "asked(db)", 8),
+    ],
     # Blood doesn't walk through a list while something still looks at an item of it.
     "made/realm_online_shared_hand_pvp/src/fight_tests.rt": [("for e in &shots {", "for e in &own(&f, false) {")],
 }
@@ -460,8 +477,8 @@ def edited(file, text):
     name = file.replace("\\", "/").split("/public/")[-1]
     if "/made/" in name:
         name = "made/" + name.split("/made/")[1]
-    for old, new in EDITS.get(name, ()):
-        if text.count(old) != 1:
+    for old, new, *times in EDITS.get(name, ()):
+        if text.count(old) != (times or [1])[0]:
             raise ValueError(f"{name} has this {text.count(old)} times: {old[:80]!r}")
         text = text.replace(old, new)
     return text

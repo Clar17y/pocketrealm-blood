@@ -1036,6 +1036,12 @@ class Library:
             return [brief(self.x_mac(n).t)]
         return None
 
+    def spoken(self, n, out):
+        """One line for whoever has started the program. What it was asked for goes to stdout, the rest to stderr."""
+        how = f"{KIT}.{'print' if out else 'say'}"
+        self.call(how)
+        return V(f"{how}({self.format_text(n, n.holes)})", "temp", UNIT)
+
     def format_text(self, n, holes, tail=""):
         """The text of a format macro with its holes filled in."""
         out = []
@@ -1126,13 +1132,11 @@ class Library:
         if name in ("write", "writeln"):
             to = peel(n.items[0])
             if to.k == "call" and to.f.k == "path" and to.f.segs[-1][0] in ("stderr", "stdout"):
-                self.call(KIT + ".say")
-                return V(f"{KIT}.say({self.format_text(n, n.holes)})", "temp", UNIT)
+                return self.spoken(n, to.f.segs[-1][0] == "stdout")
             target = brief(self.ex(n.items[0]).t)
             return V(f"{target}.push({self.format_text(n, n.holes, chr(92) + 'n' if name == 'writeln' else '')})", "temp", t)
         if name in ("eprintln", "println"):
-            self.call(KIT + ".say")
-            return V(f"{KIT}.say({self.format_text(n, n.holes)})", "temp", UNIT)
+            return self.spoken(n, name == "println")
         if name == "stringify" and len(n.items) == 1 and n.items[0].k == "path":
             return V(quote("::".join(s for s, _ in n.items[0].segs)), "temp", t)
         if name == "include_str" and str(n.items[0].value).endswith(".sql"):

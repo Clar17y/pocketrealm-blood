@@ -1,0 +1,57 @@
+/// Reads and writes every row of the game, and looks at what the check of the tables finds. Rattle has this in
+/// realm/online/rows/trials.
+namespace realm.trial.rows
+
+/// How often somebody has asked the database.
+shareable service Questions {
+    fn add()
+    fn count() -> u64
+}
+
+layer Questions.Live: Questions {
+    let asked: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn add() { let _ = asked.fetch_add(1, .SeqCst) }
+    fn count() -> u64 { asked.load(.SeqCst) }
+}
+
+layer Counted: realm.sql.Database needs { realm.sql.Database, Questions } {
+    fn ask(mut link: realm.sql.Link, statement: str, values: [Option<str>]) -> realm.sql.Rows fails { realm.sql.Trouble } {
+        Questions.add()
+        realm.sql.Database.ask(mut link, statement, values)?
+    }
+    ..
+}
+
+/// `expected` is the number of all rows.
+fn run(expected: u64) needs { realm.memory.Memory, realm.sql.Database, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let tx = realm.works.Tx.new()
+    tx.end = std.sys.Clock.now() + 60_000_000_000
+    tx.now = realm.trial.NOON
+    let result = provide { Questions.Live, Counted } { try whole(mut tx, expected) }
+    if result is .Err(fault) { std.sys.Stdio.eprintln("failed $fault ${tx.last()}") }
+    tx.close()
+    assert result.is_ok()
+}
+
+fn whole(mut tx: realm.works.Tx, expected: u64)
+    needs { Questions, realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let _ = tx.ask("SET extra_float_digits=3", [])?
+    let errors = realm.rows.catalog.check(mut tx)?
+    for error in errors { realm.carry.say(error) }
+    assert errors.is_empty()
+    realm.carry.print("The tables fit")
+    let _ = tx.ask(realm.sql.BEGIN, [])?
+    let count = realm.rows.trials.tables.r#all(mut tx)?
+    assert count == expected
+    let _ = tx.ask(realm.sql.COMMIT, [])?
+    realm.carry.print("$count rows read and written back")
+    let _ = tx.ask(realm.sql.BEGIN, [])?
+    realm.rows.trials.calendar(mut tx)?
+    realm.rows.trials.defaults(mut tx)?
+    realm.rows.trials.extremes(mut tx)?
+    realm.rows.trials.malformed(mut tx)?
+    let _ = tx.ask(realm.sql.ROLLBACK, [])?
+    realm.carry.print("Dates, defaults, changes, stale writes, extremes and bad rows are right")
+    realm.rows.trials.drift(mut tx)?
+    realm.carry.print("Seven differences in the tables found and undone")
+}

@@ -1,0 +1,55 @@
+/// Actions that only try the workers. Rattle's trials have them in realm/online/works/trials.
+namespace realm.trial.exercise
+
+const ALICE: str = "49b2bb4e-beef-4000-8000-000000000001"
+const BOB: str = "49b2bb4e-beef-4000-8000-000000000002"
+
+/// Each look at this clock gives a new time.
+layer Ticks: std.sys.Clock needs { std.sys.Clock } {
+    let next: std.sync.Atomic<i64> = std.sync.Atomic.new(10)
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: next.fetch_add(1, .SeqCst) * 1_000_000 } }
+    ..
+}
+
+/// An action asks to be told by a name if it is undone. It stands where the wheel has the numbers of its rounds.
+layer Undone: realm.parts.office.wheel.Drawn needs { std.sys.Stdio } {
+    fn note(round: str, number: i32) {}
+    fn take(round: str) -> Option<i32> {
+        realm.carry.print("$round undone")
+        .None
+    }
+}
+
+/// Says at once what a client hears, with the name of the action.
+layer Aloud: realm.trial.board.Clients needs { std.sys.Clock, std.sys.Stdio } {
+    let names: std.sync.Shared<std.sync.Mutex<std.Map<u64, str>>> = no_names()
+
+    fn answer(number: u64, status: u16, body: str) {
+        names.with_mutex({ mut all => all.insert(std.perf.thread_id(), body.clone()) })
+        realm.carry.print("answer $status $body")
+        // Whoever waits for this action waits until its messages are out.
+        if body == "alice" { std.sys.Clock.sleep(std.time.millis(300)) }
+    }
+    fn failed(number: u64, what: str) { realm.carry.print("error $what") }
+    fn live(events: [realm.works.Live]) {
+        let name = names.with_mutex({ mut all => all.get_cloned(std.perf.thread_id()) }) ?? ""
+        for event in events { realm.carry.print("live $name ${event.event}") }
+    }
+}
+
+fn no_names() -> std.sync.Shared<std.sync.Mutex<std.Map<u64, str>>> { std.sync.Shared.new_mutex(std.Map.new()) }
+
+fn run(name: str)
+    needs { realm.trial.Around, realm.link.Redis, realm.sql.Database, realm.push.Push, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let acts: Vec<realm.acts.Act> = if name == "pair" { [example("alice", ALICE), example("bob", BOB)] } else {
+        [example(name, if name == "roster" { BOB } else { "" })]
+    }
+    // This one has already waited for most of its time.
+    let since = std.sys.Clock.now() - (if name == "kept-late" { 6_600_000_000 } else { 0 })
+    provide { Aloud, Ticks, Undone } { realm.trial.board.work(2, .Some(since), move acts) }
+}
+
+fn example(name: str, player: str) -> realm.acts.Act {
+    let players: Vec<str> = if player.is_empty() { [] } else { [player.clone()] }
+    .Example(realm.online.works.trials.Example.new(name, move players))
+}

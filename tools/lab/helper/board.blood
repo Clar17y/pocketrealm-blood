@@ -1,0 +1,87 @@
+/// The job board of the server with real workers. What a client would hear of an action comes back by the action's number.
+namespace realm.trial.board
+
+/// Stands in the line that the log gets when an action has failed.
+const MARK: str = " background trial "
+
+/// Whoever waits for the answers.
+shareable service Clients {
+    fn answer(number: u64, status: u16, body: str)
+    /// `what` has the reason, the code of the database or a word of ours, and the statement.
+    fn failed(number: u64, what: str)
+    /// The messages that go out after the last answer of this worker.
+    fn live(events: [realm.works.Live])
+}
+
+layer Answers: realm.door.Bell needs { Clients } {
+    fn answer(ticket: realm.door.Ticket, move answer: realm.door.Answer) {
+        // The log has already said why this one failed.
+        if answer.status < 500 { Clients.answer(ticket.turn, answer.status, answer.body) }
+    }
+    fn ring() {}
+    fn take() -> Vec<(realm.door.Ticket, realm.door.Answer)> { [] }
+    fn number() -> i32 { 0 }
+}
+
+layer Messages: realm.app.inbox.Inbox needs { realm.app.inbox.Inbox, Clients } {
+    fn publish(move batch: Vec<realm.works.Live>) { Clients.live(batch) }
+    ..
+}
+
+/// The log. What begins with `>` is what the trial wants to read.
+layer Lines: std.sys.Stdio needs { std.sys.Stdio, Clients } {
+    fn eprintln(s: str) {
+        if s.starts_with("> ") { realm.carry.print(s[2..]) } else if realm.carry.split_once(s, MARK) is .Some((who, what)) {
+            Clients.failed(number(realm.carry.words(who)[1]), reason(what))
+        } else { std.sys.Stdio.eprintln(s) }
+    }
+    ..
+}
+
+fn number(word: str) -> u64 { (try realm.carry.parse_u64(word)).ok() ?? { assert false } }
+
+/// `503 BUSY 55P03 SELECT …` becomes `Busy 55P03 SELECT …`.
+fn reason(what: str) -> str {
+    let (_, rest) = realm.carry.split_once(what, " ") ?? { assert false }
+    let (code, rest) = realm.carry.split_once(rest, " ") ?? { assert false }
+    let why = match code {
+        "BUSY" => "Busy"
+        "RESULT_UNKNOWN" => "Unknown"
+        _ => "Broken"
+    }
+    "$why $rest"
+}
+
+/// All of these actions are on the board before anybody looks at an answer. `since` is their admission if a client has
+/// sent them.
+fn work(workers: u64, since: Option<u64>, move acts: Vec<realm.acts.Act>)
+    needs { Clients, realm.trial.Around, realm.link.Redis, realm.sql.Database, realm.push.Push, std.sys.Clock, std.sys.Random, std.sys.Stdio,
+        std.tasks.Tasks } {
+    provide {
+        Answers, realm.app.inbox.Inbox.Live("trial"), Messages, Lines, realm.board.Board.Live(realm.board.Settings { workers }),
+        realm.app.schedule.Notes.Live, realm.app.entry.Visits.Live,
+    } {
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..workers {
+                let task: std.tasks.Task<(), std.tasks.NoError> = fork { realm.board.work() }
+                tasks.push_linear(move task)
+            }
+            let number: u64 = 0
+            for act in move acts {
+                let tell: realm.app.tell.Tell = .Reply {
+                    ticket: realm.door.Ticket { place: 0, turn: number, ip: realm.carry.Wide { hi: 0, lo: 0 } },
+                    trace: realm.app.log.Trace.background("$number", "trial"),
+                }
+                let placed = match since {
+                    .Some(since) => realm.board.put_since(since, move act, move tell)
+                    .None => realm.board.put(move act, move tell)
+                }
+                assert placed
+                number += 1
+            }
+            realm.board.Board.close()
+            for task in move tasks { task.join_ok() }
+        }
+    }
+}

@@ -1,0 +1,62 @@
+/// What actions owe to a guild. Each line of standard input is one of them, and each gets one line as its answer.
+namespace realm.trial.settle
+
+/// What a client has heard so far.
+struct Heard { status: u16, live: Vec<realm.works.Live>, failure: str }
+
+struct Answers {
+    heard: std.Map<u64, Heard>,
+    /// The action that each worker has answered last.
+    last: std.Map<u64, u64>,
+}
+
+shareable service Kept {
+    /// The whole answer to this action.
+    fn line(number: u64) -> str
+}
+
+layer Kept.Live: realm.trial.board.Clients, Kept {
+    let kept: std.sync.Shared<std.sync.Mutex<Answers>> = nothing()
+
+    fn answer(number: u64, status: u16, body: str) {
+        kept.with_mutex({ mut all =>
+            all.heard.insert(number, Heard { status, live: [], failure: "" })
+            all.last.insert(std.perf.thread_id(), number)
+        })
+    }
+    fn failed(number: u64, what: str) {
+        let words = realm.carry.words(what)
+        kept.with_mutex({ mut all => all.heard.insert(number, Heard { status: 0, live: [], failure: "${words[0]} ${words[1]}" }) })
+    }
+    fn live(events: [realm.works.Live]) {
+        kept.with_mutex({ mut all =>
+            let number = all.last.get_cloned(std.perf.thread_id()) ?? { assert false }
+            all.heard.insert(number, Heard { live: events.to_vec(), ..all.heard.get_cloned(number) ?? { assert false } })
+        })
+    }
+    fn line(number: u64) -> str {
+        let heard = kept.with_mutex({ mut all => all.heard.get_cloned(number) }) ?? { assert false }
+        if !heard.failure.is_empty() { return realm.parts.encode(.Object([("failure", .Text(heard.failure.clone()))])) }
+        let live = [realm.shared.settle.trials.shown(one) for one in heard.live]
+        realm.parts.encode(.Object([("status", .Number(heard.status.to_f64())), ("live", .List(move live))]))
+    }
+}
+
+fn nothing() -> std.sync.Shared<std.sync.Mutex<Answers>> {
+    std.sync.Shared.new_mutex(Answers { heard: std.Map.new(), last: std.Map.new() })
+}
+
+fn run(workers: u64)
+    needs { realm.trial.Around, realm.link.Redis, realm.sql.Database, realm.push.Push, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let input = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut input) ?? 0) > 0 {}
+    let acts: Vec<realm.acts.Act> = []
+    for line in std.text.split(std.text.from_utf8_lossy(input.into_vec()), "\n") {
+        if !line.is_empty() { acts.push(.SettleCase(realm.shared.settle.trials.case(line))) }
+    }
+    let count = acts.len()
+    provide { Kept.Live } {
+        realm.trial.board.work(workers, .None, move acts)
+        for number in 0..count { realm.carry.print(Kept.line(number)) }
+    }
+}

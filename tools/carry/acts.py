@@ -36,16 +36,15 @@ def find_acts(world, mods, writer):
                     imp.me_ty = Ty("adt", [], imp.me_ty.d)
                 if imp.me_ty.k == "adt" and not imp.me_ty.a:
                     found.append((m, imp))
-    names = [imp.me_ty.d.name for _, imp in found]
-    for m, imp in found:
-        d = imp.me_ty.d
-        name = d.name
-        if writer.space(d.mod) == DESK:
+    names = [(imp.me_ty.d.name, writer.space(imp.me_ty.d.mod).split(".")) for _, imp in found]
+    for (name, space), (_, imp) in zip(names, found):
+        # An action of the server keeps its name even if one of a trial has the same.
+        others = [n for n, s in names if space[-1] == "trials" or s[-1] != "trials"]
+        if ".".join(space) == DESK:
             name = "Errand"
-        if names.count(name) > 1:
-            space = writer.space(d.mod).split(".")
-            name = space[-1].replace("r#", "").capitalize() + name
-        writer.acts[d] = name
+        if others.count(name) > 1:
+            name = [x for x in space if x != "trials"][-1].replace("r#", "").capitalize() + name
+        writer.acts[imp.me_ty.d] = name
     return found
 
 

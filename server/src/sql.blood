@@ -109,6 +109,9 @@ struct Limits {
     idle: u64 = 5_000,
 }
 
+/// How long we wait for each answer.
+fn Limits.wait(me: Limits) -> u64 { (me.statement + 500) * MS }
+
 /// Where new connections come from.
 struct Source {
     place: pg.Config,
@@ -150,17 +153,18 @@ fn Link.last(me: Link) -> str {
 shareable service Database {
     /// A new connection. With an end it fits in what is left until then, also its first statement.
     fn open(end: Option<u64>) -> Link fails { Trouble };
+    /// The first connection of a program. A failure tells its host where to look, without a value of the address.
+    fn first() -> Link fails { realm.carry.Why };
     /// Sends one statement and waits a limited time for its answer. The values travel as text beside the statement,
     /// never inside it.
     fn ask(mut link: Link, statement: str, values: [Option<str>]) -> Rows fails { Trouble };
     fn close(move link: Link);
-    /// Tries a connection once more and says in words why there is none. For a start that failed.
-    fn why() -> str;
 }
 
 layer Database.Live(source: Source): Database
 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, realm.names.Names, crypto.Crypto, tls.Tls } {
     fn open(end: Option<u64>) -> Link fails { Trouble } { connect(source, end)? }
+    fn first() -> Link fails { realm.carry.Why } { first(source)? }
     fn ask(mut link: Link, statement: str, values: [Option<str>]) -> Rows fails { Trouble } {
         say(mut link, statement, values)?
     }
@@ -168,7 +172,6 @@ needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, realm.names.Na
         let Link { line, .. } = move link
         line.close()
     }
-    fn why() -> str { why(source) }
 }
 
 /// Blood's packages for PostgreSQL and Redis wait for an answer as long as it takes, so this ends the wait. The package
@@ -180,6 +183,28 @@ layer Until(end: u64): std.sys.Poll needs { std.sys.Poll, std.sys.Clock } {
         let now = std.sys.Clock.now()
         if now >= end { fail std.sys.io(.TimedOut, "answer") }
         std.sys.Poll.wait(mut p, mut out, .Some(std.num.min(timeout_ns ?? end - now, end - now)))?
+    }
+    ..
+}
+
+/// Both packages keep their socket to themselves. This knows the last one that they have opened, or -1.
+shareable service Socket {
+    fn opened(number: i32);
+    fn number() -> i32;
+}
+
+layer Socket.Live: Socket {
+    let last: std.sync.Atomic<i32> = std.sync.Atomic.new(-1)
+
+    fn opened(number: i32) { last.store(number, .SeqCst) }
+    fn number() -> i32 { last.load(.SeqCst) }
+}
+
+layer Seen: std.sys.Net needs { std.sys.Net, Socket } {
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Net.connect(addr, timeout)?
+        Socket.opened(fd.borrow().raw_fd())
+        fd
     }
     ..
 }
@@ -219,16 +244,27 @@ const SETTINGS: str = """
         set_config('TimeZone', 'UTC', false), set_config('extra_float_digits', '3', false)
     """
 
-/// The name of what is wrong, without a value of the address.
-fn why(source: Source) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, realm.names.Names, crypto.Crypto, tls.Tls } {
-    let error = match move dial(source.place, source.roots) {
-        .Ok(line) => {
-            line.close()
-            return "The connection broke after the sign-in, or there was no answer in time."
-        }
-        .Err(error) => error
+fn first(source: Source) -> Link
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, realm.names.Names, crypto.Crypto, tls.Tls }
+    fails { realm.carry.Why } {
+    let end = std.sys.Clock.now() + source.place.connect_timeout_ms * MS
+    let was_there = false
+    let dialed = provide { Socket.Live, Seen } {
+        let dialed = dial(source.place, source.roots)
+        was_there = Socket.number() >= 0
+        move dialed
     }
+    match move dialed {
+        .Ok(line) => ready(Link { line: move line, timeout: source.limits.wait(), end: std.u64.MAX, lasting: true, said: "" }, source.limits) catch {
+            Trouble.Refused(_) => fail realm.carry.Why { text: "The database refuses the settings of a session." }
+            Trouble.Lost => fail realm.carry.Why { text: "The connection broke after the sign-in, or there was no answer in time." }
+        }
+        .Err(error) => fail realm.carry.Why { text: reason(error, was_there, std.sys.Clock.now() >= end) }
+    }
+}
+
+/// Why nobody could sign in. `was_there` says that somebody has taken the connection.
+fn reason(error: pg.Error, was_there: bool, is_late: bool) -> str {
     match error {
         .Server(e) => match e.code {
             "28P01" => "The database refuses this user or password."
@@ -236,11 +272,12 @@ fn why(source: Source) -> str
             "3D000" => "There is no database of this name."
             code => "The database refuses with the code $code."
         }
-        .Io(_) => "Nobody answers at its host and port, or nobody knows the name of the host."
         .Tls("server refused SSL/TLS connection") => "The database there has no encryption."
+        .Io(_) | .Tls(_) | .Closed if is_late => "There was no answer in time."
+        .Io(_) if !was_there => "Nobody answers at its host and port, or nobody knows the name of the host."
         .Tls(_) => "The encryption failed. The certificate has to fit the host and the trusted authorities."
         .Protocol(_) | .Codec(_) => "Its host and port answer, but not as PostgreSQL does."
-        .Closed => "The connection broke during the sign-in."
+        .Io(_) | .Closed => "The connection broke during the sign-in."
         .Auth(what) | .Unsupported(what) | .Config(what) => "The sign-in failed: $what."
     }
 }
@@ -254,10 +291,9 @@ fn dial(place: pg.Config, roots: tls.TrustStore) -> Result<pg.Conn, pg.Error>
 
 fn connect(source: Source, end: Option<u64>) -> Link
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, realm.names.Names, crypto.Crypto, tls.Tls } fails { Trouble } {
-    let Limits { statement, lock, idle } = source.limits
     let place = source.place.clone()
-    let timeout = (statement + 500) * MS
-    let full = timeout
+    let full = source.limits.wait()
+    let timeout = full
     if end is .Some(end) {
         let left = end.saturating_sub(std.sys.Clock.now())
         // Zero would mean that there is no limit.
@@ -269,7 +305,13 @@ fn connect(source: Source, end: Option<u64>) -> Link
         .Ok(line) => line
         .Err(error) => fail trouble(error)
     }
-    let link = Link { line: move line, timeout, end: end ?? std.u64.MAX, lasting: timeout == full, said: "" }
+    ready(Link { line: move line, timeout, end: end ?? std.u64.MAX, lasting: timeout == full, said: "" }, source.limits)?
+}
+
+/// Tells the database the limits of this session.
+fn ready(move link: Link, limits: Limits) -> Link
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Trouble } {
+    let Limits { statement, lock, idle } = limits
     let ready = try say(mut link, SETTINGS, [.Some("$statement"), .Some("$lock"), .Some("$idle")])
     if ready is .Err(e) {
         let why = e.clone()

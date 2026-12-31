@@ -2,10 +2,15 @@
 
     python -B tools/carry/main.py [--rattle C:/dev/PocketRealm-Rattle/public] [--out server/src/carried] [NAMESPACE...]
     python -B tools/carry/main.py --tests
+    python -B tools/carry/main.py --trials --out OUT/src/carried
 
 Without names every module is written, and files of modules that no longer exist go away. Pieces that need a person are
 listed and left out; the files in `by_hand` hold them, one file per namespace. With `--tests` it leaves the rules alone and
-writes Rattle's own tests for them.
+writes Rattle's own tests for them. With `--trials` it writes the rules together with the small programs that try single parts of
+them against a real database. Those are only for tools/lab/helper.py, which builds a program of its own from them.
+
+It also names every piece of Rattle that has changed and has its Blood version written by hand. After a person has brought that
+up to date, `--seen` keeps the present state for the next comparison.
 """
 
 import argparse
@@ -29,6 +34,7 @@ from program import Program, read_builds  # noqa: E402
 from spell import CARRIED, HOMES, ROOT, file_of, namespace  # noqa: E402
 from tests import Choice, is_test, test_modules  # noqa: E402
 from used import used  # noqa: E402
+import watch  # noqa: E402
 
 NOTE = "// Carried over from the Rattle server by tools/carry. Change the rules there, not here.\n"
 HAND = os.path.join(HERE, "by_hand")
@@ -42,6 +48,10 @@ MEMORY = ROOT + ".memory.Memory"
 # Statements that Rattle keeps in files of their own, for example those that create the tables which all servers of this
 # kind share. Each becomes a constant with the name of its file.
 STATEMENTS = "realm/online/app/src/sql"
+# Rattle tries these parts with small programs of their own. How each of them begins is written by hand, in tools/lab/helper.
+TRIED = ("rows", "works", "parts/goods", "shared/events", "shared/fighters", "shared/ground", "shared/progress", "shared/settle", "shared/tax")
+BEGINNINGS = {"main", "run", "run_phase", "report"}
+HELPER = os.path.join(HERE, "..", "lab", "helper")
 
 
 def by_hand(mod):
@@ -50,11 +60,23 @@ def by_hand(mod):
     return home in HOMES and not set(mod.path[1:2]) & set(CARRIED.get(home, ()))
 
 
-def load(rattle, made, label="//realm/online/app:online", tests=()):
+def is_trial(mod):
+    return mod.pkg.dir.replace("\\", "/").endswith("/trials")
+
+
+def load(rattle, made, label="//realm/online/app:online", tests=(), trials=False):
     builds = read_builds(rattle, made)
     text = [open(os.path.join(HERE, x), encoding="utf8").read() for x in ("std.rt", "outside.rt")]
     prog = Program(*text)
-    prog.load(builds, [label], tests=tests)
+    more = [x for x in builds if x.split(":")[0] in {f"//realm/online/{one}/trials" for one in TRIED}] if trials else []
+    assert len(more) == (len(TRIED) if trials else 0), more
+    for x in more:
+        # The rows are tried through the connection of an action.
+        builds[x].deps = sorted({*builds[x].deps, "//realm/online/works:onlineworks"})
+    prog.load(builds, [label, *more], tests=tests)
+    for m in prog.modules:
+        if is_trial(m):
+            m.items = [x for x in m.items if x.k != "fn" or x.name not in BEGINNINGS]
     return prog
 
 
@@ -116,22 +138,23 @@ def hand_files(folder):
         for name in files:
             text = read(os.path.join(path, name)) if name.endswith(".blood") else NOTE
             space = re.search(r"^namespace ([\w.#]+)", text, re.M)
+            space = space.group(1) if space else name.removesuffix(".blood") if folder == HAND else None
             if space and not text.startswith(NOTE):
-                yield space.group(1), text
+                yield space, text
 
 
-def written_by_hand():
+def written_by_hand(ours=(SERVER,)):
     """Every function that a person wrote, with its services."""
     out = {}
-    for folder in (SERVER, HAND):
+    for folder in (*ours, HAND):
         for space, text in hand_files(folder):
             out.update(services_of(space, text))
     return out
 
 
-def fill_services(writer):
+def fill_services(writer, ours):
     """Follows the calls of each function. Gives what puts the services that it needs into its head."""
-    known, memory = written_by_hand(), in_memory()
+    known, memory = written_by_hand(ours), in_memory()
     need = {name: x - {MEMORY} | (memory if MEMORY in x else set()) for name, x in known.items()}
     for name in writer.names:
         need.setdefault(name, set())
@@ -234,7 +257,7 @@ def remember(writer, mods, path):
         json.dump(rows, f)
 
 
-def write_all(world, mods, stubs=False, notes=None, tests=()):
+def write_all(world, mods, stubs=False, notes=None, tests=(), ours=(SERVER,)):
     """Every module as text, and those with tests. It takes a few rounds until it is clear which functions change what they
     only borrow."""
     writer = Writer(world)
@@ -264,8 +287,8 @@ def write_all(world, mods, stubs=False, notes=None, tests=()):
     if writer.errands:
         texts[DESK] += errands_text(writer)
     if impls:
-        texts[ROOT + ".acts"] = acts_text(writer, impls, written_by_hand())
-    fill = fill_services(writer)
+        texts[ROOT + ".acts"] = acts_text(writer, impls, written_by_hand(ours))
+    fill = fill_services(writer, ours)
     texts, theirs = ({space: fill(text) for space, text in x.items()} for x in (texts, theirs))
     return writer, texts, stuck, theirs, lost
 
@@ -338,11 +361,16 @@ def main():
     ap.add_argument("--lost", help="a file for what the written text may have lost")
     ap.add_argument("--without", nargs="*", default=[], help="leave these modules out")
     ap.add_argument("--tests", action="store_true", help="write Rattle's own tests instead of the rules")
+    ap.add_argument("--trials", action="store_true", help="write the rules with Rattle's trials of single parts, into another folder")
+    ap.add_argument("--seen", action="store_true", help="what is written by hand fits to this Rattle")
     ap.add_argument("names", nargs="*")
     a = ap.parse_args()
+    ours = [SERVER, HELPER] if a.trials else [SERVER]
+    if a.trials and os.path.abspath(a.out) == os.path.abspath(os.path.join(SERVER, "carried")):
+        ap.error("--trials needs a folder of its own, --out")
     gc.disable()
     t = time.time()
-    prog = load(a.rattle, os.path.abspath(a.made), tests="all" if a.tests else ())
+    prog = load(a.rattle, os.path.abspath(a.made), tests="all" if a.tests else (), trials=a.trials)
     world = World(prog)
     mods = modules(prog)
     tests, strange = test_modules(world, prog, mods, by_hand) if a.tests else ([], [])
@@ -353,11 +381,16 @@ def main():
         print("type:", e[0], e[2], e[3])
     print(f"read {len(mods)} modules in {time.time() - t:.0f} s", flush=True)
     t = time.time()
-    writer, texts, stuck, theirs, lost_tests = write_all(world, mods, a.stubs, a.notes, tests)
+    writer, texts, stuck, theirs, lost_tests = write_all(world, mods, a.stubs, a.notes, tests, ours)
     texts[ROOT + ".app.statements"] = statements(os.path.join(a.rattle, STATEMENTS))
     if a.tests:
         return write_tests(a, writer, texts, theirs, tests, strange, lost_tests)
-    texts, saved = used(texts, list(hand_files(SERVER)))
+    originals = {} if a.trials else watch.prints([m for m in prog.modules if not m.tests and (by_hand(m) or m.pkg.name == "online")], writer.left)
+    if a.seen:
+        watch.write(originals)
+    for line in [] if a.trials else watch.changed(originals):
+        print(f"written by hand here: {line}")
+    texts, saved = used(texts, [x for folder in ours for x in hand_files(folder)])
     put_down(os.path.abspath(a.out), {file_of(space): (space, text) for space, text in texts.items()}, a.names)
     print(f"wrote {len(texts)} files in {time.time() - t:.0f} s without {saved} lines that nothing uses, {len(stuck)} pieces left for a person")
     rows = [f"{s[0]} {s[1]} {s[2].replace(chr(92), '/').split('/public/')[-1]} | {s[3]}" for s in stuck]

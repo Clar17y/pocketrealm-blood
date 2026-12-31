@@ -1,0 +1,10 @@
+# The box for Rattle's trials of a running server (tools/lab/trials.py): Python, PostgreSQL and Redis. Build it without any
+# context:
+#     docker build -t blood-trials:1 - < tools/docker/Dockerfile.trials
+FROM postgres:16-alpine AS postgres
+FROM redis:7-alpine AS redis
+FROM swift:6.2-noble
+RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
+# Both keep their own C library, so each runs in its own root.
+COPY --from=postgres / /postgres
+COPY --from=redis / /redis
