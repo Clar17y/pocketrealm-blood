@@ -1,52 +1,92 @@
-/// The connections to Redis.
+/// The connections to Redis: questions, whose answers somebody waits for, and notices, which nobody waits for. Blood's own
+/// package speaks with Redis. Here is what several tasks need around it.
 namespace realm.link.live
 
-/// One connection for each command.
-layer Plain(config: redis.Config): realm.link.Redis
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
-    let secret: str = fresh()
-    let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+const MILLI: u64 = 1_000_000
+const SECOND: u64 = 1_000_000_000
+/// Until then the start needs an answer.
+const START: u64 = 10_000_000_000
+/// After a failure nobody asks for so long. Otherwise every request would wait for its own.
+const REST: u64 = 1_000_000_000
+/// A connection that nobody uses is closed after this time.
+const IDLE: u64 = 60_000_000_000
+const SWEEP: u64 = 10_000_000_000
+/// For the notices that go out together, also for a new connection.
+const NOTICES: u64 = 2_000_000_000
+/// The sending task waits longer after each failure, but not until all messages are too old.
+const LONGEST: u64 = 4_000_000_000
+/// For what still waits when the server stops.
+const FAREWELL: u64 = 1_000_000_000
+/// Whoever has less time for a connection or a question may fail although Redis is well.
+const ENOUGH: u64 = 100_000_000
+/// A connection that has waited longer first has to show that it still works.
+const FRESH: u64 = 1_000_000_000
+/// For a new listening connection until it hears everything.
+const HEARING: u64 = 5_000_000_000
+/// If the listening task has heard nothing for so long, the sending task says something to it.
+const SILENCE: u64 = 20_000_000_000
+/// If it still hears nothing, its connection is over. The sending task looks every ten seconds.
+const DEAF_MS: u64 = 35_000
+/// The pauses between two tries of the listening task.
+const SHORTEST: u64 = 200_000_000
+const LONGEST_BREAK: u64 = 5_000_000_000
 
-    fn ask(words: [Vec<u8>], within: u64) -> realm.link.Answer fails { realm.link.Away } { asked(config, words, within)? }
-    fn send(move words: Vec<Vec<u8>>) { let _ = try asked(config, words, realm.link.PATIENCE) }
-    fn publish_now(channel: str, body: [u8]) {
-        let words: Vec<Vec<u8>> = [std.bytes.of_str("PUBLISH"), std.bytes.of_str(channel), body.to_vec()]
-        let _ = try asked(config, words, realm.link.PATIENCE)
-    }
-    fn token() -> str {
-        let text = std.bytes.of_str(secret)
-        text.push_u64_be(count.fetch_add(1, .SeqCst))
-        std.text.to_hex(realm.crypto.sha256(text)[..].to_vec())
+/// All that a connection asks the system for.
+layer Wire = {
+    std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+}
+
+/// Why there is no answer. The words are for the log, so they have no value of a setting.
+@derive(Eq)
+enum Trouble {
+    /// The first word of what Redis says. The rest can repeat a key, a value or the password.
+    Refused(str),
+    /// The same for the sign-in.
+    Password(str),
+    Nobody,
+    Late,
+    Untrusted,
+    Broken,
+    /// The version of a Redis that lacks what the game needs.
+    Old(u32, u32),
+    /// Nobody has tried, because there was no time or the last try failed a moment ago.
+    Resting,
+}
+
+fn Trouble.text(me: Trouble) -> str {
+    match me {
+        .Refused("NOAUTH") => "It wants a password."
+        .Refused(code) => "It refuses with the code ${code}."
+        .Password(code) => "It refuses the password with the code ${code}."
+        .Nobody => "Nobody answers at its host and port, or nobody knows the name of the host."
+        .Late | .Resting => "There was no answer in time."
+        .Untrusted => "The encryption failed. The certificate has to fit the host and the trusted authorities."
+        .Broken => "The connection broke, or its host and port don't answer as Redis does."
+        .Old(major, minor) => "It has version ${major}.${minor}. The server needs 6.2 or newer."
     }
 }
 
-/// What nobody can guess in the names of this program's locks. Without random numbers the time has to do.
-fn fresh() -> str needs { std.sys.Clock, std.sys.Random } {
-    match try realm.crypto.array_32() {
-        .Ok(bytes) => std.text.to_hex(bytes[..].to_vec())
-        .Err(_) => "${std.sys.Clock.now()}"
+/// The code at the beginning of a refusal, such as `WRONGPASS`.
+fn code(refusal: redis.ServerError) -> str {
+    let word = refusal.code()
+    let letters = std.bytes.of_str(word)
+    if letters.len() >= 1 && letters.len() <= 32 && (letters.all({ x => x >= 'A' && x <= 'Z' })) { word } else { "ERR" }
+}
+
+/// `opening` is for a connection that has not signed in yet, `late` if its time is over.
+fn trouble(error: redis.Error, opening: bool, late: bool) -> Trouble {
+    match error {
+        .Server(refusal) => if opening { .Password(code(refusal)) } else { .Refused(code(refusal)) }
+        .Auth(_) => .Password("ERR")
+        .Timeout(_) => .Late
+        .Tls(_) => .Untrusted
+        .Io(_) => if late { .Late } else if opening { .Nobody } else { .Broken }
+        _ => .Broken
     }
 }
 
-fn asked(config: redis.Config, words: [Vec<u8>], within: u64) -> realm.link.Answer
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
-    fails { realm.link.Away } {
-    provide { realm.sql.Until(std.sys.Clock.now().saturating_add(within)) } {
-        try { once(config, words)? } catch { _ => fail realm.link.Away {} }
-    }
-}
-
-fn once(config: redis.Config, words: [Vec<u8>]) -> realm.link.Answer
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
-    fails { redis.Error, realm.link.Away } {
-    let client = redis.Client.connect(config)?
-    let args: Vec<redis.Arg> = [redis.Arg.Bytes(word.clone()) for word in words]
-    let value = try client.cmd(args)
-    client.close()
-    read(value?)?
-}
-
-fn read(move value: redis.Value) -> realm.link.Answer fails { realm.link.Away } {
+/// An answer in the older language of Redis. Half of a list is no answer.
+fn read(move value: redis.Value) -> realm.link.Answer fails { Trouble } {
     match move value {
         .Null => .Nothing
         .SimpleString(text) => .Text(std.bytes.of_str(text))
@@ -57,15 +97,566 @@ fn read(move value: redis.Value) -> realm.link.Answer fails { realm.link.Away } 
             for value in move values { list.push(read(move value)?) }
             .List(move list)
         }
-        _ => fail realm.link.Away {}
+        .SimpleError(refusal) => fail .Refused(code(refusal))
+        _ => fail .Broken
     }
 }
 
-/// How this program signs in. All waits get their limits from `ask`, but the package needs numbers other than zero for
-/// that.
+/// How this program signs in. The package needs limits of its own, but each question and each batch has an exact end.
 fn config(address: realm.link.address.Address) -> redis.Config {
     redis.Config {
         host: address.host.clone(), port: address.port, password: address.password.clone(), protocol: .Resp2,
         tls: if address.secure { .Require } else { .Disable }, connect_timeout_ms: 5_000, read_timeout_ms: 5_000, write_timeout_ms: 5_000,
+        // An answer has at most 2 MiB, and one text in it 1 MiB. Ask only for the ends of a long fight.
+        limits: redis.Limits {
+            max_depth: 8, max_aggregate_len: 10_000, max_bulk_len: 1_048_576, max_line_len: 16_384, max_frame_bytes: 2_097_152,
+        },
+    }
+}
+
+fn arguments(words: [Vec<u8>]) -> Vec<redis.Arg> { [redis.Arg.Bytes(word.clone()) for word in words] }
+
+/// A new connection that has signed in.
+fn open(config: redis.Config, end: u64) -> redis.Client needs { Wire, tls.Tls } fails { Trouble } {
+    let left = end.saturating_sub(std.sys.Clock.now()) / MILLI
+    if left == 0 { fail .Late }
+    let config = config.clone()
+    config.connect_timeout_ms = left
+    redis.Client.connect(config) catch { error => fail trouble(error, true, std.sys.Clock.now() >= end) }
+}
+
+// The start
+
+/// A Redis that begins at the same time gets some time. Gives the secret for the names of locks.
+fn start(config: redis.Config) -> [u8; 32] needs { Wire, tls.Tls } fails { realm.carry.Why } {
+    let secret = realm.crypto.array_32() catch { _ => fail cannot("The system has no random numbers.") }
+    let end = std.sys.Clock.now().saturating_add(START)
+    loop {
+        let why = match try greet(config, end) {
+            .Ok(_) => return secret
+            .Err(why) => why.clone()
+        }
+        let is_early = why == .Nobody || why == .Refused("LOADING")
+        if !is_early || end.saturating_sub(std.sys.Clock.now()) <= 500 * MILLI { fail cannot(why.text()) }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+}
+
+fn cannot(why: str) -> realm.carry.Why { realm.carry.Why { text: "Cannot use the Redis of REDIS_URL. $why" } }
+
+/// Its version, if this is a Redis that the server can use.
+fn greet(config: redis.Config, end: u64) -> (u32, u32) needs { Wire, tls.Tls } fails { Trouble } {
+    provide { realm.sql.Until(end) } {
+        let client = open(config, end)?
+        let found = try hello(mut client, end)
+        client.close()
+        found?
+    }
+}
+
+fn hello(mut client: redis.Client, end: u64) -> (u32, u32)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Trouble } {
+    let pong = client.cmd([.Str("PING")]) catch { error => fail trouble(error, false, std.sys.Clock.now() >= end) }
+    if !(pong is .SimpleString("PONG")) { fail .Broken }
+    let info = client.cmd([.Str("INFO"), .Str("server")]) catch { error => fail trouble(error, false, std.sys.Clock.now() >= end) }
+    let .Bulk(info) = info else { fail .Broken }
+    let (major, minor) = version(info) ?? fail .Broken
+    if major < 6 || major == 6 && minor < 2 { fail .Old(major, minor) }
+    (major, minor)
+}
+
+fn version(info: [u8]) -> Option<(u32, u32)> {
+    let text = (try std.text.from_utf8_slice(info)).ok()?
+    for line in std.text.lines(text) {
+        if (try line.strip_prefix("redis_version:")) is .Ok(numbers) {
+            let parts = std.text.split(numbers, ".")
+            let major = (try realm.carry.parse_u32(realm.carry.pick(parts, 0)?)).ok()?
+            let minor = (try realm.carry.parse_u32(realm.carry.pick(parts, 1)?)).ok()?
+            return .Some((major, minor))
+        }
+    }
+    .None
+}
+
+// The connections that questions and notices share
+
+/// A connection that waits for the next question.
+linear struct Idle { client: redis.Client, since: u64 }
+
+struct Pool {
+    // The one that has waited longest comes first. The last one is used first, so the others grow old.
+    idle: Vec<Idle>,
+    /// Until then nobody asks.
+    rest: u64,
+    away: bool,
+    refused: Option<u64>,
+}
+
+/// What somebody finds who needs a connection.
+linear enum Found { Resting, Ready(Idle), Nothing }
+
+fn Pool.take(mut me: Pool, now: u64, last: bool) -> Found {
+    if !last && now < me.rest { return .Resting }
+    match move me.idle.try_pop() {
+        .Some(idle) => .Ready(move idle)
+        .None => .Nothing
+    }
+}
+
+/// After a complete answer. Says whether Redis was away until now.
+fn Pool.give(mut me: Pool, move client: redis.Client, now: u64) -> bool {
+    me.idle.push(Idle { client: move client, since: now })
+    // Another connection can have failed in the meantime.
+    let is_back = me.away && me.rest <= now
+    if is_back { me.away = false }
+    is_back
+}
+
+/// What a failure means for the others: words for the log, and connections that nobody should use any more. `short` if it
+/// had hardly any time for itself. That says nothing about Redis.
+fn Pool.lose(mut me: Pool, why: Trouble, short: bool, now: u64) -> (Option<str>, Vec<Idle>) {
+    let words: Option<str> = match why {
+        .Resting => .None
+        .Late if short => .None
+        // Redis is there and only refuses this command. Say so once a minute.
+        .Refused(_) => {
+            let is_new = !(me.refused is .Some(last) && now.saturating_sub(last) < IDLE)
+            if is_new { me.refused = .Some(now) }
+            if is_new { .Some("A command to Redis failed.") } else { .None }
+        }
+        _ => {
+            me.rest = now.saturating_add(REST)
+            let old = std.mem.replace(mut me.idle, Vec.new_linear<Idle>())
+            let is_new = !std.mem.replace(mut me.away, true)
+            return (if is_new { .Some("Redis is away.") } else { .None }, move old)
+        }
+    }
+    (move words, Vec.new_linear<Idle>())
+}
+
+/// Takes out what nobody has used for a minute.
+fn Pool.sweep(mut me: Pool, now: u64) -> Vec<Idle> {
+    let all = std.mem.replace(mut me.idle, Vec.new_linear<Idle>())
+    let old = Vec.new_linear<Idle>()
+    for idle in move all {
+        if now.saturating_sub(idle.since) >= IDLE { old.push(move idle) } else { me.idle.push(move idle) }
+    }
+    old
+}
+
+fn close_all(move old: Vec<Idle>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    for idle in move old {
+        let Idle { client, .. } = move idle
+        client.close()
+    }
+}
+
+/// Redis owes nothing between two commands. Whatever is here would count for the next one, and it may have ended the
+/// connection, for example because it began anew.
+fn is_quiet(mut client: redis.Client, waited: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    waited < FRESH || (try client.cmd([.Str("PING")])) is .Ok(.SimpleString("PONG"))
+}
+
+/// `last` is for the server that stops. It has no time to rest.
+fn take(config: redis.Config, pool: std.sync.Shared<std.sync.Mutex<Pool>>, end: u64, last: bool) -> redis.Client
+    needs { Wire, tls.Tls } fails { Trouble } {
+    loop {
+        let now = std.sys.Clock.now()
+        if end <= now { fail .Resting }
+        match move pool.with_mutex({ mut pool => pool.take(now, last) }) {
+            .Resting => fail .Resting
+            .Nothing => return open(config, end)?
+            .Ready(idle) => {
+                let Idle { client, since } = move idle
+                if is_quiet(mut client, now.saturating_sub(since)) { return client }
+                client.close()
+                if std.sys.Clock.now() >= end { fail .Late }
+            }
+        }
+    }
+}
+
+/// Only after a complete answer somebody else gets the connection.
+fn give(pool: std.sync.Shared<std.sync.Mutex<Pool>>, move client: redis.Client)
+    needs { Wire, tls.Tls, realm.works.Log, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    let slot: Option<redis.Client> = .Some(move client)
+    let is_back = pool.with_mutex({ mut pool =>
+        match move std.mem.replace(mut slot, .None) {
+            .Some(client) => pool.give(move client, now)
+            .None => false
+        }
+    })
+    match move slot {
+        .Some(client) => client.close()
+        .None => ()
+    }
+    if is_back { realm.app.warn("Redis is back.") }
+}
+
+fn lose(pool: std.sync.Shared<std.sync.Mutex<Pool>>, why: Trouble, short: bool)
+    needs { Wire, tls.Tls, realm.works.Log, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    let (words, old) = pool.with_mutex({ mut pool => pool.lose(why, short, now) })
+    close_all(move old)
+    if words is .Some(words) { realm.app.warn("$words ${why.text()}") }
+}
+
+/// One question on one connection. After a refusal the connection ends too: a Redis that has handed its work to another
+/// one refuses every change, and a new connection finds the other.
+fn question(config: redis.Config, pool: std.sync.Shared<std.sync.Mutex<Pool>>, words: [Vec<u8>], within: u64) -> realm.link.Answer
+    needs { Wire, tls.Tls, realm.works.Log, std.sys.Stdio } fails { realm.link.Away } {
+    let end = std.sys.Clock.now().saturating_add(within)
+    provide { realm.sql.Until(end) } {
+        let client = take(config, pool, end, false) catch {
+            why => {
+                lose(pool, why, within < ENOUGH)
+                fail realm.link.Away {}
+            }
+        }
+        let answer = try exchange(mut client, words, end)
+        match move answer {
+            .Ok(answer) => {
+                give(pool, move client)
+                answer
+            }
+            .Err(why) => {
+                client.close()
+                lose(pool, why, within < ENOUGH)
+                fail realm.link.Away {}
+            }
+        }
+    }
+}
+
+fn exchange(mut client: redis.Client, words: [Vec<u8>], end: u64) -> realm.link.Answer
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Trouble } {
+    read(client.cmd(arguments(words)) catch { error => fail trouble(error, false, std.sys.Clock.now() >= end) })?
+}
+
+// The notices
+
+/// Puts a notice into the queue and wakes the sending task.
+fn put(queue: std.sync.Shared<std.sync.Mutex<realm.link.queue.Queue>>, news: std.sync.Channel<()>, move words: Vec<Vec<u8>>)
+    needs { std.sys.Clock } {
+    let now = realm.carry.Instant.now()
+    let slot: Option<Vec<Vec<u8>>> = .Some(move words)
+    queue.with_mutex({ mut queue => if slot.take() is .Some(words) { queue.put(now, move words) } })
+    let _ = news.try_send(())
+}
+
+/// Never goes out twice. If it had no connection, it can still wait in the queue.
+fn publish(
+    config: redis.Config, pool: std.sync.Shared<std.sync.Mutex<Pool>>, queue: std.sync.Shared<std.sync.Mutex<realm.link.queue.Queue>>,
+    news: std.sync.Channel<()>, move words: Vec<Vec<u8>>,
+) needs { Wire, tls.Tls, realm.works.Log, std.sys.Stdio } {
+    let end = std.sys.Clock.now().saturating_add(realm.link.PATIENCE)
+    provide { realm.sql.Until(end) } {
+        let client = take(config, pool, end, false) catch {
+            why => {
+                lose(pool, why, false)
+                put(queue, news, move words)
+                return
+            }
+        }
+        match move try exchange(mut client, words, end) {
+            .Ok(_) => give(pool, move client)
+            .Err(why) => {
+                client.close()
+                lose(pool, why, false)
+                queue.with_mutex({ mut queue => queue.lost = queue.lost.saturating_add(1) })
+            }
+        }
+    }
+}
+
+/// Says whether the server stops, or `.None` if it stops and nothing is left. Waits until there is something to send.
+fn work(
+    pool: std.sync.Shared<std.sync.Mutex<Pool>>, queue: std.sync.Shared<std.sync.Mutex<realm.link.queue.Queue>>,
+    news: std.sync.Channel<()>, heard: std.sync.Atomic<u64>, mut said: u64, own: str,
+) -> Option<bool> needs { Wire, tls.Tls } {
+    loop {
+        let now = std.sys.Clock.now()
+        close_all(pool.with_mutex({ mut pool => pool.sweep(now) }))
+        // Redis has to show that it still brings messages. One to itself shows the server that.
+        if now.saturating_sub(std.num.max(heard.load(.SeqCst), said)) >= SILENCE {
+            said = now
+            put(queue, news, realm.link.command(["PUBLISH", own.clone(), ""]))
+        }
+        let (stops, pause) = queue.with_mutex({ mut queue => (queue.stopping, queue.pause(realm.carry.Instant { ns: now })) })
+        if stops { return if pause.is_some() { .Some(true) } else { .None } }
+        let pause: u64 = match pause {
+            .Some(pause) => pause.ns
+            .None => SWEEP
+        }
+        if pause == 0 { return .Some(false) }
+        let _ = news.recv_timeout(std.num.min(pause, SWEEP))
+    }
+}
+
+/// Sends what goes out next. After a refusal `batch` holds only what Redis has refused. The rest has gone out.
+fn post(
+    config: redis.Config, pool: std.sync.Shared<std.sync.Mutex<Pool>>, queue: std.sync.Shared<std.sync.Mutex<realm.link.queue.Queue>>,
+    last: bool, mut batch: Vec<Vec<Vec<u8>>>,
+) -> Option<Trouble> needs { Wire, tls.Tls, realm.works.Log, std.sys.Stdio } {
+    let end = std.sys.Clock.now().saturating_add(NOTICES)
+    provide { realm.sql.Until(end) } {
+        let client = take(config, pool, end, last) catch {
+            why => {
+                lose(pool, why, false)
+                return .Some(why.clone())
+            }
+        }
+        let now = realm.carry.Instant.now()
+        batch = queue.with_mutex({ mut queue => queue.batch(now) })
+        let pipeline = redis.Pipeline.new()
+        for words in batch { pipeline.cmd(arguments(words)) }
+        let why: Trouble = match move try client.exec_pipeline(move pipeline) {
+            .Ok(answers) => {
+                let refused: Vec<Vec<Vec<u8>>> = []
+                let why: Option<Trouble> = .None
+                for i in 0..answers.len() {
+                    if answers[i] is .Err(refusal) {
+                        why = .Some(.Refused(code(refusal)))
+                        refused.push(batch[i].clone())
+                    }
+                }
+                let .Some(why) = why else {
+                    give(pool, move client)
+                    return .None
+                }
+                batch = move refused
+                why.clone()
+            }
+            .Err(error) => trouble(error, false, std.sys.Clock.now() >= end)
+        }
+        client.close()
+        lose(pool, why, false)
+        .Some(move why)
+    }
+}
+
+/// The sending task. `own` is a channel that only this server listens to.
+fn send_all(
+    config: redis.Config, pool: std.sync.Shared<std.sync.Mutex<Pool>>, queue: std.sync.Shared<std.sync.Mutex<realm.link.queue.Queue>>,
+    news: std.sync.Channel<()>, heard: std.sync.Atomic<u64>, own: str,
+) needs { Wire, tls.Tls, realm.works.Log, std.sys.Stdio } {
+    let (pause, hold) = (REST, REST)
+    let said = std.sys.Clock.now()
+    while work(pool, queue, news, heard, mut said, own) is .Some(last) {
+        let batch: Vec<Vec<Vec<u8>>> = []
+        let ended = post(config, pool, queue, last, mut batch)
+        let now = realm.carry.Instant.now()
+        let .Some(why) = ended else {
+            pause = REST
+            let (holds, lost) = queue.with_mutex({ mut queue => (queue.holds(), std.mem.replace(mut queue.lost, 0)) })
+            if !holds { hold = REST }
+            if lost > 0 { realm.app.warn("$lost live messages may be missing on the other servers.") }
+            continue
+        }
+        // Redis is there and only refuses to delete. No message has to wait for that.
+        let is_keys = why is .Refused(_) && (batch.all({ words => realm.link.queue.deletes(words) }))
+        let slot: Option<Vec<Vec<Vec<u8>>>> = .Some(move batch)
+        queue.with_mutex({ mut queue => if slot.take() is .Some(batch) { queue.failed(move batch) } })
+        if is_keys {
+            let time = realm.carry.Span { ns: hold }
+            hold = std.num.min(hold * 2, LONGEST)
+            let is_ready = queue.with_mutex({ mut queue =>
+                queue.refused(now, time)
+                queue.pause(now) is .Some(realm.carry.Span { ns: 0 })
+            })
+            if last && !is_ready { break }
+            continue
+        }
+        // A try that began before the stop is not the last one.
+        if last { break }
+        let end = now.ns.saturating_add(pause)
+        loop {
+            let left = end.saturating_sub(std.sys.Clock.now())
+            if left == 0 || (queue.with_mutex({ mut queue => queue.stopping })) { break }
+            let _ = news.recv_timeout(left)
+        }
+        // Before the server stops, Redis may be back. So there is one more try.
+        let now = realm.carry.Instant.now()
+        queue.with_mutex({ mut queue => queue.again(now) })
+        pause = std.num.min(pause * 2, LONGEST)
+    }
+    queue.with_mutex({ mut queue => queue.ended = true })
+}
+
+/// Gives the notices that still wait one second.
+fn finish(queue: std.sync.Shared<std.sync.Mutex<realm.link.queue.Queue>>, news: std.sync.Channel<()>) needs { std.sys.Clock } {
+    let end = std.sys.Clock.now().saturating_add(FAREWELL)
+    queue.with_mutex({ mut queue => queue.stopping = true })
+    let _ = news.try_send(())
+    while std.sys.Clock.now() < end && !(queue.with_mutex({ mut queue => queue.ended })) { std.sys.Clock.sleep(std.time.millis(5)) }
+}
+
+layer Live(config: redis.Config, secret: [u8; 32]): realm.link.Redis needs { Wire, tls.Tls, realm.works.Log, std.sys.Stdio } {
+    let pool: std.sync.Shared<std.sync.Mutex<Pool>> = new_pool()
+    defer end_pool(move pool)
+    let queue: std.sync.Shared<std.sync.Mutex<realm.link.queue.Queue>> = new_queue()
+    let news: std.sync.Channel<()> = new_news()
+    defer end_news(move news)
+    let drawn: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let heard: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let over: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn ask(words: [Vec<u8>], within: u64) -> realm.link.Answer fails { realm.link.Away } { question(config, pool, words, within)? }
+    fn send(move words: Vec<Vec<u8>>) { put(queue, news, move words) }
+    fn publish_now(channel: str, body: [u8]) {
+        publish(config, pool, queue, news, [std.bytes.of_str("PUBLISH"), std.bytes.of_str(channel), body.to_vec()])
+    }
+    fn token() -> str {
+        let text = secret[..].to_vec()
+        text.push_u64_be(drawn.fetch_add(1, .SeqCst))
+        std.text.to_hex(realm.crypto.sha256(text)[..].to_vec())
+    }
+    fn deliver(own: str) { send_all(config, pool, queue, news, heard, own) }
+    fn hears() { heard.store(std.sys.Clock.now(), .SeqCst) }
+    fn is_over() -> bool { over.load(.SeqCst) }
+    fn stop() {
+        // The others wait for answers of everybody who listens. So that connection ends first.
+        over.store(true, .SeqCst)
+        finish(queue, news)
+    }
+}
+
+fn new_pool() -> std.sync.Shared<std.sync.Mutex<Pool>> {
+    std.sync.Shared.new_mutex(Pool { idle: Vec.new_linear<Idle>(), rest: 0, away: false, refused: .None })
+}
+
+fn end_pool(move pool: std.sync.Shared<std.sync.Mutex<Pool>>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let last: Pool = loop (left: std.sync.Shared<std.sync.Mutex<Pool>> = move pool) {
+        match move std.sync.Shared.try_unwrap_mutex<Pool>(move left) {
+            .Ok(pool) => break move pool
+            // Nobody else has a part in it.
+            .Err(still) => {
+                assert false
+                continue(move still)
+            }
+        }
+    }
+    let Pool { idle, .. } = move last
+    close_all(move idle)
+}
+
+fn new_queue() -> std.sync.Shared<std.sync.Mutex<realm.link.queue.Queue>> {
+    std.sync.Shared.new_mutex(realm.link.queue.Queue.default())
+}
+
+fn new_news() -> std.sync.Channel<()> { std.sync.Channel.new<()>(1) }
+
+fn end_news(move news: std.sync.Channel<()>) { std.sync.Channel.release(move news) }
+
+// The listening task
+
+/// Ends the wait of the listening task soon after the server stops. The package waits a tenth of a second at a time.
+layer Listening: std.sys.Poll needs { std.sys.Poll, realm.link.Redis } {
+    fn wait(
+        mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        if realm.link.Redis.is_over() { fail std.sys.io(.TimedOut, "stop") }
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    ..
+}
+
+@derive(Eq)
+enum Word { Heard(str, Vec<u8>), Joined, Alive }
+
+/// None for what a Redis never says to somebody who listens.
+fn word(items: [redis.Value]) -> Option<Word> {
+    let texts: Vec<Vec<u8>> = [bytes.clone() for item in items if item is .Bulk(bytes)]
+    let kind = realm.carry.pick(texts, 0)?
+    let message: Option<(Vec<u8>, Vec<u8>)> = if kind[..] == b"message" && texts.len() == 3 && items.len() == 3 {
+        .Some((texts[1].clone(), texts[2].clone()))
+    } else if kind[..] == b"pmessage" && texts.len() == 4 && items.len() == 4 {
+        .Some((texts[2].clone(), texts[3].clone()))
+    } else { .None }
+    if message is .Some(message) {
+        // None of our channels has a name that is no text.
+        return match try std.text.from_utf8_slice(message.0) {
+            .Ok(channel) => .Some(.Heard(channel.clone(), message.1.clone()))
+            .Err(_) => .Some(.Alive)
+        }
+    }
+    let is_joined = (kind[..] == b"subscribe" || kind[..] == b"psubscribe") && texts.len() == 2 && items.len() == 3 && items[2] is .Int(_)
+    if is_joined { .Some(.Joined) } else { .None }
+}
+
+/// A connection that hears everything from now on.
+fn join(config: redis.Config, pattern: str, channels: [str]) -> redis.Client needs { Wire, tls.Tls } fails { Trouble } {
+    let end = std.sys.Clock.now().saturating_add(HEARING)
+    provide { realm.sql.Until(end) } {
+        let client = open(config, end)?
+        let names: Vec<redis.Arg> = [.Str("SUBSCRIBE")]
+        for name in channels { names.push(.Str(name.clone())) }
+        // Each waits for all confirmations. A message that comes between them waits for `next_push`.
+        let ended: Result<(), redis.Error> = try {
+            let _ = client.cmd([.Str("PSUBSCRIBE"), .Str(pattern.clone())])?
+            let _ = client.cmd(names)?
+            .Ok(())
+        } catch { error => .Err(error) }
+        if ended is .Err(error) {
+            let why = trouble(error, false, std.sys.Clock.now() >= end)
+            client.close()
+            fail why
+        }
+        client
+    }
+}
+
+/// Hears until the connection ends, and says why it did.
+fn hear(mut client: redis.Client, mut ear: realm.app.messages.Ear) -> Trouble
+    needs { Wire, tls.Tls, realm.link.Redis, realm.app.inbox.Inbox, realm.door.Bell, realm.works.Log, std.sys.Stdio } {
+    loop {
+        match move try client.next_push() {
+            .Ok(items) => {
+                realm.link.Redis.hears()
+                match word(items) {
+                    .Some(.Heard(channel, body)) => ear.heard(channel, body)
+                    .Some(_) => ()
+                    .None => return .Broken
+                }
+            }
+            // A refusal is a sign of life too.
+            .Err(.Server(_)) => realm.link.Redis.hears()
+            .Err(error) => return trouble(error, false, false)
+        }
+    }
+}
+
+/// The listening task. It ends when the server stops. `name` is what this server calls itself.
+fn listen(config: redis.Config, name: str)
+    needs { Wire, tls.Tls, realm.link.Redis, realm.app.inbox.Inbox, realm.door.Bell, realm.works.Log, std.sys.Stdio } {
+    let (pattern, channels) = realm.online.live.others.channels(name)
+    // The others tell over 1 KiB about each person in a room, all in one text.
+    let config = config.clone()
+    config.read_timeout_ms = DEAF_MS
+    config.limits.max_bulk_len = 8_388_608
+    config.limits.max_frame_bytes = 9_437_184
+    let ear = realm.app.messages.Ear { name: name.clone(), lost: false }
+    let (pause, away) = (SHORTEST, false)
+    provide { Listening } {
+        while !realm.link.Redis.is_over() {
+            let since = std.sys.Clock.now()
+            let why: Trouble = match move try join(config, pattern, channels) {
+                .Ok(client) => {
+                    realm.link.Redis.hears()
+                    if std.mem.replace(mut away, false) { realm.app.warn("Messages come from Redis again.") }
+                    ear.joined()
+                    let why = hear(mut client, mut ear)
+                    client.close()
+                    why
+                }
+                .Err(why) => why.clone()
+            }
+            if realm.link.Redis.is_over() { return }
+            if !std.mem.replace(mut away, true) { realm.app.warn("No messages come from Redis. ${why.text()}") }
+            if std.sys.Clock.now().saturating_sub(since) > LONGEST_BREAK { pause = SHORTEST }
+            std.sys.Clock.sleep(std.time.nanos(pause))
+            pause = std.num.min(pause * 2, LONGEST_BREAK)
+        }
     }
 }

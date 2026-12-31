@@ -38,9 +38,10 @@ fn started(fixed: bool) -> u8
     realm.parts.awards.kept.keep(config.rankings)
     let limits = room(config)?
     let source = source(config.address, config.kept)
-    provide { realm.link.live.Plain(realm.link.live.config(config.shared)) } {
-        // Before the first change of the database.
-        reachable()?
+    let shared = realm.link.live.config(config.shared)
+    // Before the first change of the database.
+    let secret = realm.link.live.start(shared)?
+    provide { realm.link.live.Live(shared.clone(), secret) } {
         provide { realm.sql.Database.Live(source.clone()) } { realm.app.tables.schema()? }
         // After checking the disposable database, give every worker an unreachable address. So the comparison has the
         // same health checks as an outage during play.
@@ -54,7 +55,7 @@ fn started(fixed: bool) -> u8
                 realm.sql.Database.Live(source), realm.door.Bell.Live, realm.app.inbox.Inbox.Live(name),
                 realm.board.Board.Live(realm.board.Settings { workers: config.workers, places: config.places }),
                 realm.app.passwords.Passwords.Live(config.hashes), realm.post.Post.None, realm.push.Push.None,
-            } { serve(config, limits, fixed)? }
+            } { serve(config, limits, shared, fixed)? }
         } catch {
             std.os.Errno { .. } => fail realm.carry.Why { text: "The door doesn't open." }
             _ => ?
@@ -102,28 +103,20 @@ fn source(address: realm.storage.client.address.Address, kept: u64) -> realm.sql
     }
 }
 
-/// Waits until Redis answers, at most ten seconds.
-fn reachable() needs { realm.link.Redis, std.sys.Clock } fails { realm.carry.Why } {
-    let end = std.sys.Clock.now().saturating_add(10_000_000_000)
-    loop {
-        if (try realm.link.Redis.ask(realm.link.command(["PING"]), realm.link.PATIENCE)) == .Ok(.Text(std.bytes.of_str("PONG"))) { return }
-        if std.sys.Clock.now() >= end { fail realm.carry.Why { text: "Cannot use the Redis of REDIS_URL. It doesn't answer." } }
-        std.sys.Clock.sleep(std.time.millis(500))
-    }
-}
-
-fn serve(config: realm.app.settings.Config, move limits: realm.door.Limits, fixed: bool) -> u8
+fn serve(config: realm.app.settings.Config, move limits: realm.door.Limits, shared: redis.Config, fixed: bool) -> u8
     needs { Program, realm.door.System, realm.sql.Database, realm.link.Redis, realm.door.Bell, realm.app.inbox.Inbox, realm.board.Board,
-        realm.app.passwords.Passwords, realm.post.Post, realm.push.Push, std.sys.Host, std.tasks.Tasks }
+        realm.app.passwords.Passwords, realm.post.Post, realm.push.Push, std.sys.Host, std.tasks.Tasks, tls.Tls }
     fails { realm.carry.Why } {
     let streams = limits.streams()
     let door = open(config, move limits, fixed)?
     // This has to come before the first task. A signal that has its own watcher doesn't end the program by itself.
     let signals = std.sys.Signals.open([.Int, .Term]) ?? fail realm.carry.Why { text: "The signals to stop can't be caught." }
+    // In the comparison letters go to an address where nobody listens, so leaving them away is the same.
+    let letters = fixed && std.sys.Env.var("RESEND_API_KEY") is .Some(key) && !key.is_empty()
     let game = realm.app.entry.Game {
-        // In the comparison letters go to an address where nobody listens, so leaving them away is the same.
-        mail: if fixed && std.sys.Env.var("RESEND_API_KEY") is .Some(key) && !key.is_empty() { .Some(realm.post.Mailbox {}) } else { .None }, secret: std.bytes.of_str(config.secret), bot: config.outside.bot, stripe: config.outside.key.is_some() ||
-            config.outside.webhook.is_some(), checkout: false, webhook: config.outside.webhook.clone(), ttl: config.ttl,
+        mail: if letters { .Some(realm.post.Mailbox {}) } else { .None }, secret: std.bytes.of_str(config.secret), bot: config.outside.bot,
+        stripe: config.outside.key.is_some() || config.outside.webhook.is_some(), checkout: false, webhook: config.outside.webhook.clone(),
+        ttl: config.ttl,
         stopping: fixed && realm.app.settings.says("REFERENCE_DRAINING", "1"), fixed, trial: config.trial, visitor: .None,
     }
     if game.stripe { door.enable_stripe() }
@@ -137,14 +130,17 @@ fn serve(config: realm.app.settings.Config, move limits: realm.door.Limits, fixe
     for _ in 0..config.hashes { duties.push(.Hash) }
     duties.push(.Watch)
     duties.push(.Ask)
+    duties.push(.Send)
+    duties.push(.Listen)
     if !fixed { duties.push(if config.trial { .Sweep } else { .Tick }) }
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for i in 0u64..duties.len() {
-            let task: std.tasks.Task<(), std.tasks.NoError> = fork { attend(duties[i]) }
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { attend(duties[i], shared) }
             tasks.push_linear(move task)
         }
         let code = turns(mut game, mut door, mut live, mut messages, signals)
+        realm.link.Redis.stop()
         // Tasks that wait for something never come home, so the program ends without them.
         std.sys.Process.exit(code)
         for task in move tasks { std.tasks.Task.join_ok<()>(move task) }
@@ -155,16 +151,19 @@ fn serve(config: realm.app.settings.Config, move limits: realm.door.Limits, fixe
 
 /// What a task does as long as the program runs.
 @derive(Copy)
-enum Duty { Work, Hash, Watch, Ask, Tick, Sweep }
+enum Duty { Work, Hash, Watch, Ask, Send, Listen, Tick, Sweep }
 
-fn attend(duty: Duty)
+fn attend(duty: Duty, shared: redis.Config)
     needs { Program, realm.sql.Database, realm.link.Redis, realm.door.Bell, realm.app.inbox.Inbox, realm.board.Board,
-        realm.app.passwords.Passwords, realm.post.Post, realm.push.Push, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+        realm.app.passwords.Passwords, realm.post.Post, realm.push.Push, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio,
+        realm.link.live.Wire, tls.Tls } {
     match duty {
         .Work => realm.board.work()
         .Hash => realm.app.passwords.work()
         .Watch => realm.board.watch()
         .Ask => realm.app.messages.asking()
+        .Send => realm.link.Redis.deliver(realm.online.link.wire.answers(realm.app.inbox.Inbox.name()))
+        .Listen => realm.link.live.listen(shared, realm.app.inbox.Inbox.name())
         .Tick => tick(true)
         .Sweep => tick(false)
     }
