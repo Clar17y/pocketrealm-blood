@@ -277,7 +277,7 @@ def write_all(world, mods, stubs=False, notes=None, tests=(), ours=(SERVER,)):
             space, body = got
             if space in here:
                 raise SystemExit(f"two modules want to be {space}")
-            here[space] = body
+            here[space] = notices(m.text) + body
         if writer.learned() == before:
             break
     else:
@@ -291,6 +291,12 @@ def write_all(world, mods, stubs=False, notes=None, tests=(), ours=(SERVER,)):
     fill = fill_services(writer, ours)
     texts, theirs = ({space: fill(text) for space, text in x.items()} for x in (texts, theirs))
     return writer, texts, stuck, theirs, lost
+
+
+def notices(text):
+    """What the beginning of a file says about others who have written it. That has to stay with every copy."""
+    lines = re.match(r"(?:\s*//[^\n]*\n)*", text).group().split("\n")
+    return "".join(x.strip().replace("../CONTRACT.md", "THIRD_PARTY.md") + "\n\n" for x in lines if "Copyright" in x)
 
 
 def statements(folder):

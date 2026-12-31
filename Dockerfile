@@ -45,6 +45,7 @@ COPY --from=build /usr/lib/x86_64-linux-gnu/libc.so.6 /usr/lib/x86_64-linux-gnu/
 COPY --from=build /etc/nsswitch.conf /etc/
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=build /licences /licences
+COPY LICENSE THIRD_PARTY.md /licences/
 COPY --from=build /realm /
 USER 65532:65532
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s CMD ["/realm", "health"]

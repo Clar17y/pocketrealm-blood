@@ -113,3 +113,8 @@ pass, and the same 62 pass in the same box with Rattle's own programs in place o
 - `measure.py` (twice), `discord_tools.py` and `faults.py` need programs that exist only for Rattle.
 - `check.py`, `link.py`, `rounds.py` and `storm.py` (twice) have parts that can't pass in a shared world.
 - In `world.py crowd` 100 players set out in the same moment, and mostly one to six of them are told to try again.
+
+## Licence
+
+[MIT](LICENSE), like PocketRealm itself. [THIRD_PARTY.md](THIRD_PARTY.md) names the three pieces that come from other projects,
+with their notices.
