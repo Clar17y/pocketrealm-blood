@@ -1,0 +1,43 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.numbers
+
+/// The highest chance of an ambush in a turn that the page allows, 0.15, as a bar for `road`.
+const MOST: u32 = 644_245_095
+
+/// A chance as the bar for `road`: 2^32 times the chance, rounded up. A draw is a word of 32 bits divided by 2^32,
+/// so it is below the chance exactly when its word is below the bar. None if the page does not allow this chance.
+fn bar(chance: f64) -> Option<u32> {
+    let chance = chance
+    let scaled: f64 = chance * 4_294_967_296.0
+    let down: u32 = scaled.to_u32()
+    let back: f64 = down.to_f64()
+    let up: u32 = if back < scaled { down.saturating_add(1) } else { down }
+    if chance >= 0.0 && chance <= 0.15 && up <= MOST { .Some(up) } else { .None }
+}
+
+/// The level that a raid asks for at sign-up. None if the page does not allow this number.
+fn level(value: f64) -> Option<u32> {
+    let value = value
+    let whole: u32 = value.to_u32()
+    let back: f64 = whole.to_f64()
+    if back == value && 1 <= whole && whole <= 95 { .Some(whole) } else { .None }
+}
+
+/// The attribute points that gear of this level asks for: the level times the share of the table, rounded down.
+fn points(level: u32, share: f64) -> u32 {
+    let whole: f64 = level.to_f64()
+    let exact: f64 = whole * share
+    let down: u32 = exact.to_u32()
+    if down <= level { down } else { level }
+}
+
+/// The turns of a road with an ambush, and the last word that it drew. Every turn draws one word, also after an ambush.
+fn road(turns: u32, bar: u32, seed: u32) -> (Vec<u32>, u32) {
+    let hits: Vec<u32> = []
+    let word = seed
+    for i in 0..turns {
+        word = realm.wilds.next(word)
+        if word < bar { hits.push(i + 1) }
+    }
+    (move hits, word)
+}

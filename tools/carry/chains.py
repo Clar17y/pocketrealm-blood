@@ -877,6 +877,10 @@ class Chains:
                 count = f"{hi} + 1" if lo == "0" else f"{hi} + 1 - {lo}"
             if re.fullmatch(r"\d+", lo) and re.fullmatch(r"\d+", hi):
                 count = f"{int(hi) + bool(n.closed) - int(lo)}u64"
+            elif n.closed and strip(item).k == "prim" and strip(item).d in ("u8", "u16", "u32"):
+                # The end can be the largest number of its type.
+                begin = "" if lo == "0" else f" - {lo}" if re.fullmatch(r"[\d_]+", lo) else f" - {self.wrapped(lo)}.to_u64()"
+                count = f"{self.wrapped(hi)}.to_u64()" if lo == "1" else f"{self.wrapped(hi)}.to_u64() + 1{begin}"
             elif strip(item).k == "prim" and strip(item).d not in ("u64", "usize"):
                 count = f"({count}).to_u64()" if " " in count else f"{count}.to_u64()"
             head = f"{lo}{'..=' if n.closed else '..'}{hi}"

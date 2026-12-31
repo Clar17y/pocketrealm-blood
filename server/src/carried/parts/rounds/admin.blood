@@ -65,7 +65,7 @@ fn spawn_event(
 
     if template.targeting == "family" {
         let rows_out = tx.ask(
-            "SELECT f.id, f.name FROM zone_mob_families zmf JOIN mob_families f ON f.id=zmf.mob_family_id WHERE zmf.zone_id=$1::text",
+            "SELECT f.id, f.name FROM zone_mob_families zmf JOIN mob_families f ON f.id=zmf.mob_family_id WHERE zmf.zone_id=$1::text ORDER BY zmf.ctid",
             [.Some(zone_id.clone())],
         )?
         let families: Vec<(str, str)> = []
@@ -329,7 +329,7 @@ fn fill_expedition(
         )
     }
 
-    let bot_level = realm.raids.least_level(tier.to_u32()).saturating_add(5).to_i32()
+    let bot_level = (realm.shared.numbers.table.read(mut tx)?).least_level(tier.to_u32()).saturating_add(5).to_i32()
     let max_hp: i32 = 100 + 20 * 5
     let (stamina, mana) = realm.parts.rounds.rules.pools(10, 10, 10, 10)
     let max_stamina = stamina.to_i32()

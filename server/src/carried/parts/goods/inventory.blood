@@ -118,6 +118,18 @@ fn realm.parts.goods.Goods.equip(
             return me.error(400, "INSUFFICIENT_LEVEL", "Insufficient skill level to equip item")
         }
     }
+    if (realm.shared.numbers.table.read(mut tx)?).asks(tpl) is .Some((attribute, points)) {
+        let stats = (realm.shared.growth.progression(mut tx, p)? ?? fail .BadRow).attributes
+        let spent: u32 = match attribute {
+            "strength" => stats.strength
+            "dexterity" => stats.dexterity
+            _ => stats.intelligence
+        }
+        if spent < points {
+            let msg = "Insufficient $attribute to equip item (requires $points)"
+            return me.error(400, "INSUFFICIENT_ATTRIBUTE", msg)
+        }
+    }
 
     realm.shared.gear.ensure_slots(mut tx, p)?
 

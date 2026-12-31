@@ -12,6 +12,24 @@ fn contract_index(key: str) -> Option<u32> {
 
 enum Outcome { Ok(realm.json.Json, Vec<realm.works.Live>), Refuse(realm.works.Done) }
 
+/// Otherwise a player could put plate on, reset, and keep it without strength.
+fn take_off(mut tx: realm.works.Tx, player: str) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let numbers = realm.shared.numbers.table.read(mut tx)?
+    let sql = "SELECT e.slot,${realm.shared.bag.JOINED_ITEM_COLS} FROM player_equipment e\n        JOIN items i ON i.id=e.item_id JOIN item_templates t ON t.id=i.template_id WHERE e.player_id=$1::text"
+    let slots: Vec<str> = []
+    for row in (tx.ask(sql, [.Some(player.clone())])?).list {
+        if numbers.asks((realm.shared.bag.read_joined(row, 1)?).1).is_some() {
+            slots.push(realm.rows.common.text(row, 0)? ?? fail .BadRow)
+        }
+    }
+    if !slots.is_empty() {
+        let _ = tx.ask(
+            "UPDATE player_equipment SET item_id=NULL WHERE player_id=$1::text AND slot=ANY($2::text[])",
+            [.Some(player.clone()), .Some(realm.sql.array_of_text(slots))],
+        )?
+    }
+}
+
 fn realm.parts.awards.Awards.shop_list(
     me: realm.parts.awards.Awards, mut tx: realm.works.Tx,
 ) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
@@ -227,6 +245,7 @@ fn realm.parts.awards.Awards.apply_attribute_reset(
         "UPDATE players SET attributes=$2::jsonb,attribute_points=attribute_points+$3::integer WHERE id=$1::text",
         [.Some(player.clone()), .Some(reset_json.clone()), .Some("$total")],
     )?
+    take_off(mut tx, player)?
     .Ok(.Object([("type", .Text("attribute_reset")), ("refundedPoints", .Number(total.to_f64()))]), [])
 }
 

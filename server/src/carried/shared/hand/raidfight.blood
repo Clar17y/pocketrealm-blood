@@ -140,6 +140,7 @@ struct Member {
 /// one tells equal enemies apart, and the rest is the round that summoned it.
 struct Foe {
     id: u32,
+    own: Enemy,
     hp: u32,
     phase: u32,
     active: Vec<Active>,
@@ -148,8 +149,12 @@ struct Foe {
 }
 
 /// An event room hurts everyone at the end of each round.
-@derive(Copy)
-struct Room { theme: u32, hazard: bool }
+struct Room {
+    theme: u32,
+    hazard: bool,
+    /// The kinds 5 and 6.
+    calls: [Enemy; 2],
+}
 
 /// `who` acts or suffers, as a place in the party or an enemy's identity. `what`
 /// is an action, deed, potion or origin. `rolled` is damage before armour, or
@@ -318,10 +323,8 @@ fn nature(origin: u32) -> Option<realm.shared.hand.tactics.Effect> {
 
 fn enemy(theme: u32, id: u32) -> Option<Enemy> { realm.shared.hand.raidfight.data.enemy(theme.saturating_mul(8).saturating_add(id % 8)) }
 
-fn known(theme: u32, id: u32) -> Enemy fails { realm.carry.Why } { enemy(theme, id) ?? fail realm.carry.Why { text: "unknown enemy" } }
-
 /// An unhurt enemy in its first pattern.
-fn foe(theme: u32, id: u32) -> Foe fails { realm.carry.Why } { Foe { id, hp: (known(theme, id)?).cap, phase: 1, active: [], linked: false } }
+fn foe(id: u32, own: Enemy) -> Foe { Foe { id, own: own.clone(), hp: own.cap, phase: 1, active: [], linked: false } }
 
 fn pattern_of(theme: u32, foe: Foe, round: u32) -> Step fails { realm.carry.Why } {
     let code = foe.id % 8
@@ -462,7 +465,7 @@ fn aim(foes: [Foe], target: u32) -> u64 {
 }
 
 fn assault(
-    theme: u32, who: u32, action: u32, mut m: Member, mut foes: [Foe], mut report: Report,
+    who: u32, action: u32, mut m: Member, mut foes: [Foe], mut report: Report,
 ) fails { realm.carry.Why } {
     let hero = m.fighter.stats
     let swing = realm.shared.hand.tactics.data.rule(action)
@@ -473,7 +476,7 @@ fn assault(
     let total: u32 = 0
     for i in 0..foes.len() {
         if foes[i].hp == 0 || !everyone && aimed != i.saturating_add(1) { continue }
-        let enemy = known(theme, foes[i].id)?
+        let enemy = foes[i].own.clone()
         let armour: u32 = if magic {
             shift(enemy.magic_defence, [foes[i].active.clone()], "magicDefence")
         } else {
@@ -504,9 +507,9 @@ fn assault(
     m.threat = m.threat.saturating_add(2 * total.to_i64())
 }
 
-fn turn_boss(theme: u32, mut foe: Foe) fails { realm.carry.Why } {
+fn turn_boss(mut foe: Foe) fails { realm.carry.Why } {
     if foe.hp == 0 || foe.id % 8 != BOSS { return }
-    let cap = (known(theme, foe.id)?).cap
+    let cap = foe.own.cap
     if foe.hp > 1_000_000 || cap > 1_000_000 || foe.phase < 1 || foe.phase > 3 {
         fail realm.carry.Why { text: LOST.clone() }
     }
@@ -640,7 +643,7 @@ fn drink(who: u32, mut m: Member, mut t: Turn, mut log: Vec<Line>) -> bool {
 
 // Pays and recovers here, and once more with everyone else at the end of the round.
 fn replace(
-    theme: u32, who: u64, mut foes: [Foe], mut party: [Member], mut turns: [Turn], mut report: Report,
+    who: u64, mut foes: [Foe], mut party: [Member], mut turns: [Turn], mut report: Report,
 ) fails { realm.carry.Why } {
     if !(who < party.len()) { fail realm.carry.Why { text: LOST.clone() } }
     if !(who < turns.len()) { fail realm.carry.Why { text: LOST.clone() } }
@@ -650,9 +653,7 @@ fn replace(
     party[who].stamina = refill(party[who].stamina, stamina, party[who].fighter.energy, party[who].fighter.stamina)
     party[who].mana = refill(party[who].mana, mana, party[who].fighter.magic, party[who].fighter.mana)
     let kind = category(action)
-    if kind == "offensive" {
-        return assault(theme, small(who), action, mut party[who], mut foes, mut report)?
-    }
+    if kind == "offensive" { return assault(small(who), action, mut party[who], mut foes, mut report)? }
     if kind == "defensive" { report.log.push(line(STANCE, small(who), action)) }
     if realm.shared.hand.tactics.data.rule(action).heal > 0 || action == REGENERATION {
         return mend(who, action, true, mut party, mut report.log)?
@@ -660,10 +661,10 @@ fn replace(
 }
 
 fn blows(
-    theme: u32, foe: Foe, what: u32, deed: Deed, everyone: bool, mut party: [Member], mut turns: [Turn],
+    foe: Foe, what: u32, deed: Deed, everyone: bool, mut party: [Member], mut turns: [Turn],
     mut report: Report,
 ) fails { realm.carry.Why } {
-    let enemy = known(theme, foe.id)?
+    let enemy = foe.own.clone()
     let gain: u32 = 0
     let copies: u32 = 0
     for a in foe.active {
@@ -721,7 +722,7 @@ fn blows(
 
 // The first draw would decide on a third enemy, but each of the two kinds comes once.
 fn summon(
-    theme: u32, round: u32, present: u32, mut called: Vec<Foe>, seed: u32,
+    calls: [Enemy; 2], round: u32, present: u32, mut called: Vec<Foe>, seed: u32,
 ) -> u32 fails { realm.carry.Why } {
     let coming = arrivals(present)
     if coming == 0 { return seed }
@@ -731,14 +732,14 @@ fn summon(
         let code: u32 = if place == 0 { 5u32.saturating_add(caster) } else { 6u32.saturating_sub(caster) }
         if place > 0 { word = realm.wilds.next(word) }
         let id = round.saturating_mul(SUMMONED).saturating_add(place.saturating_mul(8)).saturating_add(code)
-        called.push(foe(theme, id)?)
+        called.push(foe(id, realm.carry.at(calls, code.saturating_sub(5).to_u64()) ?? fail realm.carry.Why { text: LOST.clone() }))
     }
     word
 }
 
 // Enemies move one after another. Those that are called wait for the next round.
 fn enemies(
-    theme: u32, round: u32, mut foes: Vec<Foe>, mut party: [Member], mut turns: [Turn], mut report: Report,
+    room: Room, round: u32, mut foes: Vec<Foe>, mut party: [Member], mut turns: [Turn], mut report: Report,
 ) fails { realm.carry.Why } {
     let present: u32 = 0
     for f in foes { if f.id >= SUMMONED { present = present.saturating_add(1) } }
@@ -750,7 +751,7 @@ fn enemies(
             report.log.push(line(MOVE, foes[at].id, PINNED))
             continue
         }
-        let step = pattern_of(theme, foes[at], round)?
+        let step = pattern_of(room.theme, foes[at], round)?
         let what = step.deed
         let deed = realm.shared.hand.raidfight.data.deed(what) ?? fail realm.carry.Why { text: LOST.clone() }
         let everyone = step.everyone || deed.kind == SUMMON
@@ -758,14 +759,14 @@ fn enemies(
         report.log.push(Line { mark, ..line(MOVE, foes[at].id, what) })
         if deed.kind == SUMMON {
             let there = present.saturating_add(small(called.len()))
-            report.seed = summon(theme, round, there, mut called, report.seed)?
+            report.seed = summon(room.calls, round, there, mut called, report.seed)?
             continue
         }
         if !standing(party) { continue }
         if deed.kind == ASSAULT {
-            blows(theme, foes[at], what, deed, everyone, mut party, mut turns, mut report)?
+            blows(foes[at], what, deed, everyone, mut party, mut turns, mut report)?
         } else if deed.kind == MENDING {
-            let cap = (known(theme, foes[at].id)?).cap
+            let cap = foes[at].own.cap
             foes[at].hp = realm.support.heal(cap, 0, fp(deed.heal) / fp(100), foes[at].hp, cap, 0, 0).after
         } else if realm.shared.hand.raidfight.data.mark(what) is .Some(e) {
             let own = foes[at].id
@@ -841,10 +842,10 @@ fn resolve(
     for who in 0..std.num.min(party.len(), turns.len()) {
         let t = turns[who]
         if t.standing && category(t.action) == "offensive" {
-            assault(theme, small(who), t.action, mut party[who], mut foes, mut report)?
+            assault(small(who), t.action, mut party[who], mut foes, mut report)?
         }
     }
-    for foe in mut foes { turn_boss(theme, mut foe)? }
+    for foe in mut foes { turn_boss(mut foe)? }
 
     let chosen: Vec<u32> = []
     for t in turns { chosen.push(if t.standing { t.action } else { DEFEND }) }
@@ -865,9 +866,9 @@ fn resolve(
             refused.push(who)
         }
     }
-    for who in refused { replace(theme, who, mut foes, mut party, mut turns, mut report)? }
+    for who in refused { replace(who, mut foes, mut party, mut turns, mut report)? }
 
-    enemies(theme, round, mut foes, mut party, mut turns, mut report)?
+    enemies(room, round, mut foes, mut party, mut turns, mut report)?
 
     for i in 0..std.num.min(party.len(), turns.len()) {
         let t = turns[i]
@@ -883,7 +884,7 @@ fn resolve(
     }
     for foe in mut foes {
         if foe.hp == 0 { continue }
-        let enemy = known(theme, foe.id)?
+        let enemy = foe.own.clone()
         let hp = foe.hp
         foe.active = age(ENEMY_WOUND, foe.id, mut hp, foe.active, enemy.defence, enemy.magic_defence, mut report.log)
         foe.hp = hp
@@ -928,7 +929,7 @@ fn admit(room: Room, round: u32, foes: [Foe], mut party: [Member]) fails { realm
     }
     for m in party { if !admitted(m) { fail realm.carry.Why { text: "invalid round position" } } }
     for foe in foes {
-        let cap = (known(room.theme, foe.id)?).cap
+        let cap = foe.own.cap
         if foe.hp == 0 || foe.hp > cap || foe.phase < 1 || foe.phase > 3 {
             fail realm.carry.Why { text: "invalid enemy" }
         }

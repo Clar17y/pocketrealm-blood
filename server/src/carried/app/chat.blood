@@ -1,22 +1,9 @@
 // Carried over from the Rattle server by tools/carry. Change the rules there, not here.
 namespace realm.app.chat
 
-/// When each player may send to each kind of channel again.
-@derive(Default)
-struct Rates { a: realm.carry.TreeMap<(str, str), u64> }
-
 fn text(value: realm.json.Json, name: str) -> Option<str> { if value.get(name)? is .Text(s) { .Some(s.clone()) } else { .None } }
 
 fn cooldown(world: bool) -> u64 { if world { 2000 } else { 1000 } }
-
-/// Asked before the database, because nobody who sends too fast may keep it busy.
-fn Rates.admits(mut me: Rates, player: str, kind: str, now: u64) -> bool {
-    let key: (str, str) = (player.clone(), kind.clone())
-    if me.a.keys.len() >= 65_536 { me.a.retain({ _, end => end > now }) }
-    if me.a.keys.len() >= 65_536 || me.a.get(key) is .Some(end) && end > now { return false }
-    let _ = me.a.insert(move key, now.saturating_add(cooldown(kind == "world")))
-    true
-}
 
 fn error(code: str, message: str) -> realm.json.Json { .Object([("code", .Text(code.clone())), ("message", .Text(message.clone()))]) }
 
@@ -56,4 +43,25 @@ fn pinned(
             ("pinnedBy", .Text(actor.username.clone())), ("channelId", .Text(channel.clone())),
         ]),
     ))
+}
+
+// By hand, from tools/carry/by_hand.
+
+const MOST: u64 = 65_536
+
+/// When each player may send to each kind of channel again.
+@derive(Default)
+struct Rates { a: std.BTreeMap<(str, str), u64> }
+
+/// Asked before the database, because nobody who sends too fast may keep it busy.
+fn Rates.admits(mut me: Rates, player: str, kind: str, now: u64) -> bool {
+    if me.a.len() >= MOST {
+        let waiting: std.BTreeMap<(str, str), u64> = std.BTreeMap.new()
+        me.a.for_each({ who, end => if end > now { waiting.insert(who.clone(), end) } })
+        me.a = move waiting
+    }
+    let key: (str, str) = (player.clone(), kind.clone())
+    if me.a.len() >= MOST || me.a.get_cloned(key) is .Some(end) && end > now { return false }
+    me.a.insert(move key, now.saturating_add(cooldown(kind == "world")))
+    true
 }

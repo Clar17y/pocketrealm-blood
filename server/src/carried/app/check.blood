@@ -69,6 +69,12 @@ fn inspect(mut base: realm.works.Tx) -> bool
             if (try realm.shared.fighters.load.slot(slot)).is_err() { .Some("combat_template_slots.action") } else { .None }
         }
     })?)) { clean = false }
+    if !(base.ask(realm.shared.numbers.table.THERE, [])?).is_empty() {
+        for key in (realm.shared.numbers.table.numbers(base.ask(realm.shared.numbers.table.ROWS, [])?)?).1 {
+            realm.carry.say("game_numbers.value \"$key\"")
+            clean = false
+        }
+    }
     let _ = base.ask(realm.sql.ROLLBACK, [])?
     clean
 }
@@ -129,7 +135,7 @@ fn item(row: realm.sql.Row) -> Option<str> fails { realm.works.Fault } {
                 if p.name == name && Option<u32>.Some(p.required) == required && slot == .Some(p.slot.clone()) { break true }
             }
         } else { false }
-        fits
+        fits || slot is .Some(slot) && realm.parts.rounds.shop.sold(name, slot)
     }
     if !known { .Some("item_templates.name/level/slot") } else { .None }
 }

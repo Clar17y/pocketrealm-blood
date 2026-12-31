@@ -328,7 +328,7 @@ fn realm.parts.rounds.Rounds.launch(
     }
     let theme = realm.parts.rounds.layout.choose(mut tx)?
     let rooms = realm.parts.rounds.layout.generate(
-        mut tx, realm.parts.rounds.layout.theme(.Some(theme.clone())) ?? fail .BadRow, tier,
+        mut tx, guild, realm.parts.rounds.layout.theme(.Some(theme.clone())) ?? fail .BadRow, tier,
     )?
     let paid = tx.ask(
         "UPDATE guilds SET treasury_turns=treasury_turns-$2::integer\n            WHERE id=$1::text AND treasury_turns >= $2::integer RETURNING id",
@@ -567,7 +567,7 @@ fn realm.parts.rounds.Rounds.join(
     let players = tx.ask("SELECT username,character_level FROM players WHERE id=$1::text", [.Some(me.player.clone())])?
     let .Some(row) = players.get(0) else { return me.r#fail(404, "NOT_FOUND", "Player not found") }
     let name = realm.rows.common.text(row, 0)? ?? fail .BadRow
-    let minimum = realm.raids.least_level(e.tier.to_u32())
+    let minimum = (realm.shared.numbers.table.read(mut tx)?).least_level(e.tier.to_u32())
     if (realm.rows.common.int(row, 1)? ?? fail .BadRow) < minimum.to_i32() {
         return me.r#fail(400, "LEVEL_TOO_LOW", "Character level $minimum required for tier ${e.tier}")
     }

@@ -153,26 +153,6 @@ fn Hub.count(me: Hub) -> u64 { me.sessions.len() }
 /// Others belong to the same world, so the numbers of this hub are only a part.
 fn Hub.share(mut me: Hub) { me.ctx.shared = true }
 
-fn Hub.evict(mut me: Hub) {
-    let counts: realm.carry.TreeMap<realm.carry.Wide, u64> = realm.carry.TreeMap.new()
-    let most: u64 = 0
-    for session in me.sessions {
-        if session.stranger() {
-            let n = (counts.get(session.address).cloned() ?? 0).saturating_add(1)
-            let _ = counts.insert(session.address, n)
-            most = std.num.max(most, n)
-        }
-    }
-    // Sessions stay in opening order. A tie goes to the oldest across the tied addresses.
-    for session in mut me.sessions {
-        if session.stranger() && counts.get(session.address).cloned() == .Some(most) {
-            session.abort(1000, mut me.ctx)
-            break
-        }
-    }
-    me.sessions.retain({ s => !s.done })
-}
-
 fn Hub.open(
     mut me: Hub, ticket: u64, address: realm.carry.Wide, websocket: bool, move sid: str, move socket: str,
 ) {
@@ -249,16 +229,6 @@ fn Hub.people(me: Hub, to: To) -> Vec<realm.online.link.wire.Person> {
         }
     }
     people
-}
-
-/// Every room with somebody in it.
-fn Hub.rooms(me: Hub) -> Vec<str> {
-    let rooms: realm.carry.TreeSet<str> = realm.carry.TreeSet.new()
-    for session in me.sessions {
-        for x in session.rooms.names(session.socket) { if x is .Some(name) { let _ = rooms.insert(name.clone()) } }
-    }
-    let out = realm.carry.list(rooms.items)
-    out
 }
 
 fn Hub.numbers(me: Hub) -> realm.online.live.others.Numbers {
@@ -355,3 +325,36 @@ fn Hub.step(mut me: Hub, time: Time, move input: Input) -> Vec<Effect> {
 }
 
 enum Request { Poll, Begin, Post(Vec<u8>), Upgrade }
+
+// By hand, from tools/carry/by_hand.
+
+fn Hub.evict(mut me: Hub) {
+    let counts: std.BTreeMap<realm.carry.Wide, u64> = std.BTreeMap.new()
+    let most: u64 = 0
+    for session in me.sessions {
+        if session.stranger() {
+            let n = (counts.get_cloned(session.address) ?? 0) + 1
+            counts.insert(session.address, n)
+            most = std.num.max(most, n)
+        }
+    }
+    // Sessions stay in opening order. A tie goes to the oldest across the tied addresses.
+    for session in mut me.sessions {
+        if session.stranger() && counts.get_cloned(session.address) == .Some(most) {
+            session.abort(1000, mut me.ctx)
+            break
+        }
+    }
+    me.sessions.retain({ s => !s.done })
+}
+
+/// Every room with somebody in it.
+fn Hub.rooms(me: Hub) -> Vec<str> {
+    let rooms: Vec<str> = []
+    for session in me.sessions {
+        for x in session.rooms.names(session.socket) { if x is .Some(name) { rooms.push(name.clone()) } }
+    }
+    rooms.sort()
+    rooms.dedup()
+    rooms
+}

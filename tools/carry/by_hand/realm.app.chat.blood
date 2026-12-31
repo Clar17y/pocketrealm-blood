@@ -1,0 +1,20 @@
+namespace realm.app.chat
+
+const MOST: u64 = 65_536
+
+/// When each player may send to each kind of channel again.
+@derive(Default)
+struct Rates { a: std.BTreeMap<(str, str), u64> }
+
+/// Asked before the database, because nobody who sends too fast may keep it busy.
+fn Rates.admits(mut me: Rates, player: str, kind: str, now: u64) -> bool {
+    if me.a.len() >= MOST {
+        let waiting: std.BTreeMap<(str, str), u64> = std.BTreeMap.new()
+        me.a.for_each({ who, end => if end > now { waiting.insert(who.clone(), end) } })
+        me.a = move waiting
+    }
+    let key: (str, str) = (player.clone(), kind.clone())
+    if me.a.len() >= MOST || me.a.get_cloned(key) is .Some(end) && end > now { return false }
+    me.a.insert(move key, now.saturating_add(cooldown(kind == "world")))
+    true
+}

@@ -24,7 +24,7 @@ struct Queue {
     waiting: std.VecDeque<(realm.carry.Instant, Vec<Vec<u8>>)>,
     bytes: u64,
     // These go out first.
-    keys: realm.carry.TreeSet<Vec<u8>>,
+    keys: Keys,
     // Redis has refused to delete them. Until then only messages go out.
     hold: Option<realm.carry.Instant>,
     lost: u64,
@@ -41,7 +41,7 @@ fn size(words: Vec<Vec<u8>>) -> u64 {
 
 fn deletes(words: Vec<Vec<u8>>) -> bool { realm.carry.first(words) is .Some(word) && realm.carry.same(word[..], b"DEL") }
 
-fn Queue.is_empty(me: Queue) -> bool { me.waiting.is_empty() && me.keys.items.is_empty() }
+fn Queue.is_empty(me: Queue) -> bool { me.waiting.is_empty() && me.keys.is_empty() }
 
 /// How long the next batch has to wait. None if there is nothing to send.
 fn Queue.pause(me: Queue, now: realm.carry.Instant) -> Option<realm.carry.Span> {
@@ -73,7 +73,7 @@ fn Queue.keep(mut me: Queue, move words: Vec<Vec<u8>>) {
     let some: u64 = 1
     for i in 0..words.len().saturating_sub(some) {
         let key = words[i + some].clone()
-        if me.keys.items.len() < KEYS { let _ = me.keys.insert(move key) }
+        if me.keys.len() < KEYS { me.keys.insert(move key) }
     }
 }
 
@@ -91,21 +91,25 @@ fn Queue.batch(mut me: Queue, now: realm.carry.Instant) -> Vec<Vec<Vec<u8>>> {
         .Some(until) => until <= now
         .None => true
     })
-    if open && !me.keys.items.is_empty() {
+    if open && !me.keys.is_empty() {
         me.hold = .None
         let words: Vec<Vec<u8>> = [realm.carry.list(b"DEL")]
-        first_keys(mut me.keys, mut words)
+        while words.len() <= BATCH_KEYS {
+            let .Some(key) = me.keys.pop_first() else { break }
+            words.push(move key)
+        }
         batch.push(move words)
         return batch
     }
     let bytes: u64 = 0
-    while batch.len() < BATCH && bytes < BATCH_BYTES && me.take() is .Some((since, words)) {
+    while batch.len() < BATCH && bytes < BATCH_BYTES {
+        let .Some((since, words)) = me.take() else { break }
         if !deletes(words) && now.saturating_duration_since(since) > FRESH {
-            me.keep(words.clone())
+            me.keep(move words)
             continue
         }
         bytes = bytes.saturating_add(size(words))
-        batch.push(words.clone())
+        batch.push(move words)
     }
     batch
 }
@@ -135,9 +139,16 @@ fn Queue.again(mut me: Queue, now: realm.carry.Instant) {
 
 // By hand, from tools/carry/by_hand.
 
-/// Takes the first keys out and puts them behind the words.
-fn first_keys(mut keys: realm.carry.TreeSet<Vec<u8>>, mut words: Vec<Vec<u8>>) {
-    let n = std.num.min(keys.items.len(), BATCH_KEYS)
-    for i in 0..n { words.push(std.mem.take(mut keys.items[i])) }
-    keys.items.drop_front(n)
-}
+/// The keys in order. A sorted list would move too many of them for each new one.
+@derive(Default)
+struct Keys { all: std.BTreeSet<Vec<u8>> }
+
+fn Keys.len(me: Keys) -> u64 { me.all.len() }
+
+fn Keys.is_empty(me: Keys) -> bool { me.all.is_empty() }
+
+fn Keys.contains(me: Keys, key: [u8]) -> bool { me.all.contains(key.to_vec()) }
+
+fn Keys.insert(mut me: Keys, move key: Vec<u8>) { let _ = me.all.insert(move key) }
+
+fn Keys.pop_first(mut me: Keys) -> Option<Vec<u8>> { me.all.pop_first() }

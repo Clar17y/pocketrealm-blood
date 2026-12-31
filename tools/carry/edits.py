@@ -131,13 +131,49 @@ impl World {
         ("out.extend_from_slice(rest.get(..take).ok_or(400u16)?);", "out.extend_from_slice(&rest[..take]);"),
         ("rest = rest.get(take..).ok_or(400u16)?;", "rest = &rest[take..];"),
     ],
+    # Here a sorted list would become too long. So these two have a type of their own, and `by_hand` says what is in it.
     ONLINE + "link/src/queue.rt": [
-        ("while words.len() <= BATCH_KEYS && let Some(key) = self.keys.pop_first() { words.push(key); }",
-         "first_keys(&mut self.keys, &mut words);"),
-        ("pub fn deletes(", """/// Takes the first keys out and puts them behind the words.
-fn first_keys(keys: &mut BTreeSet<Vec<u8>>, words: &mut Words) {}
+        ("    keys: BTreeSet<Vec<u8>>,\n", "    keys: Keys,\n"),
+        ("pub fn deletes(", """#[derive(Default)]
+struct Keys {}
+
+impl Keys {
+    fn len(&self) -> usize { 0 }
+    fn is_empty(&self) -> bool { true }
+    fn contains(&self, key: &[u8]) -> bool { true }
+    fn insert(&mut self, key: Vec<u8>) {}
+    fn pop_first(&mut self) -> Option<Vec<u8>> { None }
+}
 
 pub fn deletes("""),
+        # What a condition takes out is a copy in Blood.
+        ("while words.len() <= BATCH_KEYS && let Some(key) = self.keys.pop_first() { words.push(key); }",
+         """while words.len() <= BATCH_KEYS {
+                let Some(key) = self.keys.pop_first() else { break };
+                words.push(key);
+            }"""),
+        ("while batch.len() < BATCH && bytes < BATCH_BYTES && let Some((since, words)) = self.take() {\n",
+         "while batch.len() < BATCH && bytes < BATCH_BYTES {\n            let Some((since, words)) = self.take() else { break };\n"),
+    ],
+    ONLINE + "limits/src/lib.rt": [
+        ("    windows: BTreeMap<u128, Window>,\n", "    windows: Windows,\n"),
+        ("windows: BTreeMap::new()", "windows: Windows::default()"),
+        ("group.windows.get(&ip).copied()", "group.windows.get(&ip)"),
+        ("""#[derive(Drop)]
+struct Group {
+""", """#[derive(Default)]
+struct Windows {}
+
+impl Windows {
+    fn len(&self) -> usize { 0 }
+    fn get(&self, ip: &u128) -> Option<Window> { None }
+    fn insert(&mut self, ip: u128, window: Window) {}
+    fn remove(&mut self, ip: &u128) {}
+}
+
+#[derive(Drop)]
+struct Group {
+"""),
     ],
     ONLINE + "live/src/chat.rt": [
         ("""fn authenticate(""", """/// What stands between the first and the second dot.
@@ -231,6 +267,30 @@ pub struct Numbers {"""),
         ("let count = state.merged as f64;", "let count = self.state.merged as f64;"),
         ("        state.commit(tx, receipt, Saved::Reply(done))?.ok_or(Fault::BadRow)\n    }\n}", "        self.state.commit(tx, receipt, Saved::Reply(done))?.ok_or(Fault::BadRow)\n    }\n}"),
     ],
+    # A list of unknown length doesn't become one of two in Blood.
+    ONLINE + "parts/rounds/src/raid_party.rt": [
+        ("""pub fn area(room: &Json, theme: u32, callable: &[Json]) -> Work<raid::Room> {
+    let mut calls = Vec::new();
+    for (i, &code) in CALLED.iter().enumerate() {
+        calls.push(match callable.get(i) {
+            Some(mob) => own(mob, theme, code)?,
+            None => raid::enemy(theme, code).ok_or(Fault::BadRow)?,
+        });
+    }
+""", """fn called(callable: &[Json], theme: u32, i: usize) -> Work<Enemy> {
+    let code = CALLED[i];
+    match callable.get(i) {
+        Some(mob) => own(mob, theme, code),
+        None => raid::enemy(theme, code).ok_or(Fault::BadRow),
+    }
+}
+
+pub fn area(room: &Json, theme: u32, callable: &[Json]) -> Work<raid::Room> {
+    let first = called(callable, theme, 0)?;
+    let second = called(callable, theme, 1)?;
+"""),
+        ("calls: calls.try_into().map_err(|_| Fault::BadRow)?", "calls: [first, second]"),
+    ],
     ONLINE + "parts/rounds/src/raid.rt": [
         # The room stays in its list, and every use names its place.
         ("""        let room = rooms.get_mut(e.current_room as usize).filter(|r| matches!(r.get("mobs"), Some(Json::List(_))));
@@ -246,9 +306,8 @@ pub struct Numbers {"""),
         }
 """),
         ("raid_party::enemies(room, theme)?", "raid_party::enemies(&rooms[at], theme)?"),
-        ("""hazard: matches!(room.get("environmentalDotPercent"), Some(Json::Number(n)) if *n > 0.0)""",
-         """hazard: matches!(rooms[at].get("environmentalDotPercent"), Some(Json::Number(n)) if *n > 0.0)"""),
-        ("raid_party::update_room(tx, room, theme, &foes)?", "raid_party::update_room(tx, &mut rooms[at], theme, &foes)?"),
+        ("raid_party::area(room, theme, &callable)?", "raid_party::area(&rooms[at], theme, &callable)?"),
+        ("raid_party::update_room(room, theme, &foes, &callable)?", "raid_party::update_room(&mut rooms[at], theme, &foes, &callable)?"),
         # Blood's guards only look. These ask the database or a service.
         ("""            Some(row) if rowbase::text(row, 0)?.as_deref() != Some("in_progress") => Seen::Inactive,
             Some(row) => {
@@ -265,6 +324,21 @@ pub struct Numbers {"""),
         } };
         if !current {"""),
     ],
+    # A function gives a list instead of a walk.
+    ONLINE + "parts/rounds/src/shop.rt": [
+        ("fn pieces() -> impl Iterator<Item = Piece> {", "fn pieces() -> Vec<Piece> {"),
+        ("""        Piece { set, name, slot, price: raids::price(i) }
+    }))
+""", """        Piece { set, name, slot, price: raids::price(i) }
+    })).collect()
+"""),
+        ("{ pieces().any(|piece|", "{ pieces().iter().any(|piece|"),
+        ("let names: Vec<String> = pieces().map(", "let names: Vec<String> = pieces().iter().map("),
+        ("let items = pieces().filter_map(", "let items = pieces().iter().filter_map("),
+        ("= pieces().find(|piece| piece.id() == id)", "= pieces().into_iter().find(|piece| piece.id() == id)"),
+        ("let all: Vec<_> = pieces().map(", "let all: Vec<_> = pieces().iter().map("),
+    ],
+    ONLINE + "app/src/check.rt": [('println!("game_numbers.value {key:?}");', r'println!("game_numbers.value \"{key}\"");')],
     # The order that somebody changes is taken out of the action and put back. The rest of the action stays readable.
     ONLINE + "parts/office/src/lib.rt": [
         ("""    fn run(&self, tx: &mut Tx<'_>) -> Work<Done> {

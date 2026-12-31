@@ -3,7 +3,8 @@ namespace realm.parts.world.cache
 
 struct Cache { turn: u32, family: Option<str>, index: u64 }
 
-fn rarity(draw: f64, luck: f64) -> str {
+/// The name of the rarity and its number of bonus rolls.
+fn rarity(draw: f64, luck: f64) -> (str, u64) {
     let bonus = luck * 0.005
     let common = (50.0 - bonus * 100.0).max(5.0)
     let uncommon = common + (30.0 + bonus * 30.0)
@@ -11,15 +12,15 @@ fn rarity(draw: f64, luck: f64) -> str {
     let epic = rare + (5.0 + bonus * 30.0)
     let n = draw * (epic + 1.0)
     if n < common {
-        "common"
+        ("common", 0)
     } else if n < uncommon {
-        "uncommon"
+        ("uncommon", 1)
     } else if n < rare {
-        "rare"
+        ("rare", 2)
     } else if n < epic {
-        "epic"
+        ("epic", 3)
     } else {
-        "legendary"
+        ("legendary", 4)
     }
 }
 
@@ -50,7 +51,7 @@ fn cut_gems(mut tx: realm.works.Tx, zone: str) -> Vec<(str, str)>
     let pool: Vec<(str, str)> = []
     if !names.is_empty() {
         let rows = tx.ask(
-            "SELECT t.id,t.name FROM crafting_recipes r JOIN item_templates t ON t.id=r.result_template_id\n            WHERE r.skill_type='refining' AND EXISTS (\n                SELECT 1 FROM jsonb_array_elements(r.materials) m JOIN item_templates i ON i.id=m->>'templateId'\n                WHERE i.item_type='resource' AND i.name=ANY($1::text[]))",
+            "SELECT t.id,t.name FROM crafting_recipes r JOIN item_templates t ON t.id=r.result_template_id\n            WHERE r.skill_type='refining' AND EXISTS (\n                SELECT 1 FROM jsonb_array_elements(r.materials) m JOIN item_templates i ON i.id=m->>'templateId'\n                WHERE i.item_type='resource' AND i.name=ANY($1::text[])) ORDER BY r.ctid",
             [.Some(realm.sql.array_of_text(names))],
         )?
         for row in rows.list {
@@ -67,48 +68,34 @@ fn Pack.equipment(
     family: Option<str>, luck: f64,
 ) -> Option<(str, str, realm.json.Json)>
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    // The original names no order. PostgreSQL answered it family by family in our tests, so with this order the same draw means the same item.
     let recipes = tx.ask(
-        "SELECT t.id,t.name,t.item_type,t.max_durability FROM crafting_recipes r\n            JOIN item_templates t ON t.id=r.result_template_id WHERE r.soulbound AND\n            (r.mob_family_id=$1::text OR ($1::text IS NULL AND r.mob_family_id IN\n              (SELECT mob_family_id FROM zone_mob_families WHERE zone_id=$2::text)))",
+        "SELECT t.id,t.name,t.item_type,t.max_durability,t.slot,t.base_stats::text FROM crafting_recipes r\n            JOIN item_templates t ON t.id=r.result_template_id JOIN mob_families f ON f.id=r.mob_family_id WHERE r.soulbound AND\n            (f.id=$1::text OR ($1::text IS NULL AND f.id IN\n              (SELECT mob_family_id FROM zone_mob_families WHERE zone_id=$2::text))) ORDER BY f.ctid,r.ctid",
         [family.clone(), .Some(zone.clone())],
     )?
     if recipes.is_empty() { return .None }
     let row = recipes.get((tx.rng.unit() * recipes.len().to_f64()).to_u64()) ?? fail .BadRow
     let id = realm.parts.world.string(row, 0)?
     let name = realm.parts.world.string(row, 1)?
-    let quality = rarity(tx.rng.unit(), luck)
-    let wear: Option<i32> = match realm.parts.world.string(row, 2)? {
-        "weapon" | "armor" => realm.rows.common.int(row, 3)?
-        _ => .None
+    let (quality, picks) = rarity(tx.rng.unit(), luck)
+    let kind = realm.parts.world.string(row, 2)?
+    let (wear, bonus_stats): (Option<f64>, Option<realm.json.Json>) = if kind is "weapon" | "armor" {
+        // The pinned original forgets the bonuses. REPAIRS.md
+        let slot = realm.rows.common.text(row, 4)?
+        let bonus = realm.shared.fighters.loot.bonus(mut tx.rng, kind == "weapon", slot, realm.parts.world.string(row, 5)?, picks)?
+        (match realm.rows.common.int(row, 3)? {
+            .Some(x) => .Some(x.to_f64())
+            .None => .None
+        }, move bonus)
+    } else { (.None, .None) }
+    let item = realm.shared.bag.Pending {
+        template_id: id.clone(), template_name: name.clone(), rarity: quality.clone(), quantity: 1,
+        bonus_stats: move bonus_stats, current_durability: wear, max_durability: wear,
     }
     if me.slots > 0 {
-        let item = realm.rows.common.create(
-            realm.rows.items.items.Item {
-                owner_id: me.player.clone(), template_id: id.clone(), rarity: quality.clone(),
-                current_durability: match wear {
-                    .Some(x) => .Some(x.to_f64())
-                    .None => .None
-                },
-                max_durability: wear, ..realm.rows.items.items.Item.default(),
-            },
-            mut tx, ["rarity"],
-        )?
-        // The fallback grant is absent from the original inventory delta.
-        if family.is_some() { granted.new_item_ids.push(move item.id) }
+        granted.new_item_ids.push(realm.shared.bag.keep(mut tx, me.player, item)?)
         me.slots = me.slots.saturating_sub(1)
-    } else {
-        me.overflow.push(realm.shared.bag.Pending {
-            template_id: id.clone(), template_name: name.clone(), rarity: quality.clone(), quantity: 1,
-            bonus_stats: .None,
-            current_durability: match wear {
-                .Some(it) => .Some(it.to_f64())
-                .None => .None
-            },
-            max_durability: match wear {
-                .Some(x2) => .Some(x2.to_f64())
-                .None => .None
-            },
-        })
-    }
+    } else { me.overflow.push(move item) }
     let summary: realm.json.Json = .Object([("itemTemplateId", .Text(move id)), ("name", .Text(name.clone())), ("rarity", .Text(quality.clone()))])
     .Some((move name, quality.clone(), move summary))
 }

@@ -1,78 +1,74 @@
 // Carried over from the Rattle server by tools/carry. Change the rules there, not here.
 namespace realm.parts.rounds.shop
 
-struct Piece { index: u32, name: str, slot: str, stats: realm.json.Json }
+const SLOTS: [str; 5] = ["head", "chest", "gloves", "legs", "boots"]
 
-fn piece(id: str) -> Option<Piece> {
-    let (index, name, slot, stats): (u32, str, str, realm.json.Json) = match id {
-        "vanguard_head" => {
-            (0, "Vanguard Helm", "head", .Object([("defence", .Number(12.0)), ("maxHp", .Number(30.0))]))
+/// Three sets with a piece for each of `SLOTS`. The bonuses for two and four pieces are only a text.
+struct Set { id: str, names: [str; 5], two: str, four: str }
+
+const SETS: [Set; 3] = [
+    Set {
+        id: "vanguard", two: "+10% max HP", four: "Counter triggers AoE taunt",
+        names: ["Vanguard Helm", "Vanguard Cuirass", "Vanguard Gauntlets", "Vanguard Greaves", "Vanguard Sabatons"],
+    },
+    Set {
+        id: "sharpshooter", two: "+10% crit chance", four: "15% double-hit",
+        names: [
+            "Sharpshooter Hood", "Sharpshooter Vest", "Sharpshooter Bracers", "Sharpshooter Leggings",
+            "Sharpshooter Treads",
+        ],
+    },
+    Set {
+        id: "arcanist", two: "+15% mana regen", four: "Heal splash 30% to lowest HP",
+        names: ["Arcanist Circlet", "Arcanist Robes", "Arcanist Wraps", "Arcanist Trousers", "Arcanist Slippers"],
+    },
+]
+
+struct Piece { set: Set, name: str, slot: str, price: u32 }
+
+fn Piece.id(me: Piece) -> str { "${me.set.id}_${me.slot}" }
+
+fn pieces() -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for set in SETS {
+        for k in 0..std.num.min(set.names.len(), SLOTS.len()) {
+            let name = set.names[k]
+            let slot = SLOTS[k]
+            let i = k.to_u32()
+            out.push(Piece { set: set.clone(), name: name.clone(), slot: slot.clone(), price: realm.raids.price(i) })
         }
-        "vanguard_chest" => {
-            (1, "Vanguard Cuirass", "chest", .Object([("defence", .Number(18.0)), ("maxHp", .Number(50.0))]))
-        }
-        "vanguard_gloves" => {
-            (2, "Vanguard Gauntlets", "gloves", .Object([("defence", .Number(8.0)), ("maxHp", .Number(20.0))]))
-        }
-        "vanguard_legs" => {
-            (3, "Vanguard Greaves", "legs", .Object([("defence", .Number(14.0)), ("maxHp", .Number(40.0))]))
-        }
-        "vanguard_boots" => {
-            (4, "Vanguard Sabatons", "boots", .Object([("defence", .Number(8.0)), ("maxHp", .Number(20.0))]))
-        }
-        "sharpshooter_head" => {
-            (5, "Sharpshooter Hood", "head", .Object([("accuracy", .Number(8.0)), ("critChance", .Number(3.0)), ("critDamage", .Number(5.0))]))
-        }
-        "sharpshooter_chest" => {
-            (6, "Sharpshooter Vest", "chest", .Object([("accuracy", .Number(12.0)), ("critChance", .Number(5.0)), ("critDamage", .Number(8.0))]))
-        }
-        "sharpshooter_gloves" => {
-            (7, "Sharpshooter Bracers", "gloves", .Object([("accuracy", .Number(5.0)), ("critChance", .Number(2.0)), ("critDamage", .Number(3.0))]))
-        }
-        "sharpshooter_legs" => {
-            (8, "Sharpshooter Leggings", "legs", .Object([("accuracy", .Number(10.0)), ("critChance", .Number(4.0)), ("critDamage", .Number(6.0))]))
-        }
-        "sharpshooter_boots" => {
-            (9, "Sharpshooter Treads", "boots", .Object([("accuracy", .Number(5.0)), ("critChance", .Number(2.0)), ("critDamage", .Number(3.0))]))
-        }
-        "arcanist_head" => {
-            (10, "Arcanist Circlet", "head", .Object([("magicDefence", .Number(10.0)), ("attack", .Number(6.0))]))
-        }
-        "arcanist_chest" => {
-            (11, "Arcanist Robes", "chest", .Object([("magicDefence", .Number(16.0)), ("attack", .Number(10.0))]))
-        }
-        "arcanist_gloves" => {
-            (12, "Arcanist Wraps", "gloves", .Object([("magicDefence", .Number(6.0)), ("attack", .Number(4.0))]))
-        }
-        "arcanist_legs" => {
-            (13, "Arcanist Trousers", "legs", .Object([("magicDefence", .Number(12.0)), ("attack", .Number(8.0))]))
-        }
-        "arcanist_boots" => {
-            (14, "Arcanist Slippers", "boots", .Object([("magicDefence", .Number(6.0)), ("attack", .Number(4.0))]))
-        }
-        _ => return .None
     }
-    .Some(Piece { index, name: name.clone(), slot: slot.clone(), stats: move stats })
+    out
 }
 
-fn catalogue() -> realm.json.Json fails { realm.works.Fault } {
-    let items: Vec<realm.json.Json> = []
-    for (set, two, four) in [
-        ("vanguard", "+10% max HP", "Counter triggers AoE taunt"),
-        ("sharpshooter", "+10% crit chance", "15% double-hit"),
-        ("arcanist", "+15% mana regen", "Heal splash 30% to lowest HP"),
-    ] {
-        for slot in ["head", "chest", "gloves", "legs", "boots"] {
-            let id = "${set}_$slot"
-            let item = piece(id) ?? fail .BadRow
-            items.push(.Object([
-                ("id", .Text(move id)), ("setId", .Text(set.clone())), ("name", .Text(item.name.clone())),
-                ("slot", .Text(slot.clone())), ("tokenCost", .Number(realm.raids.price(item.index % 5).to_f64())),
-                ("stats", item.stats), ("setBonus2pc", .Text(two.clone())), ("setBonus4pc", .Text(four.clone())),
-            ]))
-        }
+/// Does the shop sell an item of this name for this slot?
+fn sold(name: str, slot: str) -> bool { std.slice.any(pieces(), { piece => piece.name == name && piece.slot == slot }) }
+
+struct Template { id: str, wear: i32, stats: realm.json.Json }
+
+/// The item template of each name. One of the player's season comes before the permanent one, then the smallest id counts.
+fn templates(
+    mut tx: realm.works.Tx, season: Option<str>,
+) -> realm.carry.TreeMap<str, Template> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let names: Vec<str> = [piece.name.clone() for piece in pieces()]
+    let found: realm.carry.TreeMap<str, Template> = realm.carry.TreeMap.new()
+    for row in (tx.ask(
+        "SELECT DISTINCT ON (name) name,id,max_durability,base_stats::text FROM item_templates\n        WHERE name=ANY($1::text[]) AND (season_id IS NULL OR season_id=$2::text) ORDER BY name,season_id,id",
+        [.Some(realm.sql.array_of_text(names)), season.clone()],
+    )?).list {
+        let _ = found.insert(realm.rows.common.text(row, 0)? ?? fail .BadRow, Template {
+            id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            wear: realm.rows.common.int(row, 2)? ?? fail .BadRow,
+            stats: match realm.rows.common.text(row, 3)? {
+                .Some(raw) => match realm.json.read(realm.carry.bytes(raw)) {
+                    .Some(x) => x
+                    .None => fail .BadRow
+                }
+                .None => fail .BadRow
+            },
+        })
     }
-    .List(move items)
+    found
 }
 
 fn visit(
@@ -80,7 +76,7 @@ fn visit(
 ) -> realm.works.Done
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
     let rows = tx.ask(
-        "SELECT p.expedition_tokens, z.zone_type FROM players p LEFT JOIN zones z ON z.id=p.current_zone_id\n        WHERE p.id=$1::text",
+        "SELECT p.expedition_tokens, z.zone_type, p.season_id FROM players p LEFT JOIN zones z ON z.id=p.current_zone_id\n        WHERE p.id=$1::text",
         [.Some(player.clone())],
     )?
     let .Some(row) = rows.get(0) else {
@@ -92,10 +88,25 @@ fn visit(
         }
     }
     let balance = realm.rows.common.int(row, 0)? ?? fail .BadRow
+    let season = realm.rows.common.text(row, 2)?
     let .Some(id) = buy else {
-        return realm.parts.json(200, .Object([("items", catalogue()?), ("tokens", .Number(balance.to_f64()))]))
+        let found = templates(mut tx, season)?
+        // Nobody can buy an item without a template.
+        let items: Vec<realm.json.Json> = []
+        for piece in pieces() {
+            if found.remove(piece.name) is .Some(template) {
+                items.push(.Object([
+                    ("id", .Text(piece.id())), ("setId", .Text(piece.set.id.clone())), ("name", .Text(piece.name.clone())),
+                    ("slot", .Text(piece.slot.clone())), ("tokenCost", .Number(piece.price.to_f64())),
+                    ("setBonus2pc", .Text(piece.set.two.clone())), ("setBonus4pc", .Text(piece.set.four.clone())),
+                    ("stats", template.stats),
+                ]))
+            }
+        }
+        return realm.parts.json(200, .Object([("items", .List(move items)), ("tokens", .Number(balance.to_f64()))]))
     }
-    let .Some(item) = piece(id) else {
+    let hit: Option<Piece> = for piece in move pieces() { if piece.id() == id { break .Some(move piece) } } else { .None }
+    let .Some(piece) = move hit else {
         return {
             let status: u16 = 400
             let code = "INVALID_ITEM"
@@ -103,8 +114,7 @@ fn visit(
             realm.parts.refused(realm.api.refusal(status, code, message), request)
         }
     }
-    let price = realm.raids.price(item.index % 5)
-    if balance < price.to_i32() {
+    if balance < piece.price.to_i32() {
         return {
             let status: u16 = 400
             let code = "INSUFFICIENT_TOKENS"
@@ -129,8 +139,8 @@ fn visit(
             realm.parts.refused(realm.api.refusal(status, code, message), request)
         }
     }
-    let templates = tx.ask("SELECT id, max_durability FROM item_templates WHERE name=$1::text LIMIT 1", [.Some(item.name.clone())])?
-    let .Some(template) = templates.get(0) else {
+    let all_of: realm.carry.TreeMap<str, Template> = templates(mut tx, season)?
+    let .Some(template) = all_of.remove(piece.name) else {
         return {
             let status: u16 = 500
             let code = "TEMPLATE_NOT_FOUND"
@@ -138,16 +148,10 @@ fn visit(
             realm.parts.refused(realm.api.refusal(status, code, message), request)
         }
     }
-    let durability: i32 = match realm.rows.common.int(template, 1)? {
-        .Some(n) => match (try n.checked_mul(2)).ok() {
-            .Some(x) => x
-            .None => fail .BadRow
-        }
-        .None => fail .BadRow
-    }
+    let durability = template.wear.checked_mul(2) ?? fail .BadRow
     let changed = tx.ask(
         "UPDATE players SET expedition_tokens=expedition_tokens-$2::integer\n        WHERE id=$1::text AND expedition_tokens >= $2::integer RETURNING expedition_tokens",
-        [.Some(player.clone()), .Some("$price")],
+        [.Some(player.clone()), .Some("${piece.price}")],
     )?
     let .Some(after) = changed.get(0) else {
         return {
@@ -159,9 +163,8 @@ fn visit(
     }
     let created = realm.rows.common.create(
         realm.rows.items.items.Item {
-            owner_id: player.clone(), template_id: realm.rows.common.text(template, 0)? ?? fail .BadRow,
-            rarity: "epic", current_durability: .Some(durability.to_f64()), max_durability: .Some(durability),
-            bonus_stats: .Some(realm.parts.encode(item.stats)), is_soulbound: true,
+            owner_id: player.clone(), template_id: move template.id, rarity: "epic",
+            current_durability: .Some(durability.to_f64()), max_durability: .Some(durability), is_soulbound: true,
             ..realm.rows.items.items.Item.default(),
         },
         mut tx, ["rarity", "is_soulbound"],
@@ -170,8 +173,8 @@ fn visit(
         200,
         .Object([
             ("item", .Object([
-                ("id", .Text(move created.id)), ("name", .Text(item.name.clone())), ("slot", .Text(item.slot.clone())),
-                ("rarity", .Text("epic")), ("isSoulbound", .Flag(true)),
+                ("id", .Text(move created.id)), ("name", .Text(piece.name.clone())),
+                ("slot", .Text(piece.slot.clone())), ("rarity", .Text("epic")), ("isSoulbound", .Flag(true)),
             ])),
             ("tokensRemaining", .Number((realm.rows.common.int(after, 0)? ?? fail .BadRow).to_f64())),
         ]),

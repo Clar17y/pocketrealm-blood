@@ -2,11 +2,15 @@
 namespace realm.parts.rounds.shop
 
 test "sets and prices" {
-    let .List(items) = realm.carry.sure((try catalogue()).ok()) else { assert false }
-    assert items.len() == realm.raids.PIECES.to_u64()
-    for i in 0..items.len() {
-        let item = items[i]
-        let .Some(.Text(id)) = item.get("id") else { assert false }
-        assert realm.carry.sure(piece(id)).index == i.to_u32()
-    }
+    let r#all: Vec<(str, u32)> = [(piece.id(), piece.price) for piece in pieces()]
+    assert r#all.len() == realm.raids.PIECES.to_u64()
+    assert (match realm.carry.first(r#all) {
+        .Some(x) => Option<(str, u32)>.Some((x.0.clone(), x.1))
+        .None => Option<(str, u32)>.None
+    }) == .Some(("vanguard_head", 80))
+    assert (match r#all.get_view(8) {
+        .Some(it) => Option<(str, u32)>.Some((it.0.clone(), it.1))
+        .None => Option<(str, u32)>.None
+    }) == .Some(("sharpshooter_legs", 100))
+    assert sold("Arcanist Slippers", "boots") && !sold("Arcanist Slippers", "head") && !sold("Iron Boots", "boots")
 }

@@ -83,8 +83,9 @@ fn size(key: str, fallback: u32) -> u32 {
 fn load(mut tx: realm.works.Tx, zone: str) -> Vec<Family>
     needs { realm.sql.Database } fails { realm.works.Fault } {
     let result: Vec<Family> = []
+    // The original names no order. PostgreSQL answers it as stored, so with this order the same draw means the same family.
     let rows = tx.ask(
-        "SELECT z.mob_family_id,f.name,z.discovery_weight,z.min_size,z.max_size,\n            f.site_noun_small,f.site_noun_medium,f.site_noun_large\n        FROM zone_mob_families z JOIN mob_families f ON f.id=z.mob_family_id WHERE z.zone_id=$1::text",
+        "SELECT z.mob_family_id,f.name,z.discovery_weight,z.min_size,z.max_size,\n            f.site_noun_small,f.site_noun_medium,f.site_noun_large\n        FROM zone_mob_families z JOIN mob_families f ON f.id=z.mob_family_id WHERE z.zone_id=$1::text ORDER BY z.ctid",
         [.Some(zone.clone())],
     )?
     for row in rows.list {

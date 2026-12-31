@@ -269,10 +269,8 @@ fn realm.parts.rounds.Rounds.advance(
         if !auto && e.next_round_at.is_none() { return realm.parts.rounds.empty() }
         let first = (realm.carry.i32_to_u32(e.round_number) ?? fail .BadRow).saturating_add(1)
         let load = realm.parts.rounds.raid_party.load(mut tx, e, party, foes, first == 1)?
-        let area = realm.shared.hand.raidfight.Room {
-            theme,
-            hazard: match rooms[at].get("environmentalDotPercent") { .Some(.Number(n)) if n > 0.0 => true, _ => false },
-        }
+        let callable = realm.parts.rounds.raid_party.callable(mut tx, e.guild_id, theme, foes)?
+        let area = realm.parts.rounds.raid_party.area(rooms[at], theme, callable)?
         let report: realm.shared.hand.raidfight.Report = try {
             if auto {
                 realm.shared.hand.raidfight.sweep(area, mut foes, mut load.fighters, tx.rng.x)?
@@ -283,7 +281,7 @@ fn realm.parts.rounds.Rounds.advance(
         tx.rng.x = report.seed
         cleared = foes.is_empty()
         wiped = !cleared && (auto || std.slice.all(load.fighters, { p => p.hp == 0 }))
-        let killed = realm.parts.rounds.raid_party.update_room(mut tx, mut rooms[at], theme, foes)?
+        let killed = realm.parts.rounds.raid_party.update_room(mut rooms[at], theme, foes, callable)?
         logs = realm.parts.rounds.raid_log.logs(report, theme, e.current_room.to_u32(), first, load.names, load.bags)?
         let r#all: Vec<realm.json.Json> = if auto { [] } else {
             realm.parts.rounds.expedition.array(e.round_summaries)

@@ -179,7 +179,8 @@ fn Walk.next_if<T: std.Clone>(mut w: Walk<T>, fits: (T) -> bool) -> Option<T> {
     } else { .None }
 }
 
-// Maps and sets, sorted by key
+// Maps and sets, sorted by key. Each new entry moves all that come after it, so what can hold many thousands of them is
+// a `std.BTreeMap` or `std.BTreeSet`.
 
 struct TreeMap<K, V> { keys: Vec<K>, vals: Vec<V> }
 
@@ -242,15 +243,20 @@ fn TreeMap.remove<K: std.Ord, V>(mut m: TreeMap<K, V>, key: K) -> Option<V> {
     }
 }
 
-/// Keeps the entries that pass.
+/// Keeps the entries that pass, in one walk.
 fn TreeMap.retain<K, V>(mut m: TreeMap<K, V>, stays: (K, V) -> bool) {
-    let i: u64 = 0
-    while i < m.keys.len() {
-        if stays(m.keys[i], m.vals[i]) { i += 1 } else {
-            let _ = m.keys.try_remove(i)
-            let _ = m.vals.try_remove(i)
+    let kept: u64 = 0
+    for i in 0..m.keys.len() {
+        if stays(m.keys[i], m.vals[i]) {
+            if kept < i {
+                m.keys.swap(kept, i)
+                m.vals.swap(kept, i)
+            }
+            kept += 1
         }
     }
+    m.keys.truncate(kept)
+    m.vals.truncate(kept)
 }
 
 fn TreeMap.clear<K, V>(mut m: TreeMap<K, V>) {

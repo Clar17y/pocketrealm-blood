@@ -530,7 +530,12 @@ fn Game.route(
             _ => fail realm.parts.entry.Stop.from_refusal(internal())
         }
     }
-    let .Some((route, params)) = move matched else { return missing(request.method, request.path) }
+    let .Some((route, params)) = move matched else {
+        let path = request.path.strip_suffix("/") ?? request.path.clone()
+        let is_reading = request.method is .Get || request.method is .Head
+        if is_reading && path == realm.shared.numbers.table.Page.PATH { return .Do(.Page(realm.shared.numbers.table.Page {}), .None) }
+        return missing(request.method, request.path)
+    }
     // An address that nobody can decode stays empty until `walk` refuses it.
     let address = realm.app.entry.address(move params) ?? realm.json.Json.Null
     let seed = seed(trace.id, me.fixed) ?? fail realm.parts.entry.Stop.from_refusal(internal())

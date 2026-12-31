@@ -1,17 +1,10 @@
 // Carried over from the Rattle server by tools/carry. Change the rules there, not here.
 namespace realm.parts.world.travel
 
-fn road(mut rng: realm.works.Draw, cost: u32) -> Vec<u32> fails { realm.works.Fault } {
-    let hits: Vec<u32> = []
-    let offset: u32 = 0
-    while offset < cost {
-        let n = std.num.min(cost.saturating_sub(offset), 600)
-        let (turns, last) = realm.land.travel(n, rng.x) ?? fail .BadRow
-        for t in turns { hits.push(offset.saturating_add(t)) }
-        rng.x = last
-        rng.count = rng.count.saturating_add(n.to_u64())
-        offset = offset.saturating_add(n)
-    }
+fn road(mut rng: realm.works.Draw, numbers: realm.shared.numbers.table.Numbers, turns: u32) -> Vec<u32> {
+    let (hits, last) = numbers.road(turns, rng.x)
+    rng.x = last
+    rng.count = rng.count.saturating_add(turns.to_u64())
     hits
 }
 
@@ -127,7 +120,10 @@ fn realm.parts.world.World.depart(
             return me.error(404, "NOT_FOUND", "Turn bank not found")
         }
         spent = cost
-        let hits: Vec<u32> = if town { [] } else { road(mut tx.rng, fare)? }
+        let hits: Vec<u32> = if town { [] } else {
+            let numbers = realm.shared.numbers.table.read(mut tx)?
+            road(mut tx.rng, numbers, fare)
+        }
         if !hits.is_empty() {
             let prepared = realm.shared.fighters.prepare(mut tx, me.player, .None, hp.max)?
             let party = realm.parts.world.ambush.Party.new(move prepared, hp, .None)
