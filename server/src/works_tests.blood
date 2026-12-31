@@ -349,3 +349,39 @@ test "a question outside of a transaction finds its way back" {
         }
     }
 }
+
+/// Asks the database one question. Gives the number of rows, or `.None` if the connection is lost.
+fn count(move reply: realm.pretend.Reply) -> Option<u64>
+    needs {
+        realm.pretend.Diary, realm.names.Names, crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random,
+        std.tasks.Tasks,
+    } fails { std.sys.IoError } {
+    let listener = realm.pretend.port()?
+    defer std.sys.Net.close_quiet(move listener)
+    provide { realm.sql.Database.Live(realm.pretend.way(listener)?) } {
+        scope {
+            let database: std.tasks.Task<(), std.tasks.NoError> = fork { realm.pretend.serve(listener, [rule("all", reply.clone())]) }
+            let link = realm.sql.Database.open(.None) ?? { assert false }
+            let result = try realm.sql.Database.ask(mut link, "all", [])
+            realm.sql.Database.close(move link)
+            database.cancel()
+            match result {
+                .Ok(rows) => Option<u64>.Some(rows.list.len())
+                .Err(why) => {
+                    assert why is .Lost
+                    .None
+                }
+            }
+        }
+    }
+}
+
+test "an answer that is too large or has too many rows ends the connection" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World } {
+        let row: Vec<Option<str>> = [.Some("x")]
+        assert count(.Rows(Vec.filled(realm.sql.MOST_ROWS, row.clone())))? == .Some(realm.sql.MOST_ROWS)
+        assert count(.Rows(Vec.filled(realm.sql.MOST_ROWS + 1, row.clone())))? == .None
+        assert count(realm.pretend.one(std.text.repeat("x", realm.sql.LARGEST - 1_000)))? == .Some(1)
+        assert count(realm.pretend.one(std.text.repeat("x", realm.sql.LARGEST)))? == .None
+    }
+}

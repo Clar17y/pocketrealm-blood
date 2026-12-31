@@ -1,0 +1,399 @@
+/// Random input for everything that the main loop reads from strangers. One mistake there would end the server for
+/// everybody. Each of these tests runs with eight different numbers, and with the same eight every time.
+namespace realm.random
+
+/// `words` are texts that only one test needs.
+struct Dice { state: u64, words: Vec<str> = [] }
+
+fn Dice.next(mut me: Dice) -> u64 {
+    me.state = me.state.wrapping_add(0x9e37_79b9_7f4a_7c15)
+    let z = (me.state ^ (me.state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb)
+    z ^ (z >> 31)
+}
+
+/// One of the numbers below `count`.
+fn Dice.pick(mut me: Dice, count: u64) -> u64 { me.next() % count }
+
+fn Dice.once_in(mut me: Dice, count: u64) -> bool { me.pick(count) == 0 }
+
+fn Dice.one(mut me: Dice, pool: [str]) -> str { pool[me.pick(pool.len())].clone() }
+
+const PIECES: [str; 34] = [
+    "\r\n", "\r", "\n", ":", ",", ";", "=", "\"", " ", "\t", "chunked", "content-length: 5\r\n", "transfer-encoding: chunked\r\n", "é", "\0", "%",
+    "0x", "0\r\n\r\n", "ffffffffffffffff", "10000000000000000", "18446744073709551616", "/", "?", "&", "#", "[", "]", "{", "}", "\\u",
+    "\\ud83d", "\\", "host: a\r\n", "x-forwarded-for: [::1]:80, 1.2.3.4\r\n",
+]
+
+/// The same with a few mistakes.
+fn Dice.breaks(mut me: Dice, bytes: [u8]) -> Vec<u8> {
+    let out = bytes.to_vec()
+    for _ in 0..me.pick(5) {
+        let start = me.pick(out.len() + 1)
+        let end = std.num.min(start + me.pick(60), out.len())
+        let (part, rest) = (out[start..end].to_vec(), out[end..].to_vec())
+        out.truncate(start)
+        match me.pick(6) {
+            // This part is missing, or it comes twice.
+            0 => ()
+            1 => {
+                out.push_bytes(part)
+                out.push_bytes(part)
+            }
+            2 => out.push(me.pick(256).to_u8())
+            3 | 4 => {
+                out.push_str(me.one(PIECES))
+                out.push_bytes(part)
+            }
+            _ => if start > bytes.len() / 2 { continue }
+        }
+        out.append_move(move rest)
+    }
+    out
+}
+
+// The web server
+
+fn requests() -> Vec<str> {
+    let more = std.text.repeat("x-a: b, c; d=\"e\"\r\n", 40)
+    [
+        "GET /api/v1/turns?a=1&b=%C3%A9 HTTP/1.1\r\nhost: a\r\nauthorization: Bearer x.y.z\r\nif-none-match: W/\"1-a\", *\r\ncache-control: no-cache\r\n\r\n",
+        "POST /api/v1/auth/login HTTP/1.1\r\nhost: a\r\ncontent-type: application/json; charset=utf-8\r\ncontent-length: 13\r\n\r\n{\"a\":[1,2.5]}",
+        "POST /api/v1/auth/login HTTP/1.1\r\nhost: a\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n5;a=b\r\n{\"a\":\r\n3 ; c\r\n[1]\r\n1\r\n}\r\n0\r\nx-end: yes\r\n\r\n",
+        "GET /socket.io/?EIO=4&transport=polling&sid=abc HTTP/1.1\r\nhost: a\r\norigin: http://localhost:3002\r\nx-forwarded-for: 1.2.3.4, [2001:db8::1]:80\r\nx-request-id: $ID\r\n\r\n",
+        "OPTIONS /api/v1/turns HTTP/1.1\r\nhost: a\r\norigin: http://127.0.0.1:3002\r\naccess-control-request-headers: a, b\r\n\r\n",
+        "OPTIONS * HTTP/1.0\r\nconnection: keep-alive, close\r\nexpect: 100-continue\r\n\r\n",
+        realm.door.OFFER.replace("?", "?EIO=4&"), "PUT /x HTTP/1.1\r\nhost: a\r\n$more\r\n",
+    ]
+}
+
+/// Whether an answer begins with whole lines.
+fn is_sound(out: [u8]) -> bool {
+    let .Some((head, _)) = realm.carry.split_once(std.text.from_utf8_lossy(out.to_vec()), "\r\n\r\n") else { return false }
+    let lines = std.text.split(head, "\r\n")
+    for i in 1..lines.len() {
+        let .Some((name, value)) = realm.carry.split_once(lines[i], ":") else { return false }
+        let is_text = std.slice.all(realm.carry.bytes(value), { b => b >= 0x20 && b != 0x7f || b == '\t' })
+        if !is_text || !realm.online.words.name(name) { return false }
+    }
+    lines[0].starts_with("HTTP/1.1 ")
+}
+
+/// The main loop does all of this with a request before it knows whose it is.
+fn reads(request: realm.online.words.Request, address: realm.carry.Wide) {
+    assert std.slice.all(realm.carry.bytes(request.path), { b => b > 0x20 && b < 0x7f })
+    let _ = realm.app.entry.query(request.query)
+    let _ = realm.app.entry.missing(request.method, request.path)
+    let _ = realm.api.routes.find(.Get, request.path)
+    let _ = realm.json.read(request.body)
+    let _ = try realm.online.live.handshake.handshake(1, address, .Post, request.query, request.upgrade, [], .Some(("a", "b")))
+    if request.token is .Some(token) { let _ = realm.jwt.check(realm.carry.bytes(token), NOW / 1_000, b"test") }
+}
+
+test "a broken request gets a whole answer" (seed: u64) {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        let dice = Dice { state: seed }
+        let limits = realm.door.Limits {}
+        let policy = realm.door.Policy.new(realm.door.HOME, dice.once_in(2), seed % 3, false)
+        policy.stripe = true
+        let known = requests()
+        let (asked, refused) = (0u64, 0u64)
+        for _ in 0u64..10_000 {
+            // Some have another request behind it.
+            let wire = dice.breaks(realm.carry.bytes(dice.one(known)))
+            if dice.once_in(3) { wire.append_move(dice.breaks(realm.carry.bytes(dice.one(known)))) }
+            let client = realm.door.Client { here: true, peer: realm.carry.wide(dice.pick(200)) }
+            let is_whole = dice.once_in(2)
+            let sent: u64 = 0
+            while sent < wire.len() && !client.last {
+                let end = if is_whole { wire.len() } else { std.num.min(sent + 1 + dice.pick(90), wire.len()) }
+                client.bytes.push_bytes(wire[sent..end])
+                sent = end
+                while !client.last {
+                    match try client.take(mut policy, limits) {
+                        .Ok(.Read) => break
+                        // Only with a request on its way this is no answer yet.
+                        .Ok(.Write) => assert is_sound(client.out) || client.incoming.is_some()
+                        .Ok(.Ask(request)) => {
+                            asked += 1
+                            reads(request, client.peer)
+                            client.respond(realm.door.Answer { status: 200, body: "{\"a\":1}", ..realm.door.Answer.default() }, limits)
+                            assert is_sound(client.out)
+                        }
+                        .Err(why) => {
+                            refused += 1
+                            client.reject(why.code, mut policy, limits)
+                            assert is_sound(client.out)
+                        }
+                    }
+                }
+            }
+            let _ = policy.seat(client.address, .None)
+        }
+        assert asked > 1_500 && refused > 1_500
+    }
+}
+
+// The fields of the requests
+
+const NOW: u64 = 1_781_697_600_000
+const ID: str = "3f0c9a52-7c3e-4b0a-9d5f-0a1b2c3d4e5f"
+const SESSION: str = "a3f1a3f1a3f1a3f1a3f1a3f1a3f1a3f1a3f1a3f1a3f1a3f1a3f1a3f1a3f1a3f1"
+
+const WORDS: [str; 46] = [
+    "", "a", "abc", "world", "zone", "guild", "casino", "Rusty Sword", ID, "a@b.co", "https://a.b/c", "2026-06-17T12:00:00.000Z", "constructor",
+    "__proto__", "toString", "-1", "0", "1", "1e308", "NaN", "é", "x\0y", "' OR 1=1 --", "%", "%zz", "common", "strength", "SUP-ABC123",
+    "123456789012345678", SESSION, "pvp_rating", "town-guard", "head", "main_hand", "warrior", "latest", "all", "2026-W24", "red", "straight",
+    "run/cave", "1,2,3", "0x10", "  ", "\n", "2026-06-17",
+]
+/// Texts of a form that a complaint only calls invalid.
+const FORMS: [str; 9] = [
+    ID, "SUP-ABC123", "ABCD2345", "123456789012345678", SESSION, "pvp_rating", "name_1", "a3f1a3f1a3f1a3f1a3f1a3f1a3f1a3f1", "2026-06-17",
+]
+const NUMBERS: [f64; 37] = [
+    0.0, 1.0, -1.0, 2.0, 3.0, 4.0, 5.0, 10.0, 36.0, 37.0, 50.0, 100.0, 1000.0, 0.5, -0.0, 0.1, 1e9, 2147483647.0, 2147483648.0, 4294967295.0,
+    4294967296.0, 9007199254740991.0, 9007199254740992.0, 1e18, 1.8e19, 3.7e19, 1e308, -1e308, 1e-320, -2147483648.0, -2147483649.0, 255.0, 256.0,
+    65535.0, 65536.0, 8640000000000000.0, 8640000000000001.0,
+]
+
+fn Dice.text(mut me: Dice) -> str {
+    match me.pick(12) {
+        0 => std.text.repeat("é", 1 + me.pick(3_000))
+        1 => std.text.repeat("x", me.pick(60))
+        2 | 3 | 4 => me.one(FORMS)
+        5 | 6 | 7 => me.words[me.pick(me.words.len())].clone()
+        _ => me.one(WORDS)
+    }
+}
+
+fn Dice.number(mut me: Dice) -> f64 { NUMBERS[me.pick(NUMBERS.len())] }
+
+fn Dice.value(mut me: Dice) -> realm.json.Json {
+    match me.pick(9) {
+        0 | 1 | 2 => .Text(me.text())
+        3 | 4 | 5 => .Number(me.number())
+        6 => .Flag(me.once_in(2))
+        7 => empties(me.pick(4))
+        _ => .Object([])
+    }
+}
+
+fn empties(count: u64) -> realm.json.Json { .List([.Null for _ in 0..count]) }
+
+/// Something that could fit after this complaint of the checks.
+fn Dice.repairs(mut me: Dice, problem: str) -> realm.json.Json {
+    // One of the words that the complaint offers, for example `Expected 'a' | 'b', received 'c'`.
+    let offer = realm.carry.split_once(problem, ", received") ?? (problem.clone(), "")
+    let parts = std.text.split(offer.0, "'")
+    if parts.len() > 1 { return .Text(parts[1 + me.pick(parts.len() / 2) * 2].clone()) }
+    // `Number must be less than or equal to 100`
+    let bound: f64 = for word in std.text.split(problem, " ") {
+        let number = realm.api.check.number_of(word)
+        if !word.is_empty() && !number.is_nan() { break number }
+    } else { 1.0 }
+    let count = std.num.min(bound.to_u64(), 5_000)
+    let forms: [(str, realm.json.Json); 20] = [
+        ("Expected string", .Text(me.text())), ("String must contain at least", .Text(std.text.repeat("a", count + me.pick(3)))),
+        ("String must contain at most", .Text(std.text.repeat("b", count.saturating_sub(me.pick(2))))), ("Expected number", .Number(me.number())),
+        ("Expected integer", .Number(me.number().trunc())), ("Number must be greater than or", .Number(bound + me.pick(3).to_f64())),
+        ("Number must be less than or", .Number(bound - me.pick(3).to_f64())), ("Number must be greater", .Number(bound + 1.0)),
+        ("Must be a multiple", .Number(bound * (1 + me.pick(4)).to_f64())), ("Expected boolean", .Flag(me.once_in(2))),
+        ("Expected array", empties(me.pick(3))), ("Array must contain at least", empties(count + me.pick(2))),
+        ("Array must contain at most", empties(count)), ("Expected object", .Object([])), ("Invalid uuid", .Text(ID.clone())),
+        ("Invalid email", .Text("a@b.co")), ("Invalid url", .Text("https://a.b/c")), ("Invalid datetime", .Text("2026-06-17T12:00:00.000Z")),
+        ("Invalid attribute", .Text("strength")), ("Invalid", .Text(me.one(FORMS))),
+    ]
+    for (begins, near) in forms { if problem.starts_with(begins) { return near.clone() } }
+    me.value()
+}
+
+/// Puts a value at this place inside another one, for example at `items.0.quantity`.
+fn put(mut node: realm.json.Json, path: [str], move value: realm.json.Json) {
+    if path.is_empty() {
+        node = move value
+        return
+    }
+    let rest = path[1..]
+    node = match move std.mem.replace(mut node, .Null) {
+        .List(items) => {
+            let i = std.num.min(std.num.parse_u64(path[0]) ?? 0, 6_000)
+            while items.len() <= i { items.push(.Null) }
+            put(mut items[i], rest, move value)
+            .List(move items)
+        }
+        other => {
+            let fields: Vec<(str, realm.json.Json)> = match move other {
+                .Object(fields) => move fields
+                _ => []
+            }
+            let i = fields.find_index({ field => field.0 == path[0] }) ?? fields.len()
+            if i == fields.len() { fields.push((path[0].clone(), .Null)) }
+            put(mut fields[i].1, rest, move value)
+            .Object(move fields)
+        }
+    }
+}
+
+fn escaped(text: str) -> str {
+    let out = ""
+    for b in realm.carry.bytes(text) {
+        if std.text.is_ascii_alnum(b) || b is '-' | '.' | '_' { out.push_char(std.text.Char(b.to_u32())) } else {
+            out.push("%${std.text.fmt_hex_u64(b.to_u64(), 2)}")
+        }
+    }
+    out
+}
+
+/// What somebody puts into the places of an address, behind it, and into the body.
+struct Fields { places: Vec<(str, str)>, query: Vec<(str, str)>, body: realm.json.Json }
+
+fn plain(value: realm.json.Json) -> str {
+    match value {
+        .Text(text) => text.clone()
+        _ => realm.json.write(value)
+    }
+}
+
+fn set(mut all: Vec<(str, str)>, name: str, value: realm.json.Json) {
+    if all.find_index({ field => field.0 == name }) is .Some(i) { all[i].1 = plain(value) } else { all.push((name.clone(), plain(value))) }
+}
+
+fn Fields.new(route: realm.api.routes.Route, mut dice: Dice) -> Fields {
+    let me = Fields { places: [], query: [], body: .Object([]) }
+    for part in std.text.split(route.path, "/") { if part.starts_with(":") { me.places.push((part[1..].clone(), dice.text())) } }
+    me
+}
+
+fn Fields.request(me: Fields, route: realm.api.routes.Route, token: str) -> realm.online.words.Request {
+    let path = route.path.clone()
+    for (name, value) in me.places { path = path.replace(":$name", if value.is_empty() { "x" } else { escaped(value) }) }
+    let method: realm.online.words.Method = match route.method {
+        .Get => .Get
+        .Post => .Post
+        .Put => .Put
+        .Patch => .Patch
+        .Delete => .Delete
+    }
+    let body = realm.json.write(me.body)
+    let time = NOW / 1_000
+    let seal = realm.jwt.names.hex(std.crypto.hmac_sha256(b"hook", realm.carry.bytes("$time.$body")))
+    realm.online.words.Request {
+        method, path: move path, query: std.text.join(["${escaped(field.0)}=${escaped(field.1)}" for field in me.query], "&"),
+        token: .Some(token.clone()), bot_key: .Some("bot"), signature: .Some("t=$time,v1=$seal"), id: .None, json: true,
+        body: std.bytes.of_str(body), upgrade: false,
+    }
+}
+
+/// Changes what the checks complain about.
+fn Fields.repair(mut me: Fields, complaint: str, mut dice: Dice) {
+    let (place, problem) = realm.carry.split_once(complaint, ": ") ?? ("", complaint.clone())
+    if place.is_empty() || place.contains(" ") {
+        me.change(problem, mut dice)
+        return
+    }
+    let value = dice.repairs(problem)
+    if me.places.any({ field => field.0 == place }) {
+        set(mut me.places, place, value)
+        return
+    }
+    if !place.contains(".") { set(mut me.query, place, value) }
+    put(mut me.body, std.text.split(place, "."), move value)
+}
+
+/// The same if no field is named.
+fn Fields.change(mut me: Fields, problem: str, mut dice: Dice) {
+    let fields: Vec<(str, realm.json.Json)> = match move std.mem.replace(mut me.body, .Null) {
+        .Object(fields) => move fields
+        _ => []
+    }
+    if problem.starts_with("Unrecognized key") {
+        let names = std.text.split(problem, "'")
+        fields.retain({ field => !names.contains(field.0) })
+        me.query.retain({ field => !names.contains(field.0) })
+    } else {
+        for i in 0..me.places.len() { me.places[i].1 = if problem == "Invalid uuid" { ID.clone() } else { dice.text() } }
+        for i in 0..fields.len() { if fields[i].1 is .Text(_) { fields[i].1 = .Text(dice.text()) } }
+        if !me.query.is_empty() { me.query[dice.pick(me.query.len())].1 = dice.text() }
+    }
+    me.body = .Object(move fields)
+    if !problem.contains("required") && problem != "Invalid query" { return }
+    // At least one of these belongs to each route that says so.
+    for name in ["channelType", "channelId", "npcKey", "username", "description", "minLevel", "notifyTurnBankFull", "status"] {
+        let value = dice.value()
+        set(mut me.query, name, value)
+        put(mut me.body, [name.clone()], move value)
+    }
+}
+
+/// Everything until somebody else goes on with the request. Every guard of the database says yes. The checks can refuse
+/// it, and otherwise this is `.None`.
+fn goes(mut game: realm.app.entry.Game, mut door: realm.door.Door, request: realm.online.words.Request, turn: u64) -> Option<realm.api.Refusal>
+    needs { realm.app.Program, realm.board.Board, realm.push.Push, std.sys.Clock, std.sys.Random } {
+    let since = realm.carry.Instant.now()
+    let ticket = realm.door.Ticket { place: 0, turn, ip: realm.carry.wide(turn) }
+    let found = game.find(request)
+    let trace = realm.app.log.Trace.new(ID.clone(), request.method, .None, since)
+    let result = try game.route(request, move found, trace, NOW, mut door, ticket, since)
+    while true {
+        match move result {
+            .Ok(.Lookup(_, admission)) => { result = try game.resume(move admission, .Ok(200), NOW, mut door, ticket) }
+            .Ok(.Do(act, _)) | .Ok(.Rounds(_, act)) => {
+                let _ = (act.shared_keys(), act.players(), act.mode(), act.seed())
+                act.over()
+                return .None
+            }
+            .Err(stop) => return .Some(stop.error.clone())
+            _ => return .None
+        }
+    }
+    .None
+}
+
+@timeout(ms: 60000)
+test "random fields meet every route" (seed: u64) {
+    provide {
+        realm.app.Program, realm.board.Board.Live(realm.board.Settings {}), realm.push.Push.Live(.Some("key")), realm.door.Bell.Live,
+        realm.door.System, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live,
+    } {
+        let trial = realm.door.trial(realm.door.Limits {}, 1)?
+        let game = realm.app.entry.Game {
+            mail: .Some(realm.post.Mailbox {}), secret: std.bytes.of_str("test"), bot: .Some(realm.crypto.sha256(b"bot")), stripe: true,
+            checkout: true, webhook: .Some("hook"), ttl: realm.parts.entry.identity.Lifetimes { access: 900, refresh: 900 }, stopping: false,
+            fixed: false, trial: true, visitor: .None,
+        }
+        let actor = realm.jwt.Claims { account: "a", player: "p", username: "u", season: .Some("s"), role: "admin", name: .None }
+        let token = std.text.from_utf8_lossy(realm.jwt.issue(actor, NOW / 1_000, 900, b"test"))
+        // Some routes take only a few words.
+        let words: Vec<str> = [token.clone(), "xp_boost", "guild_forge", "vanguard_head", "fangstone", "pvp_rating", "town-guard"]
+        let dice = Dice { state: seed, words: move words }
+        let turn: u64 = 0
+        let reached: u64 = 0
+        for route in realm.api.routes.ROUTES {
+            let is_reached = false
+            for _ in 0u64..6 {
+                let fields = Fields.new(route, mut dice)
+                for _ in 0u64..24 {
+                    turn += 1
+                    match goes(mut game, mut trial.door, fields.request(route, token), turn) {
+                        .Some(refusal) => {
+                            if refusal.status != 400 { break }
+                            for complaint in std.text.split(refusal.message, "; ") { fields.repair(complaint, mut dice) }
+                        }
+                        .None => {
+                            is_reached = true
+                            // Now one of the right fields becomes something else.
+                            let .Object(all) = fields.body else { break }
+                            if all.is_empty() || dice.once_in(3) { break }
+                            let name = all[dice.pick(all.len())].0.clone()
+                            put(mut fields.body, [name.clone()], dice.value())
+                            set(mut fields.query, name, dice.value())
+                        }
+                    }
+                }
+            }
+            if is_reached { reached += 1 }
+        }
+        trial.end()
+        assert reached > 260
+    }
+}

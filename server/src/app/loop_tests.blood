@@ -1,0 +1,290 @@
+/// The main loop with real connections. The database and Redis are pretended, and each test does the work of the one
+/// worker itself.
+namespace realm.app
+
+/// What the main loop needs and nobody looks at here.
+layer Quiet = {
+    Program, realm.app.payments.Payments.Live, realm.post.Post.Live, realm.pretend.Diary.Live, realm.door.Bell.Live, realm.door.System,
+    std.sys.Signals.Test, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Null,
+}
+
+const LIVE: str = "GET /health/live HTTP/1.1\r\nhost: a\r\n\r\n"
+
+/// The main loop behind this port, until its end.
+fn runs(listener: i32) -> u8
+    needs { Program, realm.door.System, realm.link.Redis, realm.door.Bell, realm.app.inbox.Inbox, realm.board.Board,
+        realm.app.passwords.Passwords, realm.app.payments.Payments, realm.post.Post, realm.push.Push, std.sys.Clock, std.sys.Poll,
+        std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+    let limits = realm.door.Limits { openings: 1_000 }
+    let live = realm.online.live.bridge.Bridge.new(limits.streams(), std.bytes.of_str("test"))
+    let door = realm.door.Door.open(listener, move limits, realm.door.Policy.new(realm.door.HOME, true, 1, false)) ?? { assert false }
+    let game = realm.app.entry.Game {
+        mail: .None, secret: std.bytes.of_str("test"), bot: .None, stripe: false, checkout: false, webhook: .None,
+        ttl: realm.parts.entry.identity.Lifetimes { access: 900, refresh: 900 }, stopping: false, fixed: false, trial: false, visitor: .None,
+    }
+    let messages = realm.app.messages.Messages.new()
+    messages.join(mut live)
+    let signals = std.sys.Signals.open([.Int, .Term]) ?? { assert false }
+    let code = turns(mut game, mut door, mut live, mut messages, signals)
+    let _ = try std.sys.Signals.close(move signals)
+    code
+}
+
+/// A socket for the main loop, and its port.
+fn gate() -> (i32, u16) needs { realm.door.System } fails { std.os.Errno } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001), 0)
+    let listener = std.os.tcp_listen_with(addr, std.sys.ListenOptions { backlog: 64 })?
+    let port = try std.os.port_of(listener)
+    let raw = std.os.into_raw(move listener)
+    (raw, port?)
+}
+
+// The clients
+
+fn call(port: u16, text: str) -> i32 needs { realm.door.System } {
+    let fd = std.os.tcp_connect(0x7f00_0001, port, .None) ?? { assert false }
+    let raw = std.os.into_raw(move fd)
+    std.os.fcntl_nonblocking(raw, true) ?? { assert false }
+    say(raw, text)
+    raw
+}
+
+fn say(raw: i32, text: str) needs { realm.door.System } { realm.door.say(raw, text) ?? { assert false } }
+
+/// Everything until this text, or until the server ends the connection.
+fn hear(raw: i32, end: str) -> str needs { realm.door.System, std.sys.Clock } {
+    let all: Vec<u8> = []
+    while realm.door.hear(raw, mut all).is_some() {
+        if !end.is_empty() && realm.carry.list_ends_with(all, realm.carry.bytes(end)) { break }
+        realm.pretend.rest(1)
+    }
+    std.text.from_utf8_lossy(all)
+}
+
+fn token(player: str) -> str needs { std.sys.Clock } {
+    let actor = realm.jwt.Claims { account: "a$player", player: player.clone(), username: "u", season: .Some("s"), role: "player", name: .None }
+    std.text.from_utf8_lossy(realm.jwt.issue(actor, realm.works.clock() / 1000, 900, b"test"))
+}
+
+fn asks(player: str, path: str) -> str needs { std.sys.Clock } {
+    "GET $path HTTP/1.1\r\nhost: a\r\nauthorization: Bearer ${token(player)}\r\n\r\n"
+}
+
+/// Whether the server still lets somebody in.
+fn is_open(port: u16) -> bool needs { realm.door.System } {
+    match move (try std.os.tcp_connect(0x7f00_0001, port, .None)) {
+        .Ok(fd) => {
+            std.os.close_quiet(move fd)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+// The worker
+
+/// The next action of this kind. All others are done at once.
+fn job(kind: str) -> realm.board.Job
+    needs { Program, realm.board.Board, realm.app.inbox.Inbox, realm.door.Bell, realm.link.Redis, realm.push.Push, std.sys.Clock,
+        std.sys.Random, std.sys.Stdio } {
+    while true {
+        let job = realm.board.Board.take() ?? { assert false }
+        let job = std.Box.into_inner(move job)
+        let found = match job.tell {
+            .Do { .. } => "action"
+            .Lookup { .. } => "guard"
+            .Member { .. } => "member"
+            _ => "other"
+        }
+        if found == kind { return job }
+        done(move job, 204)
+    }
+    assert false
+}
+
+fn done(move job: realm.board.Job, status: u16)
+    needs { Program, realm.board.Board, realm.app.inbox.Inbox, realm.door.Bell, realm.link.Redis, realm.push.Push, std.sys.Clock,
+        std.sys.Random, std.sys.Stdio } {
+    let realm.board.Job { act, keys, tell, .. } = move job
+    realm.app.tell.told(move tell, move act, .Ok(realm.works.Done { status, body: "{\"n\":1}", ..realm.works.Done.default() }))
+    realm.board.Board.done(keys)
+}
+
+/// Does what is left until the board closes, and goes home.
+fn go_home()
+    needs { Program, realm.board.Board, realm.app.inbox.Inbox, realm.door.Bell, realm.link.Redis, realm.push.Push, std.sys.Clock,
+        std.sys.Random, std.sys.Stdio } {
+    loop {
+        let .Some(job) = realm.board.Board.take() else { break }
+        done(std.Box.into_inner(move job), 204)
+    }
+    realm.board.Board.gone()
+}
+
+/// The one in the middle. A busy computer can hold up some of them.
+fn middle(move times: Vec<u64>) -> u64 {
+    times.sort()
+    times[times.len() / 2]
+}
+
+/// If the loop only heard of something when it wakes by itself, everything would take 200 milliseconds.
+const SOON: u64 = 100_000_000
+
+@timeout(ms: 20000)
+test "a request goes through its guard to a worker and back" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, realm.board.Board.Live(realm.board.Settings { workers: 1 }),
+        realm.app.passwords.Passwords.Live(1), realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("me"), realm.pretend.Redis(false, false),
+        Quiet,
+    } {
+        let (listener, port) = gate()?
+        scope {
+            let server: std.tasks.Task<u8, std.tasks.NoError> = fork { runs(listener) }
+            let client = call(port, "")
+            let times: Vec<u64> = []
+            for _ in 0u64..5 {
+                // The second request came along with the first one, but it has to wait.
+                say(client, "${asks("p", "/api/v1/combat/logs")}$LIVE")
+                let guard = job("guard")
+                realm.pretend.rest(5)
+                let since = std.sys.Clock.now()
+                done(move guard, 200)
+                let action = job("action")
+                let nothing: Vec<u8> = []
+                assert realm.door.hear(client, mut nothing) == .Some(0)
+                done(move action, 200)
+                let both = hear(client, "{\"status\":\"ok\"}")
+                times.push(std.sys.Clock.now() - since)
+                assert both.starts_with("HTTP/1.1 200 OK\r\n") && both.contains("\r\n\r\n{\"n\":1}HTTP/1.1 200 OK\r\n")
+            }
+            assert middle(move times) < SOON
+            // This one doesn't get past the guard.
+            say(client, asks("p", "/api/v1/combat/logs"))
+            done(job("guard"), 403)
+            let refused = hear(client, "}}")
+            assert refused.starts_with("HTTP/1.1 403 ") && refused.contains("\"SEASON_ENDED\"")
+            std.sys.Signals.Test.inject(.Term)
+            go_home()
+            assert server.join_ok() == 0
+            realm.door.drop_socket(client)
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a page that asks again and again is signed in at once" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, realm.board.Board.Live(realm.board.Settings { workers: 1 }),
+        realm.app.passwords.Passwords.Live(1), realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("me"), realm.pretend.Redis(false, false),
+        Quiet,
+    } {
+        let (listener, port) = gate()?
+        scope {
+            let server: std.tasks.Task<u8, std.tasks.NoError> = fork { runs(listener) }
+            let times: Vec<u64> = []
+            for i in 0u64..5 {
+                let page = call(port, "GET /socket.io/?EIO=4&transport=polling HTTP/1.1\r\nhost: a\r\n\r\n")
+                let sid = realm.online.live.bridge.sid(hear(page, "}"))
+                // By then the loop has nothing more to do.
+                realm.pretend.rest(20)
+                let body = "40{\"token\":\"${token("p$i")}\"}"
+                let since = std.sys.Clock.now()
+                say(page, "POST /socket.io/?EIO=4&transport=polling&sid=$sid HTTP/1.1\r\nhost: a\r\ncontent-length: ${body.len()}\r\n\r\n$body")
+                done(job("member"), 200)
+                times.push(std.sys.Clock.now() - since)
+                assert hear(page, "ok").starts_with("HTTP/1.1 200 OK\r\n")
+                realm.door.drop_socket(page)
+            }
+            assert middle(move times) < SOON
+            std.sys.Signals.Test.inject(.Term)
+            go_home()
+            assert server.join_ok() == 0
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "whoever has asked before the signal to stop still gets the answer" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, realm.board.Board.Live(realm.board.Settings { workers: 1 }),
+        realm.app.passwords.Passwords.Live(1), realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("me"), realm.pretend.Redis(false, false),
+        Quiet,
+    } {
+        let (listener, port) = gate()?
+        scope {
+            let server: std.tasks.Task<u8, std.tasks.NoError> = fork { runs(listener) }
+            // One only listens, one has its answer, and one still waits for it.
+            let stream = call(port, realm.door.OFFER.replace("?", "?EIO=4&"))
+            assert hear(stream, "}").starts_with("HTTP/1.1 101 ")
+            let idle = call(port, LIVE)
+            assert hear(idle, "}").starts_with("HTTP/1.1 200 ")
+            let client = call(port, asks("p", "/api/v1/turns"))
+            let action = job("action")
+            std.sys.Signals.Test.inject(.Term)
+            assert hear(idle, "").is_empty()
+            let _ = hear(stream, "")
+            assert !is_open(port)
+            done(move action, 200)
+            let last = hear(client, "")
+            assert last.starts_with("HTTP/1.1 200 ") && last.contains("\r\nconnection: close\r\n") && last.ends_with("\r\n\r\n{\"n\":1}")
+            go_home()
+            assert server.join_ok() == 0
+            for raw in [stream, idle, client] { realm.door.drop_socket(raw) }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "the server doesn't wait for longer than twenty seconds until it stops" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Test, realm.board.Board.Live(realm.board.Settings { workers: 1 }),
+        realm.app.passwords.Passwords.Live(1), realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("me"), realm.pretend.Redis(false, false),
+        Quiet,
+    } {
+        let (listener, port) = gate()?
+        scope {
+            let server: std.tasks.Task<u8, std.tasks.NoError> = fork { runs(listener) }
+            let client = call(port, asks("p", "/api/v1/turns"))
+            let action = job("action")
+            std.sys.Signals.Test.inject(.Term)
+            while is_open(port) { realm.pretend.rest(5) }
+            std.sys.Clock.Test.advance(std.time.nanos(FAREWELL - 1_000_000))
+            // The loop has looked at its clock by now, at the latest after 200 milliseconds.
+            realm.pretend.rest(300)
+            let nothing: Vec<u8> = []
+            assert realm.door.hear(client, mut nothing) == .Some(0) && realm.board.Board.is_open()
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            assert server.join_ok() == 1
+            done(move action, 200)
+            realm.door.drop_socket(client)
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "nobody waits for a worker for longer than the patience of the board" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live,
+        realm.board.Board.Live(realm.board.Settings { workers: 1, places: 1, patience: 1_000_000_000 }), realm.app.passwords.Passwords.Live(1),
+        realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("me"), realm.pretend.Redis(false, false), Quiet,
+    } {
+        let (listener, port) = gate()?
+        scope {
+            let server: std.tasks.Task<u8, std.tasks.NoError> = fork { runs(listener) }
+            let first = call(port, asks("p", "/api/v1/turns"))
+            realm.pretend.rest(50)
+            // The board has no place for this one.
+            let second = call(port, asks("q", "/api/v1/turns"))
+            let refused = hear(second, "}}")
+            let nothing: Vec<u8> = []
+            assert realm.door.hear(first, mut nothing) == .Some(0)
+            for answer in [move refused, hear(first, "}}")] {
+                assert answer.starts_with("HTTP/1.1 503 ") && answer.contains("\r\nretry-after: 1\r\n") && answer.contains("\"BUSY\"")
+            }
+            std.sys.Signals.Test.inject(.Int)
+            go_home()
+            assert server.join_ok() == 0
+            for raw in [first, second] { realm.door.drop_socket(raw) }
+        }
+    }
+}
