@@ -9,11 +9,14 @@ same settings and writes the same lines, except for the [differences](README.md#
 
 ## Build the image
 
-Build the compiler first, see [Build](README.md#build). Then, from the root of this repository:
+In the root of this repository:
 
 ```bash
-docker build -t realm-blood -f tools/docker/Dockerfile.hosting server
+docker build -t realm-blood .
 ```
+
+This fetches the compiler, builds the server and needs nothing else, so a host that builds from Git can do it too. With two
+processors the server alone took three minutes and 1.4 GB of memory. We haven't tried it at any host yet.
 
 The image holds the program, the C library, the public certificates of the base image and the licences, together 25 MB. It has no
 shell. Build it again from a newer base image now and then, because the certificates get old.
@@ -59,7 +62,8 @@ They share the database and the Redis. Accounts, items, chat and fights are the 
 
    `/health/ready` answers 200 when the database does. `docker stop` lets the server finish what it has begun, for 20 seconds at
    most. Then it exits with 0.
-5. Say something in the world chat on both websites. Both have to show it.
+5. Say something in the world chat on both websites. Both have to show it. If they don't, compare the `REDIS_URL` of both. A
+   Rattle server also needs `SHARED_WORLD=1`.
 
 It keeps up to 4,096 visitors, each with an open file, and has about 20 threads, or 36 with browser push. A pinned note is forgotten
 when a server restarts. The page [One world, several servers](https://github.com/Clar17y/PocketRealm-Rattle/blob/main/realm/online/SHARED.md)
