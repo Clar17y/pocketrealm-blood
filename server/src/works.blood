@@ -281,7 +281,7 @@ fn Tx.strict(mut me: Tx) needs { realm.sql.Database } fails { Fault } {
 /// Does something that may be refused. Then only this step is undone, and the answer is `.None`. Return messages and
 /// entries of a settlement from the step, and add them only on `.Some`.
 fn Tx.aside<T>(mut me: Tx, step: (mut Tx) -> Result<T, Fault>) -> Option<T>
-    needs { realm.sql.Database, realm.parts.rounds.orders.Book, realm.parts.office.wheel.Drawn, std.sys.Stdio } fails { Fault } {
+    needs { Log, realm.sql.Database, realm.parts.rounds.orders.Book, realm.parts.office.wheel.Drawn, std.sys.Stdio } fails { Fault } {
     if me.alone { fail .BadRow }
     let _ = me.ask("SAVEPOINT optional_step", [])?
     let later = me.later.len()
@@ -303,8 +303,8 @@ fn Tx.aside<T>(mut me: Tx, step: (mut Tx) -> Result<T, Fault>) -> Option<T>
 }
 
 /// Logs a refusal that the answer hides. The line has the state and the fixed statement, never a value.
-fn Tx.refused(me: Tx, what: str, error: realm.sql.Trouble) needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("$what refused ${state(error)} ${me.last()}")
+fn Tx.refused(me: Tx, what: str, error: realm.sql.Trouble) needs { Log, std.sys.Stdio } {
+    if enabled(ERROR) { std.sys.Stdio.eprintln("$what refused ${state(error)} ${me.last()}") }
 }
 
 // Actions

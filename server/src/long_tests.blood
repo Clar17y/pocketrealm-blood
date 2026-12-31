@@ -1,0 +1,84 @@
+/// What grows with the number of players or with the size of a request. One task does all of this for everybody, so it
+/// must never take long. Each test has much more time than it needs, and much less than a list would take that moves or
+/// copies everything for each step.
+namespace realm.long
+
+/// The numbers below 65,536 in a scattered order.
+fn scattered(i: u64) -> u64 { i * 40_503 % 65_536 }
+
+@timeout(ms: 5000)
+test "a full book of chat limits is cleaned at once" {
+    let rates = realm.app.chat.Rates.default()
+    for i in 0..realm.app.chat.MOST { assert rates.admits("p${scattered(i)}", "world", i % 2 * 5_000) }
+    // Everybody still has to wait, so there is no place.
+    assert !rates.admits("new", "world", 0)
+    // Now only one half has to.
+    assert rates.admits("new", "world", 5_000) && !rates.admits("p${scattered(1)}", "world", 5_000) && rates.admits("p0", "world", 5_000)
+    assert rates.a.len() == realm.app.chat.MOST / 2 + 2
+}
+
+@timeout(ms: 5000)
+test "many keys wait for Redis" {
+    provide { std.sys.Clock.Test } {
+        let queue = realm.link.queue.Queue.default()
+        let now = realm.carry.Instant.now()
+        for i in 0..realm.link.queue.KEYS / realm.link.queue.PLACES {
+            for j in 0..realm.link.queue.PLACES {
+                queue.put(now, realm.link.command(["DEL", "k${scattered(i * realm.link.queue.PLACES + j)}"]))
+            }
+            queue.again(now)
+        }
+        assert queue.waiting.is_empty() && queue.keys.len() == realm.link.queue.KEYS
+        let count: u64 = 0
+        let last: Vec<u8> = []
+        while !queue.is_empty() {
+            for words in queue.batch(now) {
+                for i in 1u64..words.len() {
+                    assert last < words[i]
+                    last = words[i].clone()
+                    count += 1
+                }
+            }
+        }
+        assert count == realm.link.queue.KEYS
+    }
+}
+
+@timeout(ms: 5000)
+test "many addresses knock at the same door" {
+    let counters = realm.online.limits.Counters.new(16_384)
+    for i in 0u64..100_000 {
+        let ip = realm.carry.Wide { hi: 0, lo: scattered(i) + i / 65_536 * 65_536 }
+        assert counters.count(i, ip, "all", 2, 900).allowed
+    }
+    assert counters.groups[0].windows.len() == 16_384
+    // The last ones are still known, the first ones no longer.
+    let (first, last) = (realm.carry.Wide { hi: 0, lo: scattered(0) }, realm.carry.Wide { hi: 0, lo: scattered(99_999) + 65_536 })
+    assert counters.count(100_000, last, "all", 2, 900).remaining == 0 && counters.count(100_000, first, "all", 2, 900).remaining == 1
+}
+
+@timeout(ms: 8000)
+test "many pages are open" {
+    let hub = realm.online.live.Hub.new(4_000, realm.carry.list(b"test"))
+    let time = realm.online.live.Time { elapsed: 0, unix: 100_000 }
+    let strangers = realm.online.live.STRANGERS
+    for i in 0u64..3_000 {
+        let _ = hub.step(time, .Open { ticket: i, address: realm.carry.wide(scattered(i)), websocket: true, sid: "s$i", socket: "n$i" })
+        if i + strangers >= 3_000 { continue }
+        let actor = realm.jwt.Claims { account: "a", player: "p$i", username: "u", season: .None, role: "player", name: .None }
+        let _ = hub.step(time, .Bytes(i, realm.online.live.bridge.masked("40{\"token\":\"${std.text.from_utf8_lossy(realm.jwt.issue(actor, 100, 900, b"test"))}\"}")))
+    }
+    assert hub.count() == 3_000
+    let rooms: u64 = 0
+    for _ in 0..300 { rooms = hub.rooms().len() }
+    assert rooms > 3_000 - strangers
+    for _ in 0..100 { hub.evict() }
+    assert hub.count() == 2_900
+}
+
+@timeout(ms: 2000)
+test "a path of many parts has no route" {
+    for path in [std.text.repeat("/", 16_000), std.text.repeat("/a", 8_000), "/api/v1/${std.text.repeat("a/", 8_000)}"] {
+        for _ in 0..200 { assert realm.api.routes.find(.Get, path) is .None }
+    }
+}

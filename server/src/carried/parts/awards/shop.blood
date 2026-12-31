@@ -110,7 +110,7 @@ fn realm.parts.awards.Awards.shop_purchase(
     me: realm.parts.awards.Awards, mut tx: realm.works.Tx, item_id: str, target_zone_id: Option<str>,
     target_mob_template_id: Option<str>, target_contract_id: Option<str>,
 ) -> realm.works.Done
-    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     let player = me.player()?
     let q = "${realm.rows.quests.shop_items.TABLE.select()} WHERE id=$1::text"
     let item_rows = tx.ask(q, [.Some(item_id.clone())])?
@@ -189,7 +189,7 @@ fn realm.parts.awards.Awards.apply_effect(
     item: realm.rows.quests.shop_items.ShopItem, target_zone_id: Option<str>,
     target_mob_template_id: Option<str>, target_contract_id: Option<str>,
 ) -> Outcome
-    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     match item.key {
         "attribute_reset_scroll" => me.apply_attribute_reset(mut tx, player)?
         "talent_reset_scroll" => me.apply_talent_reset(mut tx, player)?
@@ -512,7 +512,7 @@ fn realm.parts.awards.Awards.apply_contract_reroll(
 fn realm.parts.awards.Awards.apply_prestige_title(
     me: realm.parts.awards.Awards, mut tx: realm.works.Tx, player: str, achievement_id: str,
 ) -> Outcome
-    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     let now = realm.parts.awards.now_ms(tx)?
     let _ = tx.ask(
         "INSERT INTO player_achievements(player_id,achievement_id,unlocked_at) VALUES($1::text,$2::text,(TIMESTAMP 'epoch'+($3::bigint/86400000)*INTERVAL '1 day'+($3::bigint%86400000)*INTERVAL '1 ms')) ON CONFLICT (player_id,achievement_id) DO NOTHING",

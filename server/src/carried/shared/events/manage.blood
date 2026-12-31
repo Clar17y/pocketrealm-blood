@@ -197,7 +197,7 @@ fn spawn(
 fn ended(
     mut tx: realm.works.Tx, kind: str, channel: str, line: str, mut live: Vec<realm.works.Live>,
 )
-    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     match try realm.shared.news.system(mut tx, kind, channel, line, false, mut live) {
         .Err(.Db(error)) if !tx.shared() && realm.works.Failure.of(error, "").state == "25001" => {
             tx.refused("optional step", error)
@@ -212,7 +212,7 @@ fn ended(
 fn expire_stale(
     mut tx: realm.works.Tx, mut live: Vec<realm.works.Live>,
 ) -> Vec<realm.shared.events.Event>
-    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     let now = time_ms(tx.now)?
     let stale = read_with_zone(
         mut tx,

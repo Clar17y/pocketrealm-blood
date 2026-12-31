@@ -18,8 +18,6 @@ const LONGEST: u64 = 4_000_000_000
 const FAREWELL: u64 = 1_000_000_000
 /// Whoever has less time for a connection or a question may fail although Redis is well.
 const ENOUGH: u64 = 100_000_000
-/// A connection that has waited longer first has to show that it still works.
-const FRESH: u64 = 1_000_000_000
 /// For a new listening connection until it hears everything.
 const HEARING: u64 = 5_000_000_000
 /// If the listening task has heard nothing for so long, the sending task says something to it.
@@ -113,8 +111,38 @@ fn config(address: realm.link.address.Address) -> redis.Config {
 
 fn arguments(words: [Vec<u8>]) -> Vec<redis.Arg> { [redis.Arg.Bytes(word.clone()) for word in words] }
 
+/// A connection, the number of its socket, and since when it waits for the next question.
+linear struct Line { client: redis.Client, socket: i32, since: u64 }
+
+fn Line.close(move me: Line) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let Line { client, .. } = move me
+    client.close()
+}
+
+/// The package keeps its socket to itself. This knows which one it has opened.
+shareable service Socket {
+    fn opened(number: i32);
+    fn number() -> i32;
+}
+
+layer Socket.Live: Socket {
+    let last: std.sync.Atomic<i32> = std.sync.Atomic.new(-1)
+
+    fn opened(number: i32) { last.store(number, .SeqCst) }
+    fn number() -> i32 { last.load(.SeqCst) }
+}
+
+layer Seen: std.sys.Net needs { std.sys.Net, Socket } {
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Net.connect(addr, timeout)?
+        Socket.opened(fd.borrow().raw_fd())
+        fd
+    }
+    ..
+}
+
 /// A new connection that has signed in.
-fn open(config: redis.Config, end: u64) -> redis.Client needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls } fails { Trouble } {
+fn open(config: redis.Config, end: u64) -> Line needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls } fails { Trouble } {
     let addresses = realm.names.addresses(config.host, end) ?? fail .Late
     let problem: Trouble = .Nobody
     for i in 0..addresses.len() {
@@ -122,7 +150,7 @@ fn open(config: redis.Config, end: u64) -> redis.Client needs { Wire, realm.http
         let now = std.sys.Clock.now()
         let until = now + end.saturating_sub(now) / (addresses.len() - i)
         match move enter(config, addresses[i], until) {
-            .Ok(client) => return move client
+            .Ok(line) => return move line
             .Err(why) => {
                 // Whoever refuses the password speaks for all addresses.
                 if why is .Password(_) { fail why.clone() }
@@ -133,15 +161,15 @@ fn open(config: redis.Config, end: u64) -> redis.Client needs { Wire, realm.http
     fail problem
 }
 
-fn enter(config: redis.Config, address: str, end: u64) -> Result<redis.Client, Trouble> needs { Wire, realm.https.Trust, tls.Tls } {
+fn enter(config: redis.Config, address: str, end: u64) -> Result<Line, Trouble> needs { Wire, realm.https.Trust, tls.Tls } {
     let left = end.saturating_sub(std.sys.Clock.now()) / MILLI
     if left == 0 { return .Err(.Late) }
     let config = config.clone()
     config.connect_timeout_ms = left
     let roots = realm.https.authorities(!(config.tls is .Disable))
-    provide { realm.sql.Until(end), realm.names.One(address.clone()) } {
+    provide { realm.sql.Until(end), realm.names.One(address.clone()), Socket.Live, Seen } {
         match move try redis.Client.connect_with_roots(config, move roots) {
-            .Ok(client) => Result<redis.Client, Trouble>.Ok(move client)
+            .Ok(client) => Result<Line, Trouble>.Ok(Line { client: move client, socket: Socket.number(), since: 0 })
             .Err(error) => .Err(trouble(error, true, std.sys.Clock.now() >= end))
         }
     }
@@ -174,9 +202,9 @@ fn cannot(why: str) -> realm.carry.Why { realm.carry.Why { text: "Cannot use the
 /// Its version, if this is a Redis that the server can use.
 fn greet(config: redis.Config, end: u64) -> (u32, u32) needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls } fails { Trouble } {
     provide { realm.sql.Until(end) } {
-        let client = open(config, end)?
-        let found = try hello(mut client, end)
-        client.close()
+        let line = open(config, end)?
+        let found = try hello(mut line.client, end)
+        line.close()
         found?
     }
 }
@@ -207,12 +235,9 @@ fn version(info: [u8]) -> Option<(u32, u32)> {
 
 // The connections that questions and notices share
 
-/// A connection that waits for the next question.
-linear struct Idle { client: redis.Client, since: u64 }
-
 struct Pool {
     // The one that has waited longest comes first. The last one is used first, so the others grow old.
-    idle: Vec<Idle>,
+    idle: Vec<Line>,
     /// Until then nobody asks.
     rest: u64,
     away: bool,
@@ -220,19 +245,20 @@ struct Pool {
 }
 
 /// What somebody finds who needs a connection.
-linear enum Found { Resting, Ready(Idle), Nothing }
+linear enum Found { Resting, Ready(Line), Nothing }
 
 fn Pool.take(mut me: Pool, now: u64, last: bool) -> Found {
     if !last && now < me.rest { return .Resting }
     match move me.idle.try_pop() {
-        .Some(idle) => .Ready(move idle)
+        .Some(line) => .Ready(move line)
         .None => .Nothing
     }
 }
 
 /// After a complete answer. Says whether Redis was away until now.
-fn Pool.give(mut me: Pool, move client: redis.Client, now: u64) -> bool {
-    me.idle.push(Idle { client: move client, since: now })
+fn Pool.give(mut me: Pool, move line: Line, now: u64) -> bool {
+    line.since = now
+    me.idle.push(move line)
     // Another connection can have failed in the meantime.
     let is_back = me.away && me.rest <= now
     if is_back { me.away = false }
@@ -241,7 +267,7 @@ fn Pool.give(mut me: Pool, move client: redis.Client, now: u64) -> bool {
 
 /// What a failure means for the others: words for the log, and connections that nobody should use any more. `short` if it
 /// had hardly any time for itself. That says nothing about Redis.
-fn Pool.lose(mut me: Pool, why: Trouble, short: bool, now: u64) -> (Option<str>, Vec<Idle>) {
+fn Pool.lose(mut me: Pool, why: Trouble, short: bool, now: u64) -> (Option<str>, Vec<Line>) {
     let words: Option<str> = match why {
         .Resting => .None
         .Late if short => .None
@@ -253,39 +279,50 @@ fn Pool.lose(mut me: Pool, why: Trouble, short: bool, now: u64) -> (Option<str>,
         }
         _ => {
             me.rest = now.saturating_add(REST)
-            let old = std.mem.replace(mut me.idle, Vec.new_linear<Idle>())
+            let old = std.mem.replace(mut me.idle, Vec.new_linear<Line>())
             let is_new = !std.mem.replace(mut me.away, true)
             return (if is_new { .Some("Redis is away.") } else { .None }, move old)
         }
     }
-    (move words, Vec.new_linear<Idle>())
+    (move words, Vec.new_linear<Line>())
 }
 
 /// Takes out what nobody has used for a minute.
-fn Pool.sweep(mut me: Pool, now: u64) -> Vec<Idle> {
-    let all = std.mem.replace(mut me.idle, Vec.new_linear<Idle>())
-    let old = Vec.new_linear<Idle>()
-    for idle in move all {
-        if now.saturating_sub(idle.since) >= IDLE { old.push(move idle) } else { me.idle.push(move idle) }
+fn Pool.sweep(mut me: Pool, now: u64) -> Vec<Line> {
+    let all = std.mem.replace(mut me.idle, Vec.new_linear<Line>())
+    let old = Vec.new_linear<Line>()
+    for line in move all {
+        if now.saturating_sub(line.since) >= IDLE { old.push(move line) } else { me.idle.push(move line) }
     }
     old
 }
 
-fn close_all(move old: Vec<Idle>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
-    for idle in move old {
-        let Idle { client, .. } = move idle
-        client.close()
-    }
+fn close_all(move old: Vec<Line>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    for line in move old { line.close() }
 }
 
 /// Redis owes nothing between two commands. Whatever is here would count for the next one, and it may have ended the
 /// connection, for example because it began anew.
-fn is_quiet(mut client: redis.Client, waited: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    waited < FRESH || (try client.cmd([.Str("PING")])) is .Ok(.SimpleString("PONG"))
+fn is_quiet(mut line: Line, secure: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if ((try says_nothing(line.socket)).ok() ?? false) { return true }
+    // Inside TLS a ticket for the next connection may come at any time. The package keeps it to itself.
+    secure && (try line.client.cmd([.Str("PING")])) is .Ok(.SimpleString("PONG"))
+}
+
+/// Looks without a wait.
+fn says_nothing(socket: i32) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let events: Vec<std.sys.PollEvent> = []
+    let count: Result<u64, std.sys.IoError> = try {
+        std.sys.Poll.register(mut poller, socket, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        .Ok(std.sys.Poll.wait(mut poller, mut events, .Some(0))?)
+    } catch { error => .Err(error) }
+    std.sys.Poll.close(mut poller)?
+    count? == 0
 }
 
 /// `last` is for the server that stops. It has no time to rest.
-fn take(config: redis.Config, pool: std.sync.Shared<std.sync.Mutex<Pool>>, end: u64, last: bool) -> redis.Client
+fn take(config: redis.Config, pool: std.sync.Shared<std.sync.Mutex<Pool>>, end: u64, last: bool) -> Line
     needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls } fails { Trouble } {
     loop {
         let now = std.sys.Clock.now()
@@ -293,10 +330,9 @@ fn take(config: redis.Config, pool: std.sync.Shared<std.sync.Mutex<Pool>>, end: 
         match move pool.with_mutex({ mut pool => pool.take(now, last) }) {
             .Resting => fail .Resting
             .Nothing => return open(config, end)?
-            .Ready(idle) => {
-                let Idle { client, since } = move idle
-                if is_quiet(mut client, now.saturating_sub(since)) { return client }
-                client.close()
+            .Ready(line) => {
+                if is_quiet(mut line, !(config.tls is .Disable)) { return line }
+                line.close()
                 if std.sys.Clock.now() >= end { fail .Late }
             }
         }
@@ -304,18 +340,18 @@ fn take(config: redis.Config, pool: std.sync.Shared<std.sync.Mutex<Pool>>, end: 
 }
 
 /// Only after a complete answer somebody else gets the connection.
-fn give(pool: std.sync.Shared<std.sync.Mutex<Pool>>, move client: redis.Client)
+fn give(pool: std.sync.Shared<std.sync.Mutex<Pool>>, move line: Line)
     needs { Wire, tls.Tls, realm.works.Log, std.sys.Stdio } {
     let now = std.sys.Clock.now()
-    let slot: Option<redis.Client> = .Some(move client)
+    let slot: Option<Line> = .Some(move line)
     let is_back = pool.with_mutex({ mut pool =>
         match move std.mem.replace(mut slot, .None) {
-            .Some(client) => pool.give(move client, now)
+            .Some(line) => pool.give(move line, now)
             .None => false
         }
     })
     match move slot {
-        .Some(client) => client.close()
+        .Some(line) => line.close()
         .None => ()
     }
     if is_back { realm.app.warn("Redis is back.") }
@@ -335,20 +371,20 @@ fn question(config: redis.Config, pool: std.sync.Shared<std.sync.Mutex<Pool>>, w
     needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls, realm.works.Log, std.sys.Stdio } fails { realm.link.Away } {
     let end = std.sys.Clock.now().saturating_add(within)
     provide { realm.sql.Until(end) } {
-        let client = take(config, pool, end, false) catch {
+        let line = take(config, pool, end, false) catch {
             why => {
                 lose(pool, why, within < ENOUGH)
                 fail realm.link.Away {}
             }
         }
-        let answer = try exchange(mut client, words, end)
+        let answer = try exchange(mut line.client, words, end)
         match move answer {
             .Ok(answer) => {
-                give(pool, move client)
+                give(pool, move line)
                 answer
             }
             .Err(why) => {
-                client.close()
+                line.close()
                 lose(pool, why, within < ENOUGH)
                 fail realm.link.Away {}
             }
@@ -379,17 +415,17 @@ fn publish(
 ) needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls, realm.works.Log, std.sys.Stdio } {
     let end = std.sys.Clock.now().saturating_add(realm.link.PATIENCE)
     provide { realm.sql.Until(end) } {
-        let client = take(config, pool, end, false) catch {
+        let line = take(config, pool, end, false) catch {
             why => {
                 lose(pool, why, false)
                 put(queue, news, move words)
                 return
             }
         }
-        match move try exchange(mut client, words, end) {
-            .Ok(_) => give(pool, move client)
+        match move try exchange(mut line.client, words, end) {
+            .Ok(_) => give(pool, move line)
             .Err(why) => {
-                client.close()
+                line.close()
                 lose(pool, why, false)
                 queue.with_mutex({ mut queue => queue.lost = queue.lost.saturating_add(1) })
             }
@@ -428,7 +464,7 @@ fn post(
 ) -> Option<Trouble> needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls, realm.works.Log, std.sys.Stdio } {
     let end = std.sys.Clock.now().saturating_add(NOTICES)
     provide { realm.sql.Until(end) } {
-        let client = take(config, pool, end, last) catch {
+        let line = take(config, pool, end, last) catch {
             why => {
                 lose(pool, why, false)
                 return .Some(why.clone())
@@ -438,7 +474,7 @@ fn post(
         batch = queue.with_mutex({ mut queue => queue.batch(now) })
         let pipeline = redis.Pipeline.new()
         for words in batch { pipeline.cmd(arguments(words)) }
-        let why: Trouble = match move try client.exec_pipeline(move pipeline) {
+        let why: Trouble = match move try line.client.exec_pipeline(move pipeline) {
             .Ok(answers) => {
                 let refused: Vec<Vec<Vec<u8>>> = []
                 let why: Option<Trouble> = .None
@@ -449,7 +485,7 @@ fn post(
                     }
                 }
                 let .Some(why) = why else {
-                    give(pool, move client)
+                    give(pool, move line)
                     return .None
                 }
                 batch = move refused
@@ -457,7 +493,7 @@ fn post(
             }
             .Err(error) => trouble(error, false, std.sys.Clock.now() >= end)
         }
-        client.close()
+        line.close()
         lose(pool, why, false)
         .Some(move why)
     }
@@ -550,7 +586,7 @@ layer Live(config: redis.Config, secret: [u8; 32]): realm.link.Redis needs { Wir
 }
 
 fn new_pool() -> std.sync.Shared<std.sync.Mutex<Pool>> {
-    std.sync.Shared.new_mutex(Pool { idle: Vec.new_linear<Idle>(), rest: 0, away: false, refused: .None })
+    std.sync.Shared.new_mutex(Pool { idle: Vec.new_linear<Line>(), rest: 0, away: false, refused: .None })
 }
 
 fn end_pool(move pool: std.sync.Shared<std.sync.Mutex<Pool>>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
@@ -616,7 +652,7 @@ fn word(items: [redis.Value]) -> Option<Word> {
 fn join(config: redis.Config, pattern: str, channels: [str]) -> redis.Client needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls } fails { Trouble } {
     let end = std.sys.Clock.now().saturating_add(HEARING)
     provide { realm.sql.Until(end) } {
-        let client = open(config, end)?
+        let Line { client, .. } = open(config, end)?
         let names: Vec<redis.Arg> = [.Str("SUBSCRIBE")]
         for name in channels { names.push(.Str(name.clone())) }
         // Each waits for all confirmations. A message that comes between them waits for `next_push`.

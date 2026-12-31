@@ -221,6 +221,27 @@ test "a listener hears only messages" {
     assert word([.Bulk(std.bytes.of_str("message")), .Null, .Null]) == .None
 }
 
+test "a connection says at once whether something has come" {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live } {
+        let listener = realm.pretend.port()?
+        defer std.sys.Net.close_quiet(move listener)
+        let place = std.sys.SocketAddr.from_ip(std.sys.IpAddr.parse("127.0.0.1")?, std.sys.Net.local_port(listener)?)
+        for said in ["+OK\r\n", ""] {
+            let ours = std.sys.Net.connect(place, .None)?
+            defer std.sys.Net.close_quiet(move ours)
+            let theirs = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move theirs)
+            assert says_nothing(ours.borrow().raw_fd())?
+            // Words, or the end of the connection.
+            if said.is_empty() { std.sys.Net.shutdown_write(theirs)? } else { let _ = realm.pretend.tell(theirs, said) }
+            realm.pretend.rest(20)
+            assert !says_nothing(ours.borrow().raw_fd())?
+        }
+        // One that is closed says nothing at all.
+        assert (try says_nothing(-1)).is_err()
+    }
+}
+
 test "questions share a connection" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, World } {
         let listener = realm.pretend.port()?
@@ -235,15 +256,12 @@ test "questions share a connection" {
             assert get(config, pool, "a") == .Ok(.Text(std.bytes.of_str("x")))
             assert get(config, pool, "b") == .Ok(.Nothing)
             assert realm.pretend.told() == "AUTH pw, GET a, GET b"
-            // It has waited for a while, so it has to show that it still works.
-            std.sys.Clock.Test.advance(std.time.seconds(1))
+            // Redis ends this one after its answer, so the next question goes to another one. Nobody hears of that.
+            Script.add(Rule { begins: "GET c", reply: .Last(":1\r\n") })
             assert get(config, pool, "c") == .Ok(.Number(1))
-            assert realm.pretend.told() == "PING, GET c"
-            // It doesn't, so the question goes to another one. Nobody hears of that.
-            std.sys.Clock.Test.advance(std.time.seconds(1))
-            Script.add(Rule { begins: "PING", reply: .Last("") })
+            realm.pretend.rest(20)
             assert get(config, pool, "d") == .Ok(.Number(1))
-            assert realm.pretend.told() == "PING, AUTH pw, GET d"
+            assert realm.pretend.told() == "GET c, AUTH pw, GET d"
             // A refusal ends the connection. Its words can hold a secret, so only the code is for the log, once a minute.
             for _ in 0..2 {
                 say("GET e", "-OOM secret\r\n")
@@ -492,8 +510,8 @@ test "the start waits for a Redis that begins at the same time" {
 
 /// A name with several addresses.
 layer Addresses(all: Vec<str>): realm.names.Names {
-    fn find(name: str, end: u64) -> Option<Vec<str>> { .Some(all.clone()) }
-    fn work() {}
+    fn find(name: str, kind: realm.names.Kind, end: u64) -> Option<Vec<str>> { .Some(all.clone()) }
+    fn work(kind: realm.names.Kind) {}
 }
 
 /// Whether the Redis at one of these addresses lets us in within two seconds.

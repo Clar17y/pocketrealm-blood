@@ -226,22 +226,22 @@ fn Reading.answer(move me: Reading) -> Answer {
 
 // A service
 
-struct Host { reach: Reach, is_own: bool, host: str, port: u16, authority: str, name: tls.ServerName }
+struct Host { reach: Reach, kind: realm.names.Kind, host: str, port: u16, authority: str, name: tls.ServerName }
 
 /// The host and the path of an address in the settings.
-fn Host.own(url: str) -> Option<(Host, str)> { made(url, .Any, true) }
+fn Host.own(url: str) -> Option<(Host, str)> { made(url, .Any, .Own) }
 
 /// The host and the path of an address that a player has brought.
-fn Host.foreign(url: str, reach: Reach) -> Option<(Host, str)> { made(url, reach, false) }
+fn Host.foreign(url: str, reach: Reach) -> Option<(Host, str)> { made(url, reach, .Foreign) }
 
-fn made(url: str, reach: Reach, is_own: bool) -> Option<(Host, str)> {
+fn made(url: str, reach: Reach, kind: realm.names.Kind) -> Option<(Host, str)> {
     let (authority, host, port, path) = realm.online.https.pure.endpoint(url)?
     let name = (try tls.ServerName.parse(host)).ok()?
-    .Some((Host { reach, is_own, host: move host, port, authority: move authority, name: move name }, move path))
+    .Some((Host { reach, kind, host: move host, port, authority: move authority, name: move name }, move path))
 }
 
 /// All that a request asks the system for.
-layer Road = { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live }
+layer Road = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live }
 
 fn is_public(address: std.sys.IpAddr) -> bool {
     match address {
@@ -263,10 +263,10 @@ fn fits(reach: Reach, addresses: [std.sys.IpAddr]) -> bool {
 
 fn Host.addresses(me: Host, end: u64) -> Option<Vec<std.sys.IpAddr>> needs { Road, realm.names.Names } {
     if (try std.sys.IpAddr.parse(me.host)).ok() is .Some(address) { return .Some([address]) }
-    // Nobody keeps the answers for names that players bring. They have workers of their own.
-    let found: Vec<str> = if me.is_own { realm.names.Names.find(me.host, end)? } else { std.sys.Dns.resolve(me.host) ?? [] }
     let addresses: Vec<std.sys.IpAddr> = []
-    for text in found { if (try std.sys.IpAddr.parse(text)).ok() is .Some(address) { addresses.push(address) } }
+    for text in realm.names.Names.find(me.host, me.kind, end)? {
+        if (try std.sys.IpAddr.parse(text)).ok() is .Some(address) { addresses.push(address) }
+    }
     .Some(move addresses)
 }
 

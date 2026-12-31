@@ -130,7 +130,7 @@ fn realm.parts.battle.Battle.enter(
     mut me: realm.parts.battle.Battle, mut tx: realm.works.Tx, id: str, manual: bool,
     mut dues: realm.shared.settle.Dues,
 ) -> realm.works.Done
-    needs { realm.link.Redis, realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    needs { realm.link.Redis, realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     if me.order is .Some(o) && o.overlap && (find(mut tx, me.player, id)?).is_some() {
         return me.error(409, "ENCOUNTER_SITE_UNAVAILABLE", "Encounter site is no longer available")
     }
@@ -174,7 +174,7 @@ fn realm.parts.battle.Battle.begin(
     me: realm.parts.battle.Battle, mut tx: realm.works.Tx, id: str, manual: bool,
     mut dues: realm.shared.settle.Dues,
 ) -> realm.works.Done
-    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     let player = me.player
     let .Some(site) = find(mut tx, player, id)? else { return me.error(404, "NOT_FOUND", "Encounter site not found") }
     let hp = realm.shared.pools.hp(mut tx, player)? ?? fail .BadRow
@@ -260,7 +260,7 @@ fn realm.parts.battle.Battle.advance(
     me: realm.parts.battle.Battle, mut tx: realm.works.Tx, id: str, target: Option<f64>,
     mut dues: realm.shared.settle.Dues,
 ) -> realm.works.Done
-    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     let player = me.player
     if displaced(mut tx, player, id)? { return me.missing() }
     let .Some(room) = realm.parts.battle.session.Room.read(mut tx, player, id)? else {

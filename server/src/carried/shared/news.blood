@@ -22,7 +22,7 @@ fn announce(
     mut tx: realm.works.Tx, mut live: Vec<realm.works.Live>,
     save: (mut realm.works.Tx, mut Vec<realm.works.Live>) -> Result<(), realm.works.Fault>,
 )
-    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.sql.Database, std.sys.Stdio } fails { realm.works.Fault } {
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.sql.Database, realm.works.Log, std.sys.Stdio } fails { realm.works.Fault } {
     let saved = tx.aside({ mut tx =>
         let pending: Vec<realm.works.Live> = []
         save(mut tx, mut pending)?
@@ -35,7 +35,7 @@ fn system(
     mut tx: realm.works.Tx, channel_type: str, channel_id: str, message: str, activity: bool,
     mut live: Vec<realm.works.Live>,
 )
-    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     announce(mut tx, mut live, { mut tx, mut pending =>
         try { let _ = save_system(mut tx, channel_type, channel_id, message, activity, mut pending)? }
     })?
@@ -123,7 +123,7 @@ fn sentence(item: Activity) -> str {
 fn activity(
     mut tx: realm.works.Tx, item: Activity, mut live: Vec<realm.works.Live>,
 )
-    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     if !realm.shared.news.pure.is_activity_event_type(item.event_type) { fail .BadRow }
     let place = realm.shared.news.place(item)?
     announce(
@@ -214,7 +214,7 @@ fn rare_loot(
     mut tx: realm.works.Tx, player: str, username: str, zone: str, loot: [realm.json.Json],
     mut live: Vec<realm.works.Live>,
 )
-    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     let best: Option<(realm.json.Json, str, str)> = .None
     let rank: u32 = 1
     for drop in loot {

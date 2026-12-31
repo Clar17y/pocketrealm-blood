@@ -1,6 +1,11 @@
-/// The addresses of the hosts in the settings. The system looks up a name without a limit of time. So tasks of their own
-/// do that, and everybody who needs the name waits for the same answer. A name server that hangs holds up nobody else.
+/// The addresses of hosts. The system looks up a name without a limit of time. So tasks of their own do that, and everybody
+/// who needs the name waits for the same answer. A name server that hangs holds up nobody else.
 namespace realm.names
+
+/// Whether the settings name a host, or a player has brought it. Each kind has its own tasks, so no player can keep the
+/// server from its database.
+@derive(Copy, Eq)
+enum Kind { Own, Foreign }
 
 /// So long the last addresses can stand in for a lookup that takes too long, in nanoseconds.
 const KNOWN: u64 = 30_000_000_000
@@ -12,6 +17,9 @@ const LONGEST: u64 = 20_000_000
 
 struct Lookup {
     name: str,
+    kind: Kind,
+    /// So many questions wait for the answer.
+    waiting: u64,
     /// When the one began that is under way, and whether a task has it already.
     begun: Option<u64>,
     is_taken: bool,
@@ -41,34 +49,49 @@ fn Lookup.end(mut me: Lookup, move found: Vec<str>, now: u64) {
 
 struct Book { lookups: Vec<Lookup> }
 
-fn Book.place(mut me: Book, name: str) -> u64 {
-    if me.lookups.find_index({ x => x.name == name }) is .Some(i) { return i }
-    me.lookups.push(Lookup { name: name.clone(), begun: .None, is_taken: false, count: 0, found: [], ended: .None, took: 0 })
+fn Book.place(mut me: Book, name: str, kind: Kind) -> u64 {
+    if me.lookups.find_index({ x => x.kind == kind && x.name == name }) is .Some(i) { return i }
+    me.lookups.push(Lookup {
+        name: name.clone(), kind, waiting: 0, begun: .None, is_taken: false, count: 0, found: [], ended: .None, took: 0,
+    })
     me.lookups.len() - 1
 }
 
 /// What a question waits for.
 @derive(Copy)
-struct Wait { count: u64, spare: u64 }
+struct Wait { kind: Kind, count: u64, spare: u64 }
 
 /// A new answer always comes first, because the host may have moved. But if the last one took longer than this question
 /// can wait, or if the new one has been under way for so long, it gets only half of the time, and then the last one counts.
 /// The second part says that a task has something to do.
-fn Book.ask(mut me: Book, name: str, now: u64, end: u64) -> (Wait, bool) {
-    let i = me.place(name)
+fn Book.ask(mut me: Book, name: str, kind: Kind, now: u64, end: u64) -> (Wait, bool) {
+    let i = me.place(name, kind)
+    me.lookups[i].waiting += 1
     let is_new = me.lookups[i].begun.is_none()
     if is_new { me.lookups[i].begun = .Some(now) }
     let left = end.saturating_sub(now)
     let took = std.num.max(me.lookups[i].took, now.saturating_sub(me.lookups[i].begun ?? now))
     let spare = if took.saturating_add(ENOUGH) > left { left / 2 } else { 0 }
-    (Wait { count: me.lookups[i].count, spare }, is_new)
+    (Wait { kind, count: me.lookups[i].count, spare }, is_new)
+}
+
+/// Every question ends with this. Players can bring any number of names, so theirs stay only as long as somebody waits.
+fn Book.leave(mut me: Book, name: str, kind: Kind) {
+    let i = me.place(name, kind)
+    me.lookups[i].waiting = me.lookups[i].waiting.saturating_sub(1)
+    me.tidy(i)
+}
+
+fn Book.tidy(mut me: Book, i: u64) {
+    let x = me.lookups[i]
+    if x.kind == .Foreign && x.waiting == 0 && !x.is_taken { let _ = realm.carry.remove(mut me.lookups, i) }
 }
 
 /// What a look at the answer says.
 enum Look { Later, Late, Found(Vec<str>) }
 
 fn Book.look(mut me: Book, name: str, wait: Wait, now: u64, end: u64) -> Look {
-    let i = me.place(name)
+    let i = me.place(name, wait.kind)
     if me.lookups[i].count != wait.count { return .Found(me.lookups[i].found.clone()) }
     let left = end.saturating_sub(now)
     if left == 0 { return .Late }
@@ -77,9 +100,9 @@ fn Book.look(mut me: Book, name: str, wait: Wait, now: u64, end: u64) -> Look {
 }
 
 /// The next name for a task.
-fn Book.take(mut me: Book) -> Option<str> {
+fn Book.take(mut me: Book, kind: Kind) -> Option<str> {
     for i in 0..me.lookups.len() {
-        if me.lookups[i].begun.is_some() && !me.lookups[i].is_taken {
+        if me.lookups[i].kind == kind && me.lookups[i].begun.is_some() && !me.lookups[i].is_taken {
             me.lookups[i].is_taken = true
             return .Some(me.lookups[i].name.clone())
         }
@@ -87,51 +110,58 @@ fn Book.take(mut me: Book) -> Option<str> {
     .None
 }
 
-fn Book.end(mut me: Book, name: str, move found: Vec<str>, now: u64) {
-    let i = me.place(name)
+fn Book.end(mut me: Book, name: str, kind: Kind, move found: Vec<str>, now: u64) {
+    let i = me.place(name, kind)
     me.lookups[i].end(move found, now)
+    me.tidy(i)
 }
 
 shareable service Names {
-    /// Every address of a host in the settings. An empty list says that nobody knows the name, `.None` that there is no
-    /// answer in time.
-    fn find(name: str, end: u64) -> Option<Vec<str>>;
-    /// Looks names up until somebody cancels the task.
-    fn work();
+    /// Every address of a host. An empty list says that nobody knows the name, `.None` that there is no answer in time.
+    fn find(name: str, kind: Kind, end: u64) -> Option<Vec<str>>;
+    /// Looks up names of this kind until somebody cancels the task.
+    fn work(kind: Kind);
 }
 
 layer Names.Live: Names needs { std.sys.Clock, std.sys.Dns } {
     let book: std.sync.Shared<std.sync.Mutex<Book>> = no_book()
     // One signal wakes one task. A signal too many only makes somebody look once more.
-    let news: std.sync.Channel<bool> = signals()
-    defer end_signals(move news)
+    let own: std.sync.Channel<bool> = signals()
+    defer end_signals(move own)
+    let foreign: std.sync.Channel<bool> = signals()
+    defer end_signals(move foreign)
 
-    fn find(name: str, end: u64) -> Option<Vec<str>> {
+    fn find(name: str, kind: Kind, end: u64) -> Option<Vec<str>> {
         let start = std.sys.Clock.now()
-        let (wait, is_new) = book.with_mutex({ mut book => book.ask(name, start, end) })
-        if is_new { let _ = news.try_send(true) }
+        let (wait, is_new) = book.with_mutex({ mut book => book.ask(name, kind, start, end) })
+        if is_new { let _ = if kind == .Own { own.try_send(true) } else { foreign.try_send(true) } }
         let nap = SHORTEST
-        loop {
+        let found: Option<Vec<str>> = loop {
             let now = std.sys.Clock.now()
             match move book.with_mutex({ mut book => book.look(name, wait, now, end) }) {
-                .Found(addresses) => return .Some(move addresses)
-                .Late => return .None
+                .Found(addresses) => break .Some(move addresses)
+                .Late => break .None
                 .Later => std.sys.Clock.sleep(std.time.nanos(std.num.min(nap, end.saturating_sub(now))))
             }
             nap = std.num.min(nap * 2, LONGEST)
         }
+        book.with_mutex({ mut book => book.leave(name, kind) })
+        found
     }
 
-    fn work() {
+    fn work(kind: Kind) {
         while true {
-            match move book.with_mutex({ mut book => book.take() }) {
+            match move book.with_mutex({ mut book => book.take(kind) }) {
                 .Some(name) => {
                     let found: Vec<str> = std.sys.Dns.resolve(name) ?? []
                     let now = std.sys.Clock.now()
                     let found: Option<Vec<str>> = .Some(move found)
-                    book.with_mutex({ mut book => book.end(name, found.take() ?? [], now) })
+                    book.with_mutex({ mut book => book.end(name, kind, found.take() ?? [], now) })
                 }
-                .None => if (try news.recv()).is_err() { return }
+                .None => {
+                    let is_over = if kind == .Own { (try own.recv()).is_err() } else { (try foreign.recv()).is_err() }
+                    if is_over { return }
+                }
             }
         }
     }
@@ -145,13 +175,13 @@ fn end_signals(move news: std.sync.Channel<bool>) { std.sync.Channel.release(mov
 
 /// For the start and for short commands, when there are no tasks yet. Whoever asks looks the name up and waits.
 layer Names.Direct: Names needs { std.sys.Dns } {
-    fn find(name: str, end: u64) -> Option<Vec<str>> { .Some(std.sys.Dns.resolve(name) ?? []) }
-    fn work() {}
+    fn find(name: str, kind: Kind, end: u64) -> Option<Vec<str>> { .Some(std.sys.Dns.resolve(name) ?? []) }
+    fn work(kind: Kind) {}
 }
 
-/// All addresses of a host, which may be an address itself. None if there is no answer until `end`.
+/// All addresses of a host in the settings, which may be an address itself. None if there is no answer until `end`.
 fn addresses(host: str, end: u64) -> Option<Vec<str>> needs { Names } {
-    if (try std.sys.IpAddr.parse(host)).is_ok() { .Some([host.clone()]) } else { Names.find(host, end) }
+    if (try std.sys.IpAddr.parse(host)).is_ok() { .Some([host.clone()]) } else { Names.find(host, .Own, end) }
 }
 
 /// Lets a package of Blood meet only this address of a host.
@@ -162,7 +192,7 @@ layer One(address: str): std.sys.Dns {
 /// Gives Blood's own packages the same answers, until `end`.
 layer Known(end: u64): std.sys.Dns needs { Names } {
     fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
-        match Names.find(host, end) {
+        match Names.find(host, .Own, end) {
             .Some(addresses) => if addresses.is_empty() { fail .NotFound { host: host.clone() } } else { addresses.clone() }
             .None => fail .TemporaryFailure { host: host.clone() }
         }

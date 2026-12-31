@@ -4,7 +4,7 @@ namespace realm.parts.hall.membership
 fn join_guild(
     mut tx: realm.works.Tx, req_id: str, player: str, guild_id: str,
 ) -> realm.works.Done
-    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     let p_rows = tx.ask("SELECT character_level, username FROM players WHERE id = $1::text", [.Some(player.clone())])?
     let .Some(p_row) = p_rows.get(0) else {
         return realm.parts.hall.core.err(req_id, 404, "NOT_FOUND", "Player not found")
@@ -178,7 +178,7 @@ fn list_requests(
 fn respond_request(
     mut tx: realm.works.Tx, req_id: str, officer: str, request_id: str, accept: bool,
 ) -> realm.works.Done
-    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     let membership: realm.shared.tax.Membership = match realm.shared.tax.require_role(mut tx, officer, .Officer)? {
         .Ok(m) => m
         .Err(r) => return realm.parts.refused(r, req_id)

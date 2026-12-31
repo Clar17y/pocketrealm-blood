@@ -158,6 +158,15 @@ test "a claim ends before its answer" {
         assert Notebook.read().is_empty()
         realm.door.Bell.answer(ticket(3), realm.door.Answer.default())
         assert Notebook.read() == [(3, 0, true)]
+        // Now the due rounds have no place, and the signup still waits for them.
+        let order = realm.parts.rounds.orders.Order.admit(SEAT.clone())
+        let page: realm.app.tell.Tell = .Rounds {
+            ticket: ticket(2), trace: trace(), since: realm.carry.Instant.now(), act: at_boss("x", .BossSignup("a", false, move order)),
+            scan: realm.parts.rounds.clock.CatchUp { scan: realm.parts.rounds.clock.Scan { bosses: true, check: .None, ids: realm.carry.TreeSet.new() }, seed: 0 },
+        }
+        assert !put(named([]), move page)
+        realm.door.Bell.answer(ticket(3), realm.door.Answer.default())
+        assert Notebook.read() == [(3, 0, true)]
         // This is how it looks as long as an order counts.
         let _ = realm.parts.rounds.orders.Order.admit(SEAT.clone())
         realm.door.Bell.answer(ticket(4), realm.door.Answer.default())

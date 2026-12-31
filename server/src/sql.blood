@@ -184,6 +184,22 @@ layer Until(end: u64): std.sys.Poll needs { std.sys.Poll, std.sys.Clock } {
     ..
 }
 
+/// An answer that is larger, or has more rows, would only fill the memory. It ends the connection.
+const LARGEST: u64 = 16_777_216
+const MOST_ROWS: u64 = 100_000
+
+/// Counts what comes in for one statement. The package itself takes everything.
+layer Bounded: std.sys.Net needs { std.sys.Net } {
+    let came: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, spare: u64) -> u64 fails { std.sys.IoError } {
+        let count = std.sys.Net.recv_upto(fd, mut into, spare)?
+        if came.fetch_add(count, .SeqCst) + count > LARGEST { fail std.sys.io(.Invalid, "answer") }
+        count
+    }
+    ..
+}
+
 // Only a statement that certainly did nothing counts as refused.
 fn trouble(error: pg.Error) -> Trouble {
     match error {
@@ -281,7 +297,7 @@ fn say(mut link: Link, statement: str, values: [Option<str>]) -> Rows
             .None => pg.Param.null()
         })
     }
-    let result = provide { Until(now + link.timeout) } {
+    let result = provide { Until(now + link.timeout), Bounded } {
         try { link.line.query(statement, params, std.hash.wyhash(statement, 0) | 1, .Auto)? } catch { e => fail trouble(e) }
     }
     let rows = read(move result)?
@@ -296,6 +312,7 @@ fn say(mut link: Link, statement: str, values: [Option<str>]) -> Rows
 }
 
 fn read(move result: pg.QueryResult) -> Rows fails { Trouble } {
+    if result.rows.len() > MOST_ROWS { fail .Lost }
     let list: Vec<Row> = Vec.with_capacity(result.rows.len())
     for values in move result.rows {
         let cells: Vec<Option<str>> = Vec.with_capacity(values.len())

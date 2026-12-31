@@ -41,7 +41,7 @@ fn errand_message(
 fn errand_apply(
     mut tx: realm.works.Tx, req: str, change: Change,
 ) -> realm.works.Done
-    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } { change.apply(mut tx, req)? }
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } { change.apply(mut tx, req)? }
 
 fn errand_route(
     mut tx: realm.works.Tx, req: str, profile: str, user: str, guild: str, synced: Option<str>,
@@ -177,7 +177,7 @@ fn Change.audit(
 fn Change.apply(
     me: Change, mut tx: realm.works.Tx, req: str,
 ) -> realm.works.Done
-    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     if tx.aside({ mut tx => try { me.save(mut tx)? } })? is .Some(.Some(done)) { return done.clone() }
     let meta: realm.json.Json = .Object([("amount", .Number(me.amount)), ("reason", .Text(me.reason.clone()))])
     let _ = tx.aside({ mut tx => try { me.audit(mut tx, meta, true)? } })?

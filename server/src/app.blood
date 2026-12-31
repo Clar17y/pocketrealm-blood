@@ -39,14 +39,20 @@ fn started(fixed: bool) -> u8
     let version = realm.app.settings.version()?
     if realm.works.enabled(realm.works.INFO) { realm.app.log.say("PocketRealm $version") }
     if fixed { warn("The clock stands still. This program is only for comparisons.") }
+    // This has to come before the first task. A signal that has its own watcher doesn't end the program by itself. The
+    // first program of a container would never hear of one that comes without a watcher.
+    let signals = std.sys.Signals.open([.Int, .Term]) ?? fail realm.carry.Why { text: "The signals to stop can't be caught." }
+    defer end_watch(move signals)
     let config = realm.app.settings.load(only(fixed))?
     let trusted = trusted(config.shared)?
     let services = services(config.outside, fixed, trusted.is_some())?
-    provide { realm.https.Trust.Live(trusted.clone() ?? tls.TrustStore.new()) } { prepared(config, services, fixed)? }
+    provide { realm.https.Trust.Live(trusted.clone() ?? tls.TrustStore.new()) } { prepared(config, services, fixed, signals)? }
 }
 
+fn end_watch(move signals: std.sys.SignalWatcher) needs { std.sys.Signals } { let _ = try std.sys.Signals.close(move signals) }
+
 /// Looks at Redis and at the database first, and then begins to serve.
-fn prepared(config: realm.app.settings.Config, services: Services, fixed: bool) -> u8
+fn prepared(config: realm.app.settings.Config, services: Services, fixed: bool, signals: std.sys.SignalWatcher) -> u8
     needs { Program, realm.door.System, realm.https.Trust, std.sys.Host, std.tasks.Tasks, crypto.Crypto, tls.Tls }
     fails { realm.carry.Why } {
     realm.parts.awards.kept.keep(config.rankings)
@@ -79,7 +85,7 @@ fn prepared(config: realm.app.settings.Config, services: Services, fixed: bool) 
                 realm.board.Board.Live(realm.board.Settings { workers: config.workers, places: config.places }),
                 realm.app.passwords.Passwords.Live(config.hashes), realm.app.payments.Payments.Live, realm.post.Post.Live,
                 realm.push.Push.Live(key),
-            } { serve(config, limits, duties, shared, services, fixed)? }
+            } { serve(config, limits, duties, shared, services, fixed, signals)? }
         } catch {
             std.os.Errno { .. } => fail realm.carry.Why { text: "The door doesn't open." }
             _ => ?
@@ -194,6 +200,7 @@ fn source(address: realm.storage.client.address.Address, kept: u64) -> realm.sql
 
 fn serve(
     config: realm.app.settings.Config, move limits: realm.door.Limits, duties: [Duty], shared: redis.Config, services: Services, fixed: bool,
+    signals: std.sys.SignalWatcher,
 ) -> u8
     needs { Program, realm.door.System, realm.sql.Database, realm.link.Redis, realm.door.Bell, realm.app.inbox.Inbox, realm.board.Board,
         realm.app.passwords.Passwords, realm.app.payments.Payments, realm.post.Post, realm.push.Push, realm.https.Trust, realm.names.Names,
@@ -201,8 +208,6 @@ fn serve(
     fails { realm.carry.Why } {
     let streams = limits.streams()
     let door = open(config, move limits, fixed)?
-    // This has to come before the first task. A signal that has its own watcher doesn't end the program by itself.
-    let signals = std.sys.Signals.open([.Int, .Term]) ?? fail realm.carry.Why { text: "The signals to stop can't be caught." }
     let mails = services.mail.is_some()
     let game = realm.app.entry.Game {
         mail: if mails { .Some(realm.post.Mailbox {}) } else { .None }, secret: std.bytes.of_str(config.secret), bot: config.outside.bot,
@@ -231,14 +236,13 @@ fn serve(
         // Tasks that wait for something never come home, so the program ends without them.
         std.sys.Process.exit(code)
         for task in move tasks { std.tasks.Task.join_ok<()>(move task) }
-        let _ = try std.sys.Signals.close(move signals)
         code
     }
 }
 
 /// What a task does as long as the program runs.
 @derive(Copy)
-enum Duty { Work, Hash, Watch, Ask, Send, Listen, Tick, Sweep, Find, Letters, Notes, Pay, Push }
+enum Duty { Work, Hash, Watch, Ask, Send, Listen, Tick, Sweep, Find, Letters, Notes, Pay, Push, FindForeign }
 
 /// The duties of all tasks. A task keeps its thread while it waits, so with too few threads some would never begin.
 fn duties(config: realm.app.settings.Config, services: Services, fixed: bool) -> Vec<Duty>
@@ -254,7 +258,13 @@ fn duties(config: realm.app.settings.Config, services: Services, fixed: bool) ->
     if services.mail.is_some() { duties.push(.Letters) }
     if services.notes.is_some() { duties.push(.Notes) }
     if services.stripe.is_some() { for _ in 0..realm.app.payments.TASKS { duties.push(.Pay) } }
-    if services.push.is_some() { for _ in 0..realm.push.pure.wire.THREADS { duties.push(.Push) } }
+    // The lookup of a name can take longer than a notification may, so others do that.
+    if services.push.is_some() {
+        for _ in 0..realm.push.pure.wire.THREADS {
+            duties.push(.Push)
+            duties.push(.FindForeign)
+        }
+    }
     let (needed, allowed) = (duties.len() + 1, std.tasks.Tasks.carrier_limit())
     if needed > allowed {
         fail realm.carry.Why {
@@ -280,7 +290,8 @@ fn attend(duty: Duty, shared: redis.Config, services: Services)
         .Listen => realm.link.live.listen(shared, realm.app.inbox.Inbox.name())
         .Tick => tick(true)
         .Sweep => tick(false)
-        .Find => realm.names.Names.work()
+        .Find => realm.names.Names.work(.Own)
+        .FindForeign => realm.names.Names.work(.Foreign)
         .Letters => if services.mail is .Some(mail) { realm.post.letters(mail) }
         .Notes => if services.notes is .Some(notes) { realm.post.notes(notes.0, notes.1) }
         .Pay => if services.stripe is .Some(stripe) { realm.app.payments.work(stripe) }
@@ -327,6 +338,9 @@ struct Turn {
     result: Result<realm.app.entry.Dispatch, realm.parts.entry.Stop>,
 }
 
+/// What the main loop has done, or still has to do. A request of a live connection is over at once.
+enum Next { Turn(Turn), Live, Nothing }
+
 /// The main loop. It never waits for the database or for Redis.
 fn turns(
     mut game: realm.app.entry.Game, mut door: realm.door.Door, mut live: realm.online.live.bridge.Bridge,
@@ -356,8 +370,10 @@ fn turns(
             game.visit(realm.works.clock())
             messages.drain(mut live, mut door, mut requests)
             match move next(mut game, mut door, mut live, mut requests) {
-                .Some(turn) => for more in move serve_one(move turn, mut door) { requests.push_back(move more) }
-                .None => if requests.is_empty() { break }
+                .Turn(turn) => for more in move serve_one(move turn, mut door) { requests.push_back(move more) }
+                // It can have a question for the workers. That is for the next round.
+                .Live => ()
+                .Nothing => break
             }
         }
         let now = std.sys.Clock.now()
@@ -379,11 +395,10 @@ fn turns(
 }
 
 /// The oldest step that is ready. A database guard resumes at the next guard here. Workers never wait for workers.
-/// `.None` if nothing is ready, or if the request was one of a live connection.
 fn next(
     mut game: realm.app.entry.Game, mut door: realm.door.Door, mut live: realm.online.live.bridge.Bridge,
     mut requests: std.VecDeque<(realm.door.Ticket, realm.online.words.Request)>,
-) -> Option<Turn>
+) -> Next
     needs { Program, realm.door.System, realm.app.inbox.Inbox, realm.board.Board, realm.app.passwords.Passwords,
         realm.app.payments.Payments, realm.push.Push, std.sys.Clock, std.sys.Random } {
     let ready = realm.app.passwords.Passwords.next()
@@ -391,7 +406,7 @@ fn next(
     match move ready {
         .Some(ready) => {
             let realm.app.passwords.Ready { ticket, since, trace, result } = move ready
-            return .Some(Turn { ticket, since, trace: move trace, result: move result })
+            return .Turn(Turn { ticket, since, trace: move trace, result: move result })
         }
         .None => ()
     }
@@ -401,26 +416,26 @@ fn next(
             let since = admission.since
             let trace = admission.trace.clone()
             let result = try game.resume(move admission, move result, realm.works.clock(), mut door, ticket)
-            return .Some(Turn { ticket, since, trace: move trace, result: move result })
+            return .Turn(Turn { ticket, since, trace: move trace, result: move result })
         }
         .None => ()
     }
     match move realm.app.inbox.Inbox.next_following() {
         .Some(following) => {
             let realm.app.inbox.Following { ticket, since, trace, dispatch } = move following
-            return .Some(Turn { ticket, since, trace: move trace, result: .Ok(move dispatch) })
+            return .Turn(Turn { ticket, since, trace: move trace, result: .Ok(move dispatch) })
         }
         .None => ()
     }
-    let (ticket, request) = requests.pop_front()?
+    let .Some((ticket, request)) = move requests.pop_front() else { return .Nothing }
     if request.path == "/socket.io/" {
         live.request(mut door, mut requests, realm.works.clock(), ticket, move request)
-        return .None
+        return .Live
     }
     let since = realm.carry.Instant.now()
     let id = request.id.clone() ?? realm.door.new_id() ?? ""
     if id.is_empty() {
-        return .Some(Turn { ticket, since, trace: realm.app.log.Trace.background("", "door"), result: .Ok(.Reply(busy(""))) })
+        return .Turn(Turn { ticket, since, trace: realm.app.log.Trace.background("", "door"), result: .Ok(.Reply(busy(""))) })
     }
     let matched = game.find(request)
     let route: Option<realm.api.routes.Route> = match matched {
@@ -430,7 +445,7 @@ fn next(
     let trace = realm.app.log.Trace.new(move id, request.method, route, since)
     if realm.works.enabled(realm.works.ERROR) && !request.path.starts_with("/health") { door.on_leave(ticket, trace.clone()) }
     let result = try game.route(request, move matched, trace, realm.works.clock(), mut door, ticket, since)
-    .Some(Turn { ticket, since, trace: move trace, result: move result })
+    .Turn(Turn { ticket, since, trace: move trace, result: move result })
 }
 
 /// Answers, or hands the request on. Gives the requests that waited behind this one on the same connection.

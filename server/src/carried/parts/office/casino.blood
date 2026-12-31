@@ -70,7 +70,7 @@ fn round_page(
 fn update_peak_gold(
     mut tx: realm.works.Tx, player_id: str, gold: i32, mut live: Vec<realm.works.Live>,
 )
-    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     let now_ms = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
     let _ = tx.ask(
         "INSERT INTO player_stats (player_id, peak_gold_held, updated_at) VALUES ($1::text, $2::integer, (TIMESTAMP 'epoch' + ($3::bigint / 86400000) * INTERVAL '1 day' + ($3::bigint % 86400000) * INTERVAL '1 ms')) ON CONFLICT (player_id) DO UPDATE SET peak_gold_held = GREATEST(player_stats.peak_gold_held, $2::integer)",
@@ -199,7 +199,7 @@ fn credit(
     mut tx: realm.works.Tx, order: [str], amounts: realm.carry.TreeMap<str, i64>, now: i64,
     mut live: Vec<realm.works.Live>,
 )
-    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     let winners: Vec<realm.json.Json> = []
     for i in 0..order.len() {
         let id = order[i]
@@ -239,7 +239,7 @@ fn settle_round(
     mut tx: realm.works.Tx, round: realm.rows.quests.roulette_rounds.RouletteRound,
     mut live: Vec<realm.works.Live>,
 ) -> i32
-    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     // If the deadline passed while waiting, restart instead of upgrading a shared lock.
     if !tx.roots.contains(.Wheel(round.id.clone())) { fail .Replan }
     let bet_rows = tx.ask(
@@ -322,7 +322,7 @@ fn settle_round(
 fn realm.parts.office.Office.casino_exchange(
     me: realm.parts.office.Office, mut tx: realm.works.Tx, turns: u32,
 ) -> realm.works.Done
-    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     let .Some(sender) = me.claims else { fail .BadRow }
     let current_gold: i32 = match assert_in_town(mut tx, sender.player)? {
         .Ok(g) => g
@@ -370,7 +370,7 @@ fn realm.parts.office.Office.casino_exchange(
 fn realm.parts.office.Office.roulette_round(
     me: realm.parts.office.Office, mut tx: realm.works.Tx,
 ) -> realm.works.Done
-    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     if me.wheel is .Some(.Draw(draw)) { return me.draw(mut tx, draw)? }
     let now_ms = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
     let live: Vec<realm.works.Live> = []
@@ -408,7 +408,7 @@ fn realm.parts.office.Office.roulette_round(
 fn realm.parts.office.Office.draw(
     me: realm.parts.office.Office, mut tx: realm.works.Tx, draw: realm.parts.office.wheel.Draw,
 ) -> realm.works.Done
-    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     let (result, live) = draw_round(mut tx, draw)?
     if me.action is .RouletteBet(_) {
         return realm.works.Done { live: move live, save_refusal: true, ..me.closed() }
@@ -437,7 +437,7 @@ fn realm.parts.office.Office.check_bet(
 fn realm.parts.office.Office.roulette_bet(
     me: realm.parts.office.Office, mut tx: realm.works.Tx, input: PlaceBet,
 ) -> realm.works.Done
-    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     if me.wheel is .Some(.Draw(draw)) { return me.draw(mut tx, draw)? }
     let current_gold: i32 = match me.check_bet(mut tx, input)? {
         .Ok(gold) => gold
@@ -474,7 +474,7 @@ fn realm.parts.office.Office.shared_bet(
     me: realm.parts.office.Office, mut tx: realm.works.Tx, input: PlaceBet,
     round: realm.parts.office.wheel.Round, gold: i32,
 ) -> realm.works.Done
-    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     let rows = tx.ask("SELECT result FROM roulette_rounds WHERE id=$1::text", [.Some(round.id.clone())])?
     // Somebody has drawn it since, or its row is gone.
     if (match rows.get(0) {
@@ -491,7 +491,7 @@ fn realm.parts.office.Office.wager(
     me: realm.parts.office.Office, mut tx: realm.works.Tx, input: PlaceBet, round_id: str,
     current_gold: i32, opening: bool,
 ) -> realm.works.Done
-    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     let .Some(sender) = me.claims else { fail .BadRow }
     let live: Vec<realm.works.Live> = []
     let amount_i32 = realm.carry.u32_to_i32(input.amount) ?? fail .BadRow
@@ -613,7 +613,7 @@ fn realm.parts.office.Office.roulette_stats(
 fn draw_round(
     mut tx: realm.works.Tx, draw: realm.parts.office.wheel.Draw,
 ) -> (i32, Vec<realm.works.Live>)
-    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     let query = "${realm.rows.quests.roulette_rounds.TABLE.select()} WHERE id=$1::text"
     let round = (match (tx.ask(query, [.Some(draw.round.id.clone())])?).get(0) {
         .Some(x) => Option<realm.rows.quests.roulette_rounds.RouletteRound>.Some(realm.rows.quests.roulette_rounds.RouletteRound.read(x)?)
@@ -670,7 +670,7 @@ fn DueRoulette.roster(
 fn DueRoulette.run(
     me: DueRoulette, mut tx: realm.works.Tx,
 ) -> realm.works.Done
-    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     if me.wheel is .Some(.Draw(draw)) {
         return realm.parts.office.no_content((draw_round(mut tx, draw)?).1.clone())
     }

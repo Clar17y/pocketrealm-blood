@@ -4,7 +4,7 @@ namespace realm.names
 const MS: u64 = 1_000_000
 
 /// A question of so many milliseconds, asked at `now`.
-fn ask(mut book: Book, now: u64, ms: u64) -> (Wait, bool) { book.ask("a", now * MS, (now + ms) * MS) }
+fn ask(mut book: Book, now: u64, ms: u64) -> (Wait, bool) { book.ask("a", .Own, now * MS, (now + ms) * MS) }
 
 fn look(mut book: Book, wait: Wait, now: u64, end: u64) -> str {
     match book.look("a", wait, now * MS, end * MS) {
@@ -18,40 +18,40 @@ fn look(mut book: Book, wait: Wait, now: u64, end: u64) -> str {
 test "everybody waits for one lookup" {
     let book = Book { lookups: [] }
     let (first, is_new) = ask(mut book, 0, 50)
-    assert is_new && book.take() == .Some("a") && book.take() == .None
+    assert is_new && book.take(.Own) == .Some("a") && book.take(.Own) == .None
     assert look(mut book, first, 49, 50) == "later" && look(mut book, first, 50, 50) == "late"
     // The first one still hangs, so nobody looks a second time.
     let (second, is_new) = ask(mut book, 60, 50)
-    assert !is_new && book.take() == .None && look(mut book, second, 110, 110) == "late"
+    assert !is_new && book.take(.Own) == .None && look(mut book, second, 110, 110) == "late"
     let (other, _) = ask(mut book, 120, 5000)
-    book.end("a", ["1.1.1.1"], 200 * MS)
+    book.end("a", .Own, ["1.1.1.1"], 200 * MS)
     assert look(mut book, other, 201, 5120) == "1.1.1.1"
     let (_, is_new) = ask(mut book, 300, 5000)
     assert is_new
-    let (_, is_new) = book.ask("b", 300 * MS, 400 * MS)
-    assert is_new && book.take() == .Some("a") && book.take() == .Some("b")
+    let (_, is_new) = book.ask("b", .Own, 300 * MS, 400 * MS)
+    assert is_new && book.take(.Own) == .Some("a") && book.take(.Own) == .Some("b")
 }
 
 test "a lookup that fails leaves the known address" {
     let book = Book { lookups: [] }
     let (wait, _) = ask(mut book, 0, 5000)
-    book.end("a", ["1.1.1.1"], 10 * MS)
+    book.end("a", .Own, ["1.1.1.1"], 10 * MS)
     assert look(mut book, wait, 11, 5000) == "1.1.1.1"
     for i in 1u64..3 {
         let (wait, _) = ask(mut book, i * 1000, 5000)
-        book.end("a", [], (i * 1000 + 10) * MS)
+        book.end("a", .Own, [], (i * 1000 + 10) * MS)
         assert look(mut book, wait, i * 1000 + 11, i * 1000 + 5000) == "1.1.1.1"
     }
     // A failure doesn't make it younger, so it ends in its time.
     let (wait, _) = ask(mut book, 30_000, 5000)
-    book.end("a", [], 30_011 * MS)
+    book.end("a", .Own, [], 30_011 * MS)
     assert look(mut book, wait, 30_012, 35_000) == ""
 }
 
 test "a lookup that hangs leaves the known address" {
     let book = Book { lookups: [] }
     let _ = ask(mut book, 0, 5000)
-    book.end("a", ["1.1.1.1"], 1 * MS)
+    book.end("a", .Own, ["1.1.1.1"], 1 * MS)
     // The last lookup was fast, so the first question waits for this one until its end.
     let (wait, _) = ask(mut book, 1000, 500)
     assert look(mut book, wait, 1499, 1500) == "later" && look(mut book, wait, 1500, 1500) == "late"
@@ -64,25 +64,52 @@ test "a lookup that came too late helps the next question" {
     let book = Book { lookups: [] }
     let (wait, _) = ask(mut book, 0, 500)
     assert look(mut book, wait, 500, 500) == "late"
-    book.end("a", ["1.1.1.1"], 600 * MS)
+    book.end("a", .Own, ["1.1.1.1"], 600 * MS)
     let (wait, _) = ask(mut book, 1000, 500)
     assert look(mut book, wait, 1250, 1500) == "1.1.1.1"
-    book.end("a", ["2.2.2.2"], 1600 * MS)
+    book.end("a", .Own, ["2.2.2.2"], 1600 * MS)
     // The host has moved. Whoever gets a new answer in time never uses the last one.
     let (wait, _) = ask(mut book, 2000, 500)
-    book.end("a", ["3.3.3.3"], 2001 * MS)
+    book.end("a", .Own, ["3.3.3.3"], 2001 * MS)
     assert look(mut book, wait, 2002, 2500) == "3.3.3.3"
     let (wait, _) = ask(mut book, 3000, 500)
     assert look(mut book, wait, 3500, 3500) == "late"
-    book.end("a", ["2.2.2.2"], 3600 * MS)
+    book.end("a", .Own, ["2.2.2.2"], 3600 * MS)
     let (wait, _) = ask(mut book, 33_601, 500)
     assert look(mut book, wait, 34_101, 34_101) == "late"
 }
 
-/// A name server that needs a moment.
+test "a name of a player stays only as long as somebody waits" {
+    let book = Book { lookups: [] }
+    let (first, is_new) = book.ask("a", .Foreign, 0, 50 * MS)
+    // The same name in the settings is another matter.
+    let (_, own) = book.ask("a", .Own, 0, 50 * MS)
+    assert is_new && own && book.take(.Foreign) == .Some("a") && book.take(.Foreign) == .None && book.take(.Own) == .Some("a")
+    let (second, is_new) = book.ask("a", .Foreign, 10 * MS, 80 * MS)
+    assert !is_new && look(mut book, first, 50, 50) == "late"
+    book.leave("a", .Foreign)
+    book.end("a", .Foreign, ["1.1.1.1"], 60 * MS)
+    assert look(mut book, second, 61, 80) == "1.1.1.1" && book.lookups.len() == 2
+    book.leave("a", .Foreign)
+    assert book.lookups.len() == 1 && book.lookups[0].kind == .Own
+    // A task still looks for this one, but the last question has left.
+    let (_, is_new) = book.ask("a", .Foreign, 100 * MS, 150 * MS)
+    assert is_new && book.take(.Foreign) == .Some("a")
+    book.leave("a", .Foreign)
+    assert book.lookups.len() == 2
+    book.end("a", .Foreign, ["1.1.1.1"], 200 * MS)
+    assert book.lookups.len() == 1
+    // No task has this one yet.
+    let _ = book.ask("b", .Foreign, 300 * MS, 350 * MS)
+    book.leave("b", .Foreign)
+    book.leave("a", .Own)
+    assert book.take(.Foreign) == .None && book.lookups.len() == 1
+}
+
+/// A name server that needs a moment, and for one name half a second.
 layer Slow: std.sys.Dns needs { std.sys.Clock } {
     fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
-        std.sys.Clock.sleep(std.time.millis(50))
+        std.sys.Clock.sleep(std.time.millis(if host == "silent.test" { 500 } else { 50 }))
         if host == "known.test" { ["10.0.0.1", "::1"] } else { fail .NotFound { host: host.clone() } }
     }
 }
@@ -93,7 +120,7 @@ test "tasks look up what others need" {
             scope {
                 let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
                 for i in 0u64..6 {
-                    let task: std.tasks.Task<(), std.tasks.NoError> = fork { if i < 4 { need() } else { Names.work() } }
+                    let task: std.tasks.Task<(), std.tasks.NoError> = fork { if i < 4 { need() } else { Names.work(.Own) } }
                     workers.push_linear(move task)
                 }
                 let i = 0u64
@@ -108,11 +135,35 @@ test "tasks look up what others need" {
 
 fn need() needs { Names, std.sys.Clock } {
     let end = std.sys.Clock.now() + 5000 * MS
-    assert Names.find("known.test", end) == .Some(["10.0.0.1", "::1"])
-    assert Names.find("unknown.test", end) == .Some([])
+    assert Names.find("known.test", .Own, end) == .Some(["10.0.0.1", "::1"])
+    assert Names.find("unknown.test", .Own, end) == .Some([])
     provide { Known(end) } {
         assert (std.sys.Dns.resolve("known.test") ?? []).len() == 2
         assert (try std.sys.Dns.resolve("unknown.test")) is .Err(.NotFound { .. })
     }
     provide { Known(0) } { assert (try std.sys.Dns.resolve("known.test")) is .Err(.TemporaryFailure { .. }) }
+}
+
+// In place of a part of Rattle's realm.https.tests.pending_lookup.
+test "a name of a player that hangs holds up nobody else" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, Slow } {
+        provide { Names.Live } {
+            scope {
+                let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for i in 0u64..3 {
+                    let task: std.tasks.Task<(), std.tasks.NoError> = fork { Names.work(if i == 0 { .Own } else { .Foreign }) }
+                    workers.push_linear(move task)
+                }
+                let start = std.sys.Clock.now()
+                assert Names.find("silent.test", .Foreign, start + 100 * MS) == .None
+                let took = std.sys.Clock.now() - start
+                assert took >= 100 * MS && took < 400 * MS
+                // Now the first task hangs, and nobody notices.
+                assert Names.find("known.test", .Own, start + 5000 * MS) == .Some(["10.0.0.1", "::1"])
+                assert Names.find("known.test", .Foreign, start + 5000 * MS) == .Some(["10.0.0.1", "::1"])
+                assert std.sys.Clock.now() - start < 450 * MS
+                for task in move workers { std.tasks.Task.cancel(move task) }
+            }
+        }
+    }
 }

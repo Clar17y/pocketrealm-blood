@@ -469,3 +469,17 @@ test "only the round of a boss asks redis" {
         realm.parts.rounds.Action.BossDetail("wolf"), .BossActive, .RaidClock("run"), .RaidPage(.None), .Events, .SpawnClock,
     ] { assert asks(action) == (true, "") }
 }
+
+// Rattle has this rule from its formatter. The expected numbers come from Python, which rounds in the same way.
+test "a stored number keeps sixteen digits, and from the middle it goes to the even one" {
+    for (n, kept) in [
+        (3976.3936767578125f64, 3976.393676757812f64), (656.81121826171875, 656.8112182617188), (380867091426.21875, 380867091426.2188),
+        (5293066662.9140625, 5293066662.914062), (34334517.119140625, 34334517.11914062), (23.052764892578125, 23.05276489257812),
+        (0.11312103271484375, 0.1131210327148438), (0.0073795318603515625, 0.007379531860351562),
+        (3.1948089599609375e-5, 3.194808959960938e-5), (6.9141387939453125e-6, 6.914138793945312e-6),
+        (5.9604644775390625e-8, 5.960464477539062e-8), (-23.052764892578125, -23.05276489257812), (-0.11312103271484375, -0.1131210327148438),
+        // These don't stand in the middle.
+        (0.1, 0.1), (0.30000000000000004, 0.3), (1.0e-300, 1.0e-300), (5.0e-324, 4.940656458412465e-324), (0.0, 0.0), (12.0, 12.0),
+        (1.0e22, 1.0e22), (std.f64.MAX, std.f64.MAX),
+    ] { assert (realm.shared.progress.stored_number(n) ?? -1.0).to_bits() == kept.to_bits() }
+}
