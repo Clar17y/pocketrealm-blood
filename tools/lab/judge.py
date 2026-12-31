@@ -2,14 +2,14 @@
 
     python -B tools/lab/judge.py FOLDER... [--public DIR]
 
-Every folder holds the outputs of `suites.py`. One line per suite: its steps, what differs from the original, and whether
+Every folder holds the outputs of `replay.py`. One line per suite: its steps, what differs from the original, and whether
 exactly the same differs in the Rattle server. The comparison itself is Rattle's own (realm/online/compare/named.py).
 
 Rattle's list comes from a server that is alone in its world. This one always shares its world through Redis, so it also
 keeps the locks of the original there. Where a step of the list is missing for that reason, it equals the original. And
 where the Rattle server answers in another way as soon as it shares its world, `SHARED` says so.
 """
-import argparse, collections, json, pathlib, sys
+import argparse, collections, json, pathlib, re, sys
 
 sys.dont_write_bytecode = True
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -51,7 +51,7 @@ for folder in args.folders:
         ends = {}
         # The lab writes the rows to one stream and the summaries to the other.
         for line in path.read_text(encoding="utf-8").splitlines() + path.with_suffix(".err").read_text(encoding="utf-8").splitlines():
-            line = line.strip()
+            line = re.sub("^(tickets \\d+ steps) (\\d+) different$", r"\1, \2 differences in \2 cases", line.strip())
             if match := named.SUMMARY.fullmatch(line):
                 ends[match[1]] = line
             elif line.startswith("{"):

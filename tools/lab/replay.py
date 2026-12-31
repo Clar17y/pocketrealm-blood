@@ -6,7 +6,8 @@ PROGRAM is a Linux program such as the one of `realm.standstill.main`. The lab i
 starts the server, PostgreSQL and Redis afresh for each group, so a crash costs only the rest of its group. OUT gets
 `NN.out` with one line per difference and `NN.err` with the summaries, for `judge.py`.
 
-`ordinary` stands for all suites without outside services, and `services` for those with them.
+`ordinary` stands for all suites without outside services, and `services` for those with them. `tickets` is the export of
+support tickets, a command of the program instead of a server. It needs the image of tools/docker/Dockerfile.tickets.
 """
 import argparse, concurrent.futures, pathlib, re, shutil, subprocess, sys, time
 
@@ -19,6 +20,8 @@ ORDINARY = """admin auth baglimits boss bossfall brews casino catalog chat close
 # As in Rattle's own check (scripts/verify-server.sh). Nobody listens where the letters of a comparison go.
 ALWAYS = "HOME=/nonexistent", "RESEND_API_KEY=re_local_fixture", "RANKING_SECONDS=0"
 SERVICES = "pay-", "push-", "discord-"
+# The export runs in the image of the original, which lacks the C library of our programs.
+OTHER_IMAGE = "import sys; from online.reference import lab; lab.IMAGE = 'blood-tickets:49b2bb4e'; sys.exit(lab.main())"
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("program", type=pathlib.Path)
@@ -47,11 +50,11 @@ shutil.copy(args.program, program)
 
 def kind(suite):
     """These need a server with settings of their own."""
-    return suite if suite in ("degraded", "draining") else "services" if suite.startswith(SERVICES) else ""
+    return suite if suite in ("degraded", "draining", "tickets") else "services" if suite.startswith(SERVICES) else ""
 
 
 groups = []
-for mode in ("", "degraded", "draining", "services"):
+for mode in ("", "degraded", "draining", "tickets", "services"):
     own = [s for s in wanted if kind(s) == mode]
     groups += [(mode, own[i:i + args.g]) for i in range(0, len(own), args.g)]
 
@@ -64,7 +67,8 @@ def run(i, mode, group):
     if mode == "services":
         settings.append("APP_URL=http://127.0.0.1:3002")
         extra.append("--services")
-    command = [sys.executable, "-B", "-m", "online.reference.lab", "--game", args.game, "--server", str(program.resolve()), *extra]
+    lab = ["-c", OTHER_IMAGE] if mode == "tickets" else ["-m", "online.reference.lab"]
+    command = [sys.executable, "-B", *lab, "--game", args.game, "--server", str(program.resolve()), *extra]
     for setting in settings:
         command += ["--server-env", setting]
     since = time.time()
@@ -75,7 +79,7 @@ def run(i, mode, group):
         except subprocess.TimeoutExpired:
             code = "none, too slow"
     text = err.read_text(encoding="utf-8")
-    ended = re.findall(r"^(\S+) \d+ steps?, ", text, re.M)
+    ended = re.findall(r"^(\S+) \d+ steps?,? ", text + out.read_text(encoding="utf-8"), re.M)
     return i, group, code, time.time() - since, [s for s in group if s not in ended], text.strip()[-500:]
 
 
