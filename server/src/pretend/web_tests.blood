@@ -1,0 +1,141 @@
+/// A pretended service on the web, for tests of everything that the server sends outside. Its connections are really
+/// encrypted, and its certificate comes from an authority that only these tests know.
+namespace realm.pretend.web
+
+const HOST: str = "service.example"
+
+/// From 1970 to 2096, so these certificates fit to every clock.
+const VALIDITY: tls.CertValidity = tls.CertValidity {
+    not_before: std.time.Timestamp { ns: 0 }, not_after: std.time.Timestamp { ns: 4_000_000_000_000_000_000 },
+}
+const AUTHORITY: [u8; 32] = [1; 32]
+const KEY: [u8; 32] = [2; 32]
+
+/// What the service does with a connection.
+enum Reply {
+    /// It says this and ends the connection.
+    Say(str),
+    /// It says this, and the connection stays open as long as the other side wants.
+    Stay(str),
+    /// It says this, and then the connection breaks without a farewell.
+    Cut(str),
+    /// It says this and then letter after letter, with short breaks.
+    Drip(str),
+    /// It says this and then as much as the other side takes.
+    Flood(str),
+    /// It knows no encryption and says this.
+    Plain(str),
+    /// It never says anything.
+    Silence,
+}
+
+fn root(key: [u8; 32]) -> Vec<u8> {
+    let authority = tls.CertAuthority { common_name: "pretended", key, serial: [3; 16], validity: VALIDITY }
+    tls.cert_ca_p256(move authority) ?? { assert false }
+}
+
+/// What somebody trusts who knows only the authority with this key.
+fn trusts(key: [u8; 32]) -> tls.TrustStore {
+    let store = tls.TrustStore.new()
+    store.insert_der(root(key)) ?? { assert false }
+    store
+}
+
+/// Every host is this computer.
+layer Here: realm.names.Names {
+    fn find(name: str, kind: realm.names.Kind, end: u64) -> Option<Vec<str>> { .Some(["127.0.0.1"]) }
+    fn work(kind: realm.names.Kind) {}
+}
+
+/// Every connection gets the next reply. The requests stand in the diary, with bars between their lines.
+fn serve(listener: std.os.Fd, replies: [Reply]) needs { realm.pretend.Diary, std.sys.Clock, std.sys.Net, tls.Tls } {
+    let leaf = tls.cert_leaf_p256(HOST, VALIDITY, root(AUTHORITY), AUTHORITY, KEY, [4; 16]) ?? { assert false }
+    let key = tls.ServerKey.p256(KEY) ?? { assert false }
+    let identity = tls.ServerIdentity { chain: [move leaf], key: move key, names: [HOST.clone()] }
+    // Whoever asks for another name gets this certificate too.
+    let server = tls.Tls.open_server(tls.ServerConfig { identities: [move identity], fallback: .Some(0) }) ?? { assert false }
+    for reply in replies {
+        match move (try std.sys.Net.accept(listener)) {
+            .Ok(fd) => meet(move fd, server, reply)
+            .Err(_) => break
+        }
+    }
+    tls.Tls.close_server(move server)
+}
+
+fn meet(move fd: std.os.Fd, server: tls.Server, reply: Reply) needs { realm.pretend.Diary, std.sys.Clock, std.sys.Net, tls.Tls } {
+    match reply {
+        .Silence => {
+            // Until the other side has gone.
+            let got = std.bytes.Bytes.new()
+            while (std.sys.Net.recv_upto(fd, mut got, 1_000) ?? 0) > 0 { got.clear() }
+        }
+        .Plain(text) => { let _ = try std.sys.Net.send(fd, realm.carry.bytes(text)) }
+        _ => {
+            if move open(move fd, server) is .Some(stream) { answer(move stream, reply) }
+            return
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn open(move fd: std.os.Fd, server: tls.Server) -> Option<tls.io.Stream> needs { std.sys.Net, tls.Tls } {
+    match move (try tls.io.Handshake.server_manual(server, move fd, [5; 32])) {
+        .Err(_) => .None
+        .Ok(first) => loop (shake: tls.io.Handshake = move first) {
+            match move (try shake.advance()) {
+                .Err(_) => break .None
+                .Ok(.Open { stream }) => break .Some(move stream)
+                .Ok(.Waiting { hs }) => continue(move hs)
+            }
+        }
+    }
+}
+
+fn answer(move stream: tls.io.Stream, reply: Reply) needs { realm.pretend.Diary, std.sys.Clock, std.sys.Net, tls.Tls } {
+    let (stream, request) = hear(move stream)
+    realm.pretend.Diary.note(request.replace("\r\n", "|"))
+    let text: str = match reply {
+        .Say(text) | .Stay(text) | .Cut(text) | .Drip(text) | .Flood(text) => text.clone()
+        _ => assert false
+    }
+    let (stream, _) = stream.write(realm.carry.bytes(text))
+    match reply {
+        .Say(_) => { let _ = stream.shutdown_write().close() }
+        .Stay(_) => {
+            let got = std.bytes.Bytes.new()
+            let (stream, _) = stream.read(mut got)
+            stream.close()
+        }
+        .Drip(_) => more(move stream, "x", 5)
+        .Flood(_) => more(move stream, std.text.repeat("x", 10_000), 0)
+        _ => stream.close()
+    }
+}
+
+/// The same again and again until the other side has gone.
+fn more(move stream: tls.io.Stream, text: str, pause: i64) needs { std.sys.Clock, std.sys.Net, tls.Tls } {
+    let last = loop (stream: tls.io.Stream = move stream) {
+        let (stream, flow) = stream.write(realm.carry.bytes(text))
+        if !(flow is .Moved { .. }) { break move stream }
+        if pause > 0 { realm.pretend.rest(pause) }
+        continue(move stream)
+    }
+    last.close()
+}
+
+/// The whole request, or nothing if the connection ends before.
+fn hear(move stream: tls.io.Stream) -> (tls.io.Stream, str) needs { std.sys.Net, tls.Tls } {
+    let got = std.bytes.Bytes.new()
+    loop (stream: tls.io.Stream = move stream) {
+        let (stream, flow) = stream.read(mut got)
+        if !(flow is .Moved { .. }) { break (move stream, "") }
+        let text = std.text.from_utf8_lossy(got.view_of().to_vec())
+        if realm.carry.split_once(text, "\r\n\r\n") is .Some(parts) {
+            // The length is always the last line.
+            let (_, length) = realm.carry.split_once(parts.0, "Content-Length: ") ?? { assert false }
+            if got.len() - parts.0.len() - 4 >= (std.num.parse_u64(length) ?? { assert false }) { break (move stream, text) }
+        }
+        continue(move stream)
+    }
+}

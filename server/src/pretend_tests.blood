@@ -91,6 +91,8 @@ enum Reply {
 struct Rule {
     begins: str,
     reply: Reply,
+    /// It counts only for statements with this among their values.
+    value: str = "",
     /// After so many statements it is as if this rule weren't there.
     times: u64 = 1_000_000,
     /// How the statement stands in the diary, if not with its first words.
@@ -106,10 +108,10 @@ struct Session {
     last: str,
 }
 
-fn Session.answer(mut me: Session, mut rules: Vec<Rule>, statement: str) -> Reply needs { Diary } {
+fn Session.answer(mut me: Session, mut rules: Vec<Rule>, statement: str, values: str) -> Reply needs { Diary } {
     // This belongs to every new connection.
     if statement == realm.sql.SETTINGS { return .Rows([]) }
-    let rule = std.slice.find_index(rules, { rule => rule.times > 0 && statement.starts_with(rule.begins) })
+    let rule = std.slice.find_index(rules, { rule => rule.times > 0 && statement.starts_with(rule.begins) && values.contains(rule.value) })
     let word = if rule is .Some(i) { rules[i].word.clone() } else { "" }
     Diary.note(if word.is_empty() { brief(statement) } else { word })
     let last = std.mem.replace(mut me.last, statement.clone())
@@ -193,6 +195,7 @@ fn converse(fd: std.os.Fd, mut rules: Vec<Rule>) -> Option<bool> needs { Diary, 
     // Known statements have a name, and only the first time their text.
     let known: std.Map<str, str> = std.Map.new()
     let statement = ""
+    let values = ""
     let out: Vec<u8> = []
     let described = false
     while true {
@@ -208,11 +211,12 @@ fn converse(fd: std.os.Fd, mut rules: Vec<Rule>) -> Option<bool> needs { Diary, 
             'B' => {
                 let parts = texts(body)
                 statement = known.get_cloned(parts[1]) ?? return .None
+                values = std.text.from_utf8_lossy(body)
                 out.append_move(message('2', []))
             }
             'D' => described = true
             'S' => {
-                let reply = me.answer(mut rules, statement)
+                let reply = me.answer(mut rules, statement, values)
                 match reply {
                     .Rows(rows) => {
                         let columns = if rows.is_empty() { 1u64 } else { rows[0].len() }

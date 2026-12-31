@@ -92,10 +92,13 @@ fn is_good(status: u16) -> bool { status >= 200 && status < 300 }
 /// The task that sends the letters, one after the other.
 fn letters(sender: Sender)
     needs { Post, realm.works.Log, realm.https.Road, realm.https.Trust, realm.names.Names, std.sys.Stdio, tls.Tls } {
-    while true {
-        sender.deliver(Post.next_letter())
-        Post.letter_done()
-    }
+    while true { sender.next() }
+}
+
+fn Sender.next(me: Sender)
+    needs { Post, realm.works.Log, realm.https.Road, realm.https.Trust, realm.names.Names, std.sys.Stdio, tls.Tls } {
+    me.deliver(Post.next_letter())
+    Post.letter_done()
 }
 
 fn Sender.deliver(me: Sender, letter: realm.online.mail.pure.Letter)
@@ -115,12 +118,15 @@ fn Sender.deliver(me: Sender, letter: realm.online.mail.pure.Letter)
 /// The task that sends the notes for the staff. A note is only a hint, because the staff finds the ticket in any case.
 fn notes(host: realm.https.Host, path: str)
     needs { Post, realm.https.Road, realm.https.Trust, realm.names.Names, std.sys.Stdio, tls.Tls } {
-    while true {
-        let ask = realm.https.Ask {
-            method: "POST", path: path.clone(), headers: [("Content-Type", "application/json")], body: Post.next_note(),
-        }
-        let answer = host.send(ask, realm.carry.Span.from_millis(realm.online.triage.pure.DEADLINE_MS))
-        if !(answer is .Some(answer) && is_good(answer.status)) { realm.online.triage.warning() }
-        Post.note_done()
+    while true { note(host, path) }
+}
+
+fn note(host: realm.https.Host, path: str)
+    needs { Post, realm.https.Road, realm.https.Trust, realm.names.Names, std.sys.Stdio, tls.Tls } {
+    let ask = realm.https.Ask {
+        method: "POST", path: path.clone(), headers: [("Content-Type", "application/json")], body: Post.next_note(),
     }
+    let answer = host.send(ask, realm.carry.Span.from_millis(realm.online.triage.pure.DEADLINE_MS))
+    if !(answer is .Some(answer) && is_good(answer.status)) { realm.online.triage.warning() }
+    Post.note_done()
 }

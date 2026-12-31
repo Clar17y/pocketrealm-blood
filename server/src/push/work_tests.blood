@@ -1,0 +1,140 @@
+/// Notifications on their way from the database to a push service, with real connections to both.
+namespace realm.push.work
+
+layer Wide = {
+    realm.pretend.Diary.Live, realm.pretend.Voice, realm.works.Log.Live, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.Net.Live,
+    std.sys.Poll.Live, std.sys.Random.Live, realm.pretend.web.Here, crypto.Unaudited, tls.Unaudited, realm.https.Calendar.Live,
+}
+
+/// The server's own key.
+fn sender() -> realm.push.browser.Sender {
+    let key = realm.push.browser.word(realm.push.browser.point([7; 32]))
+    realm.push.browser.Sender.new(key, realm.push.browser.word([7; 32]), "mailto:push@example.com") ?? { assert false }
+}
+
+/// The row for a device of this player.
+fn device(id: str, player: str, port: u16) -> Vec<Option<str>> {
+    let key = realm.push.browser.word(realm.push.browser.point([1; 32]))
+    [
+        .Some(id.clone()), .Some("https://service.example:$port/$id"), .Some(move key), .Some(realm.push.browser.word([2; 16])),
+        .Some(player.clone()),
+    ]
+}
+
+fn players(from_: u64, to: u64) -> realm.pretend.Reply {
+    let rows: Vec<Vec<Option<str>>> = []
+    for n in from_..to { rows.push([.Some("p$n")]) }
+    .Rows(move rows)
+}
+
+fn page_is(reply: realm.pretend.Reply, times: u64) -> realm.pretend.Rule {
+    realm.pretend.Rule { begins: "SELECT p.id", reply: reply.clone(), times, word: "page" }
+}
+
+fn forgets(reply: realm.pretend.Reply) -> realm.pretend.Rule {
+    realm.pretend.Rule { begins: "DELETE FROM push_subscriptions", value: "d1", reply: reply.clone(), word: "forget" }
+}
+
+/// A note for everybody, and everything that happens until so many jobs are done. In this database `p1` has the devices `d1`
+/// and `d2`, if no other rule comes first.
+fn sends(move rules: Vec<realm.pretend.Rule>, replies: [realm.pretend.web.Reply], reach: realm.https.Reach, jobs: u64) -> Vec<str>
+    needs { realm.push.Push, realm.pretend.Diary, realm.works.Log, realm.https.Road, realm.https.Trust, realm.names.Names, std.sys.Stdio,
+        std.tasks.Tasks, crypto.Crypto, tls.Tls } {
+    let service = realm.pretend.port() ?? { assert false }
+    let port = std.sys.Net.local_port(service) ?? { assert false }
+    let database = realm.pretend.port() ?? { assert false }
+    let source = realm.pretend.way(database) ?? { assert false }
+    rules.push(page_is(players(1, 2), 1))
+    rules.push(realm.pretend.Rule {
+        begins: "SELECT s.id", value: "p1", reply: .Rows([device("d1", "p1", port), device("d2", "p1", port)]), word: "devices",
+    })
+    let note = realm.push.Note.new(.Appeared, std.bytes.of_str("{\"title\":\"A boss\"}"))
+    assert realm.push.Push.put(.Select { note: move note, audience: .All, cursor: "" })
+    scope {
+        let web: std.tasks.Task<(), std.tasks.NoError> = fork { realm.pretend.web.serve(service, replies) }
+        let rows: std.tasks.Task<(), std.tasks.NoError> = fork { realm.pretend.serve(database, rules.clone()) }
+        provide { realm.sql.Database.Live(source) } {
+            let sender = sender()
+            for _ in 0..jobs { next(sender, reach) }
+        }
+        web.cancel()
+        rows.cancel()
+    }
+    std.sys.Net.close_quiet(move service)
+    std.sys.Net.close_quiet(move database)
+    [begin(line) for line in realm.pretend.Diary.read()]
+}
+
+/// Of a request only the place where it goes.
+fn begin(line: str) -> str {
+    match realm.carry.split_once(line, " HTTP/1.1|") {
+        .Some((place, _)) => place.clone()
+        .None => line.clone()
+    }
+}
+
+fn answers(status: u16) -> realm.pretend.web.Reply { .Say("HTTP/1.1 $status Word\r\nContent-Length: 0\r\n\r\n") }
+
+@timeout(ms: 60000)
+test "a note reaches all devices, page after page" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, Wide, realm.push.Push.Live(.Some("key")),
+        realm.https.Trust.Live(realm.pretend.web.trusts(realm.pretend.web.AUTHORITY)),
+    } {
+        let lines = sends([], [answers(201), answers(200)], .Any, 3)
+        assert lines == ["page", "devices", "POST /d1", "POST /d2"]
+        // A full page may have another one behind it, which begins after its last player.
+        let next = realm.pretend.Rule { begins: "SELECT p.id", value: "p50", reply: players(51, 53), word: "last page" }
+        let lines = sends([move next, page_is(players(1, 51), 1)], [answers(201), answers(201)], .Any, 4)
+        assert lines == ["page", "devices", "POST /d1", "POST /d2", "last page", "SELECT s.id, s.endpoint, s.p256dh,"]
+        assert !realm.push.Push.is_finished()
+        realm.push.Push.stop()
+        assert realm.push.Push.is_finished() && realm.push.Push.dropped() == 0
+    }
+}
+
+@timeout(ms: 60000)
+test "what doesn't arrive stands in the log, unless the device is gone" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, Wide, realm.push.Push.Live(.Some("key")),
+        realm.https.Trust.Live(realm.pretend.web.trusts(realm.pretend.web.AUTHORITY)),
+    } {
+        // The browser has given up `d1`. Its service says so, and nobody needs to know.
+        for status in [404u16, 410] {
+            let lines = sends([forgets(.Done("DELETE 1"))], [answers(status), answers(201)], .Any, 3)
+            assert lines == ["page", "devices", "POST /d1", "forget", "POST /d2"]
+        }
+        // It stays if the database can't forget it.
+        let lines = sends([forgets(.Refused("57P03"))], [answers(410), answers(201)], .Any, 3)
+        assert lines == ["page", "devices", "POST /d1", "forget", "Push bossAppeared 410", "POST /d2"]
+        let lines = sends([], [answers(500), .Cut("")], .Any, 3)
+        assert lines == ["page", "devices", "POST /d1", "Push bossAppeared 500", "POST /d2", "Push bossAppeared 0"]
+        // A browser can't make the server write to its own network.
+        let lines = sends([], [], .Public, 3)
+        assert lines == ["page", "devices", "Push bossAppeared 0", "Push bossAppeared 0"]
+        // After three slow answers in a row a device gets nothing for a while.
+        for _ in 0..3 { realm.push.Push.record("d1", 6 * SECOND, std.sys.Clock.now()) }
+        let lines = sends([], [answers(201)], .Any, 3)
+        assert lines == ["page", "devices", "POST /d2"]
+    }
+}
+
+@timeout(ms: 60000)
+test "a note survives a database that fails now and then" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, Wide, realm.push.Push.Live(.Some("key")),
+        realm.https.Trust.Live(realm.pretend.web.trusts(realm.pretend.web.AUTHORITY)),
+    } {
+        // A page has two tries.
+        let lines = sends([page_is(.Cut, 1)], [answers(201), answers(201)], .Any, 3)
+        assert lines == ["page", "page", "devices", "POST /d1", "POST /d2"]
+        let lines = sends([page_is(.Refused("57P03"), 2)], [], .Any, 1)
+        assert lines == ["page", "page", "Push bossAppeared 0"]
+        // Without the devices of one page the next page still gets the note.
+        let rules: Vec<realm.pretend.Rule> = [
+            page_is(players(1, 51), 1), realm.pretend.Rule { begins: "SELECT s.id", reply: .Cut, times: 1, word: "devices" },
+        ]
+        let lines = sends(move rules, [answers(201), answers(201)], .Any, 4)
+        assert lines == ["page", "devices", "Push bossAppeared 0", "page", "devices", "POST /d1", "POST /d2"]
+    }
+}

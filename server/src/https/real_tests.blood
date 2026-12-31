@@ -1,0 +1,106 @@
+/// Real connections to a service that behaves badly.
+namespace realm.https
+
+const OK: str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+
+layer Wide = {
+    std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, realm.pretend.Diary.Live, realm.pretend.web.Here,
+    crypto.Unaudited, tls.Unaudited,
+}
+
+/// The time for certificates.
+layer At(ns: i64): Calendar { fn now() -> std.time.Timestamp { std.time.Timestamp { ns } } }
+
+/// What a client of ours gets, and how many milliseconds that takes.
+fn asks(host: str, reply: realm.pretend.web.Reply, limit: u64) -> (str, u64)
+    needs { Road, realm.names.Names, realm.pretend.Diary, std.tasks.Tasks, tls.Tls, Trust } {
+    let listener = realm.pretend.port() ?? { assert false }
+    let port = std.sys.Net.local_port(listener) ?? { assert false }
+    let since = std.sys.Clock.now()
+    let text = scope {
+        let task: std.tasks.Task<(), std.tasks.NoError> = fork { realm.pretend.web.serve(listener, [reply.clone()]) }
+        let text = asks_port(host, port, limit)
+        task.cancel()
+        text
+    }
+    std.sys.Net.close_quiet(move listener)
+    (move text, (std.sys.Clock.now() - since) / 1_000_000)
+}
+
+fn asks_port(host: str, port: u16, limit: u64) -> str needs { Road, realm.names.Names, tls.Tls, Trust } {
+    let (host, path) = Host.own("https://$host:$port/x") ?? { assert false }
+    let ask = Ask { method: "POST", path: move path, headers: [("A", "b")], body: std.bytes.of_str("hello") }
+    match host.send(ask, realm.carry.Span.from_millis(limit)) {
+        .Some(answer) => "${answer.status} ${std.text.from_utf8_lossy(answer.body)}"
+        .None => "none"
+    }
+}
+
+@timeout(ms: 60000)
+test "every kind of answer over a real connection" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, Wide, At(1), Trust.Live(realm.pretend.web.trusts(realm.pretend.web.AUTHORITY)) } {
+        let host = realm.pretend.web.HOST
+        for (reply, expected) in [
+            (realm.pretend.web.Reply.Say(OK.clone()), "200 ok"),
+            (.Say("${HINT}HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n"), "201 "),
+            (.Say("HTTP/1.1 429 Wait\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n1\r\ny\r\n0\r\n\r\n"), "429 xy"),
+            (.Say("HTTP/1.0 200 OK\r\n\r\nuntil the end"), "200 until the end"),
+            (.Stay(OK.clone()), "200 ok"), (.Cut(OK.clone()), "200 ok"),
+            // Without a length nobody knows whether this was all.
+            (.Cut("HTTP/1.1 200 OK\r\n\r\nok"), "none"),
+            (.Say("HTTP/1.1 200 OK\r\nContent-Length: 70000\r\n\r\n${std.text.repeat("x", 70_000)}"), "none"),
+            (.Flood("HTTP/1.1 200 OK\r\n\r\n"), "none"),
+        ] {
+            let (text, _) = asks(host, reply, 20_000)
+            assert text == expected
+            assert realm.pretend.told().ends_with("|A: b|Connection: close|Content-Length: 5||hello")
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "whoever can't show the right certificate gets no request" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, Wide } {
+        let known = realm.pretend.web.AUTHORITY
+        let year = 31_536_000_000_000_000i64
+        for (host, authority, now, expected) in [
+            ("service.example", known, year, "200 ok"), ("other.example", known, year, "none"),
+            ("127.0.0.1", known, year, "none"), ("service.example", [9; 32], year, "none"),
+            // Not yet valid, and no longer.
+            ("service.example", known, -1, "none"), ("service.example", known, 200 * year, "none"),
+        ] {
+            provide { At(now), Trust.Live(realm.pretend.web.trusts(authority)) } {
+                let (text, _) = asks(host, .Say(OK.clone()), 20_000)
+                assert text == expected
+                assert realm.pretend.told().is_empty() == (expected == "none")
+            }
+        }
+        provide { At(year), Trust.Live(realm.pretend.web.trusts(known)) } {
+            for text in ["", "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"] {
+                let (text, _) = asks("service.example", .Plain(text.clone()), 20_000)
+                assert text == "none" && realm.pretend.told().is_empty()
+            }
+            // Nobody is there any more.
+            let listener = realm.pretend.port()?
+            let port = std.sys.Net.local_port(listener) ?? 0
+            std.sys.Net.close_quiet(move listener)
+            assert asks_port("service.example", port, 20_000) == "none"
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "no service holds anybody up for longer than allowed" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, Wide, At(1), Trust.Live(realm.pretend.web.trusts(realm.pretend.web.AUTHORITY)),
+    } {
+        for reply in [
+            realm.pretend.web.Reply.Silence, .Stay("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab"),
+            .Stay("HTTP/1.1 200 OK\r\n\r\nok"), .Drip("HTTP/1.1 200 OK\r\nContent-Length: 60000\r\n\r\n"),
+        ] {
+            let (text, millis) = asks(realm.pretend.web.HOST, reply, 500)
+            assert text == "none"
+            assert millis >= 500 && millis < 3_000
+        }
+    }
+}
