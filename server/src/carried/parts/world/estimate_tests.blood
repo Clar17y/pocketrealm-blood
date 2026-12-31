@@ -2,9 +2,15 @@
 namespace realm.parts.world.estimate.tests
 
 test "recorded estimates" {
-    let small = realm.parts.world.estimate.preview(100.0, 0.0, 1.0, false)
+    let finds = realm.shared.numbers.table.Numbers.default().finds(1.0, false, false)
+    let small = realm.parts.world.estimate.preview(100.0, 0.0, finds)
     assert small.get("expectedAmbushes").cloned() == .Some(.Number(0.5))
     assert small.get("zoneExitChance").cloned() == .Some(.Number(0.0))
-    let large = realm.parts.world.estimate.preview(2500.0, 0.0001, 1.0, false)
+    let large = realm.parts.world.estimate.preview(2500.0, 0.0001, finds)
     assert large.get("zoneExitChance").cloned() == .Some(.Number(0.2212089525265597))
+    let none = realm.parts.world.estimate.preview(2500.0, -0.5, [0.0, -0.0, 1.0, 2.0])
+    for (key, chance) in [
+        ("ambushChance", 0.0f64), ("encounterSiteChance", 0.0), ("resourceNodeChance", 1.0),
+        ("hiddenCacheChance", 1.0), ("zoneExitChance", 0.0),
+    ] { assert none.get(key).cloned() == .Some(.Number(chance)) }
 }

@@ -3,43 +3,39 @@ namespace realm.parts.world.estimate
 
 fn number(n: f64) -> f64 { std.f64.from_bits(n.to_bits()) }
 
-fn preview(turns: f64, exit: f64, spawn: f64, premium: bool) -> realm.json.Json {
-    let one: f64 = 1.0
-    let rates = realm.exploration.rates(turns.to_u32(), spawn, one, one, if premium { 1 } else { 0 }, 0.0002 * 1.1, exit, 0.0)
+fn preview(turns: f64, exit: f64, given: [f64; 4]) -> realm.json.Json {
+    let ambush = given[0]
+    let site = given[1]
+    let node = given[2]
+    let cache = given[3]
     .Object([
         ("turns", .Number(turns)),
         ("ambushChance", .Number({
-            let p = rates.ambush
-            let r#view = realm.exploration.preview(turns.to_u32(), p)
+            let r#view = realm.exploration.preview(turns.to_u32(), ambush)
             let power = realm.exploration.native_power(number(r#view.base), turns)
             number(realm.exploration.probability(r#view.kind, power))
         })),
         ("encounterSiteChance", .Number({
-            let p = rates.site
-            let r#view = realm.exploration.preview(turns.to_u32(), p)
+            let r#view = realm.exploration.preview(turns.to_u32(), site)
             let power = realm.exploration.native_power(number(r#view.base), turns)
             number(realm.exploration.probability(r#view.kind, power))
         })),
         ("resourceNodeChance", .Number({
-            let p = rates.resource
-            let r#view = realm.exploration.preview(turns.to_u32(), p)
+            let r#view = realm.exploration.preview(turns.to_u32(), node)
             let power = realm.exploration.native_power(number(r#view.base), turns)
             number(realm.exploration.probability(r#view.kind, power))
         })),
         ("hiddenCacheChance", .Number({
-            let p = rates.cache
-            let r#view = realm.exploration.preview(turns.to_u32(), p)
+            let r#view = realm.exploration.preview(turns.to_u32(), cache)
             let power = realm.exploration.native_power(number(r#view.base), turns)
             number(realm.exploration.probability(r#view.kind, power))
         })),
         ("zoneExitChance", .Number({
-            let p = rates.exit
-            let r#view = realm.exploration.preview(turns.to_u32(), p)
+            let r#view = realm.exploration.preview(turns.to_u32(), exit)
             let power = realm.exploration.native_power(number(r#view.base), turns)
             number(realm.exploration.probability(r#view.kind, power))
         })),
-        ("expectedAmbushes", .Number(turns * number(rates.ambush))),
-        ("expectedEncounterSites", .Number(turns * number(rates.site))),
+        ("expectedAmbushes", .Number(turns * ambush)), ("expectedEncounterSites", .Number(turns * site)),
     ])
 }
 
@@ -69,7 +65,8 @@ fn realm.parts.world.World.estimate(
     } else if rate == 0 { turns } else {
         (turns * (1.0 - rate.to_f64() / 100.0)).floor()
     }
-    let estimate = preview(effective, exit, spawn, realm.shared.growth.premium(mut tx, me.player)?)
+    let finds = (realm.shared.numbers.table.read(mut tx)?).finds(spawn, false, realm.shared.growth.premium(mut tx, me.player)?)
+    let estimate = preview(effective, exit, finds)
     realm.parts.json(
         200,
         .Object([("estimate", estimate), ("taxRate", .Number(rate.to_f64())), ("effectiveTurns", .Number(effective))]),

@@ -74,7 +74,7 @@ fn Manual.run(me: Manual, mut tx: realm.works.Tx) -> realm.works.Done
         }) ?? fail .BadRow { return realm.parts.json(403, .Null) }
     }
     let body: str = match me.kind {
-        .Verify => verify_link(mut tx, account)?
+        .Verify { .. } => verify_link(mut tx, account)?
         .Reset => {
             let _ = tx.ask("UPDATE accounts SET email_verified = true WHERE id = $1", [.Some(account.clone())])?
             reset_link(mut tx, account)?
@@ -117,10 +117,11 @@ fn realm.parts.entry.Request.deliver(
 }
 
 fn realm.parts.entry.Request.confirmation(
-    me: realm.parts.entry.Request, mut tx: realm.works.Tx, account: str, email: str, name: str,
+    me: realm.parts.entry.Request, mut tx: realm.works.Tx, a: realm.rows.accounts.accounts.Account,
+    email: str, name: str,
 ) needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
-    let token = verify_link(mut tx, account)?
-    me.deliver(mut tx, .Verify, email, move token, name)?
+    let token = verify_link(mut tx, a.id)?
+    me.deliver(mut tx, .Verify { reward: !a.premium_trial_claimed }, email, move token, name)?
 }
 
 /// The answer, if it must not depend on what the work finds, not even by its time.
@@ -163,7 +164,7 @@ fn realm.parts.entry.Request.resend(
         return me.error(realm.api.refusal(400, "ALREADY_VERIFIED", "Email is already verified"))
     }
     let name = active(mut tx, a)?
-    me.confirmation(mut tx, a.id, a.email, name)?
+    me.confirmation(mut tx, a, a.email, name)?
     message("Verification email sent")
 }
 
@@ -183,7 +184,7 @@ fn realm.parts.entry.Request.change_email(
         other => { let _ = other? }
     }
     let name = active(mut tx, a)?
-    me.confirmation(mut tx, a.id, email, name)?
+    me.confirmation(mut tx, a, email, name)?
     message("Email updated. Check your inbox to verify your new address.")
 }
 

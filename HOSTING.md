@@ -1,8 +1,9 @@
 # Host this server
 
-**It isn't open to players anywhere yet.** In our tests the image below played on a network without internet, with an encrypted
-PostgreSQL 16 and an encrypted Redis 7.4, beside a Rattle server on the same world. On 31 December 2026 it also played beside
-one [at Render, on a copy of a world at Neon](#at-render-and-neon).
+The image below has been open to players since 31 December 2026, at [blood.pocketrealm.gg](https://blood.pocketrealm.gg). It runs
+[at Render](#at-render-and-neon), beside the original and a Rattle server on one world. In our tests it also played on a network
+without internet, with an encrypted PostgreSQL 16 and an encrypted Redis 7.4. Nobody has tried payments, mail to a real mailbox
+or browser push with it at a real provider yet.
 
 This page has only what is special here. The [page of the Rattle server](https://github.com/Clar17y/PocketRealm-Rattle/blob/main/realm/online/HOSTING.md)
 has the rest: the database with its roles, every setting, the proxy, payments, mail, the bot and the log. This server takes the
@@ -30,9 +31,9 @@ The program needs a processor with AVX2, such as an Intel Haswell, an AMD Zen or
 Each server has an address of its own, such as `blood.example.org` beside `rattle.example.org`, and a website that was built for it.
 They share the database and the Redis. Accounts, items, chat and fights are the same on all of them.
 
-1. Prepare the database as the Rattle page says. If the world is older than the shared numbers or the bonuses of the raid sets,
-   follow the order in its sections "From a version without the shared numbers" and "From a version with the shared numbers", for
-   all servers together.
+1. Prepare the database as the Rattle page says. If the world is older than the shared numbers, the bonuses of the raid sets or
+   the shared turn costs, follow the order in its sections "From a version without the shared numbers" and "From a version with
+   the shared numbers", for all servers together. Where they say `online check`, take the line of step 3.
 2. Write the settings into a file that only you can read, one `NAME=value` per line and without quotes. These are enough to
    start:
 
@@ -73,7 +74,11 @@ What we saw on 31 December 2026:
 
 - Render built the image from Git in about two minutes on its free plan and ran it. With one player the server took 14 MB of
   memory. Set `/health/live` as the health check, or Render restarts the server when the database is away.
-- `TRUST_PROXY` has to be 3 there. With 1 or 2 the limits count Render's own proxies, whose addresses change.
+- `TRUST_PROXY` has to be 3 on the free plan and 2 on a paid one. With a smaller number the limits count Render's own proxies,
+  whose addresses change. With a larger one anybody can escape the limits by sending a made-up `X-Forwarded-For`. So try it on
+  your own address: requests with different made-up ones have to count down the same limit, and a phone in another network has to
+  begin its own. The [Rattle page](https://github.com/Clar17y/PocketRealm-Rattle/blob/main/realm/online/HOSTING.md#start-and-connect)
+  has the whole test in step 3.
 - Neon shows its addresses with `channel_binding=require`. Take the one without `-pooler` in its host and set
   `ALLOW_UNBOUND_DATABASE=1`.
 - The server asks the database something twice a second. So a database at Neon doesn't go to sleep while the server runs.

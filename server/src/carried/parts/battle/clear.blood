@@ -207,7 +207,11 @@ fn realm.parts.battle.Battle.finish_room(
     let _ = realm.shared.ground.decay(mut mobs, site.discovered_at, tx.now)?
     let foes = f.foes.len().to_u32()
     if foes > 5 { fail .BadRow }
-    let price = realm.parts.battle.siteplay.price(foes)
+    // A room from before the shared costs was begun at the original's.
+    let each: u32 = if base.get("turnCost").is_some() {
+        realm.parts.battle.session.uint(base, "turnCost")?
+    } else { 50 }
+    let price = foes.saturating_mul(each)
     if price == 0 { fail .BadRow }
     if realm.online.turns.checked_change(mut tx, player, price, false)? is .Err(r) {
         return realm.parts.battle.saved(realm.parts.refused(r, me.request))

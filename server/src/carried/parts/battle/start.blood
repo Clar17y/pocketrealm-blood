@@ -1,8 +1,6 @@
 // Carried over from the Rattle server by tools/carry. Change the rules there, not here.
 namespace realm.parts.battle.start
 
-const COST: u32 = 50
-
 fn realm.parts.battle.Battle.start(
     me: realm.parts.battle.Battle, mut tx: realm.works.Tx, zone_id: str, explicit: Option<str>,
     skill: Option<str>, mut dues: realm.shared.settle.Dues,
@@ -73,10 +71,11 @@ fn realm.parts.battle.Battle.start(
     let maximum = battle.enemy_cap
     let outcome = realm.parts.battle.outcome(fight.outcome)
     let win = fight.outcome == 1
-    let turns: realm.json.Json = match realm.online.turns.checked_change(mut tx, player, COST, false)? {
+    let cost = (realm.shared.numbers.table.read(mut tx)?).cost(.Fight)
+    let turns: realm.json.Json = match realm.online.turns.checked_change(mut tx, player, cost, false)? {
         .Err(r) => return realm.parts.battle.saved(realm.parts.refused(r, me.request))
         .Ok(step) => .Object([
-            ("previousTurns", .Number(step.previous.to_f64())), ("spent", .Number(COST.to_f64())),
+            ("previousTurns", .Number(step.previous.to_f64())), ("spent", .Number(cost.to_f64())),
             ("currentTurns", .Number(step.balance.to_f64())),
             ("lastRegenAt", .Text(realm.online.turns.iso(tx.now))),
             ("timeToCapMs", match step.wait {
@@ -146,7 +145,7 @@ fn realm.parts.battle.Battle.start(
     let families: Vec<str> = []
     if move family is .Some(item) { if win { families.push(move item) } else {} }
     realm.shared.progress.achieve(
-        mut tx, player, [("totalTurnsSpent", COST)], .Some(keys.clone()), families, mut live,
+        mut tx, player, [("totalTurnsSpent", cost)], .Some(keys.clone()), families, mut live,
     )?
     let out: Vec<realm.json.Json> = [realm.shared.gear.loss(x2) for x2 in wear]
     let list: Vec<realm.json.Json> = [realm.shared.growth.grant_json(x3) for x3 in grants]
@@ -175,7 +174,7 @@ fn realm.parts.battle.Battle.start(
     realm.shared.foes.put(mut history, "source", .Text("zone_combat"))
     realm.shared.foes.put(mut history, "rewards", move recorded)
     realm.shared.foes.put(mut history, "eventModifiers", .List(move events.badges))
-    let log = realm.parts.battle.settle.log(mut tx, player, COST, move history)?
+    let log = realm.parts.battle.settle.log(mut tx, player, cost, move history)?
     realm.shared.foes.put(mut combat, "playerStartStamina", .Number(prep.resources.stamina.current.to_f64()))
     realm.shared.foes.put(mut combat, "playerStartMana", .Number(prep.resources.mana.current.to_f64()))
     realm.shared.foes.put(mut combat, "playerHpRemaining", .Number(fight.hp.to_f64()))

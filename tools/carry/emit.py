@@ -1890,7 +1890,11 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         ca, cb = cat(a), cat(b)
         name = NUMS.get(b.d, b.d) if b.k == "prim" else None
         if ca == "own" and a.d.k == "enum":
-            raise Stuck(None, f"{show(a)} as a number")
+            kinds = a.d.extra["variants"].values()
+            if cb != "int" or any(x.node.items or x.node.fields or x.node.value for x in kinds):
+                raise Stuck(None, f"{show(a)} as a number")
+            arms = ", ".join(f".{word(x.name)} => {i}" for i, x in enumerate(kinds))
+            return V(f"match {brief(v.t)} {{ {arms} }}", "temp", to, 0, bare=True)
         if a.k != "prim" or b.k != "prim":
             raise Stuck(None, f"{show(a)} as {show(b)}")
         have = NUMS.get(a.d, a.d)

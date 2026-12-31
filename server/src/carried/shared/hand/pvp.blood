@@ -9,8 +9,6 @@ const LOSS: u32 = 2
 const OPEN: u32 = 3
 
 const LEVEL: u32 = 10
-const SCOUT: u32 = 100
-const SPAR: u32 = 200
 
 const NOTICES: u32 = 50
 
@@ -57,24 +55,12 @@ fn widening(own: u32, ratings: [u32]) -> u32 {
     reach(10, 0, own, ratings)
 }
 
-fn price(revenge: bool) -> u32 { if revenge { 250 } else { 500 } }
-
 fn score(outcome: u32) -> f64 { if outcome == WIN { fp(1) } else if outcome == DRAW { frac(1, 2) } else { fp(0) } }
 
 fn expected(own: u32, other: u32) -> f64 {
     let exponent = (fp(other) - fp(own)) / fp(400)
     let odds = realm.power.evaluate(realm.power.key_bits(fp(10)), realm.power.key_bits(exponent))
     fp(1) / (fp(1) + odds)
-}
-
-/// Points for and against the attacker. At most one of them is positive.
-fn points(outcome: u32, own: u32, other: u32) -> (u32, u32) {
-    let score = realm.shared.hand.pvp.score(outcome)
-    let chance = expected(own, other)
-    // f64::round takes halves away from zero, so a loss rounds down instead.
-    let up: u32 = (fp(32) * (score - chance)).round().to_u32()
-    let down: u32 = (fp(32) * (chance - score) - frac(1, 2)).ceil().to_u32()
-    (std.num.min(up, 32), std.num.min(down, 32))
 }
 
 /// New ratings of attacker and defender.
