@@ -46,10 +46,11 @@ fn started(fixed: bool) -> u8
     let config = realm.app.settings.load(only(fixed))?
     let trusted = trusted(config.shared)?
     let services = services(config.outside, fixed, trusted.is_some())?
-    let duties = duties(config, services, fixed)?
-    let limits = room(config, services)?
+    let lookups = lookups(hosts(config, services))
+    let duties = duties(config, services, lookups, fixed)?
+    let limits = room(config, services, lookups)?
     provide { realm.https.Trust.Live(trusted.clone() ?? tls.TrustStore.new()), realm.names.Names.Live } {
-        with_lookups(names(config, services), { => try { prepared(config, services, duties, limits, fixed, signals)? } })
+        with_lookups(lookups, { => try { prepared(config, services, duties, limits, fixed, signals)? } })?
     }
 }
 
@@ -57,7 +58,9 @@ fn started(fixed: bool) -> u8
 /// than anybody waits. So the program ends without these tasks as soon as it knows its exit code.
 @inline
 fn with_lookups(tasks: u64, act: () -> Result<u8, realm.carry.Why>) -> u8
-    needs { realm.names.Names, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    needs { realm.names.Names, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { realm.carry.Why } {
+    // A task without a thread of its own would run right here, and wait for ever for somebody who asks.
+    if tasks >= std.tasks.Tasks.carrier_limit() { fail realm.carry.Why { text: "The system allows too few threads." } }
     scope {
         let others: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0u64..tasks {
@@ -164,24 +167,30 @@ fn services(outside: realm.app.settings.Outside, fixed: bool, has_trust: bool) -
     Services { push: move push, reach: outside.push_reach, mail: move mail, stripe: move stripe, notes: move notes }
 }
 
-/// How many different names these hosts have. Each gets a task that looks it up, so none waits for another.
-fn names(config: realm.app.settings.Config, services: Services) -> u64 {
+/// All hosts in the settings.
+fn hosts(config: realm.app.settings.Config, services: Services) -> Vec<str> {
     let hosts: Vec<str> = [config.address.host.clone(), config.shared.host.clone()]
     if services.mail is .Some(mail) { hosts.push(mail.host.host.clone()) }
     if services.stripe is .Some(stripe) { hosts.push(stripe.host.host.clone()) }
     if services.notes is .Some(notes) { hosts.push(notes.0.host.clone()) }
-    hosts.sort()
-    hosts.dedup()
-    hosts.count({ host => (try std.sys.IpAddr.parse(host)).is_err() })
+    hosts
+}
+
+/// How many different names these hosts have. Each gets a task that looks it up, so none waits for another.
+fn lookups(hosts: [str]) -> u64 {
+    let names: Vec<str> = [host.clone() for host in hosts if (try std.sys.IpAddr.parse(host)).is_err()]
+    names.sort()
+    names.dedup()
+    names.len()
 }
 
 /// At its limit of open files the server could not reach the database again. So the door takes fewer connections.
-fn room(config: realm.app.settings.Config, services: Services) -> realm.door.Limits
+fn room(config: realm.app.settings.Config, services: Services, lookups: u64) -> realm.door.Limits
     needs { realm.door.System, realm.works.Log, std.sys.Env, std.sys.Stdio } fails { realm.carry.Why } {
     // Each of the tasks can have a connection to the database, one to Redis and one to a service outside. A connection has
     // up to three files: the socket, and two that tell when something arrives. The lookup of a name has up to two sockets.
     // The rest is for sending and listening.
-    let lookups = names(config, services) + (if services.push.is_some() { realm.names.MOST } else { 0 })
+    let lookups = lookups + (if services.push.is_some() { realm.names.MOST } else { 0 })
     let own = (config.workers + config.hashes) * 6 + OUTSIDE * 6 + lookups * 2 + 40
     let clients = std.num.min(config.connections, realm.door.files().saturating_sub(own))
     if clients < realm.app.settings.FEWEST_CONNECTIONS {
@@ -278,7 +287,7 @@ enum Duty {
 }
 
 /// The duties of all tasks. A task keeps its thread while it waits, so with too few threads some would never begin.
-fn duties(config: realm.app.settings.Config, services: Services, fixed: bool) -> Vec<Duty>
+fn duties(config: realm.app.settings.Config, services: Services, lookups: u64, fixed: bool) -> Vec<Duty>
     needs { std.tasks.Tasks } fails { realm.carry.Why } {
     let duties: Vec<Duty> = Vec.filled(config.workers, Duty.Work)
     for _ in 0..config.hashes { duties.push(.Hash) }
@@ -290,22 +299,18 @@ fn duties(config: realm.app.settings.Config, services: Services, fixed: bool) ->
     if services.mail.is_some() { duties.push(.Letters) }
     if services.notes.is_some() { duties.push(.Notes) }
     if services.stripe.is_some() { for _ in 0..realm.app.payments.TASKS { duties.push(.Pay) } }
-    // The main loop, the lookups for the settings, and for notifications at least as many lookups as there are tasks that send
-    // them.
-    let others = 1 + names(config, services)
-    let fewest: u64 = 0
-    if services.push.is_some() {
-        for _ in 0..realm.push.pure.wire.THREADS { duties.push(.Push) }
-        others += 1
-        fewest = realm.push.pure.wire.THREADS
-    }
-    let (needed, allowed) = (duties.len() + others + fewest, std.tasks.Tasks.carrier_limit())
+    let senders: u64 = if services.push.is_some() { realm.push.pure.wire.THREADS } else { 0 }
+    for _ in 0..senders { duties.push(.Push) }
+    // Besides these the main loop, the lookups for the settings, and for notifications a task with at least as many lookups as
+    // there are tasks that send them.
+    let needed = duties.len() + 1 + lookups + (if senders > 0 { 1 + senders } else { 0 })
+    let allowed = std.tasks.Tasks.carrier_limit()
     if needed > allowed {
         fail realm.carry.Why {
             text: "The server needs $needed threads, but the system gives it only $allowed. Lower WORKERS or PASSWORD_THREADS."
         }
     }
-    if fewest > 0 { duties.push(.Find(std.num.min(realm.names.MOST, allowed - needed + fewest))) }
+    if senders > 0 { duties.push(.Find(std.num.min(realm.names.MOST, allowed - needed + senders))) }
     duties
 }
 

@@ -50,19 +50,19 @@ fn forget(id: str) -> bool needs { realm.sql.Database } {
     is_gone
 }
 
-/// The players of the next page, and a connection for the question about their devices.
+/// The players of the next page, and a connection for the question about their devices. It has two tries.
 fn page(values: [Option<str>]) -> Option<(realm.sql.Link, Vec<str>)> needs { realm.sql.Database } {
-    let link = realm.sql.Database.open(.None) catch { _ => return .None }
-    match try realm.sql.Database.ask(mut link, realm.push.PAGE, values) {
-        .Ok(rows) => {
-            let ids: Vec<str> = [id.to_owned() for row in rows.list if ((try row.get_text(0)).ok() ?? .None) is .Some(id)]
-            .Some((move link, move ids))
-        }
-        .Err(_) => {
-            realm.sql.Database.close(move link)
-            .None
+    for _ in 0u64..2 {
+        let link = realm.sql.Database.open(.None) catch { _ => continue }
+        match try realm.sql.Database.ask(mut link, realm.push.PAGE, values) {
+            .Ok(rows) => {
+                let ids: Vec<str> = [id.to_owned() for row in rows.list if ((try row.get_text(0)).ok() ?? .None) is .Some(id)]
+                return .Some((move link, move ids))
+            }
+            .Err(_) => realm.sql.Database.close(move link)
         }
     }
+    .None
 }
 
 fn devices(mut link: realm.sql.Link, ids: [str], kind: realm.push.pure.Kind) -> Option<Vec<realm.push.Device>> needs { realm.sql.Database } {
@@ -85,13 +85,7 @@ fn select(move note: realm.push.Note, move audience: realm.push.Audience, cursor
     let values: Vec<Option<str>> = [
         .Some(if everybody { "true" } else { "false" }), .Some(realm.sql.array_of_text(players)), move guild, .Some(cursor.clone()),
     ]
-    let (link, ids): (realm.sql.Link, Vec<str>) = match move page(values) {
-        .Some((link, ids)) => (move link, move ids)
-        .None => match move page(values) {
-            .Some((link, ids)) => (move link, move ids)
-            .None => return false
-        }
-    }
+    let .Some((link, ids)) = move page(values) else { return false }
     let found: Option<Vec<realm.push.Device>> = if ids.is_empty() { .None } else { devices(mut link, ids, note.kind) }
     realm.sql.Database.close(move link)
     let .Some(last) = realm.carry.pick(ids, ids.len().saturating_sub(1)) else { return true }

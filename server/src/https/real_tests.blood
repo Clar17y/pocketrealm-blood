@@ -138,3 +138,37 @@ test "a slow connection has its whole time and no more" {
         }
     }
 }
+
+layer Still = {
+    std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, realm.pretend.Diary.Live, realm.pretend.web.Here,
+    crypto.Unaudited, tls.Unaudited,
+}
+
+/// The computer stands still for a second right after the last words of the handshake. This notes what goes out.
+layer Overslept: std.sys.Net needs { std.sys.Net, std.sys.Clock.TestControl, realm.pretend.Diary } {
+    let sent: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from_: u64) -> u64 fails { std.sys.IoError } {
+        let count = std.sys.Net.send_from(fd, tx, from_)?
+        realm.pretend.Diary.note("something")
+        if sent.fetch_add(1, .SeqCst) == 1 { std.sys.Clock.Test.advance(std.time.seconds(1)) }
+        count
+    }
+    ..
+}
+
+test "a request whose time is over never goes out" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, Still, At(1), Trust.Live(realm.pretend.web.trusts(realm.pretend.web.AUTHORITY)),
+    } {
+        provide { Overslept } {
+            let (text, _) = asks(realm.pretend.web.HOST, .Say(OK.clone()), 1_000)
+            assert text == "none" && realm.pretend.Diary.read().count({ line => line == "something" }) == 2
+        }
+        // With a little more time it does.
+        provide { Overslept } {
+            let (text, _) = asks(realm.pretend.web.HOST, .Say(OK.clone()), 1_001)
+            assert text == "200 ok" && realm.pretend.told().contains("|hello")
+        }
+    }
+}

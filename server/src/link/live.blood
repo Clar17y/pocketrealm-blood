@@ -721,6 +721,15 @@ layer Listening: std.sys.Poll needs { std.sys.Poll, realm.link.Redis } {
     ..
 }
 
+/// The same if there is always something to read. What has arrived by then still counts.
+layer Hearing: std.sys.Net needs { std.sys.Net, realm.link.Redis } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } {
+        if realm.link.Redis.is_over() { fail std.sys.io(.TimedOut, "stop") }
+        std.sys.Net.recv_upto(fd, mut into, max)?
+    }
+    ..
+}
+
 @derive(Eq)
 enum Word { Heard(str, Vec<u8>), Joined, Alive }
 
@@ -745,25 +754,36 @@ fn word(items: [redis.Value]) -> Option<Word> {
 }
 
 /// A connection that hears everything from now on.
-fn join(config: redis.Config, pattern: str, channels: [str]) -> redis.Client needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls } fails { Trouble } {
+fn join(config: redis.Config, pattern: str, channels: [str]) -> redis.Client
+    needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls, realm.link.Redis } fails { Trouble } {
     let end = std.sys.Clock.now().saturating_add(HEARING)
     provide { realm.sql.Until(end) } {
         let Line { client, .. } = open(config, end)?
         let names: Vec<redis.Arg> = [.Str("SUBSCRIBE")]
         for name in channels { names.push(.Str(name.clone())) }
+        // From the first command on, the others can count on an answer from this server. So whoever stops it waits for the end
+        // of this connection, or this task sees that it is already too late.
+        realm.link.Redis.listens(true)
         // Each waits for all confirmations. A message that comes between them waits for `next_push`.
-        let ended: Result<(), redis.Error> = try {
-            let _ = client.cmd([.Str("PSUBSCRIBE"), .Str(pattern.clone())])?
-            let _ = client.cmd(names)?
-            .Ok(())
-        } catch { error => .Err(error) }
+        let ended: Result<(), redis.Error> = if realm.link.Redis.is_over() { .Err(redis.Error.Timeout("stop")) } else {
+            try {
+                let _ = client.cmd([.Str("PSUBSCRIBE"), .Str(pattern.clone())])?
+                let _ = client.cmd(names)?
+                .Ok(())
+            } catch { error => .Err(error) }
+        }
         if ended is .Err(error) {
             let why = trouble(error, false, std.sys.Clock.now() >= end)
-            client.close()
+            leave(move client)
             fail why
         }
         client
     }
+}
+
+fn leave(move client: redis.Client) needs { Wire, tls.Tls, realm.link.Redis } {
+    client.close()
+    realm.link.Redis.listens(false)
 }
 
 /// Hears until the connection ends, and says why it did.
@@ -794,18 +814,16 @@ fn listen(config: redis.Config, pattern: str, channels: [str])
     config.limits.max_bulk_len = 8_388_608
     config.limits.max_frame_bytes = 9_437_184
     let (pause, away) = (SHORTEST, false)
-    provide { Listening } {
+    provide { Listening, Hearing } {
         while !realm.link.Redis.is_over() {
             let since = std.sys.Clock.now()
             let why: Trouble = match move try join(config, pattern, channels) {
                 .Ok(client) => {
-                    realm.link.Redis.listens(true)
                     realm.link.Redis.hears()
                     if std.mem.replace(mut away, false) { realm.app.warn("Messages come from Redis again.") }
                     Listener.joined()
                     let why = hear(mut client)
-                    client.close()
-                    realm.link.Redis.listens(false)
+                    leave(move client)
                     why
                 }
                 .Err(why) => why.clone()

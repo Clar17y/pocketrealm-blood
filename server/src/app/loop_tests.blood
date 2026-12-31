@@ -286,15 +286,28 @@ test "the program ends itself, because a lookup may never end" {
         std.tasks.Tasks = std.tasks.PoolTasks, realm.pretend.Diary.Live, realm.pretend.Voice, NoExit, NoNames, std.sys.SystemProcess,
         std.sys.Stdio.Null,
     } {
-        assert with_lookups(2, { => Result<u8, realm.carry.Why>.Ok(7) }) == 7
+        assert with_lookups(2, { => Result<u8, realm.carry.Why>.Ok(7) })? == 7
         let said = realm.pretend.Diary.read()
         said.sort()
         assert said == ["exit 7", "lookups", "lookups"]
-        assert with_lookups(1, { => Result<u8, realm.carry.Why>.Err(realm.carry.Why { text: "a reason" }) }) == 2
+        assert with_lookups(1, { => Result<u8, realm.carry.Why>.Err(realm.carry.Why { text: "a reason" }) })? == 2
         let said = realm.pretend.Diary.read()
         said.sort()
         assert said == ["a reason", "exit 2", "lookups"]
+        // Three threads are enough for this one and two more.
+        for (tasks, is_enough) in [(2u64, true), (3, false)] {
+            provide { Three } { assert (try with_lookups(tasks, { => Result<u8, realm.carry.Why>.Ok(0) })).is_ok() == is_enough }
+        }
     }
+}
+
+layer Three: std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn carrier_limit() -> u64 { 3 }
+    ..
+}
+
+test "only names need a lookup, and each needs one" {
+    assert lookups(["db.test", "127.0.0.1", "mail.test", "db.test", "::1"]) == 2
 }
 
 @timeout(ms: 20000)

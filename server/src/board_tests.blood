@@ -332,11 +332,55 @@ test "whoever still waits when the server stops gets an answer as soon as the da
                 database.cancel()
             }
         }
-        // When nobody waits any more it goes home without a database.
+    }
+}
+
+/// Notes each try to get a connection.
+layer Tries: realm.sql.Database needs { realm.sql.Database, realm.pretend.Diary } {
+    fn open(end: Option<u64>) -> realm.sql.Link fails { realm.sql.Trouble } {
+        realm.pretend.Diary.note("try")
+        realm.sql.Database.open(end)?
+    }
+    ..
+}
+
+/// The main loop sweeps while a worker rests.
+layer Meanwhile: std.sys.Clock needs { std.sys.Clock, Board } {
+    fn sleep(d: std.time.Duration) {
+        std.sys.Clock.sleep(d)
+        let _ = Board.late()
+    }
+    ..
+}
+
+test "without a connection the end waits only for what somebody would miss" {
+    for (connected, left) in [(false, "mail"), (true, "clock mail page")] {
+        provide { Around, realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("test"), Board.Live(Settings {}) } {
+            assert put(named(["clock"]), .Job(trace())) && put(named(["mail"]), .Later(trace()))
+            assert put(named(["page"]), .Members { room: "", players: [] })
+            if connected { Board.joined() }
+            // As long as the server runs all of them wait.
+            assert Board.late().is_empty()
+            Board.close()
+            sweep()
+            let names: Vec<str> = []
+            while Board.take() is .Some(job) { names.append_move(std.Box.view(job).names()) }
+            assert std.text.join(names, " ") == left
+        }
+    }
+    // A worker looks once more before its next try.
+    provide { Working, realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("test"), Board.Live(Settings { workers: 1 }) } {
         let nobody = realm.pretend.port()?
         let nowhere = realm.pretend.way(nobody) ?? { assert false }
         std.sys.Net.close_quiet(move nobody)
-        provide { realm.sql.Database.Live(nowhere) } { work() }
+        assert put(named([]), .Job(trace()))
+        Board.close()
+        provide { realm.sql.Database.Live(nowhere) } { provide { Tries, Meanwhile } { work() } }
+        assert Board.finished() && realm.pretend.told() == "try"
+        let rested = std.sys.Clock.now()
+        // Nothing waits any more, so this one doesn't even rest.
+        provide { realm.sql.Database.Live(nowhere) } { provide { Tries, Meanwhile } { work() } }
+        assert realm.pretend.told() == "try" && std.sys.Clock.now() == rested
     }
 }
 

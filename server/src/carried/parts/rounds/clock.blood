@@ -111,40 +111,30 @@ shareable service Queue {
     /// Forgets the jobs that are neither open nor due.
     fn keep(bosses: bool, due: realm.carry.TreeSet<str>);
     /// Whether this due round may be tried now.
-    fn reserve(bosses: bool, id: str, now: realm.carry.Instant) -> bool;
+    fn reserve(bosses: bool, id: str) -> bool;
     /// Gives the seconds until the next try, if this one failed.
-    fn finish(bosses: bool, id: str, status: u16, now: realm.carry.Instant) -> Option<u64>;
+    fn finish(bosses: bool, id: str, status: u16) -> Option<u64>;
 }
 
 @derive(Default)
 struct Jobs { scanning: bool, jobs: std.Map<str, Retry> }
 
-fn no_jobs() -> std.sync.Shared<std.sync.Mutex<Jobs>> { std.sync.Shared.new_mutex(Jobs.default()) }
+/// The jobs of both kinds, first those of the runs.
+fn no_jobs() -> std.sync.Shared<std.sync.Mutex<Vec<Jobs>>> { std.sync.Shared.new_mutex([Jobs.default(), Jobs.default()]) }
 
-layer Queue.Live: Queue {
-    let bosses_due: std.sync.Shared<std.sync.Mutex<Jobs>> = no_jobs()
-    let runs_due: std.sync.Shared<std.sync.Mutex<Jobs>> = no_jobs()
+fn place(bosses: bool) -> u64 { if bosses { 1 } else { 0 } }
 
-    fn begin(bosses: bool) -> bool {
-        if bosses { bosses_due.with_mutex({ mut q => q.begin() }) } else { runs_due.with_mutex({ mut q => q.begin() }) }
+layer Queue.Live: Queue needs { std.sys.Clock } {
+    let jobs: std.sync.Shared<std.sync.Mutex<Vec<Jobs>>> = no_jobs()
+
+    fn begin(bosses: bool) -> bool { jobs.with_mutex({ mut both => both[place(bosses)].begin() }) }
+    fn end(bosses: bool) { jobs.with_mutex({ mut both => both[place(bosses)].scanning = false }) }
+    fn keep(bosses: bool, due: realm.carry.TreeSet<str>) { jobs.with_mutex({ mut both => both[place(bosses)].keep(due) }) }
+    fn reserve(bosses: bool, id: str) -> bool {
+        jobs.with_mutex({ mut both => both[place(bosses)].reserve(id, realm.carry.Instant.now()) })
     }
-    fn end(bosses: bool) {
-        if bosses { bosses_due.with_mutex({ mut q => q.scanning = false }) } else {
-            runs_due.with_mutex({ mut q => q.scanning = false })
-        }
-    }
-    fn keep(bosses: bool, due: realm.carry.TreeSet<str>) {
-        if bosses { bosses_due.with_mutex({ mut q => q.keep(due) }) } else { runs_due.with_mutex({ mut q => q.keep(due) }) }
-    }
-    fn reserve(bosses: bool, id: str, now: realm.carry.Instant) -> bool {
-        if bosses { bosses_due.with_mutex({ mut q => q.reserve(id, now) }) } else {
-            runs_due.with_mutex({ mut q => q.reserve(id, now) })
-        }
-    }
-    fn finish(bosses: bool, id: str, status: u16, now: realm.carry.Instant) -> Option<u64> {
-        if bosses { bosses_due.with_mutex({ mut q => q.finish(id, status, now) }) } else {
-            runs_due.with_mutex({ mut q => q.finish(id, status, now) })
-        }
+    fn finish(bosses: bool, id: str, status: u16) -> Option<u64> {
+        jobs.with_mutex({ mut both => both[place(bosses)].finish(id, status, realm.carry.Instant.now()) })
     }
 }
 
@@ -187,13 +177,13 @@ fn scan(bosses: bool) -> Option<realm.acts.Act> needs { Queue } {
 /// The clock's scan is over. `play` gets one due round after another and calls `played` once it is over. No other scan of
 /// this kind begins before the last one has its place on the board, because it could take that place away.
 fn scanned(bosses: bool, found: Option<realm.carry.TreeSet<str>>, seed: u32, play: (str, move realm.acts.Act) -> ())
-    needs { Queue, realm.works.Log, std.sys.Clock, std.sys.Stdio } {
+    needs { Queue, realm.works.Log, std.sys.Stdio } {
     match found {
         .Some(due) => {
             Queue.keep(bosses, due)
             let draw = seed
             for id in due.items {
-                if !Queue.reserve(bosses, id, realm.carry.Instant.now()) { continue }
+                if !Queue.reserve(bosses, id) { continue }
                 let action: realm.parts.rounds.Action = if bosses { .BossClock(id.clone()) } else { .RaidClock(id.clone()) }
                 play(id, realm.parts.rounds.clock(move action, draw))
                 draw = realm.wilds.next(draw)
@@ -211,6 +201,6 @@ fn turned_away(bosses: bool) needs { Queue, realm.works.Log, std.sys.Stdio } {
 }
 
 /// How a due round ended, with the status of its answer. 500 if there is none, 503 if the board had no place for it.
-fn played(bosses: bool, id: str, status: u16) needs { Queue, realm.works.Log, std.sys.Clock, std.sys.Stdio } {
-    if Queue.finish(bosses, id, status, realm.carry.Instant.now()) is .Some(delay) { report(kind(bosses), id, status, delay) }
+fn played(bosses: bool, id: str, status: u16) needs { Queue, realm.works.Log, std.sys.Stdio } {
+    if Queue.finish(bosses, id, status) is .Some(delay) { report(kind(bosses), id, status, delay) }
 }

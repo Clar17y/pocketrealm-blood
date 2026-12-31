@@ -83,7 +83,10 @@ test "long, broken and cut answers" {
     assert response("HTTP/1.1 204\r\n\r\n", LARGEST).is_some()
     // These two never have a body, so nobody waits for one.
     for (status, header) in [(204u16, "Content-Length: 5"), (304, "Content-Length: 5"), (304, "Transfer-Encoding: chunked"), (304, "A: b")] {
-        let answer = response("HTTP/1.1 $status Word\r\n$header\r\n\r\n", LARGEST) ?? { assert false }
+        let reading = Reading.new(LARGEST)
+        reading.put(std.bytes.of_str("HTTP/1.1 $status Word\r\n$header\r\n\r\n"))
+        assert reading.go()?
+        let answer = reading.answer()
         assert answer.status == status && answer.body.is_empty()
     }
 }

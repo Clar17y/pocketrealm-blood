@@ -26,6 +26,10 @@ fn Job.expired(me: Job, now: u64, patience: u64) -> bool {
     now.saturating_sub(me.ready) >= patience || now.saturating_sub(me.since) >= realm.works.BUDGET
 }
 
+/// Whether it leaves the board without a worker. `lost` says that the server stops and no worker has a connection. Then only
+/// what somebody would miss still waits for one.
+fn Job.is_late(me: Job, now: u64, patience: u64, lost: bool) -> bool { me.expired(now, patience) || lost && !me.tell.is_missed() }
+
 struct Waiting {
     jobs: Vec<Box<Job>>,
     // The numbers of the players in `jobs`, in the same order, and of those who have a worker now.
@@ -55,7 +59,7 @@ shareable service Board {
     /// The oldest action that nobody is in the way of. Waits for one. `.None` after `close`, once nothing is left.
     fn take() -> Option<Box<Job>>
     fn done(keys: [u64])
-    /// Takes everything out that has waited too long.
+    /// Takes everything out that has waited too long, and what isn't worth the wait for a connection when the server stops.
     fn late() -> Vec<Box<Job>>
     /// Takes nothing new. What waits is still done.
     fn close()
@@ -144,14 +148,16 @@ layer Board.Live(settings: Settings): Board needs { std.sys.Clock } {
 
     fn late() -> Vec<Box<Job>> {
         let now = std.sys.Clock.now()
+        let nobody = connections.load(.SeqCst) == 0
         let late: Vec<Box<Job>> = kept.with_mutex({ mut waiting =>
             let late: Vec<Box<Job>> = []
-            if !waiting.jobs.any({ job => std.Box.view(job).expired(now, settings.patience) }) { return late }
+            let lost = nobody && !waiting.open
+            if !waiting.jobs.any({ job => std.Box.view(job).is_late(now, settings.patience, lost) }) { return late }
             // Resumed requests can be older than jobs ahead of them.
             let jobs: Vec<Box<Job>> = []
             let keys: Vec<Vec<u64>> = []
             for job in move std.mem.take(mut waiting.jobs) {
-                if std.Box.view(job).expired(now, settings.patience) { late.push(move job) } else {
+                if std.Box.view(job).is_late(now, settings.patience, lost) { late.push(move job) } else {
                     keys.push(std.Box.view(job).keys.clone())
                     jobs.push(move job)
                 }
@@ -266,18 +272,18 @@ fn work()
     loop {
         // Without a connection it takes nothing, so that the others can.
         if tx.link is .None {
-            if connected(mut tx) {
-                pause = 50_000_000
-                Board.joined()
-                Board.alive()
-            } else {
+            if !connected(mut tx) {
                 // Whoever still waits when the server stops gets an answer: from the database if it comes back, and otherwise
-                // from the sweep.
+                // from the sweep. The next try can take long, so it looks again before.
                 if Board.is_over() { break }
                 std.sys.Clock.sleep(std.time.nanos(pause))
+                if Board.is_over() { break }
                 pause = std.num.min(pause * 2, 2_000_000_000)
                 continue
             }
+            pause = 50_000_000
+            Board.joined()
+            Board.alive()
         }
         let .Some(job) = Board.take() else { break }
         let late = std.Box.view(job).expired(std.sys.Clock.now(), Board.settings().patience)

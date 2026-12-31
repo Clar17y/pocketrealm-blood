@@ -64,26 +64,26 @@ test "a lookup that came too late helps the next question" {
     let book = Book.default()
     let (wait, _) = ask(mut book, 0, 500)
     assert look(mut book, wait, 500, 500) == "late"
-    book.leave("a", .Own)
+    // From this moment on nobody waits for it, so the answer is still new.
     book.end("a", .Own, ["1.1.1.1"], 600 * MS)
     // The next one gets this answer at once, as if it had waited for it. Nobody looks again.
     let (wait, is_new) = ask(mut book, 1000, 500)
     assert !is_new && look(mut book, wait, 1000, 1500) == "1.1.1.1" && book.take(.Own) == .None
-    book.leave("a", .Own)
     // That happens once. The last lookup took longer than this question can wait, so it gives the new one half of its time.
     let (wait, is_new) = ask(mut book, 1100, 500)
     assert is_new && look(mut book, wait, 1349, 1600) == "later" && look(mut book, wait, 1350, 1600) == "1.1.1.1"
+    // That was the last one who waited, so the next one would get this answer at once.
     book.end("a", .Own, ["2.2.2.2"], 1400 * MS)
-    book.leave("a", .Own)
+    let (wait, is_new) = ask(mut book, 1500, 500)
+    // It counts even in the last moment.
+    assert !is_new && look(mut book, wait, 2000, 2000) == "2.2.2.2"
     // The host has moved. Whoever gets a new answer in time never uses the last one.
     let (wait, is_new) = ask(mut book, 2000, 500)
     book.end("a", .Own, ["3.3.3.3"], 2001 * MS)
     assert is_new && look(mut book, wait, 2002, 2500) == "3.3.3.3"
-    book.leave("a", .Own)
     // Nobody uses an answer of more than half a minute ago.
     let (wait, _) = ask(mut book, 3000, 500)
     assert look(mut book, wait, 3500, 3500) == "late"
-    book.leave("a", .Own)
     book.end("a", .Own, ["2.2.2.2"], 3600 * MS)
     let (wait, is_new) = ask(mut book, 33_601, 500)
     assert is_new && look(mut book, wait, 34_101, 34_101) == "late"
@@ -111,39 +111,56 @@ test "a name of a player stays only as long as somebody waits" {
     let book = Book.default()
     let (first, is_new) = book.ask("a", .Foreign, 0, 50 * MS)
     // The same name in the settings is another matter.
-    let (_, own) = book.ask("a", .Own, 0, 50 * MS)
+    let (own_wait, own) = book.ask("a", .Own, 0, 50 * MS)
     assert is_new && own && book.take(.Foreign) == .Some("a") && book.take(.Foreign) == .None && book.take(.Own) == .Some("a")
     let (second, is_new) = book.ask("a", .Foreign, 10 * MS, 80 * MS)
     assert !is_new && look(mut book, first, 50, 50) == "late"
-    book.leave("a", .Foreign)
     book.end("a", .Foreign, ["1.1.1.1"], 60 * MS)
-    assert look(mut book, second, 61, 80) == "1.1.1.1" && book.lookups.len() == 2
-    book.leave("a", .Foreign)
+    assert book.lookups.len() == 2 && look(mut book, second, 61, 80) == "1.1.1.1"
     assert book.lookups.len() == 1 && book.lookups[0].kind == .Own
     // A task still looks for this one, but the last question has left.
-    let (_, is_new) = book.ask("a", .Foreign, 100 * MS, 150 * MS)
-    assert is_new && book.take(.Foreign) == .Some("a")
-    book.leave("a", .Foreign)
+    let (wait, is_new) = book.ask("a", .Foreign, 100 * MS, 150 * MS)
+    assert is_new && book.take(.Foreign) == .Some("a") && look(mut book, wait, 150, 150) == "late"
     assert book.lookups.len() == 2
     book.end("a", .Foreign, ["1.1.1.1"], 200 * MS)
     assert book.lookups.len() == 1
     // No task has this one yet.
-    let _ = book.ask("b", .Foreign, 300 * MS, 350 * MS)
-    book.leave("b", .Foreign)
-    book.leave("a", .Own)
-    assert book.take(.Foreign) == .None && book.lookups.len() == 1
+    let (wait, _) = book.ask("b", .Foreign, 300 * MS, 350 * MS)
+    assert book.look("b", wait, 350 * MS, 350 * MS) is .Late
+    // A name from the settings stays.
+    assert look(mut book, own_wait, 350, 350) == "late" && book.take(.Foreign) == .None && book.lookups.len() == 1
 }
 
-/// A name server that needs a moment, and for some names half a second.
-layer Slow: std.sys.Dns needs { std.sys.Clock } {
+/// Names that begin with `silent` hang until somebody lets them go.
+shareable service Hanging {
+    fn hang();
+    /// So many hang.
+    fn count() -> u64;
+    fn let_go();
+}
+
+layer Hanging.Live: Hanging needs { std.sys.Clock } {
+    let hanging: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let is_free: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn hang() {
+        let _ = hanging.fetch_add(1, .SeqCst)
+        while !is_free.load(.SeqCst) { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    fn count() -> u64 { hanging.load(.SeqCst) }
+    fn let_go() { is_free.store(true, .SeqCst) }
+}
+
+/// A name server that knows one name.
+layer Server: std.sys.Dns needs { Hanging } {
     fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
-        std.sys.Clock.sleep(std.time.millis(if host.starts_with("silent") { 500 } else { 50 }))
+        if host.starts_with("silent") { Hanging.hang() }
         if host == "known.test" { ["10.0.0.1", "::1"] } else { fail .NotFound { host: host.clone() } }
     }
 }
 
 test "tasks look up what others need" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, Slow } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, Hanging.Live, Server } {
         provide { Names.Live } {
             scope {
                 let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -153,7 +170,10 @@ test "tasks look up what others need" {
                 }
                 let i = 0u64
                 for task in move workers {
-                    if i < 4 { std.tasks.Task.join_ok<()>(move task) } else { std.tasks.Task.cancel(move task) }
+                    if i < 4 { std.tasks.Task.join_ok<()>(move task) } else {
+                        Hanging.let_go()
+                        std.tasks.Task.cancel(move task)
+                    }
                     i += 1
                 }
             }
@@ -169,29 +189,39 @@ fn need() needs { Names, std.sys.Clock } {
         assert (std.sys.Dns.resolve("known.test") ?? []).len() == 2
         assert (try std.sys.Dns.resolve("unknown.test")) is .Err(.NotFound { .. })
     }
-    provide { Known(0) } { assert (try std.sys.Dns.resolve("known.test")) is .Err(.TemporaryFailure { .. }) }
+    // This one keeps one of the two tasks busy.
+    provide { Known(0) } { assert (try std.sys.Dns.resolve("silent.test")) is .Err(.TemporaryFailure { .. }) }
 }
 
 // In place of a part of Rattle's realm.https.tests.pending_lookup.
 test "names of players that hang hold up nobody else" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, Slow } {
-        for (most, is_quick) in [(13u64, true), (12, false)] {
-            provide { Names.Live } {
-                scope {
-                    let own: std.tasks.Task<(), std.tasks.NoError> = fork { Names.work(.Own) }
-                    let foreign: std.tasks.Task<(), std.tasks.NoError> = fork { work_for_players(most) }
-                    let start = std.sys.Clock.now()
-                    // Nobody waits for a name longer than allowed. Then twelve tasks hang.
-                    for i in 0u64..12 { assert Names.find("silent$i.test", .Foreign, start + (i + 1) * 10 * MS) == .None }
-                    let took = std.sys.Clock.now() - start
-                    assert took >= 120 * MS && took < 300 * MS
-                    assert Names.find("known.test", .Own, start + 5000 * MS) == .Some(["10.0.0.1", "::1"])
-                    assert std.sys.Clock.now() - start < 450 * MS
-                    // One task more helps, but there are only so many.
-                    assert Names.find("known.test", .Foreign, start + 5000 * MS) == .Some(["10.0.0.1", "::1"])
-                    assert (std.sys.Clock.now() - start < 450 * MS) == is_quick
-                    own.cancel()
-                    foreign.cancel()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live } {
+        for most in [13u64, 12] {
+            provide { Hanging.Live, Server } {
+                provide { Names.Live } {
+                    scope {
+                        let own: std.tasks.Task<(), std.tasks.NoError> = fork { Names.work(.Own) }
+                        let foreign: std.tasks.Task<(), std.tasks.NoError> = fork { work_for_players(most) }
+                        let far = std.sys.Clock.now() + 20_000 * MS
+                        let others = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                        for i in 0u64..12 {
+                            let other: std.tasks.Task<(), std.tasks.NoError> =
+                                fork { assert Names.find("silent$i.test", .Foreign, far) == .Some([]) }
+                            others.push_linear(move other)
+                        }
+                        while Hanging.count() < 12 { std.sys.Clock.sleep(std.time.millis(1)) }
+                        assert Names.find("known.test", .Own, far) == .Some(["10.0.0.1", "::1"])
+                        // One task more helps, but there are only so many. Then nobody waits for longer than allowed.
+                        let since = std.sys.Clock.now()
+                        if most > 12 { assert Names.find("known.test", .Foreign, far) == .Some(["10.0.0.1", "::1"]) } else {
+                            assert Names.find("known.test", .Foreign, since + 100 * MS) == .None
+                            assert std.sys.Clock.now() - since >= 100 * MS
+                        }
+                        Hanging.let_go()
+                        for other in move others { other.join_ok() }
+                        own.cancel()
+                        foreign.cancel()
+                    }
                 }
             }
         }

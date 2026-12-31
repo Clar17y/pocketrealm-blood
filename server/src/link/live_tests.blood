@@ -6,6 +6,8 @@ enum Reply {
     Say(str),
     /// The same, and then the connection ends.
     Last(str),
+    /// The first text, and then the second one again and again, as long as the other side takes it.
+    Flood(str, str),
     /// The connection stays open without an answer.
     Silence,
 }
@@ -84,6 +86,10 @@ fn converse(fd: std.os.Fd) -> Option<()> needs { Script, realm.pretend.Diary, st
             .Last(text) => {
                 realm.pretend.tell(fd, text)?
                 return .None
+            }
+            .Flood(text, again) => {
+                realm.pretend.tell(fd, text)?
+                while true { realm.pretend.tell(fd, again)? }
             }
             .Silence => ()
         }
@@ -691,8 +697,10 @@ test "a listener that has lost its connection begins again" {
 /// Notes when the listening task has a connection and when not.
 layer Noted: realm.link.Redis needs { realm.link.Redis, realm.pretend.Diary } {
     fn listens(yes: bool) {
+        // The test begins with the first note, and it goes on after the end of the second call.
+        if yes { realm.link.Redis.listens(true) }
         realm.pretend.Diary.note("listens $yes")
-        realm.link.Redis.listens(yes)
+        if !yes { realm.link.Redis.listens(false) }
     }
     ..
 }
@@ -706,23 +714,63 @@ test "whoever stops first waits for the end of the listener" {
         let listener = realm.pretend.port()?
         defer std.sys.Net.close_quiet(move listener)
         let config = way(listener)?
+        let (pattern, channels) = realm.online.live.others.channels("one")
+        // A Redis may already count somebody whose last channel it hasn't confirmed.
+        for is_joined in [true, false] {
+            provide { Live(config, [7; 32]) } {
+                scope {
+                    let redis: std.tasks.Task<(), std.tasks.NoError> = fork { serve(listener) }
+                    if !is_joined { Script.add(Rule { begins: "SUBSCRIBE", reply: .Silence }) }
+                    let ear: std.tasks.Task<(), std.tasks.NoError> = fork {
+                        provide { Noted } { provide { realm.app.messages.Ear("one") } { listen(config, pattern, channels) } }
+                    }
+                    let last = if is_joined { "listens true" } else { "SUBSCRIBE ${std.text.join(channels, " ")}" }
+                    assert realm.pretend.told_until(last).contains("listens true")
+                    assert !realm.link.Redis.is_over()
+                    realm.link.Redis.part()
+                    // After this nobody can hear anything that the last look would miss.
+                    assert realm.link.Redis.is_over() && realm.pretend.told().ends_with("listens false")
+                    ear.join_ok()
+                    // Now nobody listens, so it costs no time. A busy computer can hold up one try, but not all of them.
+                    let quickest = std.u64.MAX
+                    for _ in 0u64..5 {
+                        let since = std.sys.Clock.now()
+                        realm.link.Redis.part()
+                        quickest = std.num.min(quickest, std.sys.Clock.now() - since)
+                    }
+                    assert quickest < PARTING
+                    redis.cancel()
+                }
+            }
+        }
+    }
+}
+
+/// The server stops while the first message is on its way.
+layer Stopping: Listener needs { realm.link.Redis } {
+    fn joined() {}
+    fn heard(channel: str, body: [u8]) { realm.link.Redis.stop() }
+}
+
+test "the listener ends even if the others never stop talking" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World } {
+        let listener = realm.pretend.port()?
+        defer std.sys.Net.close_quiet(move listener)
+        let config = way(listener)?
         provide { Live(config, [7; 32]) } {
             scope {
                 let redis: std.tasks.Task<(), std.tasks.NoError> = fork { serve(listener) }
-                let (pattern, channels) = realm.online.live.others.channels("one")
-                let ear: std.tasks.Task<(), std.tasks.NoError> = fork {
-                    provide { Noted } { provide { realm.app.messages.Ear("one") } { listen(config, pattern, channels) } }
+                Script.add(Rule { begins: "SUBSCRIBE", reply: .Flood(confirmed(["SUBSCRIBE", "a"]), std.text.repeat(message("a", "x"), 100)) })
+                provide { Stopping } { listen(config, "p*", ["a"]) }
+                // Nobody begins a new connection after that.
+                match move try join(config, "p*", ["a"]) {
+                    .Ok(client) => {
+                        client.close()
+                        assert false
+                    }
+                    .Err(_) => ()
                 }
-                assert realm.pretend.told_until("listens true").ends_with("listens true")
-                assert !realm.link.Redis.is_over()
-                realm.link.Redis.part()
-                // After this nobody can hear anything that the last look would miss.
-                assert realm.link.Redis.is_over() && realm.pretend.told() == "listens false"
-                ear.join_ok()
-                // Now nobody listens, so it costs no time.
-                let since = std.sys.Clock.now()
-                realm.link.Redis.part()
-                assert std.sys.Clock.now() - since < PARTING
+                assert realm.pretend.told() == "AUTH pw, PSUBSCRIBE p*, SUBSCRIBE a, AUTH pw"
                 redis.cancel()
             }
         }

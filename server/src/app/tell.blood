@@ -34,6 +34,12 @@ enum Tell {
     Members { room: str, players: Vec<str> },
 }
 
+/// Whether somebody misses it if the server ends without it. The clock does its own jobs again, and by then no page is open
+/// that could want to know who is where.
+fn Tell.is_missed(me: Tell) -> bool {
+    !(me is .Job(_) | .Sweep { .. } | .Batch { .. } | .Scan { .. } | .Played { .. } | .Member { .. } | .Members { .. })
+}
+
 /// The board has no place, so nobody hears of anything. A page that waits for its rounds gives back what it holds.
 fn Tell.over(me: Tell)
     needs { realm.parts.awards.leaderboard.Seats, realm.parts.battle.rooms.Pending, realm.parts.rounds.orders.Book } {

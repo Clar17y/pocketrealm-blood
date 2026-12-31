@@ -224,12 +224,10 @@ fn somebody() -> realm.jwt.Claims {
     realm.jwt.Claims { account: "a", player: "p", username: "Name", season: .None, role: "player", name: .None }
 }
 
-fn taken(route: realm.api.routes.Route, input: realm.api.input.Input) -> u16 {
-    provide { realm.memory.Memory, std.sys.Clock.Test } {
-        match (try realm.app.entry.action(route, input.clone(), .Some(somebody()), "", 0)) {
-            .Ok(_) => 200u16
-            .Err(refusal) => refusal.status
-        }
+fn taken(route: realm.api.routes.Route, input: realm.api.input.Input) -> u16 needs { realm.memory.Memory, std.sys.Clock } {
+    match (try realm.app.entry.action(route, input.clone(), .Some(somebody()), "", 0)) {
+        .Ok(_) => 200u16
+        .Err(refusal) => refusal.status
     }
 }
 
@@ -237,10 +235,12 @@ fn taken(route: realm.api.routes.Route, input: realm.api.input.Input) -> u16 {
 test "the owner of a marked route answers before its wrong fields count" {
     let (route, _) = realm.api.routes.find(.Post, "/api/v1/training/fight") ?? { assert false }
     let wrong: realm.api.input.Input = .Refused(realm.api.refusal(400, "VALIDATION_ERROR", "Wrong"))
-    // The part of the fights takes it, because an activity elsewhere has another answer.
-    assert taken(route, wrong) == 200
-    let nobody = realm.api.routes.Route { path: "/api/v1/nobody", ..route }
-    assert taken(nobody, wrong) == 400 && taken(nobody, .Empty) == 404
+    provide { realm.memory.Memory, std.sys.Clock.Test } {
+        // The part of the fights takes it, because an activity elsewhere has another answer.
+        assert taken(route, wrong) == 200
+        let nobody = realm.api.routes.Route { path: "/api/v1/nobody", ..route }
+        assert taken(nobody, wrong) == 400 && taken(nobody, .Empty) == 404
+    }
 }
 
 fn nested(depth: u64, level: [u8]) -> Vec<u8> {

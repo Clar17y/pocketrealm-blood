@@ -89,28 +89,24 @@ fn Book.ask(mut me: Book, name: str, kind: Kind, now: u64, end: u64) -> (Wait, b
     (Wait { kind, count: me.lookups[i].count, spare }, is_new)
 }
 
-/// Every question ends with this. Players can bring any number of names, so theirs stay only as long as somebody waits.
-fn Book.leave(mut me: Book, name: str, kind: Kind) {
-    let i = me.place(name, kind)
-    me.lookups[i].waiting = me.lookups[i].waiting.saturating_sub(1)
-    me.tidy(i)
-}
-
-fn Book.tidy(mut me: Book, i: u64) {
-    let x = me.lookups[i]
-    if x.kind == .Foreign && x.waiting == 0 && !x.is_taken { let _ = realm.carry.remove(mut me.lookups, i) }
-}
-
-/// What a look at the answer says.
+/// What a look at the answer says. The last two end the question.
 enum Look { Later, Late, Found(Vec<str>) }
 
 fn Book.look(mut me: Book, name: str, wait: Wait, now: u64, end: u64) -> Look {
     let i = me.place(name, wait.kind)
-    if me.lookups[i].count != wait.count { return .Found(me.lookups[i].found.clone()) }
     let left = end.saturating_sub(now)
-    if left == 0 { return .Late }
-    if wait.spare > 0 && left <= wait.spare && me.lookups[i].is_known(now) { return .Found(me.lookups[i].found.clone()) }
-    .Later
+    let is_there = me.lookups[i].count != wait.count || left > 0 && left <= wait.spare && me.lookups[i].is_known(now)
+    if !is_there && left > 0 { return .Later }
+    let last: Look = if is_there { .Found(me.lookups[i].found.clone()) } else { .Late }
+    me.lookups[i].waiting = me.lookups[i].waiting.saturating_sub(1)
+    me.tidy(i)
+    last
+}
+
+/// Players can bring any number of names, so theirs stay only as long as somebody waits.
+fn Book.tidy(mut me: Book, i: u64) {
+    let x = me.lookups[i]
+    if x.kind == .Foreign && x.waiting == 0 && !x.is_taken { let _ = realm.carry.remove(mut me.lookups, i) }
 }
 
 /// The next name for a task.
@@ -164,7 +160,7 @@ layer Names.Live: Names needs { std.sys.Clock, std.sys.Dns } {
             if kind == .Foreign { let _ = short.try_send(true) }
         }
         let nap = SHORTEST
-        let found: Option<Vec<str>> = loop {
+        loop {
             let now = std.sys.Clock.now()
             match move book.with_mutex({ mut book => book.look(name, wait, now, end) }) {
                 .Found(addresses) => break .Some(move addresses)
@@ -173,8 +169,6 @@ layer Names.Live: Names needs { std.sys.Clock, std.sys.Dns } {
             }
             nap = std.num.min(nap * 2, LONGEST)
         }
-        book.with_mutex({ mut book => book.leave(name, kind) })
-        found
     }
 
     fn work(kind: Kind) {
