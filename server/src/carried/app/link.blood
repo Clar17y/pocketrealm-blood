@@ -1,0 +1,40 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.app.link
+
+fn create(kind: realm.online.mail.pure.Kind, move name: str) -> str
+    needs { crypto.Crypto, realm.app.Program, realm.https.Calendar, std.sys.Env, std.sys.Host, std.sys.Stdio, tls.Tls } fails { realm.carry.Why } {
+    let failed = "Cannot create a link in the database."
+    let website = realm.app.settings.website()?
+    let done = realm.app.manual(.Manual(realm.parts.entry.links.Manual { name: move name, kind }), failed)?
+    match done.status {
+        200 => kind.link(website, done.body)
+        404 => fail realm.carry.Why { text: "No player has that name." }
+        403 => fail realm.carry.Why { text: "A bot cannot receive a link." }
+        409 => fail realm.carry.Why { text: "That name belongs to more than one account." }
+        _ => fail realm.carry.Why { text: failed.clone() }
+    }
+}
+
+// By hand, from tools/carry/by_hand.
+
+/// For the owner of a server: prints a link that a player would get by mail. It works as soon as it is on the screen.
+fn run(mode: str, move name: str) -> u8 needs { realm.app.Program, realm.https.Calendar, std.sys.Host, crypto.Crypto, tls.Tls } {
+    let kind: realm.online.mail.pure.Kind = match mode {
+        "verify" => .Verify
+        "reset" => .Reset
+        _ => {
+            realm.app.log.say("Use link verify NAME or link reset NAME.")
+            return 1
+        }
+    }
+    try {
+        let link = create(kind, move name)?
+        realm.app.command.print("$link\n")?
+        0
+    } catch {
+        why => {
+            realm.app.log.say(why.text)
+            1
+        }
+    }
+}

@@ -1,0 +1,56 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.online.https.pure
+
+fn room(waiting: u64, places: u64) -> bool { waiting < places }
+
+fn remaining(budget: u64, read: u64) -> u64 { budget.saturating_sub(read) }
+
+fn visible(byte: u8) -> bool { byte >= 33 && byte <= 126 }
+
+fn line(text: str) -> bool { !text.is_empty() && std.slice.all(realm.carry.bytes(text), { it => visible(it) }) }
+
+fn header(name: str, value: str) -> bool {
+    !name.is_empty() && std.slice.all(realm.carry.bytes(name), { b => std.text.is_ascii_alnum(b) || b == '-' }) && !name.eq_ignore_ascii_case("host") && !name.eq_ignore_ascii_case("connection") && !name.eq_ignore_ascii_case("content-length") && !name.eq_ignore_ascii_case("transfer-encoding") && std.slice.all(realm.carry.bytes(value), { b => b == 32 || visible(b) })
+}
+
+fn endpoint(url: str) -> Option<(str, str, u16, str)> {
+    if (!line(url) || std.slice.any(realm.carry.bytes(url), { b => b is '#' | '\\' })) { return .None }
+    let rest = (try url.strip_prefix("https://")).ok()?
+    let (authority, path): (str, str) = match realm.carry.split_once(rest, "/") {
+        .Some((authority, path)) if !authority.contains("?") => (authority.clone(), "/$path")
+        _ => match realm.carry.split_once(rest, "?") {
+            .Some((authority, query)) => (authority.clone(), "/?$query")
+            .None => (rest.clone(), "/")
+        }
+    }
+    if authority.contains("@") { return .None }
+    let (host, digits): (str, Option<str>) = if (try authority.strip_prefix("[")).ok() is .Some(ip) {
+        let (ip, suffix) = realm.carry.split_once(ip, "]")?
+        if !ip.contains(":") { return .None }
+        (ip.clone(), if suffix.is_empty() { .None } else {
+            .Some((try suffix.strip_prefix(":")).ok()?)
+        })
+    } else if realm.carry.split_once(authority, ":") is .Some((host, port)) { (host.clone(), .Some(port.clone())) } else { (authority.clone(), .None) }
+    let port: u16 = if digits is .Some(digits) {
+        if (digits.is_empty() || !std.slice.all(realm.carry.bytes(digits), { b => std.text.is_ascii_digit(b) })) {
+            return .None
+        }
+        (try realm.carry.parse_u16(digits)).ok()?
+    } else { 443 }
+    if host.is_empty() || port == 0 { return .None }
+    .Some((authority.clone(), host.clone(), port, move path))
+}
+
+fn public_v4(bytes: [u8; 4]) -> bool {
+    let a = bytes[0]
+    let b = bytes[1]
+    let c = bytes[2]
+    !(a is 0 | 10 | 127) && a < 224 && !(a == 100 && b >= 64 && b <= 127) && !(a == 169 && b == 254) && !(a == 172 && b >= 16 && b <= 31) && !(a == 192 && (b == 168 || b == 0 && (c == 0 || c == 2) || b == 88 && c == 99)) && !(a == 198 && (b == 18 || b == 19 || b == 51 && c == 100)) && !(a == 203 && b == 0 && c == 113)
+}
+
+// Global unicast, excluding special-use, documentation and tunnel prefixes.
+fn public_v6(bytes: [u16; 8]) -> bool {
+    let a = bytes[0]
+    let b = bytes[1]
+    a >= 0x2000 && a < 0x4000 && a != 0x2002 && !(a == 0x2001 && (b < 0x200 || b == 0xdb8)) && !(a >= 0x3fff && b < 0x1000)
+}

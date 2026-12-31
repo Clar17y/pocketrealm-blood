@@ -1,0 +1,226 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.rounds.raid_log
+
+fn mob_id(room: u32, id: u32) -> str {
+    if id < realm.shared.hand.raidfight.SUMMONED { "mob-$room-${id / 8}" } else {
+        "mob-summon-${id / realm.shared.hand.raidfight.SUMMONED}-${id / 8 % 8}"
+    }
+}
+
+fn chance(line: realm.shared.hand.raidfight.Line) -> f64 { std.f64.from_bits(realm.shared.hand.raidfight.chance(line.score, line.avoid).to_bits()) }
+
+fn roll(line: realm.shared.hand.raidfight.Line) -> f64 { line.word.to_f64() / 4_294_967_296.0 }
+
+fn player(party: [(str, str)], who: u32) -> (str, str) fails { realm.works.Fault } {
+    let pair = realm.carry.at(party, who.to_u64()) ?? fail .BadRow
+    (pair.0.clone(), pair.1.clone())
+}
+
+fn action(index: u32) -> realm.rotations.data.Action fails { realm.works.Fault } { realm.rotations.data.action(index) ?? fail .BadRow }
+
+fn attack(
+    l: realm.shared.hand.raidfight.Line, theme: u32, room: u32, party: [(str, str)],
+) -> realm.json.Json fails { realm.works.Fault } {
+    let a = action(l.what)?
+    let (id, name) = player(party, l.who)?
+    if l.kind == realm.shared.hand.raidfight.TIRED {
+        let reason: str = match l.amount {
+            1 => "stamina"
+            2 => "mana"
+            3 => "stamina_and_mana"
+            _ => "invalid_action"
+        }
+        let fallback = action(3)?
+        return .Object([
+            ("entryType", .Text("exhausted")), ("playerId", .Text(id.clone())), ("username", .Text(name.clone())),
+            ("intendedActionId", .Text(a.id.clone())), ("intendedActionLabel", .Text(a.name.clone())),
+            ("fallbackActionId", .Text(fallback.id.clone())), ("fallbackActionLabel", .Text(fallback.name.clone())),
+            ("reason", .Text(reason.clone())),
+        ])
+    }
+    let foe = realm.shared.hand.raidfight.enemy(theme, l.whom) ?? fail .BadRow
+    let .Object(fields) = realm.json.Json.Object([
+        ("entryType", .Text("attack")), ("playerId", .Text(id.clone())), ("username", .Text(name.clone())),
+        ("actionId", .Text(a.id.clone())), ("actionLabel", .Text(a.name.clone())),
+        ("targetMobId", .Text(mob_id(room, l.whom))), ("targetMobName", .Text(foe.name.clone())),
+        ("hitChance", .Number(chance(l))), ("hitRollValue", .Number(roll(l))),
+        ("attackerHitScore", .Number(l.score.to_f64())), ("defenderAvoidScore", .Number(l.avoid.to_f64())),
+        ("staminaCost", .Number(a.stamina.to_f64())), ("manaCost", .Number(a.mana.to_f64())),
+        ("hit", .Flag(l.amount > 0)), ("crit", .Flag(l.mark == 1)),
+    ]) else { fail .BadRow }
+    let fields = move fields
+    if l.amount > 0 {
+        fields.push(("damageRoll", .Number(l.rolled.to_f64())))
+        fields.push(("totalDamage", .Number(l.amount.to_f64())))
+    }
+    .Object(move fields)
+}
+
+fn target(
+    l: realm.shared.hand.raidfight.Line, party: [(str, str)],
+) -> realm.json.Json fails { realm.works.Fault } {
+    let (id, name) = player(party, l.whom)?
+    let blocked = l.mark == realm.shared.hand.raidfight.BLOCKED
+    let dodged = l.mark == realm.shared.hand.raidfight.DODGED
+    let .Object(fields) = realm.json.Json.Object([
+        ("playerId", .Text(id.clone())), ("username", .Text(name.clone())),
+        ("damageTaken", .Number(l.amount.to_f64())), ("blocked", .Flag(blocked)), ("dodged", .Flag(dodged)),
+        ("knockedOut", .Flag(l.mark == realm.shared.hand.raidfight.FELLED)),
+    ]) else { fail .BadRow }
+    let fields = move fields
+    if !blocked && !(realm.shared.hand.raidfight.data.deed(l.what) ?? fail .BadRow).sure {
+        fields.push(("hitChance", .Number(chance(l))))
+        fields.push(("hitRollValue", .Number(roll(l))))
+    }
+    fields.push(("mobHitScore", .Number(l.score.to_f64())))
+    fields.push(("playerAvoidScore", .Number(l.avoid.to_f64())))
+    if !blocked && !dodged { fields.push(("damageRoll", .Number(l.rolled.to_f64()))) }
+    .Object(move fields)
+}
+
+fn potion(
+    kind: u32, name: str, mut lines: realm.carry.Walk<realm.shared.hand.raidfight.Line>,
+) -> str fails { realm.works.Fault } {
+    let cures: Vec<str> = []
+    while lines.next_if({ c => c.kind == realm.shared.hand.raidfight.CURED }) is .Some(c) {
+        let effect = realm.shared.hand.raidfight.nature(c.what) ?? fail .BadRow
+        cures.push("${c.amount}x ${effect.name}")
+    }
+    realm.shared.fighters.wire.potion_label(
+        name, realm.shared.hand.tactics.data.potion(kind), std.text.join(cures, ", "),
+    ) ?? name.clone()
+}
+
+/// What the wound of an action grows with. Nothing is stored if that is the weapon.
+fn source(origin: u32) -> Option<realm.json.Json> {
+    match realm.rotations.data.action(origin) {
+        .Some(a) => {
+            if a.scaling != "weapon" && !a.scaling.is_empty() { .Some(.Text(a.scaling.clone())) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+fn wound(
+    l: realm.shared.hand.raidfight.Line, theme: u32, room: u32, party: [(str, str)],
+) -> realm.json.Json fails { realm.works.Fault } {
+    let (kind, id, name): (str, str, str) = if l.kind == realm.shared.hand.raidfight.ENEMY_WOUND {
+        ("mob", mob_id(room, l.who), (realm.shared.hand.raidfight.enemy(theme, l.who) ?? fail .BadRow).name.clone())
+    } else {
+        let (id, name) = player(party, l.who)?
+        ("player", id.clone(), name.clone())
+    }
+    let effect = realm.shared.hand.raidfight.nature(l.what) ?? fail .BadRow
+    let .Object(fields) = realm.json.Json.Object([
+        ("targetType", .Text(kind.clone())), ("targetId", .Text(move id)), ("targetName", .Text(name.clone())),
+        ("effectName", .Text(effect.name.clone())), ("damage", .Number(l.amount.to_f64())),
+        ("damageType", .Text(if effect.physical { "physical" } else { "magic" })),
+        ("hpAfter", .Number(l.rolled.to_f64())),
+    ]) else { fail .BadRow }
+    let fields = move fields
+    if source(l.what) is .Some(stat) { fields.push(("sourceScalingStat", stat.clone())) }
+    .Object(move fields)
+}
+
+@derive(Default)
+struct Phases {
+    attacks: Vec<realm.json.Json>,
+    defences: Vec<realm.json.Json>,
+    moves: Vec<realm.json.Json>,
+    healing: Vec<realm.json.Json>,
+    ticks: Vec<realm.json.Json>,
+    warnings: Vec<realm.json.Json>,
+}
+
+fn Phases.finish(
+    move me: Phases, l: realm.shared.hand.raidfight.Line, room: u32, round: u32,
+) -> realm.json.Json {
+    let outcome: realm.json.Json = .Object([
+        ("mobsAlive", .Number(l.who.to_f64())), ("mobsKilled", .Number(l.what.to_f64())),
+        ("playersAlive", .Number(l.whom.to_f64())), ("playersKnockedOut", .Number(l.amount.to_f64())),
+        ("roomCleared", .Flag(l.who == 0)), ("wipe", .Flag(l.whom == 0)),
+    ])
+    let phases: realm.json.Json = .Object([
+        ("playerAttacks", .List(move me.attacks)), ("defences", .List(move me.defences)),
+        ("mobActions", .List(move me.moves)), ("healing", .List(move me.healing)),
+        ("effectTicks", .List(move me.ticks)), ("outcome", outcome),
+    ])
+    .Object([
+        ("round", .Number(round.to_f64())), ("roomIndex", .Number(room.to_f64())), ("phases", phases),
+        ("telegraphs", .List(move me.warnings)),
+    ])
+}
+
+fn logs(
+    report: realm.shared.hand.raidfight.Report, theme: u32, room: u32, first: u32, party: [(str, str)],
+    bags: [Vec<realm.shared.foes.Bottle>],
+) -> Vec<realm.json.Json> fails { realm.works.Fault } {
+    let logs: Vec<realm.json.Json> = []
+    let phases: Phases = Phases.default()
+    let drunk: Vec<[u32; 17]> = Vec.filled(bags.len(), [0; 17])
+    let items: Vec<realm.shared.hand.raidfight.Line> = [x for x in report.log]
+    let lines = realm.carry.walk(move items)
+    while lines.next() is .Some(l) {
+        match l.kind {
+            realm.shared.hand.raidfight.TIRED | realm.shared.hand.raidfight.ATTACK => { phases.attacks.push(attack(l, theme, room, party)?) }
+            realm.shared.hand.raidfight.STANCE => {
+                let a = action(l.what)?
+                let (id, name) = player(party, l.who)?
+                phases.defences.push(.Object([
+                    ("entryType", .Text("defensive")), ("playerId", .Text(id.clone())), ("username", .Text(name.clone())),
+                    ("actionId", .Text(a.id.clone())), ("actionLabel", .Text(a.name.clone())),
+                ]))
+            }
+            realm.shared.hand.raidfight.HELP | realm.shared.hand.raidfight.POTION => {
+                let (id, name) = player(party, l.who)?
+                let (target, other, label): (str, str, str) = if l.kind == realm.shared.hand.raidfight.POTION {
+                    let who = l.who.to_u64()
+                    let list = realm.carry.at(bags, who).cloned()
+                    let .Some(bag) = list else { fail .BadRow }
+                    if !(who < drunk.len()) { fail .BadRow }
+                    (id.clone(), name.clone(), potion(l.what, (realm.shared.foes.take(bag, l.what, mut drunk[who])?).name, mut lines)?)
+                } else {
+                    let (target, other) = player(party, l.whom)?
+                    (target.clone(), other.clone(), (action(l.what)?).name.clone())
+                }
+                phases.healing.push(.Object([
+                    ("playerId", .Text(id.clone())), ("username", .Text(name.clone())), ("actionLabel", .Text(move label)),
+                    ("amountHealed", .Number(l.amount.to_f64())), ("targetPlayerId", .Text(target.clone())),
+                    ("targetUsername", .Text(other.clone())),
+                ]))
+            }
+            realm.shared.hand.raidfight.MOVE | realm.shared.hand.raidfight.WARNING => {
+                let foe = realm.shared.hand.raidfight.enemy(theme, l.who) ?? fail .BadRow
+                let (id, name): (str, str) = if l.what == realm.shared.hand.raidfight.PINNED { ("pinned", "Pinned") } else {
+                    (realm.parts.rounds.layout.deed(l.what)?, (realm.shared.hand.raidfight.data.deed(l.what) ?? fail .BadRow).name.clone())
+                }
+                if l.kind == realm.shared.hand.raidfight.WARNING {
+                    phases.warnings.push(.Object([
+                        ("mobId", .Text(mob_id(room, l.who))), ("mobName", .Text(foe.name.clone())),
+                        ("actionId", .Text(id.clone())), ("actionLabel", .Text(name.clone())), ("targetMode", .Text("aoe")),
+                        ("warningText", .Text("${foe.name} is preparing $name!")),
+                    ]))
+                } else {
+                    let targets: Vec<realm.json.Json> = []
+                    while lines.next_if({ c => c.kind == realm.shared.hand.raidfight.STRUCK }) is .Some(hit) { targets.push(realm.parts.rounds.raid_log.target(hit, party)?) }
+                    phases.moves.push(.Object([
+                        ("mobId", .Text(mob_id(room, l.who))), ("mobName", .Text(foe.name.clone())),
+                        ("actionId", .Text(id.clone())), ("actionLabel", .Text(name.clone())),
+                        ("targetMode", .Text(if l.mark & realm.shared.hand.raidfight.EVERYONE != 0 { "aoe" } else { "single_target" })),
+                        ("wasTelegraphed", .Flag(l.mark & realm.shared.hand.raidfight.ANNOUNCED != 0)),
+                        ("targets", .List(move targets)),
+                    ]))
+                }
+            }
+            realm.shared.hand.raidfight.ENEMY_WOUND | realm.shared.hand.raidfight.WOUND => { phases.ticks.push(wound(l, theme, room, party)?) }
+            realm.shared.hand.raidfight.OUTCOME => {
+                let round = first.saturating_add(logs.len().to_u32())
+                logs.push(phases.finish(l, room, round))
+                phases = Phases.default()
+            }
+            _ => fail .BadRow
+        }
+    }
+    if logs.len() != report.rounds.to_u64() { fail .BadRow }
+    logs
+}

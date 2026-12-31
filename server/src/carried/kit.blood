@@ -1,0 +1,129 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.kit
+
+@derive(Copy, Eq)
+struct Bonus { attack: u32, armour: u32, health: u32, dodge: u32 }
+
+@derive(Copy, Eq)
+struct Wear { remaining: u32, warning: bool, broken: bool }
+
+/// Bits 0 through 3 represent functioning gloves, belt, boots and mace.
+fn stats(mask: u32) -> Bonus {
+    if mask >= 16 { return Bonus { attack: 0, armour: 0, health: 0, dodge: 0 } }
+    let gloves = mask % 2
+    let belt = mask / 2 % 2
+    let boots = mask / 4 % 2
+    let mace = mask / 8 % 2
+    Bonus {
+        attack: 2 * gloves + 10 * mace, armour: 2 * boots + mace, health: 3 * belt + 2 * boots,
+        dodge: gloves + 2 * belt,
+    }
+}
+
+fn initial(kind: u32) -> u32 { if kind == 4 { 90 } else if kind > 0 && kind < 4 { 60 } else { 0 } }
+
+/// Character level is always at least one. Only the mace checks melee.
+fn eligible(kind: u32, melee: u32) -> bool { if kind == 4 { 7 < melee } else if 0 < kind { kind < 4 } else { false } }
+
+/// The caller skips undamaged gear before charging or drawing.
+fn repair_cost(kind: u32, broken: bool) -> u32 {
+    if kind == 4 {
+        if broken { 113 } else { 75 }
+    } else if kind > 0 && kind < 4 {
+        if broken { 75 } else { 50 }
+    } else {
+        0
+    }
+}
+
+fn fp(n: u32) -> f64 { n.to_f64() }
+
+// The first two buckets both cost one point. The word is already advanced.
+fn decay(limit: u32, word: u32) -> u32 {
+    let scale: f64 = 4_294_967_296.0
+    let draw = fp(word) / scale
+    let bucket: u32 = (draw * fp(limit + 1)).to_u32()
+    std.num.min(limit, std.num.max(bucket, 1))
+}
+
+/// Rarities 1 through 5 run from common to legendary. Zero means destroyed.
+fn repaired(maximum: u32, rarity: u32, word: u32) -> u32 {
+    if maximum == 0 || maximum > 90 || rarity == 0 || rarity > 5 { return 0 }
+    maximum.saturating_sub(decay(6 - rarity, word))
+}
+
+fn units(n: u32) -> f64 { fp(n) / fp(100) }
+
+fn cents(value: f64) -> f64 { (value * fp(100)).round() }
+
+// Keep both multiplies in service order. At eleven enhanced hits the
+// scaled loss is just below 49.5, whereas hits * 0.045 would round up.
+fn loss(hits: u32, enhanced: bool) -> f64 {
+    let factor: f64 = if enhanced { fp(3) / fp(2) } else { fp(1) }
+    cents(fp(hits) * units(3) * factor) / fp(100)
+}
+
+fn remaining(current: u32, amount: f64) -> u32 {
+    let next = fp(0).max(units(current) - amount)
+    let rounded: u32 = cents(next).to_u32()
+    std.num.min(current, rounded)
+}
+
+fn warning(current: u32, remaining: u32, maximum: u32) -> bool {
+    let threshold = fp(maximum) * (fp(1) / fp(10))
+    if 0 < remaining && threshold < units(current) { units(remaining) <= threshold } else { false }
+}
+
+/// Supply landed hits by the player for the mace and by the enemy for
+/// armour. Both flags describe this encounter only. Invalid input is inert.
+fn wear(current: u32, maximum: u32, hits: u32, enhanced: bool) -> Wear {
+    if maximum > 90 { return Wear { remaining: current, warning: false, broken: false } }
+    wear_extended(current, maximum, hits, enhanced)
+}
+
+/// Shared encounter arithmetic for the full equipment catalog.
+fn wear_extended(current: u32, maximum: u32, hits: u32, enhanced: bool) -> Wear {
+    if maximum > 200 { return Wear { remaining: current, warning: false, broken: false } }
+    wear_crafted(current, maximum, hits, enhanced)
+}
+
+/// Crafting can raise the catalog maximum by up to 45 percent.
+fn wear_crafted(current: u32, maximum: u32, hits: u32, enhanced: bool) -> Wear {
+    if maximum == 0 || maximum > 290 || current > maximum * 100 || hits == 0 || hits > 500 {
+        return Wear { remaining: current, warning: false, broken: false }
+    }
+    let left = remaining(current, loss(hits, enhanced))
+    Wear { remaining: left, warning: warning(current, left, maximum), broken: current > 0 && left == 0 }
+}
+
+fn mace(rarity: u32) -> u32 {
+    if rarity < 2 {
+        20
+    } else if rarity < 3 {
+        40
+    } else if rarity < 4 {
+        80
+    } else if rarity < 5 {
+        160
+    } else {
+        320
+    }
+}
+
+// The sales kernel takes whole durability. Converting to units before
+// dividing by maximum matters for fractional durability at a floor boundary.
+fn sale(scaled: u32, current: u32, maximum: u32) -> u32 {
+    let ratio = units(current) / fp(maximum)
+    if ratio < fp(1) / fp(2) {
+        let discounted: u32 = (fp(scaled) * ratio).to_u32()
+        std.num.min(scaled, std.num.max(discounted, 1))
+    } else { scaled }
+}
+
+/// Quote only. The caller checks ownership, equipment and binding flags.
+fn price(kind: u32, rarity: u32, current: u32, maximum: u32) -> u32 {
+    if kind != 4 || rarity == 0 || rarity > 5 || maximum == 0 || maximum > 90 || current > maximum * 100 {
+        return 0
+    }
+    sale(mace(rarity), current, maximum)
+}

@@ -1,0 +1,149 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.api.heads.guild
+
+fn found_guild(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let name = body.at("name").text(mut body).least(mut body, 3).most(mut body, 32).trim().get()
+    let tag = realm.carry.upper(body.at("tag").text(mut body).least(mut body, 2).most(mut body, 4).trim().get())
+    let description: Option<Option<str>> = match body.at("description").given() {
+        .Some(it) => .Some(match it.filled() {
+            .Some(it) => .Some(it.text(mut body).most(mut body, 200).trim().get())
+            .None => .None
+        })
+        .None => .None
+    }
+    body.end()?
+    // The service measures both fields again after trimming and uppercasing.
+    let x: u64 = realm.api.check.units(name)
+    if !(x >= 3 && x <= 32) {
+        fail realm.api.refusal(400, "INVALID_NAME", "Guild name must be 3-32 characters")
+    }
+    let value: u64 = realm.api.check.units(tag)
+    if !(value >= 2 && value <= 4) {
+        fail realm.api.refusal(400, "INVALID_TAG", "Guild tag must be 2-4 characters")
+    }
+    .FoundGuild { name: move name, tag: move tag, description: move description }
+}
+
+fn get_search(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let query = realm.api.check.Fields.new(call.query)
+    let search: Option<str> = match query.at("query").given() {
+        .Some(it) => .Some(it.text(mut query).most(mut query, 64).get())
+        .None => .None
+    }
+    let page = realm.api.heads.page(mut query)
+    query.end()?
+    .GuildSearch { search: move search, page }
+}
+
+fn change_guild(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let id = realm.api.heads.address(call, "id")
+    let body = realm.api.check.Fields.new(call.body)
+    let recruitment_mode: Option<str> = match body.at("recruitmentMode").given() {
+        .Some(it) => .Some(it.one_of(mut body, ["open", "request_to_join", "closed"]))
+        .None => .None
+    }
+    let min_level_requirement: Option<f64> = match body.at("minLevelRequirement").given() {
+        .Some(it) => .Some(it.whole(mut body).least(mut body, 0).most(mut body, 100).get())
+        .None => .None
+    }
+    let tax_rate: Option<f64> = match body.at("taxRate").given() {
+        .Some(it) => .Some(it.whole(mut body).least(mut body, 0).most(mut body, 20).get())
+        .None => .None
+    }
+    let description: Option<Option<str>> = match body.at("description").given() {
+        .Some(it) => .Some(match it.filled() {
+            .Some(it) => .Some(it.text(mut body).most(mut body, 200).trim().get())
+            .None => .None
+        })
+        .None => .None
+    }
+    body.end()?
+    .ChangeGuild {
+        id: move id, recruitment_mode: move recruitment_mode, min_level_requirement, tax_rate,
+        description: move description,
+    }
+}
+
+fn member(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let id = realm.api.heads.address(call, "id")
+    let body = realm.api.check.Fields.new(call.body)
+    let target_id = body.at("targetId").text(mut body).uuid(mut body).get()
+    body.end()?
+    .GuildTarget { id: move id, target_id: move target_id }
+}
+
+fn get_id_log(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let id = realm.api.heads.address(call, "id")
+    let query = realm.api.check.Fields.new(call.query)
+    let page = realm.api.heads.page(mut query)
+    query.end()?
+    .GuildLog { id: move id, page }
+}
+
+fn post_id_projects_start(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let id = realm.api.heads.address(call, "id")
+    let body = realm.api.check.Fields.new(call.body)
+    let project_key = body.at("projectKey").text(mut body).least(mut body, 1).get()
+    body.end()?
+    let PROJECTS: Vec<str> = [
+        "guild_forge", "war_room", "scout_network", "advanced_forge", "barracks", "cartographers_lodge",
+        "apothecary", "master_workshop", "raid_hall", "explorers_guild",
+    ]
+    if !realm.carry.contains(PROJECTS, project_key) {
+        fail realm.api.refusal(400, "INVALID_PROJECT", "Unknown project key")
+    }
+    .Project { id: move id, project_key: move project_key }
+}
+
+fn contribute_materials(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let id = realm.api.heads.address(call, "id")
+    let project_id = realm.api.heads.address(call, "projectId")
+    let body = realm.api.check.Fields.new(call.body)
+    let template_id = body.at("templateId").text(mut body).uuid(mut body).get()
+    let quantity = body.at("quantity").whole(mut body).positive(mut body).get()
+    body.end()?
+    .ContributeMaterials { id: move id, project_id: move project_id, template_id: move template_id, quantity }
+}
+
+fn contribute_turns(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let id = realm.api.heads.address(call, "id")
+    let project_id = realm.api.heads.address(call, "projectId")
+    let body = realm.api.check.Fields.new(call.body)
+    let amount = body.at("amount").whole(mut body).positive(mut body).get()
+    let source: str = match body.at("source").given() {
+        .Some(it) => it.one_of(mut body, ["player", "guild"])
+        .None => "player"
+    }
+    body.end()?
+    .ContributeTurns { id: move id, project_id: move project_id, amount, source: move source }
+}
+
+fn membership_request(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let id = realm.api.heads.address(call, "id")
+    let request_id = realm.api.heads.address(call, "requestId")
+    .GuildRequest { id: move id, request_id: move request_id }
+}
+
+fn specialization(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let id = realm.api.heads.address(call, "id")
+    let body = realm.api.check.Fields.new(call.body)
+    let path = body.at("path").one_of(mut body, ["warfare", "industry", "discovery"])
+    body.end()?
+    .Path { id: move id, path: move path }
+}
+
+fn post_id_upgrades_activate(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let id = realm.api.heads.address(call, "id")
+    let body = realm.api.check.Fields.new(call.body)
+    let upgrade_key = body.at("upgradeKey").text(mut body).least(mut body, 1).get()
+    let tier = body.at("tier").whole(mut body).positive(mut body).get()
+    body.end()?
+    if !(upgrade_key is "xp_boost" | "gathering_yield" | "crafting_fortune" | "warriors_might" | "iron_skin") {
+        fail realm.api.refusal(400, "INVALID_UPGRADE", "Unknown upgrade type")
+    }
+    if tier != 1.0 && tier != 10.0 && tier != 25.0 {
+        fail realm.api.refusal(400, "INVALID_TIER", "Invalid upgrade tier")
+    }
+    .Upgrade { id: move id, upgrade_key: move upgrade_key, tier }
+}

@@ -1,0 +1,103 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.dens
+
+@derive(Copy, Eq)
+struct Slot { mob: u32, role: u32, prefix: u32, room: u32 }
+
+@derive(Copy, Eq)
+struct Site { family: u32, size: u32, count: u32, slots: [Slot; 10], seed: u32 }
+
+// getAllZoneMobFamilies order. Wild Boar is the first eligible Boar at tier 2.
+fn pick_family(tier: u32, word: u32) -> u32 {
+    let vermin: f64 = 110.0
+    let spiders: f64 = 90.0
+    if tier == 1 {
+        let weights: [f64; 2] = [vermin, spiders]
+        if realm.spawns.pick(weights, realm.wilds.draw(word)).index == 1 { 0 } else { 1 }
+    } else {
+        let boars: f64 = 80.0
+        let weights: [f64; 3] = [vermin, spiders, boars]
+        match realm.spawns.pick(weights, realm.wilds.draw(word)).index {
+            1 => 0
+            2 => 1
+            _ => 2
+        }
+    }
+}
+
+/// Caches use all three unmodified weights regardless of the selected tier.
+fn cache_family(seed: u32) -> (u32, u32) {
+    let word = realm.wilds.next(seed)
+    (pick_family(4, word), word)
+}
+
+// floor(draw(word) * 2) for both the size and the two-member pools.
+fn half(word: u32) -> u32 { if word < 2_147_483_648 { 0 } else { 1 } }
+
+// Permanent Forest Edge members in families.ts order. Both rolled roles prefer
+// trash, then non-mini-bosses, then any member of the chosen tier. Above the
+// base tier every pool is a singleton, including the legacy mini-boss rows.
+fn member(family: u32, tier: u32, target: u32, word: u32) -> u32 {
+    // Each family's tiers are contiguous. Search down from the displaced
+    // tier, capped by eligibility. Below tier 2 the all-Boars fallback
+    // prefers its sole trash template, Wild Boar.
+    let band = std.num.min(target, tier)
+    if family == 2 {
+        if band >= 4 { 10 } else if band == 3 { 9 } else { 8 }
+    } else if family == 1 {
+        // Forest Spider, Web Spinner, Venomous Spider, Brood Mother.
+        if band >= 3 { 7 } else if band == 2 { 6 } else { 4 + half(word) }
+    } else {
+        // Forest Rat, Field Mouse, Giant Rat, Rat King.
+        if band >= 3 { 3 } else if band == 2 { 2 } else { half(word) }
+    }
+}
+
+// One or two rooms never trigger the three-room promotion pass. Roll every
+// role before consuming the first member draw, even when no elites result.
+fn assign(first_left: u32, seed: u32, mut slots: [Slot]) -> u32 {
+    if slots.len() == 0 { seed } else {
+        let word = realm.wilds.next(seed)
+        let role = realm.roles.elite(1, realm.wilds.draw(word))
+        let room: u32 = if first_left > 0 { 1 } else { 2 }
+        slots[0] = Slot { mob: 0, role, prefix: 0, room }
+        assign(first_left.saturating_sub(1), word, mut slots[1..])
+    }
+}
+
+fn populate(family: u32, tier: u32, seed: u32, mut slots: [Slot]) -> u32 {
+    if slots.len() == 0 { seed } else {
+        let bleed = realm.wilds.next(seed)
+        let target = realm.spawns.displace(tier, 1, 4, realm.wilds.draw(bleed)).tier
+        let choice = realm.wilds.next(bleed)
+        // randomIntInclusive draws even for a singleton.
+        let prefix = realm.wilds.next(choice)
+        slots[0].mob = member(family, tier, target, choice)
+        slots[0].prefix = realm.prefixes.roll(realm.wilds.draw(prefix))
+        populate(family, tier, prefix, mut slots[1..])
+    }
+}
+
+fn generate(tier: u32, seed: u32) -> Site {
+    let family_word = realm.wilds.next(seed)
+    let family = pick_family(tier, family_word)
+    let size_word = realm.wilds.next(family_word)
+    let size = half(size_word)
+    // Fixed room count consumes no draw. Only medium needs a second room.
+    let first = realm.wilds.next(size_word)
+    let last: u32 = if size == 0 { first } else { realm.wilds.next(first) }
+    let unused = realm.wilds.draw(0)
+    let layout = realm.roles.layout(size, unused, realm.wilds.draw(first), realm.wilds.draw(last), unused, unused)
+    let count = layout.a + layout.b
+    let empty = Slot { mob: 0, role: 0, prefix: 0, room: 0 }
+    let slots: [Slot; 10] = [empty; 10]
+    let at: u64 = count.to_u64()
+    let assigned = assign(layout.a, last, mut slots[..at])
+    let end = populate(family, tier, assigned, mut slots[..at])
+    Site { family, size, count, slots, seed: end }
+}
+
+fn discover(tier: u32, seed: u32) -> Site fails { realm.carry.Why } {
+    if tier == 0 || tier > 4 { fail realm.carry.Why { text: "INVALID_TIER" } }
+    generate(tier, seed)
+}

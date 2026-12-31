@@ -1,0 +1,575 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.awards.leaderboard
+
+const CACHE_PUBLIC_LONG: str = "public, max-age=3600"
+const CACHE_PUBLIC_MEDIUM: str = "public, max-age=900"
+const CACHE_PRIVATE_SHORT: str = "private, max-age=60"
+
+/// All calculations for visitors. One worker does them.
+const KEY: str = realm.parts.RANKING_READ.clone()
+
+const PAGE_SIZE: u64 = 25
+const PUBLIC_SUMMARY_LIMIT: u64 = 3
+
+/// Questions of one player for the own place that may wait. Each costs as much as a page and helps nobody else.
+const SEATS: u64 = 4
+
+/// What somebody asks for, without who asks. Equal boards have equal public pages.
+@derive(Eq)
+enum Board { Summary, Crowns, Category { category: str, period: str, season: Option<str> } }
+
+struct BoardRow {
+    rank: u64,
+    total: u64,
+    id: str,
+    username: str,
+    character_level: i32,
+    score: i64,
+    is_bot: bool,
+    is_admin: bool,
+    active_title: Option<str>,
+}
+
+@derive(Copy, Default)
+struct CrownCounts { gold: u64, silver: u64, bronze: u64 }
+
+fn CrownCounts.total(me: CrownCounts) -> u64 { me.gold.saturating_add(me.silver).saturating_add(me.bronze) }
+
+struct Collector {
+    rank: u64,
+    total: u64,
+    player_id: str,
+    username: str,
+    character_level: i32,
+    active_title: Option<str>,
+    crowns: CrownCounts,
+    groups: realm.carry.TreeMap<str, u64>,
+}
+
+fn append_title(mut obj: realm.json.Json, active_title: Option<str>) {
+    if obj is .Object(_) {
+        let .Object(fields) = std.mem.replace(mut obj, .Null) else { assert false }
+        realm.shared.news.push_title_fields(mut fields, active_title)
+        obj = .Object(move fields)
+    }
+}
+
+fn window_start(total: u64, my_index: Option<u64>, around_me: bool, page_size: u64) -> u64 {
+    if !around_me { return 0 }
+    let .Some(idx) = my_index else { return 0 }
+    realm.parts.awards.rules.centered(total, idx, page_size)
+}
+
+// The only extra row allowed outside the window is the viewer's own rank.
+// Materialize the aggregate once. With a one-row estimate a nested loop otherwise recounts for each player.
+const PAGE: str = "\n, bounds AS MATERIALIZED (\n    SELECT count(*) AS total,\n        CASE WHEN $3::boolean THEN greatest(0,least(\n            coalesce(max(place) FILTER (WHERE id=$1::text),1)-1-$2::bigint/2,\n            count(*)-$2::bigint)) ELSE 0 END AS first\n    FROM ranked\n)"
+
+const WINDOW: str = "\n    FROM ranked CROSS JOIN bounds\n    WHERE (place>first AND place<=first+$2::bigint) OR id=$1::text\n    ORDER BY place LIMIT ($2::bigint+1)"
+
+fn position(row: realm.sql.Row, index: u64) -> u64 fails { realm.works.Fault } {
+    realm.carry.i64_to_u64(realm.rows.common.big(row, index)? ?? fail .BadRow) ?? fail .BadRow
+}
+
+// `localeCompare` puts the underscore first, then digits and letters. Only equal names look at the case, small letters first.
+// A name has no other characters.
+const BY_NAME: str = "lower(translate(p.username,'_',' ')) COLLATE \"C\",\n    translate(p.username,'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ','ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz') COLLATE \"C\""
+
+fn query_crowns(
+    mut tx: realm.works.Tx, viewer: Option<str>, around: bool, size: u64,
+) -> Vec<Collector> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let sql = "WITH counts AS (\n        SELECT player_id, count(*) FILTER (WHERE rank=1) AS gold, count(*) FILTER (WHERE rank=2) AS silver,\n               count(*) FILTER (WHERE rank=3) AS bronze, count(*) AS medals\n        FROM player_crowns WHERE rank IN (1,2,3) GROUP BY player_id\n    ), ranked AS MATERIALIZED (\n        SELECT p.id,p.username,p.character_level,p.active_title,c.gold,c.silver,c.bronze,\n            row_number() OVER (ORDER BY c.medals DESC,c.gold DESC,c.silver DESC,c.bronze DESC,${BY_NAME},p.id COLLATE \"C\") AS place\n        FROM counts c JOIN players p ON p.id=c.player_id WHERE NOT p.is_bot\n    ) ${PAGE}\n    SELECT place,total,id,username,character_level,active_title,gold,silver,bronze ${WINDOW}"
+    let rows = tx.ask(sql, [viewer.clone(), .Some("${size.to_i64()}"), .Some(if around { "t" } else { "f" })])?
+    let list: Vec<Collector> = []
+    let ids: Vec<str> = []
+    for row in rows.list {
+        let player_id = realm.rows.common.text(row, 2)? ?? fail .BadRow
+        ids.push(player_id.clone())
+        list.push(Collector {
+            rank: position(row, 0)?, total: position(row, 1)?, player_id: move player_id,
+            username: realm.rows.common.text(row, 3)? ?? fail .BadRow,
+            character_level: realm.rows.common.int(row, 4)? ?? fail .BadRow,
+            active_title: realm.rows.common.text(row, 5)?,
+            crowns: CrownCounts { gold: position(row, 6)?, silver: position(row, 7)?, bronze: position(row, 8)? },
+            groups: realm.carry.TreeMap.new(),
+        })
+    }
+    if ids.is_empty() { return list }
+    let counts = tx.ask(
+        "SELECT player_id,category,count(*) FROM player_crowns\n        WHERE player_id=ANY($1::text[]) AND rank IN (1,2,3) GROUP BY player_id,category",
+        [.Some(realm.sql.array_of_text(ids))],
+    )?
+    for row in counts.list {
+        let id = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        let category = realm.rows.common.text(row, 1)? ?? fail .BadRow
+        if realm.shared.progress.stats.crown_group(category) is .Some(group) {
+            let .Some(at) = list.find_index({ c => c.player_id == id }) else { fail .BadRow }
+            let place = list[at].groups.slot(group.clone(), 0)
+            list[at].groups.vals[place] = list[at].groups.vals[place].saturating_add(position(row, 2)?)
+        }
+    }
+    list
+}
+
+fn format_collector(c: Collector) -> realm.json.Json {
+    let groups: Vec<(str, u64)> = []
+    for i in 0..c.groups.keys.len() {
+        let g = c.groups.keys[i]
+        let n = c.groups.vals[i]
+        groups.push((g.clone(), n))
+    }
+    groups.sort_by({ a, b => b.1.cmp(a.1).then(a.0.cmp(b.0)) })
+    let some: u64 = 3
+    let top_groups: Vec<realm.json.Json> = []
+    for (g, n) in realm.carry.part(groups, some) {
+        top_groups.push(.Object([("group", .Text(g.clone())), ("count", .Number(n.to_f64()))]))
+    }
+
+    let obj: realm.json.Json = .Object([
+        ("rank", .Number(c.rank.to_f64())), ("username", .Text(c.username.clone())),
+        ("characterLevel", .Number(c.character_level.to_f64())),
+    ])
+    append_title(mut obj, c.active_title)
+    realm.parts.awards.append(
+        mut obj, "crowns",
+        .Object([
+            ("gold", .Number(c.crowns.gold.to_f64())), ("silver", .Number(c.crowns.silver.to_f64())),
+            ("bronze", .Number(c.crowns.bronze.to_f64())), ("total", .Number(c.crowns.total().to_f64())),
+        ]),
+    )
+    realm.parts.awards.append(mut obj, "topGroups", .List(move top_groups))
+    obj
+}
+
+fn load_category_rows(
+    mut tx: realm.works.Tx, category: str, season: Option<str>, week: Option<i64>, viewer: Option<str>,
+    around: bool, size: u64,
+) -> Vec<BoardRow> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let scores = (realm.shared.progress.scores.scores(category)?).replace("$$CATEGORY", "$4")
+    let board: str = if week.is_some() {
+        // Pair by grouping. A just-filled baseline can lack statistics and yield a quadratic nested loop.
+        ", samples AS (\n            SELECT id,username,character_level,points,is_bot,account_id,active_title,NULL::bigint AS baseline FROM scores\n            WHERE category=$4::text AND season_id IS NOT DISTINCT FROM $5::text\n            UNION ALL\n            SELECT id,NULL,NULL,NULL,NULL,NULL,NULL,points FROM rattle.week_scores\n            WHERE monday=$6::bigint AND realm=COALESCE($5::text,'permanent') AND category=$4::text\n        ), board AS (\n            SELECT id,max(username) AS username,max(character_level) AS character_level,max(points)-max(baseline) AS score,\n                   bool_or(is_bot) AS is_bot,max(account_id) AS account_id,max(active_title) AS active_title\n            FROM samples GROUP BY id HAVING max(points)>max(baseline)\n        )"
+    } else {
+        ", board AS (\n            SELECT id,username,character_level,score,is_bot,account_id,active_title FROM scores\n            WHERE category=$4::text AND season_id IS NOT DISTINCT FROM $5::text\n        )"
+    }
+    let sql = "$scores $board, ranked AS MATERIALIZED (\n        SELECT id,username,character_level,score,is_bot,account_id,active_title,\n               row_number() OVER (ORDER BY score DESC,id COLLATE \"C\" DESC) AS place FROM board\n    ) ${PAGE}\n    SELECT place,total,id,username,character_level,score,is_bot,\n           coalesce((SELECT role='admin' FROM accounts WHERE accounts.id=ranked.account_id),false),active_title ${WINDOW}"
+    let limit = size.to_i64()
+    let params: Vec<Option<str>> = [
+        viewer.clone(), .Some("$limit"), .Some(if around { "t" } else { "f" }), .Some(category.clone()),
+        season.clone(),
+    ]
+    if week is .Some(monday) { params.push(.Some("$monday")) }
+    let rows = tx.ask(sql, params)?
+    let out: Vec<BoardRow> = []
+    for row in rows.list {
+        out.push(BoardRow {
+            rank: position(row, 0)?, total: position(row, 1)?, id: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            username: realm.rows.common.text(row, 3)? ?? fail .BadRow,
+            character_level: realm.rows.common.int(row, 4)? ?? fail .BadRow,
+            score: realm.rows.common.big(row, 5)? ?? fail .BadRow,
+            is_bot: realm.rows.common.flag(row, 6)? ?? fail .BadRow,
+            is_admin: realm.rows.common.flag(row, 7)? ?? fail .BadRow,
+            active_title: realm.rows.common.text(row, 8)?,
+        })
+    }
+    out
+}
+
+fn load_category_crowns(
+    mut tx: realm.works.Tx, category: str, ids: Vec<str>,
+) -> realm.carry.TreeMap<str, CrownCounts> needs { realm.sql.Database } fails { realm.works.Fault } {
+    if realm.shared.progress.stats.crown_group(category).is_none() || ids.is_empty() {
+        return realm.carry.TreeMap.new()
+    }
+    let rows = tx.ask(
+        "SELECT player_id,rank,COUNT(*)::bigint FROM player_crowns WHERE category=$1::text AND player_id=ANY($2::text[]) AND rank IN (1,2,3) GROUP BY player_id,rank",
+        [.Some(category.clone()), .Some(realm.sql.array_of_text(ids))],
+    )?
+    let map: realm.carry.TreeMap<str, CrownCounts> = realm.carry.TreeMap.new()
+    for row in rows.list {
+        let pid = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        let rank = realm.rows.common.int(row, 1)? ?? fail .BadRow
+        let count = std.num.max(realm.rows.common.big(row, 2)? ?? fail .BadRow, 0).to_u64()
+        let at = map.slot(move pid, CrownCounts.default())
+        match rank {
+            1 => { map.vals[at].gold = count }
+            2 => { map.vals[at].silver = count }
+            3 => { map.vals[at].bronze = count }
+            _ => ()
+        }
+    }
+    map
+}
+
+fn format_board_entry(
+    row: BoardRow, crowns: Option<CrownCounts>, include_private: bool,
+) -> realm.json.Json {
+    let obj: realm.json.Json = .Object([("rank", .Number(row.rank.to_f64()))])
+    if include_private { realm.parts.awards.append(mut obj, "playerId", .Text(row.id.clone())) }
+    realm.parts.awards.append(mut obj, "username", .Text(row.username.clone()))
+    realm.parts.awards.append(mut obj, "characterLevel", .Number(row.character_level.to_f64()))
+    realm.parts.awards.append(mut obj, "score", .Number(row.score.to_f64()))
+    realm.parts.awards.append(mut obj, "isBot", .Flag(row.is_bot))
+    if include_private { realm.parts.awards.append(mut obj, "isAdmin", .Flag(row.is_admin)) }
+    append_title(mut obj, row.active_title)
+    if crowns is .Some(c) {
+        realm.parts.awards.append(
+            mut obj, "crowns",
+            .Object([
+                ("gold", .Number(c.gold.to_f64())), ("silver", .Number(c.silver.to_f64())),
+                ("bronze", .Number(c.bronze.to_f64())),
+            ]),
+        )
+    }
+    obj
+}
+
+const GROUPS: Vec<(str, Vec<(str, str)>)> = [
+    ("PvP", [
+        ("pvp_rating", "PvP Rating"), ("pvp_wins", "PvP Wins"), ("pvp_best_rating", "Best Rating"),
+        ("pvp_win_streak", "Win Streak"),
+    ]),
+    ("Progression", [
+        ("character_level", "Character Level"), ("character_xp", "Total XP"),
+        ("total_skill_level", "Total Skill Level"),
+    ]),
+    ("Skills", [
+        ("skill_melee", "Melee"), ("skill_ranged", "Ranged"), ("skill_magic", "Magic"),
+        ("skill_mining", "Mining"), ("skill_foraging", "Foraging"), ("skill_woodcutting", "Woodcutting"),
+        ("skill_refining", "Refining"), ("skill_tanning", "Tanning"), ("skill_weaving", "Weaving"),
+        ("skill_weaponsmithing", "Weaponsmithing"), ("skill_armorsmithing", "Armorsmithing"),
+        ("skill_leatherworking", "Leatherworking"), ("skill_tailoring", "Tailoring"),
+        ("skill_alchemy", "Alchemy"),
+    ]),
+    ("Combat", [("total_kills", "Total Kills"), ("boss_damage", "Boss Damage")]),
+    ("Guilds", [("guild_level", "Guild Level"), ("guild_renown", "Renown"), ("guild_members", "Member Count")]),
+    ("Casino", [("casino_profit", "Casino Profit"), ("casino_wagered", "Total Wagered")]),
+]
+
+fn categories() -> Vec<str> {
+    let out: Vec<str> = []
+    for (_, cats) in GROUPS { for (slug, _) in cats { out.push(slug.clone()) } }
+    out
+}
+
+// One statement for the four leaders. A summary needs neither full ranks nor viewer data.
+// Each branch retains just the best gain, breaking ties by the same ID as a category page.
+fn weekly_leaders(mut tx: realm.works.Tx) -> Vec<realm.json.Json>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let monday = realm.carry.u64_to_i64(realm.quests.week(tx.now)) ?? fail .BadRow
+    let groups: [(str, str, str); 4] = [
+        ("character_xp", "Total XP", "$2"), ("total_kills", "Total Kills", "$3"),
+        ("pvp_rating", "PvP Rating", "$4"), ("casino_profit", "Casino Profit", "$5"),
+    ]
+    let queries: Vec<str> = []
+    let params: Vec<Option<str>> = [.Some("$monday")]
+    for (category, _, param) in groups {
+        params.push(.Some(category.clone()))
+        let scores = (realm.shared.progress.scores.scores(category)?).replace("$$CATEGORY", param)
+        queries.push("($scores, samples AS (\n            SELECT id,username,character_level,points,NULL::bigint AS baseline FROM scores WHERE season_id IS NULL\n            UNION ALL SELECT id,NULL,NULL,NULL,points FROM rattle.week_scores\n                WHERE monday=$1::bigint AND realm='permanent' AND category=$param::text\n        )\n        SELECT $param::text,max(username),max(character_level),max(points)-max(baseline) AS gain\n        FROM samples GROUP BY id HAVING max(points)>max(baseline)\n        ORDER BY gain DESC,id COLLATE \"C\" DESC LIMIT 1)")
+    }
+    let rows = tx.ask(std.text.join(queries, " UNION ALL "), params)?
+    let leaders: Vec<realm.json.Json> = []
+    for (category, label, _) in groups {
+        for row in rows.list {
+            if realm.rows.common.text(row, 0)? != .Some(category.clone()) { continue }
+            let username = realm.rows.common.text(row, 1)? ?? fail .BadRow
+            let level = realm.rows.common.int(row, 2)? ?? fail .BadRow
+            let gain = realm.rows.common.big(row, 3)? ?? fail .BadRow
+            leaders.push(.Object([
+                ("category", .Text(category.clone())), ("label", .Text(label.clone())), ("rank", .Number(1.0)),
+                ("username", .Text(move username)), ("characterLevel", .Number(level.to_f64())),
+                ("score", .Number(gain.to_f64())),
+            ]))
+        }
+    }
+    leaders
+}
+
+fn groups() -> realm.works.Done {
+    let groups: Vec<realm.json.Json> = []
+    for (name, cats) in GROUPS {
+        let categories: Vec<realm.json.Json> = []
+        for (slug, label) in cats {
+            categories.push(.Object([("slug", .Text(slug.clone())), ("label", .Text(label.clone()))]))
+        }
+        groups.push(.Object([("name", .Text(name.clone())), ("categories", .List(move categories))]))
+    }
+    cached(.Object([("groups", .List(move groups))]), CACHE_PUBLIC_LONG)
+}
+
+fn cached(value: realm.json.Json, cache_control: str) -> realm.works.Done {
+    let done = realm.parts.json(200, value)
+    done.headers.push(("cache-control", cache_control.clone()))
+    done
+}
+
+fn summary(mut tx: realm.works.Tx) -> realm.json.Json
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let collectors = query_crowns(mut tx, .None, false, PUBLIC_SUMMARY_LIMIT)?
+    let crown_collectors: Vec<realm.json.Json> = [format_collector(x) for x in collectors[..]]
+    let leaders = weekly_leaders(mut tx)?
+    let refreshed: Option<str> = if crown_collectors.is_empty() && leaders.is_empty() { .None } else {
+        .Some(realm.online.turns.iso_ms(realm.parts.awards.now_ms(tx)?)?)
+    }
+    .Object([("crownCollectors", .List(move crown_collectors)), ("weeklyLeaders", .List(move leaders)), ("lastRefreshedAt", match move refreshed {
+        .Some(it) => .Text(move it)
+        .None => .Null
+    })])
+}
+
+fn crowns_page(
+    mut tx: realm.works.Tx, viewer: Option<str>, around: bool, size: u64,
+) -> realm.json.Json needs { realm.sql.Database } fails { realm.works.Fault } {
+    let collectors = query_crowns(mut tx, viewer, around, size)?
+    let total: u64 = match realm.carry.first(collectors) {
+        .Some(c) => c.total
+        .None => 0
+    }
+    let mine: Option<view Collector> = for c in collectors[..] { if Option<str>.Some(c.player_id.clone()) == viewer { break .Some(c) } } else { .None }
+    let start = window_start(
+        total,
+        match mine {
+            .Some(c) => .Some(c.rank.saturating_sub(1))
+            .None => .None
+        },
+        around, size,
+    )
+    let entries: Vec<realm.json.Json> = []
+    for c in collectors[..] {
+        if c.rank > start && c.rank <= start.saturating_add(size) { entries.push(format_collector(c)) }
+    }
+    .Object([
+        ("entries", .List(move entries)),
+        ("myRank", match mine {
+            .Some(x) => format_collector(x)
+            .None => .Null
+        }),
+        ("totalPlayers", .Number(total.to_f64())),
+        ("lastRefreshedAt", .Text(realm.online.turns.iso_ms(realm.parts.awards.now_ms(tx)?)?)),
+    ])
+}
+
+// Anybody can invent a season. Without characters and guilds it costs no calculation and never stays.
+fn inhabited(mut tx: realm.works.Tx, season: str) -> bool
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    // No text in the database holds this character.
+    if season.contains("\0") { return false }
+    let found = tx.ask(
+        "SELECT 1 WHERE EXISTS(SELECT 1 FROM players WHERE season_id=$1::text)\n        OR EXISTS(SELECT 1 FROM guilds WHERE season_id=$1::text)",
+        [.Some(season.clone())],
+    )?
+    !found.is_empty()
+}
+
+fn category_page(
+    mut tx: realm.works.Tx, category: str, period: str, season: Option<str>, viewer: Option<str>,
+    around: bool, size: u64,
+) -> (realm.json.Json, bool) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let refreshed = realm.online.turns.iso_ms(realm.parts.awards.now_ms(tx)?)?
+    let week: Option<i64> = if period != "weekly" { .None } else {
+        .Some(realm.carry.u64_to_i64(realm.quests.week(tx.now)) ?? fail .BadRow)
+    }
+    let stays = (match season {
+        .Some(id) => try inhabited(mut tx, id)
+        .None => Result<bool, realm.works.Fault>.Ok(true)
+    })?
+    let page: Vec<BoardRow> = if stays {
+        load_category_rows(mut tx, category, season, week, viewer, around, size)?
+    } else { [] }
+    let total: u64 = match realm.carry.first(page) {
+        .Some(r) => r.total
+        .None => 0
+    }
+    let mine: Option<view BoardRow> = for r in page[..] { if Option<str>.Some(r.id.clone()) == viewer { break .Some(r) } } else { .None }
+    let start = window_start(
+        total,
+        match mine {
+            .Some(r) => .Some(r.rank.saturating_sub(1))
+            .None => .None
+        },
+        around, size,
+    )
+    let ids: Vec<str> = [r.id.clone() for r in page[..]]
+    let crowns = load_category_crowns(mut tx, category, ids)?
+    let entries: Vec<realm.json.Json> = []
+    for r in page[..] {
+        if r.rank > start && r.rank <= start.saturating_add(size) { entries.push(format_board_entry(r, crowns.get(r.id).cloned(), false)) }
+    }
+    (.Object([
+        ("category", .Text(category.clone())), ("period", .Text(period.clone())),
+        ("entries", .List(move entries)),
+        ("myRank", match mine {
+            .Some(r) => format_board_entry(r, crowns.get(r.id).cloned(), true)
+            .None => .Null
+        }),
+        ("totalPlayers", .Number(total.to_f64())), ("lastRefreshedAt", .Text(move refreshed)),
+    ]), stays)
+}
+
+/// The page, and whether it may stay. Without a viewer it is the same for everybody.
+fn Board.calculate(
+    me: Board, mut tx: realm.works.Tx, viewer: Option<str>, around: bool, size: u64,
+) -> (realm.json.Json, bool) needs { realm.sql.Database } fails { realm.works.Fault } {
+    match me {
+        .Summary => (summary(mut tx)?, true)
+        .Crowns => (crowns_page(mut tx, viewer, around, size)?, true)
+        .Category { category, period, season } => { category_page(mut tx, category, period, season, viewer, around, size)? }
+    }
+}
+
+/// Whether the page has scores of the current week.
+fn Board.weekly(me: Board) -> bool {
+    match me {
+        .Summary => true
+        .Crowns => false
+        .Category { period, .. } => period == "weekly"
+    }
+}
+
+struct Ranking {
+    board: Board,
+    viewer: Option<str>,
+    around: bool,
+    size: u64,
+    // Found on arrival. It is the whole answer, so this question asks no statement and waits for nobody.
+    page: Option<realm.json.Json>,
+    _seat: Option<Seat>,
+}
+
+/// The question for a board behind a checked request, or None if it is something else.
+fn question(
+    route: realm.api.routes.Route, input: realm.api.input.Input, claims: Option<realm.jwt.Claims>,
+) -> Option<realm.acts.Act>
+    needs { realm.parts.awards.kept.Pages, realm.parts.awards.leaderboard.Seats, std.sys.Clock } fails { realm.api.Refusal } {
+    let (board, around, size): (Board, bool, u64) = match (route.path.clone(), input.clone()) {
+        ("/api/v1/leaderboard/public-summary", .Empty) => (.Summary, false, PUBLIC_SUMMARY_LIMIT)
+        ("/api/v1/leaderboard/crowns", .Crowns { around_me, limit }) => {
+            let size: u64 = match limit {
+                .Some(n) => if n.is_finite() && n >= 1.0 { n.trunc().to_u64() } else { PAGE_SIZE }
+                .None => PAGE_SIZE
+            }
+            (.Crowns, around_me, std.num.min(size, PAGE_SIZE))
+        }
+        ("/api/v1/leaderboard/:category", .Ranking { category, around_me, period, season_id }) => {
+            let season: Option<str> = match (match season_id {
+                .Some("permanent") => Option<str>.None
+                .Some(id) => Option<str>.Some(id.clone())
+                .None => match claims {
+                    .Some(c) => match c.season {
+                        .Some(x) => Option<str>.Some(x.clone())
+                        .None => Option<str>.None
+                    }
+                    .None => Option<str>.None
+                }
+            }) {
+                .Some(it) => .Some(it.clone())
+                .None => .None
+            }
+            (.Category { category: category.clone(), period: period.clone(), season: move season }, around_me, PAGE_SIZE)
+        }
+        _ => return .None
+    }
+    let viewer: Option<str> = match claims {
+        .Some(item) => if board != .Summary { .Some(item.player.clone()) } else { .None }
+        .None => .None
+    }
+    let seat: Option<Seat> = match viewer {
+        .Some(id) => .Some(Seat.take(id) ?? fail realm.api.refusal(503, "BUSY", "The server is busy"))
+        .None => .None
+    }
+    let page: Option<realm.json.Json> = if viewer.is_none() { realm.parts.awards.kept.find(board) } else { .None }
+    .Some(.Ranking(Ranking {
+        around: around && viewer.is_some(), board: move board, viewer: move viewer, size, page: move page,
+        _seat: move seat,
+    }))
+}
+
+fn Ranking.players(me: Ranking) -> Vec<str> { [] }
+
+fn Ranking.shared_keys(me: Ranking) -> Vec<str> { if me.page.is_some() { [] } else { [KEY.clone()] } }
+
+fn Ranking.mode(me: Ranking) -> realm.works.Mode { if me.page.is_some() { .One } else { .Snapshot } }
+
+fn Ranking.seed(me: Ranking) -> u32 { 0 }
+
+// By hand, from tools/carry/by_hand.
+
+// In place of Rattle's SEATED, Seat.Drop, field.
+
+/// How many questions of each player are waiting or running.
+shareable service Seats {
+    /// False if the player has as many as one may have.
+    fn take(player: str) -> bool;
+    fn leave(player: str);
+}
+
+layer Seats.Live: Seats {
+    let taken: std.sync.Shared<std.sync.Mutex<realm.carry.Tally>> = std.sync.Shared.new_mutex(realm.carry.Tally.new())
+
+    fn take(player: str) -> bool {
+        taken.with_mutex({ mut t =>
+            let free = t.count(player) < SEATS
+            if free { let _ = t.add(player) }
+            free
+        })
+    }
+    fn leave(player: str) { taken.with_mutex({ mut t => t.end(player) }) }
+}
+
+/// A place for one question. `Ranking.over` gives it back.
+struct Seat { player: str }
+
+fn Seat.take(player: str) -> Option<Seat> needs { Seats } {
+    if Seats.take(player) { .Some(Seat { player: player.clone() }) } else { .None }
+}
+
+/// The page, with the viewer's own place on it.
+fn Ranking.top(me: Ranking, mut tx: realm.works.Tx) -> realm.json.Json
+    needs { realm.parts.awards.kept.Pages, realm.sql.Database, std.sys.Clock } fails { realm.works.Fault } {
+    let body: realm.json.Json = match me.page {
+        .Some(page) => page.clone()
+        .None => realm.parts.awards.kept.page(
+            me.board, realm.quests.week(tx.now), { => try me.board.calculate(mut tx, .None, false, PAGE_SIZE) },
+        )?
+    }
+    if me.viewer is .None { return body }
+    let (own, _) = me.board.calculate(mut tx, me.viewer, false, 0)?
+    match (realm.json.take_out(mut body, "myRank"), realm.json.take_out(mut own, "myRank")) {
+        (.Some((at, _)), .Some((_, mine))) => realm.json.put_back(mut body, at, move mine)
+        (.Some((at, nobody)), .None) => realm.json.put_back(mut body, at, move nobody)
+        _ => ()
+    }
+    body
+}
+
+fn Ranking.run(me: Ranking, mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.parts.awards.kept.Pages, realm.sql.Database, std.sys.Clock, std.sys.Stdio } fails { realm.works.Fault } {
+    let body: realm.json.Json = if me.around { me.board.calculate(mut tx, me.viewer, true, me.size)?.0 } else {
+        let top: realm.json.Json = match try me.top(mut tx) {
+            .Ok(top) => top
+            // A refused statement ends this snapshot. Never try to read a private rank after it.
+            .Err(.Db(.Refused(code))) => {
+                let error: realm.sql.Trouble = .Refused(code.clone())
+                let page = realm.parts.awards.kept.last(me.board, realm.quests.week(tx.now)) ?? fail .Db(error)
+                tx.refused("ranking read", error)
+                page
+            }
+            .Err(fault) => fail move fault
+        }
+        match realm.json.take_out(mut top, "entries") {
+            .Some((at, entries)) => {
+                if entries is .List(_) {
+                    let rows = realm.json.take_items(mut entries)
+                    rows.truncate(me.size)
+                    entries = .List(move rows)
+                }
+                realm.json.put_back(mut top, at, move entries)
+            }
+            .None => ()
+        }
+        top
+    }
+    cached(body, if me.board is .Summary { CACHE_PUBLIC_MEDIUM } else { CACHE_PRIVATE_SHORT })
+}
+
+fn Ranking.over(me: Ranking) needs { Seats } { if me._seat is .Some(seat) { Seats.leave(seat.player) } }

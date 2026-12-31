@@ -1,0 +1,76 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.battle.settle
+
+fn by_skill(given: [u32; 3]) -> realm.shared.fighters.BySkill {
+    let melee = given[0]
+    let ranged = given[1]
+    let magic = given[2]
+    realm.shared.fighters.BySkill { melee: melee.to_f64(), ranged: ranged.to_f64(), magic: magic.to_f64() }
+}
+
+fn log(
+    mut tx: realm.works.Tx, player: str, turns: u32, move record: realm.json.Json,
+) -> realm.rows.world.activity_logs.ActivityLog
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } { realm.shared.progress.log(mut tx, player, "combat", turns, record)? }
+
+/// utils/routeHelpers.ts:243
+fn realm.parts.battle.Battle.defeat(
+    me: realm.parts.battle.Battle, mut tx: realm.works.Tx, evasion: u32, level: u32, max_hp: u32,
+    mut live: Vec<realm.works.Live>,
+) -> (realm.json.Json, Option<realm.json.Json>)
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let end = realm.shared.fighters.defeat(mut tx, me.player, evasion, level, max_hp, true)?
+    let fallen = end.recovery_cost.is_some()
+    if fallen {
+        realm.shared.progress.achieve(mut tx, me.player, [("totalDeaths", 1)], .None, [], mut live)?
+    }
+    (.Object([
+        ("outcome", .Text(end.outcome.clone())), ("remainingHp", .Number(end.hp.to_f64())),
+        ("goldLost", .Number(end.gold_lost.to_f64())), ("isRecovering", .Flag(fallen)),
+        ("recoveryCost", match end.recovery_cost {
+            .Some(x) => .Number(x.to_f64())
+            .None => .Null
+        }),
+    ]), match move end.town {
+        .Some((id, name)) => .Some(.Object([("townId", .Text(move id)), ("townName", .Text(move name))]))
+        .None => .None
+    })
+}
+
+fn realm.parts.battle.Battle.sight(
+    me: realm.parts.battle.Battle, mut tx: realm.works.Tx, mob: str, prefix: Option<str>, win: bool,
+) needs { realm.sql.Database } fails { realm.works.Fault } {
+    if win { return realm.shared.fighters.bestiary(mut tx, me.player, mob, prefix)? }
+    let now = tx.now
+    let _ = tx.ask(
+        "INSERT INTO player_bestiary(player_id,mob_template_id,kills,first_encountered_at)\n            VALUES($1::text,$2::text,0,timestamp 'epoch'+$3::bigint*interval '1 ms') ON CONFLICT DO NOTHING",
+        [.Some(me.player.clone()), .Some(mob.clone()), .Some("$now")],
+    )?
+    if prefix is .Some(name) {
+        let _ = tx.ask(
+            "INSERT INTO player_bestiary_prefixes(player_id,mob_template_id,prefix,kills,first_seen_at)\n                VALUES($1::text,$2::text,$3::text,0,timestamp 'epoch'+$4::bigint*interval '1 ms') ON CONFLICT DO NOTHING",
+            [.Some(me.player.clone()), .Some(mob.clone()), .Some(name.clone()), .Some("$now")],
+        )?
+    }
+}
+
+fn realm.parts.battle.Battle.updates(
+    me: realm.parts.battle.Battle, mut tx: realm.works.Tx, wear: [realm.shared.gear.Loss],
+    move potions: realm.shared.bag.Consumed,
+) -> realm.json.Json needs { realm.sql.Database } fails { realm.works.Fault } {
+    let updates = realm.shared.bag.updates(mut tx, me.player, [.Hp, .Skills, .Resources, .CharacterProgression, .Buffs])?
+    let ids: Vec<str> = []
+    let list: Vec<str> = []
+    for l in wear { list.push(l.item_id.clone()) }
+    for x in potions.partially_consumed_ids { list.push(x.clone()) }
+    for id in list { if !ids.contains(id) { ids.push(id.clone()) } }
+    let items = realm.shared.bag.items(mut tx, ids, .None)?
+    if !potions.fully_consumed_ids.is_empty() {
+        realm.shared.foes.put(
+            mut updates, "inventoryRemoved", .List(realm.json.Json.list_of_text(potions.fully_consumed_ids)),
+        )
+    }
+    if !items.is_empty() { realm.shared.foes.put(mut updates, "inventoryUpdated", .List(move items)) }
+    realm.shared.foes.put(mut updates, "materialTotals", realm.shared.bag.material_totals(mut tx, me.player)?)
+    updates
+}

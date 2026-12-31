@@ -1,0 +1,186 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.battle
+
+enum Action {
+    Template(realm.parts.battle.templates.Command),
+    Cooldown,
+    Train(str, Option<str>),
+    Enter(str, bool),
+    Round(str, Option<f64>),
+    Sites(realm.parts.battle.sites.Query),
+    Abandon(Option<str>, Option<str>),
+    Logs(realm.parts.battle.history.Query),
+    Detail(str, bool),
+    Start(str, Option<str>, Option<str>),
+    /// Wrong fields. Only an activity elsewhere has another answer.
+    Refuse(realm.api.Refusal),
+}
+
+struct Battle {
+    player: str,
+    username: str,
+    request: str,
+    seed: u32,
+    action: Action,
+    order: Option<realm.parts.battle.rooms.Order>,
+    /// Whether the player is fighting by hand in this site on another website of a shared world. `Away` if nobody knows.
+    elsewhere: Result<bool, realm.link.Away>,
+    /// Length and ends of the fight we may remove after commit. Keep them through transaction retries.
+    observed: Option<Vec<u8>>,
+    /// The seconds until the next practice fight, as all websites of a shared world count them.
+    wait: u64,
+}
+
+fn handles(route: realm.api.routes.Route) -> bool {
+    std.slice.any(["/api/v1/combat/", "/api/v1/templates", "/api/v1/training/"], { start => route.path.starts_with(start) })
+}
+
+fn route(
+    route: realm.api.routes.Route, input: realm.api.input.Input, claims: Option<realm.jwt.Claims>, id: str,
+    seed: u32,
+) -> Option<realm.acts.Act> needs { realm.parts.battle.rooms.Pending } fails { realm.api.Refusal } {
+    let action: Action = match (route.method, route.path.clone(), input.clone()) {
+        (_, _, .Refused(refusal)) if handles(route) => .Refuse(refusal.clone())
+        (.Post, "/api/v1/combat/start", .Fight { zone_id, mob_template_id, attack_skill }) => { .Start(zone_id.clone(), mob_template_id.clone(), attack_skill.clone()) }
+        (.Get, "/api/v1/combat/logs", .Logs { page, page_size, outcome, source, zone_id, mob_template_id, sort, search }) => .Logs(realm.parts.battle.history.Query {
+            page, size: page_size, outcome: outcome.clone(), source: source.clone(), zone: zone_id.clone(),
+            mob: mob_template_id.clone(), xp: sort == "xp", search: search.clone(),
+        })
+        (.Get, "/api/v1/combat/logs/:id", .Id { id }) => .Detail(id.clone(), false)
+        (.Get, "/api/v1/combat/logs/:id/fights", .Id { id }) => .Detail(id.clone(), true)
+        (.Get, "/api/v1/combat/sites", .Sites { zone_id, mob_family_id, sort, page, page_size }) => .Sites(realm.parts.battle.sites.Query {
+            zone: zone_id.clone(), family: mob_family_id.clone(), danger: sort == "danger", page, size: page_size,
+        })
+        (.Post, "/api/v1/combat/sites/abandon", .Abandon { zone_id }) => .Abandon(zone_id.clone(), .None)
+        (.Post, "/api/v1/combat/sites/:id/abandon", .Id { id }) => .Abandon(.None, .Some(id.clone()))
+        (.Post, "/api/v1/combat/sites/:id/start-room", .Id { id }) => .Enter(id.clone(), true)
+        (.Post, "/api/v1/combat/sites/:id/auto-resolve", .Id { id }) => .Enter(id.clone(), false)
+        (.Post, "/api/v1/combat/sites/:id/round", .SiteRound { id, target_mob_slot, .. }) => { .Round(id.clone(), target_mob_slot) }
+        (.Get, "/api/v1/templates", .Empty) => .Template(.List)
+        (.Get, "/api/v1/templates/active", .Empty) => .Template(.Active)
+        (.Post, "/api/v1/templates", .CreateTemplate { name, slots }) => .Template(
+            .Save { id: .None, name: .Some(name.clone()), slots: .Some(realm.parts.battle.templates.convert(slots)?) },
+        )
+        (.Patch, "/api/v1/templates/:id", .EditTemplate { id, name, slots }) => .Template(.Save {
+            id: .Some(id.clone()), name: name.clone(),
+            slots: match slots {
+                .Some(x) => .Some(realm.parts.battle.templates.convert(x)?)
+                .None => .None
+            },
+        })
+        (.Delete, "/api/v1/templates/:id", .Id { id }) => .Template(.Delete(id.clone()))
+        (.Post, "/api/v1/templates/:id/activate", .Id { id }) => .Template(.Activate(id.clone()))
+        (.Get, "/api/v1/training/cooldown", .Empty) => .Cooldown
+        (.Post, "/api/v1/training/fight", .Training { mob_template_id, prefix }) => { .Train(mob_template_id.clone(), prefix.clone()) }
+        _ => return .None
+    }
+    let .Some(sender) = claims else { return .None }
+    let order: Option<realm.parts.battle.rooms.Order> = match action {
+        .Enter(id, false) | .Round(id, _) => .Some(realm.parts.battle.rooms.Order.admit(sender.player, id))
+        _ => .None
+    }
+    .Some(.Battle(Battle {
+        player: sender.player.clone(), username: sender.username.clone(), request: id.clone(), seed,
+        action: move action, order: move order, elsewhere: .Ok(false), observed: .None, wait: 0,
+    }))
+}
+
+fn parse(value: str) -> realm.json.Json fails { realm.works.Fault } { realm.json.read(realm.carry.bytes(value)) ?? fail .BadRow }
+
+fn outcome(code: u32) -> str {
+    match code {
+        1 => "victory"
+        2 => "defeat"
+        _ => "draw"
+    }
+}
+
+fn saved(move done: realm.works.Done) -> realm.works.Done {
+    done.save_refusal = true
+    done
+}
+
+fn Battle.error(me: Battle, status: u16, code: str, message: str) -> realm.works.Done { realm.parts.refused(realm.api.refusal(status, code, message), me.request) }
+
+fn Battle.players(me: Battle) -> Vec<str> { [me.player.clone()] }
+
+fn Battle.mode(me: Battle) -> realm.works.Mode {
+    match me.action {
+        .Logs(_) | .Detail(_, _) | .Cooldown | .Template(.List | .Active) => .Snapshot
+        .Sites(_) => .View
+        _ => .Write
+    }
+}
+
+fn Battle.seed(me: Battle) -> u32 { me.seed }
+
+fn Battle.act_enter(
+    mut me: Battle, mut _a: realm.works.Tx,
+) -> Option<realm.works.Done> needs { realm.link.Redis } fails { realm.works.Failure } {
+    if realm.link.shared() is .Some(store) { me.look(store) }
+    .None
+}
+
+fn Battle.run(mut me: Battle, mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.link.Redis, realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let dues: realm.shared.settle.Dues = realm.shared.settle.Dues.default()
+    let done: realm.works.Done = match me.action {
+        .Template(cmd) => me.template(mut tx, cmd)?
+        .Cooldown => me.cooldown(mut tx)?
+        .Train(mob, prefix) => {
+            let since = realm.carry.Instant.now()
+            me.guarded(mut tx, { mut tx => try { me.train(mut tx, mob, prefix, since)? } })?
+        }
+        .Enter(id, manual) => me.enter(mut tx, id, manual, mut dues)?
+        .Round(id, target) => me.advance(mut tx, id, target, mut dues)?
+        .Sites(q) => realm.parts.battle.sites.list(mut tx, me.player, q)?
+        .Abandon(zone, id) => {
+            if id is .Some(site) { me.discard(mut tx, site)? }
+            realm.parts.battle.sites.abandon(mut tx, me.player, zone, id)?
+        }
+        .Logs(query) => realm.parts.battle.history.list(mut tx, me.player, query)?
+        .Detail(id, children) => me.detail(mut tx, id, children)?
+        .Start(zone, mob, skill) => { me.guarded(mut tx, { mut tx => try { me.start(mut tx, zone, mob, skill, mut dues)? } })? }
+        .Refuse(refusal) => me.guarded(mut tx, { _ => .Ok(realm.parts.refused(refusal, me.request)) })?
+    }
+    realm.shared.settle.settle(mut tx, me.player, dues, mut done.live)?
+    done
+}
+
+/// A round or abandonment can end a fight elsewhere. Remember its length and ends.
+fn Battle.look(mut me: Battle, store: realm.link.Store) needs { realm.link.Redis } {
+    match me.action {
+        .Enter(id, true) => {
+            me.elsewhere = try realm.link.exists(store, realm.parts.battle.rooms.abroad(me.player, id))
+        }
+        .Round(id, _) | .Abandon(_, .Some(id)) => {
+            let key = realm.parts.battle.rooms.abroad(me.player, id)
+            me.elsewhere = match try realm.link.sample(store, key) {
+                .Ok(.Text(value)) => {
+                    let _ = if me.observed is .None { me.observed = .Some(move value) }
+                    .Ok(true)
+                }
+                .Ok(.Nothing) => .Ok(false)
+                _ => .Err(realm.link.Away {})
+            }
+        }
+        .Train(_, _) | .Cooldown => { me.wait = realm.waits.left(store, realm.parts.battle.training.key(me.player)) ?? 0 }
+        _ => ()
+    }
+}
+
+fn Battle.guarded(
+    me: Battle, mut tx: realm.works.Tx,
+    run: (mut realm.works.Tx) -> Result<realm.works.Done, realm.works.Fault>,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let gate = realm.shared.events.check_activity(mut tx, me.player)?
+    let done: realm.works.Done = if gate.refusal is .Some(error) { realm.parts.refused(error, me.request) } else { run(mut tx)? }
+    if gate.cleared_stale_site && done.status >= 400 { done.save_refusal = true }
+    done
+}
+
+// By hand, from tools/carry/by_hand.
+
+fn Battle.over(me: Battle) needs { realm.parts.battle.rooms.Pending } {
+    if me.order is .Some(order) { order.over() }
+}

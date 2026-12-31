@@ -1,0 +1,227 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.api.heads.admin
+
+const ALL_SKILLS: Vec<str> = [
+    "melee", "ranged", "magic", "mining", "foraging", "woodcutting", "refining", "tanning", "weaving",
+    "weaponsmithing", "armorsmithing", "leatherworking", "tailoring", "alchemy", "jewelcrafting",
+]
+
+fn get_analytics_balance(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let query = realm.api.check.Fields.new(call.query)
+    let period: str = match query.at("period").given() {
+        .Some(it) => it.one_of(mut query, ["1h", "24h", "7d", "30d"])
+        .None => "7d"
+    }
+    query.end()?
+    .Period { period: move period }
+}
+
+fn get_analytics_latency(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let query = realm.api.check.Fields.new(call.query)
+    let period: str = match query.at("period").given() {
+        .Some(it) => it.one_of(mut query, ["1h", "6h", "24h", "7d", "30d"])
+        .None => "1h"
+    }
+    let action: Option<str> = match query.at("action").given() {
+        .Some(it) => .Some(it.text(mut query).most(mut query, 64).get())
+        .None => .None
+    }
+    query.end()?
+    .Latency { period: move period, action: move action }
+}
+
+fn get_analytics_latency_actions(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let query = realm.api.check.Fields.new(call.query)
+    let period: str = match query.at("period").given() {
+        .Some(it) => it.one_of(mut query, ["1h", "6h", "24h", "7d", "30d"])
+        .None => "1h"
+    }
+    query.end()?
+    .Period { period: move period }
+}
+
+fn post_boss_spawn(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let mob_template_id = body.at("mobTemplateId").text(mut body).uuid(mut body).get()
+    let zone_id = body.at("zoneId").text(mut body).uuid(mut body).get()
+    body.end()?
+    .SpawnBoss { mob_template_id: move mob_template_id, zone_id: move zone_id }
+}
+
+fn post_encounter_spawn(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let mob_family_id = body.at("mobFamilyId").text(mut body).uuid(mut body).get()
+    let zone_id = body.at("zoneId").text(mut body).uuid(mut body).get()
+    let size = body.at("size").one_of(mut body, ["small", "medium", "large"])
+    body.end()?
+    .SpawnEncounter { mob_family_id: move mob_family_id, zone_id: move zone_id, size: move size }
+}
+
+fn post_events_spawn(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let template_index = body.at("templateIndex").whole(mut body).least(mut body, 0).get()
+    let zone_id = body.at("zoneId").text(mut body).uuid(mut body).get()
+    let duration_hours: f64 = match body.at("durationHours").given() {
+        .Some(it) => it.decimal(mut body).minimum(mut body, 0.1).most(mut body, 168).get()
+        .None => 2.0
+    }
+    let target: Option<str> = match body.at("target").given() {
+        .Some(it) => .Some(it.text(mut body).least(mut body, 1).get())
+        .None => .None
+    }
+    body.end()?
+    // The shared WORLD_EVENT_TEMPLATES has 68 entries.
+    if template_index >= 68.0 { fail realm.api.direct("INVALID_TEMPLATE", "Invalid template index") }
+    .SpawnEvent { template_index, zone_id: move zone_id, duration_hours, target: move target }
+}
+
+fn post_guild_treasury(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let amount = body.at("amount").whole(mut body).least(mut body, 1).most(mut body, 10000000).get()
+    body.end()?
+    .Amount { amount }
+}
+
+fn post_items_grant(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let template_id = body.at("templateId").text(mut body).least(mut body, 1).get()
+    let rarity: str = match body.at("rarity").given() {
+        .Some(it) => it.one_of(mut body, ["common", "uncommon", "rare", "epic", "legendary"])
+        .None => "common"
+    }
+    let quantity: f64 = match body.at("quantity").given() {
+        .Some(it) => it.whole(mut body).least(mut body, 1).most(mut body, 1000).get()
+        .None => 1.0
+    }
+    body.end()?
+    .GrantItem { template_id: move template_id, rarity: move rarity, quantity }
+}
+
+fn get_items_templates(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let search = realm.api.heads.string(call.query, "search")
+    let kind = realm.api.heads.string(call.query, "type")
+    .ItemFilter { search: move search, kind: move kind }
+}
+
+fn zone_filter(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let zone_id = realm.api.heads.string(call.query, "zoneId")
+    .ZoneFilter { zone_id: move zone_id }
+}
+
+fn post_player_attributes(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let attribute_points: Option<f64> = match body.at("attributePoints").given() {
+        .Some(it) => .Some(it.whole(mut body).least(mut body, 0).get())
+        .None => .None
+    }
+    let attributes: Option<Vec<(str, f64)>> = match body.at("attributes").given() {
+        .Some(it) => .Some(it.record(
+            mut body, realm.api.heads.ATTRIBUTES,
+            { mut fields, move it => it.whole(mut fields).least(mut fields, 0).get() },
+        ))
+        .None => .None
+    }
+    body.end()?
+    .Attributes { attribute_points, attributes: move attributes }
+}
+
+fn post_player_level(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let level = body.at("level").whole(mut body).least(mut body, 1).most(mut body, 100).get()
+    body.end()?
+    .Level { level }
+}
+
+fn post_player_xp(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let amount = body.at("amount").whole(mut body).least(mut body, 1).get()
+    body.end()?
+    .Amount { amount }
+}
+
+fn post_premium_grant(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let player_id = body.at("playerId").text(mut body).least(mut body, 1).get()
+    let days = body.at("days").whole(mut body).least(mut body, 1).most(mut body, 3650).get()
+    let reason: Option<str> = match body.at("reason").given() {
+        .Some(it) => .Some(it.text(mut body).trim().least(mut body, 1).most(mut body, 500).get())
+        .None => .None
+    }
+    body.end()?
+    .Premium { player_id: move player_id, days, reason: move reason }
+}
+
+fn post_resource_nodes_spawn(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let resource_node_id = body.at("resourceNodeId").text(mut body).uuid(mut body).get()
+    let capacity: Option<f64> = match body.at("capacity").given() {
+        .Some(it) => .Some(it.whole(mut body).least(mut body, 1).most(mut body, 10000).get())
+        .None => .None
+    }
+    body.end()?
+    .SpawnNode { resource_node_id: move resource_node_id, capacity }
+}
+
+fn post_seasons(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let name = body.at("name").text(mut body).least(mut body, 1).most(mut body, 64).get()
+    let starts_at = body.at("startsAt").text(mut body).date_time(mut body).get()
+    let ends_at = body.at("endsAt").text(mut body).date_time(mut body).get()
+    let constant_overrides: Option<Vec<(str, Vec<(str, f64)>)>> = match body.at("constantOverrides").given() {
+        .Some(it) => .Some(it.record(
+            mut body, [],
+            { mut fields, move it => it.record(mut fields, [], { mut fields2, move v => v.decimal(mut fields2).get() }) },
+        ))
+        .None => .None
+    }
+    let features: Option<Vec<str>> = match body.at("features").given() {
+        .Some(it) => {
+            .Some(it.list(mut body, 0, std.u64.MAX, { mut fields3, move item => item.text(mut fields3).get() }))
+        }
+        .None => .None
+    }
+    body.end()?
+    .Season {
+        name: move name, starts_at: move starts_at, ends_at: move ends_at,
+        constant_overrides: move constant_overrides, features: move features,
+    }
+}
+
+fn post_set_skill_level(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let skill_type = body.at("skillType").one_of(mut body, ALL_SKILLS)
+    let level = body.at("level").whole(mut body).least(mut body, 1).most(mut body, 100).get()
+    body.end()?
+    .Skill { skill_type: move skill_type, level }
+}
+
+fn post_set_skill_levels(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let skill_types = body.at("skillTypes").list(
+        mut body, 1, std.u64.MAX, { mut fields, move item => item.one_of(mut fields, ALL_SKILLS) },
+    )
+    let level = body.at("level").whole(mut body).least(mut body, 1).most(mut body, 100).get()
+    body.end()?
+    .Skills { skill_types: move skill_types, level }
+}
+
+fn post_tokens_grant(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let amount = body.at("amount").whole(mut body).least(mut body, 1).most(mut body, 100000).get()
+    body.end()?
+    .Amount { amount }
+}
+
+fn post_turns_grant(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let amount = body.at("amount").whole(mut body).least(mut body, 1).most(mut body, 1000000).get()
+    body.end()?
+    .Amount { amount }
+}
+
+fn post_zones_teleport(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let zone_id = body.at("zoneId").text(mut body).uuid(mut body).get()
+    body.end()?
+    .Zone { zone_id: move zone_id }
+}

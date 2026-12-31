@@ -1,0 +1,218 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.world.cache
+
+struct Cache { turn: u32, family: Option<str>, index: u64 }
+
+fn rarity(draw: f64, luck: f64) -> str {
+    let bonus = luck * 0.005
+    let common = (50.0 - bonus * 100.0).max(5.0)
+    let uncommon = common + (30.0 + bonus * 30.0)
+    let rare = uncommon + (15.0 + bonus * 40.0)
+    let epic = rare + (5.0 + bonus * 30.0)
+    let n = draw * (epic + 1.0)
+    if n < common {
+        "common"
+    } else if n < uncommon {
+        "uncommon"
+    } else if n < rare {
+        "rare"
+    } else if n < epic {
+        "epic"
+    } else {
+        "legendary"
+    }
+}
+
+fn gem(skill: str, need: i32) -> Option<str> {
+    let names: [str; 5] = match skill {
+        "mining" => ["Rough Ruby", "Rough Sapphire", "Rough Emerald", "Rough Diamond", "Rough Opal"]
+        "foraging" => ["Raw Amber", "Raw Pearl", "Raw Jade", "Raw Moonstone", "Raw Starcrystal"]
+        "woodcutting" => ["Tree Resin", "Fossilized Sap", "Crystal Bark", "Heartwood Gem", "Ancient Amber"]
+        _ => return .None
+    }
+    realm.carry.at(names, match need {
+        n if n <= 4 => 0
+        at if at >= 5 && at <= 11 => 1
+        it if it >= 12 && it <= 19 => 2
+        n2 if n2 >= 20 && n2 <= 27 => 3
+        _ => 4
+    }).cloned()
+}
+
+fn cut_gems(mut tx: realm.works.Tx, zone: str) -> Vec<(str, str)>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let names: Vec<str> = []
+    for row in (tx.ask("SELECT skill_required,level_required FROM resource_nodes WHERE zone_id=$1::text", [.Some(zone.clone())])?).list {
+        if gem(realm.parts.world.string(row, 0)?, realm.parts.world.integer(row, 1)?) is .Some(name) {
+            names.push(name.clone())
+        }
+    }
+    let pool: Vec<(str, str)> = []
+    if !names.is_empty() {
+        let rows = tx.ask(
+            "SELECT t.id,t.name FROM crafting_recipes r JOIN item_templates t ON t.id=r.result_template_id\n            WHERE r.skill_type='refining' AND EXISTS (\n                SELECT 1 FROM jsonb_array_elements(r.materials) m JOIN item_templates i ON i.id=m->>'templateId'\n                WHERE i.item_type='resource' AND i.name=ANY($1::text[]))",
+            [.Some(realm.sql.array_of_text(names))],
+        )?
+        for row in rows.list {
+            pool.push((realm.parts.world.string(row, 0)?, realm.parts.world.string(row, 1)?))
+        }
+    }
+    pool
+}
+
+struct Pack { player: str, slots: u32, stacks: Vec<str>, overflow: Vec<realm.shared.bag.Pending> }
+
+fn Pack.equipment(
+    mut me: Pack, mut granted: realm.shared.bag.Granted, mut tx: realm.works.Tx, zone: str,
+    family: Option<str>, luck: f64,
+) -> Option<(str, str, realm.json.Json)>
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let recipes = tx.ask(
+        "SELECT t.id,t.name,t.item_type,t.max_durability FROM crafting_recipes r\n            JOIN item_templates t ON t.id=r.result_template_id WHERE r.soulbound AND\n            (r.mob_family_id=$1::text OR ($1::text IS NULL AND r.mob_family_id IN\n              (SELECT mob_family_id FROM zone_mob_families WHERE zone_id=$2::text)))",
+        [family.clone(), .Some(zone.clone())],
+    )?
+    if recipes.is_empty() { return .None }
+    let row = recipes.get((tx.rng.unit() * recipes.len().to_f64()).to_u64()) ?? fail .BadRow
+    let id = realm.parts.world.string(row, 0)?
+    let name = realm.parts.world.string(row, 1)?
+    let quality = rarity(tx.rng.unit(), luck)
+    let wear: Option<i32> = match realm.parts.world.string(row, 2)? {
+        "weapon" | "armor" => realm.rows.common.int(row, 3)?
+        _ => .None
+    }
+    if me.slots > 0 {
+        let item = realm.rows.common.create(
+            realm.rows.items.items.Item {
+                owner_id: me.player.clone(), template_id: id.clone(), rarity: quality.clone(),
+                current_durability: match wear {
+                    .Some(x) => .Some(x.to_f64())
+                    .None => .None
+                },
+                max_durability: wear, ..realm.rows.items.items.Item.default(),
+            },
+            mut tx, ["rarity"],
+        )?
+        // The fallback grant is absent from the original inventory delta.
+        if family.is_some() { granted.new_item_ids.push(move item.id) }
+        me.slots = me.slots.saturating_sub(1)
+    } else {
+        me.overflow.push(realm.shared.bag.Pending {
+            template_id: id.clone(), template_name: name.clone(), rarity: quality.clone(), quantity: 1,
+            bonus_stats: .None,
+            current_durability: match wear {
+                .Some(it) => .Some(it.to_f64())
+                .None => .None
+            },
+            max_durability: match wear {
+                .Some(x2) => .Some(x2.to_f64())
+                .None => .None
+            },
+        })
+    }
+    let summary: realm.json.Json = .Object([("itemTemplateId", .Text(move id)), ("name", .Text(name.clone())), ("rarity", .Text(quality.clone()))])
+    .Some((move name, quality.clone(), move summary))
+}
+
+fn Pack.materials(
+    mut me: Pack, mut granted: realm.shared.bag.Granted, mut tx: realm.works.Tx, gems: [(str, str)],
+    premium: bool,
+) -> Vec<(str, str, u32)>
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let results: Vec<(str, str, u32)> = []
+    if gems.is_empty() { return results }
+    let base = (tx.rng.unit() * 3.0).floor() + 2.0
+    let count: f64 = if premium { (base * 1.1).ceil() } else { base }
+    let start = me.overflow.len()
+    for x in 0..count.to_u32() {
+        let pair = realm.carry.at(gems, (tx.rng.unit() * gems.len().to_f64()).to_u64()) ?? fail .BadRow
+        if !me.stacks.contains(pair.0) {
+            if me.slots == 0 {
+                let found: Option<u64> = for i in start..me.overflow.len() {
+                    let p = me.overflow[i]
+                    if p.template_id == pair.0 { break .Some(i) }
+                } else { .None }
+                if found is .Some(at) {
+                    me.overflow[at].quantity = me.overflow[at].quantity.saturating_add(1)
+                } else {
+                    me.overflow.push(realm.shared.bag.Pending {
+                        template_id: pair.0.clone(), template_name: pair.1.clone(), rarity: "common", quantity: 1,
+                        bonus_stats: .None, current_durability: .None, max_durability: .None,
+                    })
+                }
+                continue
+            }
+            me.slots = me.slots.saturating_sub(1)
+            me.stacks.push(pair.0.clone())
+        }
+        let stack = (realm.shared.bag.add_stackable(mut tx, me.player, pair.0, 1, false)?).ok() ?? fail .BadRow
+        let (which, ids): (u64, Vec<str>) = if stack.created {
+            (0, std.mem.take(mut granted.new_item_ids))
+        } else {
+            (1, std.mem.take(mut granted.updated_item_ids))
+        }
+        if !ids.contains(stack.item_id) { ids.push(move stack.item_id) }
+        if results.find_index({ it => it.0 == pair.0 }) is .Some(place) {
+            results[place].2 = results[place].2.saturating_add(1)
+        } else {
+            results.push((pair.0.clone(), pair.1.clone(), 1))
+        }
+        match which {
+            0 => { granted.new_item_ids = move ids }
+            _ => { granted.updated_item_ids = move ids }
+        }
+    }
+    results
+}
+
+fn open(
+    mut tx: realm.works.Tx, player: str, zone: str, luck: f64, premium: bool, queue: [Cache],
+    mut events: [realm.json.Json], mut granted: realm.shared.bag.Granted, mut sessions: Vec<str>,
+) -> Vec<realm.json.Json>
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let caches: Vec<realm.json.Json> = []
+    if queue.is_empty() { return caches }
+    let slots = (realm.shared.bag.state(mut tx, player)?).available_slots
+    let pack = Pack { player: player.clone(), slots, stacks: [], overflow: [] }
+    for row in (tx.ask("SELECT template_id FROM items WHERE owner_id=$1::text AND NOT in_stash", [.Some(player.clone())])?).list { pack.stacks.push(realm.parts.world.string(row, 0)?) }
+    let gems = cut_gems(mut tx, zone)?
+    for cache in queue {
+        let turn = cache.turn
+        let .Some(family) = cache.family else {
+            caches.push(.Object([("turnOccurred", .Number(turn.to_f64()))]))
+            continue
+        }
+        let results = pack.materials(mut granted, mut tx, gems, premium)?
+        let gear: Option<(str, str, realm.json.Json)> = .None
+        if tx.rng.unit() < 0.15 {
+            gear = pack.equipment(mut granted, mut tx, zone, .Some(family.clone()), luck)?
+        }
+        if results.is_empty() && gear.is_none() {
+            gear = pack.equipment(mut granted, mut tx, zone, .None, luck)?
+        }
+        let out: Vec<str> = []
+        for (_, name, n) in results { out.push("${n}x $name") }
+        let list = std.text.join(out, ", ")
+        let materials: Vec<realm.json.Json> = []
+        for (id, name, n) in move results {
+            materials.push(.Object([("itemTemplateId", .Text(move id)), ("name", .Text(move name)), ("quantity", .Number(n.to_f64()))]))
+        }
+        let (description, item): (str, realm.json.Json) = match move gear {
+            .Some((name, rarity, item)) => {
+                let article: str = if rarity is "uncommon" | "epic" { "an" } else { "a" }
+                ("You found a hidden cache containing $article $rarity $name! ($list)", move item)
+            }
+            .None => ("You found a hidden cache: $list", .Null)
+        }
+        let details: realm.json.Json = .Object([("materials", .List(materials.clone())), ("soulboundItem", item.clone())])
+        if !(cache.index < events.len()) { fail .BadRow }
+        events[cache.index] = .Object([
+            ("turn", .Number(turn.to_f64())), ("type", .Text("hidden_cache")),
+            ("description", .Text(move description)), ("details", details),
+        ])
+        caches.push(.Object([("turnOccurred", .Number(turn.to_f64())), ("loot", .List(move materials)), ("soulboundItem", item)]))
+    }
+    if !pack.overflow.is_empty() {
+        sessions.push(realm.shared.bag.store_pending(mut tx, player, pack.overflow)?)
+    }
+    caches
+}

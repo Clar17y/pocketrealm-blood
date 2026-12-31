@@ -1,0 +1,364 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.office.merge
+
+const START: str = "\nWITH receipt AS (INSERT INTO rattle.receipts DEFAULT VALUES RETURNING action)\nSELECT action::text,(SELECT status FROM seasons WHERE id=$1::text FOR NO KEY UPDATE) FROM receipt"
+const FIND: str = "INSERT INTO rattle.receipts(action) VALUES ($1::uuid)\n    ON CONFLICT(action) DO NOTHING RETURNING action::text"
+const RUNS: str = "SELECT e.id FROM guild_expeditions e JOIN guilds g ON g.id=e.guild_id\n    WHERE g.season_id=$1::text ORDER BY e.id COLLATE \"C\" FOR NO KEY UPDATE OF e"
+
+// The histories hold the rows of all players and seasons, millions in an old game. One index entry for each character of this
+// season is enough: the first that is not below its ID. ORDER BY with LIMIT makes PostgreSQL take the index however the rows
+// are spread. For EXISTS it can read a history once per character. Expeditions have no such index and are read once.
+const CANDIDATES: str = "\nSELECT s.id,(SELECT p.id FROM players p WHERE p.account_id=s.account_id AND p.season_id IS NULL AND NOT p.is_bot LIMIT 1),\n       CASE\n         WHEN s.id=(SELECT attacker_id FROM pvp_matches WHERE attacker_id>=s.id ORDER BY attacker_id LIMIT 1)\n           THEN 'pvp_matches_attacker_id_fkey'\n         WHEN s.id=(SELECT defender_id FROM pvp_matches WHERE defender_id>=s.id ORDER BY defender_id LIMIT 1)\n           THEN 'pvp_matches_defender_id_fkey'\n         WHEN s.id=(SELECT player_id FROM roulette_bets WHERE player_id>=s.id ORDER BY player_id LIMIT 1)\n           THEN 'roulette_bets_player_id_fkey'\n         WHEN e.launched_by IS NOT NULL THEN 'guild_expeditions_launched_by_fkey'\n       END\nFROM players s LEFT JOIN rattle.merge_failures f ON f.season_id=s.season_id AND f.player_id=s.id\nLEFT JOIN (SELECT DISTINCT launched_by FROM guild_expeditions) e ON e.launched_by=s.id\nWHERE s.season_id=$1::text AND NOT s.is_bot\nORDER BY f.failed_at NULLS FIRST,s.created_at,s.username,s.id COLLATE \"C\""
+
+// A later portion can arrive with the same signed-in character after the first removed it.
+const PREVIOUS_SENDER: str = "\nSELECT p.id FROM players p JOIN season_archives a ON a.account_id=p.account_id\nWHERE a.season_id=$1::text AND p.account_id=$2::text AND p.season_id IS NULL AND NOT p.is_bot\n  AND NOT EXISTS (SELECT 1 FROM players WHERE id=$3::text) LIMIT 1"
+
+const HOLD_PAIR: str = "\nWITH held AS MATERIALIZED (\n    SELECT id FROM players WHERE id=ANY($1::text[]) ORDER BY id COLLATE \"C\" FOR NO KEY UPDATE\n), banks AS (\n    SELECT player_id FROM turn_banks WHERE player_id IN (SELECT id FROM held)\n    ORDER BY player_id COLLATE \"C\" FOR NO KEY UPDATE\n)\nSELECT (SELECT count(*) FROM held), (SELECT count(*) FROM banks)"
+const PARTICIPANT: str = "\nSELECT s.id,s.account_id,p.id,s.gold,s.character_xp,p.gold,p.character_xp,p.character_level,p.attribute_points\nFROM players s LEFT JOIN LATERAL (\n    SELECT id,gold,character_xp,character_level,attribute_points FROM players\n    WHERE account_id=s.account_id AND season_id IS NULL AND NOT is_bot LIMIT 1\n) p ON true\nWHERE s.season_id=$1::text AND s.id=$2::text AND NOT s.is_bot"
+const ARCHIVE: str = "\nINSERT INTO season_archives (id,account_id,season_id,username,character_level,character_xp,attributes,skills,stats,\n                             combat_templates,leaderboard_ranks,merge_log,created_at)\nSELECT gen_random_uuid()::text,p.account_id,p.season_id,p.username,p.character_level,p.character_xp,p.attributes,\n       coalesce((SELECT jsonb_agg(jsonb_build_object('skillType',k.skill_type,'level',k.level,'xp',k.xp) ORDER BY k.skill_type)\n                 FROM player_skills k WHERE k.player_id=p.id),'[]'),\n       coalesce((SELECT jsonb_build_object('totalCrafts',total_crafts,'totalTurnsSpent',total_turns_spent,'totalDeaths',total_deaths,\n                      'peakGoldHeld',peak_gold_held,'totalBetsPlaced',total_bets_placed,'totalGoldWagered',total_gold_wagered)\n                 FROM player_stats WHERE player_id=p.id),'{}'),\n       coalesce((SELECT jsonb_agg(jsonb_build_object('name',t.name,'isActive',t.is_active,'slots',coalesce((\n                   SELECT jsonb_agg(jsonb_build_object('actionId',action_id,'sortOrder',sort_order,'conditionType',condition_type,\n                          'resource',resource,'threshold',threshold,'effectName',effect_name,'thenActionId',then_action_id)\n                          ORDER BY sort_order)\n                   FROM combat_template_slots WHERE template_id=t.id),'[]')) ORDER BY t.created_at)\n                 FROM combat_templates t WHERE t.player_id=p.id),'[]'),\n       coalesce((SELECT jsonb_object_agg(category,place) FROM rattle.season_board\n                 WHERE season_id=p.season_id AND player_id=p.id AND place>0),'{}'),\n       $2::text::jsonb,TIMESTAMP 'epoch'+$3::bigint*INTERVAL '1 ms'\nFROM players p WHERE p.id=$1::text\nON CONFLICT (account_id,season_id) DO UPDATE SET username=excluded.username,character_level=excluded.character_level,\n    character_xp=excluded.character_xp,attributes=excluded.attributes,skills=excluded.skills,stats=excluded.stats,\n    combat_templates=excluded.combat_templates,leaderboard_ranks=excluded.leaderboard_ranks,merge_log=excluded.merge_log"
+
+struct Transfer { r#from: str, to: str, gold: i32, xp: i64, total: i64, level: i32, points: i32 }
+
+fn skills(mut tx: realm.works.Tx, pair: Transfer) -> realm.json.Json
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT s.skill_type,s.xp,coalesce(p.xp,0) FROM player_skills s\n        LEFT JOIN player_skills p ON p.player_id=$2::text AND p.skill_type=s.skill_type\n        WHERE s.player_id=$1::text AND s.xp>0",
+        [.Some(pair.r#from.clone()), .Some(pair.to.clone())],
+    )?
+    let log: Vec<(str, realm.json.Json)> = []
+    let now = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
+    for row in rows.list {
+        let kind = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        let earned = realm.rows.common.big(row, 1)? ?? fail .BadRow
+        let xp = (realm.rows.common.big(row, 2)? ?? fail .BadRow).checked_add(earned) ?? fail .BadRow
+        let level = realm.progression.level_from_xp(std.num.max(xp, 0).to_u64()).to_i32()
+        let _ = tx.ask(
+            "INSERT INTO player_skills (id,player_id,skill_type,xp,level,last_xp_reset_at)\n                VALUES (gen_random_uuid()::text,$1::text,$2::text,$3::bigint,$4::integer,TIMESTAMP 'epoch'+$5::bigint*INTERVAL '1 ms')\n                ON CONFLICT (player_id,skill_type) DO UPDATE SET xp=excluded.xp,level=excluded.level",
+            [.Some(pair.to.clone()), .Some(kind.clone()), .Some("$xp"), .Some("$level"), .Some("$now")],
+        )?
+        log.push((move kind, .Number(earned.to_f64())))
+    }
+    .Object(move log)
+}
+
+fn transfer(mut tx: realm.works.Tx, pair: Transfer) -> realm.json.Json
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let r#from = pair.r#from
+    let to = pair.to
+    let moved = (tx.ask(
+        "UPDATE items i SET owner_id=$2::text,in_stash=true FROM item_templates t\n        WHERE i.owner_id=$1::text AND i.template_id=t.id AND t.season_id IS NULL",
+        [.Some(r#from.clone()), .Some(to.clone())],
+    )?).rows_affected() ?? fail .BadRow
+    let removed = (tx.ask(
+        "DELETE FROM items i USING item_templates t WHERE i.owner_id=$1::text AND i.template_id=t.id\n        AND t.season_id IS NOT NULL",
+        [.Some(r#from.clone())],
+    )?).rows_affected() ?? fail .BadRow
+    let skill_xp = skills(mut tx, pair)?
+    let _ = tx.ask(
+        "UPDATE players SET gold=gold+greatest(0,$2::integer),character_xp=$3::bigint,character_level=$4::integer,\n            attribute_points=$5::integer WHERE id=$1::text",
+        [
+            .Some(to.clone()), .Some("${pair.gold}"), .Some("${pair.total}"), .Some("${pair.level}"),
+            .Some("${pair.points}"),
+        ],
+    )?
+
+    let badges = (tx.ask(
+        "INSERT INTO player_achievements (player_id,achievement_id,unlocked_at,reward_claimed)\n        SELECT $2::text,achievement_id,unlocked_at,reward_claimed FROM player_achievements WHERE player_id=$1::text\n        ON CONFLICT (player_id,achievement_id) DO NOTHING",
+        [.Some(r#from.clone()), .Some(to.clone())],
+    )?).rows_affected() ?? fail .BadRow
+    let _ = tx.ask(
+        "UPDATE player_achievements a SET unlocked_at=s.unlocked_at,reward_claimed=a.reward_claimed OR s.reward_claimed\n            FROM player_achievements s WHERE a.player_id=$2::text AND s.player_id=$1::text AND a.achievement_id=s.achievement_id\n            AND s.unlocked_at<a.unlocked_at",
+        [.Some(r#from.clone()), .Some(to.clone())],
+    )?
+    let crowns = (tx.ask(
+        "INSERT INTO player_crowns (id,player_id,category,realm_id,rank,week_start,awarded_at)\n        SELECT gen_random_uuid()::text,$2::text,category,realm_id,rank,week_start,awarded_at FROM player_crowns\n        WHERE player_id=$1::text ON CONFLICT DO NOTHING",
+        [.Some(r#from.clone()), .Some(to.clone())],
+    )?).rows_affected() ?? fail .BadRow
+    let bestiary = (tx.ask(
+        "INSERT INTO player_bestiary (player_id,mob_template_id,kills,first_encountered_at)\n        SELECT $2::text,mob_template_id,kills,first_encountered_at FROM player_bestiary WHERE player_id=$1::text\n        ON CONFLICT (player_id,mob_template_id) DO UPDATE SET kills=player_bestiary.kills+excluded.kills,\n            first_encountered_at=least(player_bestiary.first_encountered_at,excluded.first_encountered_at)",
+        [.Some(r#from.clone()), .Some(to.clone())],
+    )?).rows_affected() ?? fail .BadRow
+    let _ = tx.ask(
+        "INSERT INTO player_bestiary_prefixes (player_id,mob_template_id,prefix,kills,first_seen_at)\n        SELECT $2::text,mob_template_id,prefix,kills,first_seen_at FROM player_bestiary_prefixes WHERE player_id=$1::text\n        ON CONFLICT (player_id,mob_template_id,prefix) DO UPDATE SET kills=player_bestiary_prefixes.kills+excluded.kills,\n            first_seen_at=least(player_bestiary_prefixes.first_seen_at,excluded.first_seen_at)",
+        [.Some(r#from.clone()), .Some(to.clone())],
+    )?
+    let recipes = (tx.ask(
+        "INSERT INTO player_recipes (player_id,recipe_id,learned_at)\n        SELECT $2::text,r.recipe_id,r.learned_at FROM player_recipes r JOIN crafting_recipes c ON c.id=r.recipe_id\n        WHERE r.player_id=$1::text AND c.season_id IS NULL ON CONFLICT DO NOTHING",
+        [.Some(r#from.clone()), .Some(to.clone())],
+    )?).rows_affected() ?? fail .BadRow
+    let zones = (tx.ask(
+        "INSERT INTO player_zone_discoveries (id,player_id,zone_id,discovered_at)\n        SELECT gen_random_uuid()::text,$2::text,d.zone_id,d.discovered_at FROM player_zone_discoveries d JOIN zones z ON z.id=d.zone_id\n        WHERE d.player_id=$1::text AND z.season_id IS NULL ON CONFLICT DO NOTHING",
+        [.Some(r#from.clone()), .Some(to.clone())],
+    )?).rows_affected() ?? fail .BadRow
+
+    .Object([
+        ("items", .Object([("transferred", .Number(moved.to_f64())), ("deleted", .Number(removed.to_f64()))])),
+        ("gold", .Object([("amount", .Number(pair.gold.to_f64()))])), ("skillXp", skill_xp),
+        ("characterXp", .Object([("amount", .Number(pair.xp.to_f64()))])),
+        ("achievements", .Object([("merged", .Number(badges.to_f64()))])),
+        ("crowns", .Object([("merged", .Number(crowns.to_f64()))])),
+        ("bestiary", .Object([("merged", .Number(bestiary.to_f64()))])),
+        ("recipes", .Object([("merged", .Number(recipes.to_f64()))])),
+        ("zoneDiscoveries", .Object([("merged", .Number(zones.to_f64()))])),
+    ])
+}
+
+// Upgraded installations may not have received the startup migration yet.
+fn install(mut tx: realm.works.Tx) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let missing = tx.ask(
+        "SELECT 1 WHERE to_regclass('rattle.merge_failures') IS NULL\n        OR to_regclass('rattle_encounter_sites_source_log_id') IS NULL OR to_regclass('rattle_player_equipment_item_id') IS NULL",
+        [],
+    )?
+    if !missing.is_empty() {
+        let _ = tx.ask("SELECT pg_advisory_xact_lock(73829104::bigint)", [])?
+        let _ = tx.ask("CREATE INDEX IF NOT EXISTS rattle_encounter_sites_source_log_id ON encounter_sites(source_log_id)", [])?
+        let _ = tx.ask("CREATE INDEX IF NOT EXISTS rattle_player_equipment_item_id ON player_equipment(item_id)", [])?
+        let _ = tx.ask(
+            "CREATE TABLE IF NOT EXISTS rattle.merge_failures (\n            season_id text NOT NULL,player_id text NOT NULL,failed_at timestamptz NOT NULL DEFAULT clock_timestamp(),\n            PRIMARY KEY(season_id,player_id))",
+            [],
+        )?
+    }
+}
+
+fn one(
+    mut tx: realm.works.Tx, id: str, r#from: str, recipient: Option<str>,
+) -> Option<str> needs { realm.sql.Database } fails { realm.works.Fault } {
+    // Previous characters have committed. Only expedition members of this pair can cascade here.
+    let _ = tx.ask(
+        "SELECT e.id FROM guild_expeditions e JOIN guild_expedition_members m ON m.expedition_id=e.id\n              WHERE m.player_id=$1::text ORDER BY e.id COLLATE \"C\" FOR NO KEY UPDATE OF e",
+        [.Some(r#from.clone())],
+    )?
+    let ids: Vec<str> = [r#from.clone()]
+    if recipient is .Some(to) { ids.push(to.clone()) }
+    let held = tx.ask(HOLD_PAIR, [.Some(realm.sql.array_of_text(ids))])?
+    let locked = realm.rows.common.big(held.get(0) ?? fail .BadRow, 0)? ?? fail .BadRow
+    if (try realm.carry.i64_to_u64(locked)).ok() != .Some(ids.len()) { fail .Replan }
+    let rows = tx.ask(PARTICIPANT, [.Some(id.clone()), .Some(r#from.clone())])?
+    let row = rows.get(0) ?? fail .Replan
+    let account = realm.rows.common.text(row, 1)? ?? fail .BadRow
+    let .Some(to) = realm.rows.common.text(row, 2)? else { return .Some("No permanent player for account $account") }
+    if recipient != .Some(to.clone()) { fail .Replan }
+    let now = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
+    let r#from = r#from.clone()
+    let gold = realm.rows.common.int(row, 3)? ?? fail .BadRow
+    let xp = realm.rows.common.big(row, 4)? ?? fail .BadRow
+    let balance = realm.rows.common.int(row, 5)? ?? fail .BadRow
+    let previous = realm.rows.common.big(row, 6)? ?? fail .BadRow
+    let old_level = realm.rows.common.int(row, 7)? ?? fail .BadRow
+    let spare = realm.rows.common.int(row, 8)? ?? fail .BadRow
+    let sum = realm.seasons.add(std.num.max(previous, 0).to_u64(), std.num.max(xp, 0).to_u64(), std.i64.MAX.to_u64())
+    if (try balance.checked_add(std.num.max(gold, 0))).is_err() || !sum.fits {
+        return .Some("numeric value out of range")
+    }
+    let level = std.num.max(old_level, 1).to_u32()
+    let points = std.num.max(spare, 0).to_u32()
+    let reached = realm.progression.level_from_xp(sum.total)
+    if level > 100 || reached > 100 || points > std.i32.MAX.to_u32() {
+        return .Some("invalid progression")
+    }
+    let gained = realm.seasons.grow(level, points, std.num.max(xp, 0).to_u64(), reached)
+    let .Ok(points) = try realm.carry.u32_to_i32(gained.points) else { return .Some("attribute points out of range") }
+    let pair = Transfer {
+        r#from: move r#from, to: move to, gold, xp, total: sum.total.to_i64(), level: gained.level.to_i32(),
+        points,
+    }
+    let log = realm.parts.encode(transfer(mut tx, pair)?)
+    let _ = tx.ask(ARCHIVE, [.Some(pair.r#from.clone()), .Some(log.clone()), .Some("$now")])?
+    let _ = tx.ask(
+        "UPDATE accounts SET active_player_id=$2::text WHERE active_player_id=$1::text\n            AND id=(SELECT account_id FROM players WHERE id=$1::text)",
+        [.Some(pair.r#from.clone()), .Some(pair.to.clone())],
+    )?
+    if (tx.ask(
+        "DELETE FROM players WHERE id=$1::text AND season_id=$2::text",
+        [.Some(pair.r#from.clone()), .Some(id.clone())],
+    )?).rows_affected() != .Some(1) { fail .Replan }
+    let _ = tx.ask(
+        "DELETE FROM rattle.merge_failures WHERE season_id=$1::text AND player_id=$2::text",
+        [.Some(id.clone()), .Some(pair.r#from.clone())],
+    )?
+    .None
+}
+
+enum Saved { Board, Transferred, Failed(str, str), Reply(realm.works.Done) }
+
+@derive(Default)
+struct State {
+    pending: Option<(str, Saved)>,
+    committed: bool,
+    merged: u64,
+    failures: Vec<(str, str)>,
+}
+
+fn State.accept(mut me: State) -> Option<realm.works.Done> fails { realm.works.Fault } {
+    let (_, saved) = me.pending.take() ?? fail .BadRow
+    me.committed = true
+    match move saved {
+        .Board => ()
+        .Transferred => { me.merged = me.merged.saturating_add(1) }
+        .Failed(player, message) => me.failures.push((move player, move message))
+        .Reply(done) => return .Some(move done)
+    }
+    .None
+}
+
+// Only the worker's next attempt can use a fresh connection. Probe before doing anything else.
+fn State.recover(
+    mut me: State, mut tx: realm.works.Tx,
+) -> Option<realm.works.Done> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some((number, _)) = me.pending else { return .None }
+    let _ = tx.ask(realm.sql.BEGIN, [])?
+    let saved = (tx.ask(FIND, [.Some(number.clone())])?).is_empty()
+    let _ = tx.ask(realm.sql.ROLLBACK, [])?
+    if saved { return me.accept()? }
+    me.pending = .None
+    .None
+}
+
+fn State.commit(
+    mut me: State, mut tx: realm.works.Tx, move receipt: str, move saved: Saved,
+) -> Option<realm.works.Done> needs { realm.sql.Database } fails { realm.works.Fault } {
+    me.pending = .Some((move receipt, move saved))
+    if (try tx.ask(realm.sql.COMMIT, [])) is .Err(fault) {
+        if !(fault is .Db(.Lost)) { me.pending = .None }
+        fail fault.clone()
+    }
+    me.accept()?
+}
+
+fn begin(mut tx: realm.works.Tx, id: str) -> (str, Option<str>)
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let _ = tx.ask(realm.sql.BEGIN, [])?
+    let rows = tx.ask(START, [.Some(id.clone())])?
+    let row = rows.get(0) ?? fail .BadRow
+    (realm.rows.common.text(row, 0)? ?? fail .BadRow, realm.rows.common.text(row, 1)?)
+}
+
+fn finish(mut tx: realm.works.Tx, id: str, runs: Vec<str>)
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let _ = tx.ask(
+        "SELECT id FROM guilds WHERE season_id=$1::text ORDER BY id COLLATE \"C\" FOR UPDATE",
+        [.Some(id.clone())],
+    )?
+    // The guild locks now prevent another launch. A launch during discovery needs a new plan.
+    if !(tx.ask(
+        "SELECT e.id FROM guild_expeditions e JOIN guilds g ON g.id=e.guild_id\n        WHERE g.season_id=$1::text AND NOT(e.id=ANY($2::text[])) LIMIT 1",
+        [.Some(id.clone()), .Some(realm.sql.array_of_text(runs))],
+    )?).is_empty() { fail .Replan }
+    let _ = tx.ask("DELETE FROM players WHERE season_id=$1::text AND is_bot", [.Some(id.clone())])?
+    let _ = tx.ask("DELETE FROM guilds WHERE season_id=$1::text", [.Some(id.clone())])?
+    let _ = tx.ask("DELETE FROM rattle.merge_failures WHERE season_id=$1::text", [.Some(id.clone())])?
+    let _ = tx.ask("UPDATE seasons SET status='archived' WHERE id=$1::text", [.Some(id.clone())])?
+}
+
+struct Portion { id: str, since: realm.carry.Instant, state: State }
+
+fn Portion.new(move id: str, since: realm.carry.Instant) -> Portion { Portion { id: move id, since, state: State.default() } }
+
+fn Portion.may_have_saved(me: Portion) -> bool { me.state.committed || me.state.pending.is_some() }
+
+fn Portion.run(
+    mut me: Portion, mut tx: realm.works.Tx, office: realm.parts.office.Office,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Clock, std.sys.Random } fails { realm.works.Fault } {
+    if me.state.recover(mut tx)? is .Some(done) { return done.clone() }
+    let id = me.id.clone()
+    let (receipt, status) = begin(mut tx, id)?
+    if status != .Some("ended") {
+        let _ = tx.ask(realm.sql.ROLLBACK, [])?
+        if status == .Some("archived") && me.state.merged > 0 { return me.report(mut tx, office, [])? }
+        return office.error(500, "INTERNAL_ERROR", "Internal server error")
+    }
+    install(mut tx)?
+    let _ = tx.ask(RUNS, [.Some(id.clone())])?
+    if realm.parts.office.rewards.ensure_board(mut tx, id, me.since)? is .Some(partial) {
+        return me.state.commit(mut tx, move receipt, .Reply(partial.clone()))? ?? fail .BadRow
+    }
+    let candidates = tx.ask(CANDIDATES, [.Some(id.clone())])?
+    let _ = me.state.commit(mut tx, move receipt, .Board)?
+    let errors: Vec<realm.json.Json> = []
+    for candidate in candidates.list {
+        let r#from = realm.rows.common.text(candidate, 0)? ?? fail .BadRow
+        if realm.rows.common.text(candidate, 2)? is .Some(key) {
+            errors.push(.Text(
+                "Failed to merge player ${r#from}: \nInvalid `prisma.player.delete()` invocation:\n\n\nForeign key constraint violated on the constraint: `$key`",
+            ))
+            continue
+        }
+        if (std.slice.any(me.state.failures, { it => it.0 == r#from })) { continue }
+        if me.since.elapsed().as_secs() >= 6 { continue }
+        let to = realm.rows.common.text(candidate, 1)?
+        let (receipt, status) = begin(mut tx, id)?
+        if status != .Some("ended") {
+            let _ = tx.ask(realm.sql.ROLLBACK, [])?
+            break
+        }
+        let message: str = match try one(mut tx, id, r#from, to) {
+            .Ok(.None) => match try me.state.commit(mut tx, move receipt, .Transferred) {
+                .Ok(_) => continue
+                .Err(.Db(.Refused(_))) => {
+                    let _ = tx.ask(realm.sql.ROLLBACK, [])?
+                    "commit refused"
+                }
+                .Err(other) => fail move other
+            }
+            .Err(.Db(.Lost)) => fail .Db(.Lost)
+            .Err(.Replan) => {
+                // Another administrator may have completed this character.
+                let _ = tx.ask(realm.sql.ROLLBACK, [])?
+                continue
+            }
+            failure => {
+                let _ = tx.ask(realm.sql.ROLLBACK, [])?
+                match move failure {
+                    .Ok(.Some(message)) => message
+                    _ => "transfer rolled back"
+                }
+            }
+        }
+        let (receipt, _) = begin(mut tx, id)?
+        let _ = tx.ask(
+            "INSERT INTO rattle.merge_failures(season_id,player_id)\n                SELECT $1::text,id FROM players WHERE season_id=$1::text AND id=$2::text\n                ON CONFLICT(season_id,player_id) DO UPDATE SET failed_at=excluded.failed_at",
+            [.Some(id.clone()), .Some(r#from.clone())],
+        )?
+        let _ = me.state.commit(mut tx, move receipt, .Failed(move r#from, move message))?
+    }
+    me.report(mut tx, office, move errors)?
+}
+
+fn Portion.report(
+    mut me: Portion, mut tx: realm.works.Tx, office: realm.parts.office.Office,
+    move errors: Vec<realm.json.Json>,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let id = me.id.clone()
+    let (receipt, status) = begin(mut tx, id)?
+    for (r#from, message) in me.state.failures { errors.push(.Text("Failed to merge player ${r#from}: $message")) }
+    let row = tx.ask("SELECT count(*) FROM players WHERE season_id=$1::text AND NOT is_bot", [.Some(id.clone())])?
+    let left = realm.rows.common.big(row.get(0) ?? fail .BadRow, 0)? ?? fail .BadRow
+    if left > (realm.carry.u64_to_i64(errors.len()) ?? fail .BadRow) {
+        errors.push(.Text("$left characters remaining"))
+    }
+    let closing = left == 0 && status == .Some("ended")
+    let runs: Vec<str> = []
+    let .Some(admin) = office.claims else { fail .BadRow }
+    let ids: Vec<str> = [admin.player.clone()]
+    if closing {
+        for row in (tx.ask(RUNS, [.Some(id.clone())])?).list { runs.push(realm.rows.common.text(row, 0)? ?? fail .BadRow) }
+        for row in (tx.ask("SELECT id FROM players WHERE season_id=$1::text AND is_bot", [.Some(id.clone())])?).list { ids.push(realm.rows.common.text(row, 0)? ?? fail .BadRow) }
+    }
+    if admin.season is .Some(season) {
+        for row in (tx.ask(PREVIOUS_SENDER, [.Some(season.clone()), .Some(admin.account.clone()), .Some(admin.player.clone())])?).list { ids.push(realm.rows.common.text(row, 0)? ?? fail .BadRow) }
+    }
+    ids.sort_unstable()
+    let _ = tx.ask(HOLD_PAIR, [.Some(realm.sql.array_of_text(ids))])?
+    tx.players = move ids
+    if closing { finish(mut tx, id, runs)? }
+    let count = me.state.merged.to_f64()
+    let details: realm.json.Json = .Object([("seasonId", .Text(id.clone())), ("merged", .Number(count)), ("errors", .List(errors.clone()))])
+    office.audit(mut tx, "merge_season", move details)?
+    let done = realm.parts.json(
+        200,
+        .Object([("message", .Text("Merge complete")), ("merged", .Number(count)), ("errors", .List(move errors))]),
+    )
+    me.state.commit(mut tx, move receipt, .Reply(move done))? ?? fail .BadRow
+}

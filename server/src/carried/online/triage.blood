@@ -1,0 +1,34 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.online.triage
+
+fn warning() needs { std.sys.Stdio } { realm.carry.say("warning support triage delivery failed") }
+
+// By hand, from tools/carry/by_hand.
+
+// In place of Rattle's URL, start.
+
+/// Where the staff hears of new tickets.
+shareable service Triage {
+    fn set(url: str);
+    fn url() -> Option<str>;
+}
+
+layer Triage.Live: Triage {
+    let kept: std.sync.Shared<std.sync.Mutex<Option<str>>> = std.sync.Shared.new_mutex(Option.None)
+
+    fn set(url: str) { kept.with_mutex({ mut u => u = .Some(url.clone()) }) }
+    fn url() -> Option<str> { kept.with_mutex({ mut u => u.clone() }) }
+}
+
+fn configure(url: str) needs { Triage } { Triage.set(url) }
+
+fn created(
+    mut tx: realm.works.Tx, ticket: realm.rows.support.support_tickets.SupportTicket,
+) needs { Triage } fails { realm.works.Fault } {
+    if Triage.url() is .None { return }
+    tx.after_commit(.Triage(realm.online.triage.pure.webhook(realm.online.triage.pure.Card {
+        public_id: ticket.public_id.clone(), title: ticket.title.clone(), privacy: ticket.privacy.clone(),
+        category: ticket.category.clone(), area: ticket.area.clone(), name: ticket.reporter_display_name.clone(),
+        realm: ticket.realm_label.clone(), screen: ticket.screen.clone(),
+    }, realm.online.turns.iso(tx.now))))
+}

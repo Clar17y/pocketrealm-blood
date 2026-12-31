@@ -1,0 +1,230 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.people.mail
+
+const MAX_SUBJECT_LENGTH: u64 = 100
+const MAX_BODY_LENGTH: u64 = 1000
+const MAX_INBOX_SIZE: i64 = 100
+const MAX_SENT_SIZE: i64 = 50
+const PAGE_SIZE: i64 = 20
+const CHECK_ACCEPTED_FRIENDSHIP: str = "SELECT 1 FROM friendships WHERE status = 'accepted' AND ((sender_id = $1::text AND receiver_id = $2::text) OR (sender_id = $2::text AND receiver_id = $1::text)) LIMIT 1"
+const DEBIT_POSTAGE: str = "UPDATE players SET gold = gold - $2::integer WHERE id = $1::text AND gold >= $2::integer"
+const COUNT_INBOX: str = "SELECT count(*)::bigint FROM friend_mails WHERE recipient_id = $1::text AND is_deleted_by_recipient = false"
+const PRUNE_INBOX: str = "UPDATE friend_mails SET is_deleted_by_recipient = true WHERE id IN ( SELECT id FROM friend_mails WHERE recipient_id = $1::text AND is_deleted_by_recipient = false ORDER BY created_at ASC LIMIT $2::bigint )"
+const COUNT_SENT: str = "SELECT count(*)::bigint FROM friend_mails WHERE sender_id = $1::text AND is_deleted_by_sender = false AND is_system = false"
+const PRUNE_SENT: str = "UPDATE friend_mails SET is_deleted_by_sender = true WHERE id IN ( SELECT id FROM friend_mails WHERE sender_id = $1::text AND is_deleted_by_sender = false AND is_system = false ORDER BY created_at ASC LIMIT $2::bigint )"
+const MAIL_SELECT: str = "SELECT m.id, m.sender_id, sp.id, sp.username, m.recipient_id, rp.id, rp.username, m.subject, m.body, m.gold_cost, m.is_system, m.is_read, (extract(epoch FROM m.created_at) * 1000)::bigint FROM friend_mails m LEFT JOIN accounts sa ON sa.id = m.sender_id LEFT JOIN players sp ON sp.id = sa.active_player_id LEFT JOIN accounts ra ON ra.id = m.recipient_id LEFT JOIN players rp ON rp.id = ra.active_player_id"
+const LIST_INBOX_SQL: str = "WHERE m.recipient_id = $1::text AND m.is_deleted_by_recipient = false ORDER BY m.created_at DESC LIMIT $2::bigint OFFSET $3::bigint"
+const LIST_SENT_SQL: str = "WHERE m.sender_id = $1::text AND m.is_deleted_by_sender = false AND m.is_system = false ORDER BY m.created_at DESC LIMIT $2::bigint OFFSET $3::bigint"
+const COUNT_UNREAD_SQL: str = "SELECT count(*)::bigint FROM friend_mails WHERE recipient_id = $1::text AND is_read = false AND is_deleted_by_recipient = false"
+const SELECT_VISIBLE_MAIL: str = "WHERE m.id = $1::text AND ((m.recipient_id = $2::text AND m.is_deleted_by_recipient = false) OR (m.sender_id = $2::text AND m.is_deleted_by_sender = false)) LIMIT 1"
+const MARK_MAIL_READ: str = "UPDATE friend_mails SET is_read = true WHERE id = $1::text"
+const SELECT_MAIL_FOR_DELETE: str = "SELECT sender_id, recipient_id, is_deleted_by_sender, is_deleted_by_recipient FROM friend_mails WHERE id = $1::text AND (sender_id = $2::text OR recipient_id = $2::text)"
+const HARD_DELETE_MAIL: str = "DELETE FROM friend_mails WHERE id = $1::text"
+const SOFT_DELETE_SENDER: str = "UPDATE friend_mails SET is_deleted_by_sender = true WHERE id = $1::text"
+const SOFT_DELETE_RECIPIENT: str = "UPDATE friend_mails SET is_deleted_by_recipient = true WHERE id = $1::text"
+
+fn mail_json(
+    id: str, sender_id: str, sender_name: str, recipient_id: str, recipient_name: str, subject: str,
+    body: str, gold_cost: i32, is_system: bool, is_read: bool, created_ms: u64,
+) -> realm.json.Json {
+    .Object([
+        ("id", .Text(id.clone())), ("senderId", .Text(sender_id.clone())),
+        ("senderName", .Text(sender_name.clone())), ("recipientId", .Text(recipient_id.clone())),
+        ("recipientName", .Text(recipient_name.clone())), ("subject", .Text(subject.clone())),
+        ("body", .Text(body.clone())), ("goldCost", .Number(gold_cost.to_f64())),
+        ("isSystem", .Flag(is_system)), ("isRead", .Flag(is_read)),
+        ("createdAt", .Text(realm.online.turns.iso(created_ms))),
+    ])
+}
+
+fn read_mail_row(
+    row: realm.sql.Row, force_read: Option<bool>,
+) -> realm.json.Json fails { realm.works.Fault } {
+    let id = (row.get_text(0) ?? fail .BadRow) ?? fail .BadRow
+    let sender_acc = (row.get_text(1) ?? fail .BadRow) ?? fail .BadRow
+    let sender_id = (row.get_text(2) ?? fail .BadRow).cloned() ?? sender_acc.to_owned()
+    let sender_name = (row.get_text(3) ?? fail .BadRow).cloned() ?? "Unknown"
+    let recipient_acc = (row.get_text(4) ?? fail .BadRow) ?? fail .BadRow
+    let recipient_id = (row.get_text(5) ?? fail .BadRow).cloned() ?? recipient_acc.to_owned()
+    let recipient_name = (row.get_text(6) ?? fail .BadRow).cloned() ?? "Unknown"
+    let subject = (row.get_text(7) ?? fail .BadRow) ?? fail .BadRow
+    let body = (row.get_text(8) ?? fail .BadRow) ?? fail .BadRow
+    let gold_cost = (row.get_i32(9) ?? fail .BadRow) ?? fail .BadRow
+    let is_system = (row.get_bool(10) ?? fail .BadRow) ?? fail .BadRow
+    let is_read = force_read ?? ((row.get_bool(11) ?? fail .BadRow) ?? fail .BadRow)
+    let created_ms = (row.get_i64(12) ?? fail .BadRow) ?? fail .BadRow
+    let created = realm.carry.i64_to_u64(created_ms) ?? fail .BadRow
+    mail_json(
+        id.to_owned(), sender_id, sender_name, recipient_id, recipient_name, subject.to_owned(),
+        body.to_owned(), gold_cost, is_system, is_read, created,
+    )
+}
+
+fn send_mail(
+    mut tx: realm.works.Tx, actor_id: str, recipient_id: str, subject: str, body: str, req: str,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    if actor_id == recipient_id {
+        return realm.parts.people.err_done(req, 400, "SELF_MAIL", "Cannot send mail to yourself")
+    }
+    let .Some((sender_acc, recipient_acc)) = realm.parts.people.friends.accounts(mut tx, actor_id, recipient_id)? else { return realm.parts.people.missing_player(req) }
+    if sender_acc == recipient_acc {
+        return realm.parts.people.err_done(req, 400, "SELF_MAIL", "Cannot send mail to yourself")
+    }
+    let friends = tx.ask(CHECK_ACCEPTED_FRIENDSHIP, [.Some(sender_acc.clone()), .Some(recipient_acc.clone())])?
+    if friends.is_empty() {
+        return realm.parts.people.err_done(req, 400, "NOT_FRIENDS", "You must be friends to send mail")
+    }
+    if realm.parts.people.friends.blocks(mut tx, sender_acc, recipient_acc)? != (false, false) {
+        return realm.parts.people.err_done(req, 400, "BLOCKED", "Cannot send mail to this player")
+    }
+    let clean_subject = realm.shared.news.pure.truncate_utf16(realm.shared.news.pure.sanitize_user_text(subject), MAX_SUBJECT_LENGTH)
+    let clean_body = realm.shared.news.pure.truncate_utf16(realm.shared.news.pure.sanitize_user_text(body), MAX_BODY_LENGTH)
+    let price = realm.carry.u32_to_i32(realm.mail.PRICE) ?? fail .BadRow
+    let debited = tx.ask(DEBIT_POSTAGE, [.Some(actor_id.clone()), .Some("$price")])?
+    if debited.rows_affected() != .Some(1) {
+        return realm.parts.people.err_done(req, 400, "INSUFFICIENT_GOLD", "Insufficient gold")
+    }
+
+    let saved = realm.rows.common.create(
+        realm.rows.support.friend_mails.FriendMail {
+            sender_id: sender_acc.clone(), recipient_id: recipient_acc.clone(), subject: move clean_subject,
+            body: move clean_body, gold_cost: price, ..realm.rows.support.friend_mails.FriendMail.default(),
+        },
+        mut tx, [realm.rows.support.friend_mails.GOLD_COST.clone()],
+    )?
+
+    let counts = tx.ask(
+        "SELECT\n        count(*) FILTER (WHERE recipient_id=$1::text AND NOT is_deleted_by_recipient),\n        count(*) FILTER (WHERE sender_id=$2::text AND NOT is_deleted_by_sender AND NOT is_system)\n        FROM friend_mails WHERE recipient_id=$1::text OR sender_id=$2::text",
+        [.Some(recipient_acc.clone()), .Some(sender_acc.clone())],
+    )?
+    let row = counts.get(0) ?? fail .BadRow
+    let inbox_count = realm.rows.common.big(row, 0)? ?? fail .BadRow
+    let sent_count = realm.rows.common.big(row, 1)? ?? fail .BadRow
+    if inbox_count > MAX_INBOX_SIZE {
+        let excess = inbox_count.saturating_sub(MAX_INBOX_SIZE)
+        let _ = tx.ask(PRUNE_INBOX, [.Some(recipient_acc.clone()), .Some("$excess")])?
+    }
+
+    if sent_count > MAX_SENT_SIZE {
+        let excess = sent_count.saturating_sub(MAX_SENT_SIZE)
+        let _ = tx.ask(PRUNE_SENT, [.Some(sender_acc.clone()), .Some("$excess")])?
+    }
+
+    let displays = tx.ask(
+        "SELECT COALESCE(p.id,who.id),COALESCE(p.username,'Unknown')\n        FROM (VALUES (1,$1::text),(2,$2::text)) AS who(pos,id)\n        LEFT JOIN accounts a ON a.id=who.id LEFT JOIN players p ON p.id=a.active_player_id ORDER BY who.pos",
+        [.Some(sender_acc.clone()), .Some(recipient_acc.clone())],
+    )?
+    let (sender_pid, sender_name): (str, str) = {
+        let i: u64 = 0
+        let row = displays.get(i) ?? fail .BadRow
+        (realm.rows.common.text(row, 0)? ?? fail .BadRow, realm.rows.common.text(row, 1)? ?? fail .BadRow)
+    }
+    let (recipient_pid, recipient_name): (str, str) = {
+        let i: u64 = 1
+        let row = displays.get(i) ?? fail .BadRow
+        (realm.rows.common.text(row, 0)? ?? fail .BadRow, realm.rows.common.text(row, 1)? ?? fail .BadRow)
+    }
+    let entry = mail_json(
+        saved.id, sender_pid, sender_name, recipient_pid, recipient_name, saved.subject, saved.body, price,
+        false, false, tx.now,
+    )
+    realm.parts.json(200, .Object([("mail", entry)]))
+}
+
+fn list_folder(
+    mut tx: realm.works.Tx, actor_id: str, page: f64, list_sql: str, count_sql: str, req: str,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some(actor_acc) = realm.shared.news.player_account(mut tx, actor_id)? else { return realm.parts.people.missing_player(req) }
+    // The API checks the lower bound. Even an oversized offset must leave the page empty.
+    let offset = ((page.max(1.0) - 1.0) * PAGE_SIZE.to_f64()).to_i64()
+    let rows = tx.ask("${MAIL_SELECT} $list_sql", [.Some(actor_acc.clone()), .Some("${PAGE_SIZE}"), .Some("$offset")])?
+    let items: Vec<realm.json.Json> = []
+    for i in 0..rows.len() {
+        let row = rows.get(i) ?? fail .BadRow
+        items.push(read_mail_row(row, .None)?)
+    }
+    let total_rows = tx.ask(count_sql, [.Some(actor_acc.clone())])?
+    let total: i64 = match total_rows.get(0) {
+        .Some(r) => match (match (try r.get_i64(0)).ok() {
+            .Some(x) => x
+            .None => Option<i64>.None
+        }) {
+            .Some(it) => it
+            .None => fail .BadRow
+        }
+        .None => fail .BadRow
+    }
+    realm.parts.json(200, .Object([("mails", .List(move items)), ("total", .Number(total.to_f64()))]))
+}
+
+fn inbox(
+    mut tx: realm.works.Tx, actor_id: str, page: f64, req: str,
+) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } { list_folder(mut tx, actor_id, page, LIST_INBOX_SQL, COUNT_INBOX, req)? }
+
+fn sent(
+    mut tx: realm.works.Tx, actor_id: str, page: f64, req: str,
+) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } { list_folder(mut tx, actor_id, page, LIST_SENT_SQL, COUNT_SENT, req)? }
+
+fn unread_count(
+    mut tx: realm.works.Tx, actor_id: str, req: str,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some(actor_acc) = realm.shared.news.player_account(mut tx, actor_id)? else { return realm.parts.people.missing_player(req) }
+    let rows = tx.ask(COUNT_UNREAD_SQL, [.Some(actor_acc.clone())])?
+    let count: i64 = match rows.get(0) {
+        .Some(r) => match (match (try r.get_i64(0)).ok() {
+            .Some(x) => x
+            .None => Option<i64>.None
+        }) {
+            .Some(it) => it
+            .None => fail .BadRow
+        }
+        .None => fail .BadRow
+    }
+    realm.parts.json(200, .Object([("count", .Number(count.to_f64()))]))
+}
+
+fn read_mail(
+    mut tx: realm.works.Tx, actor_id: str, mail_id: str, req: str,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some(actor_acc) = realm.shared.news.player_account(mut tx, actor_id)? else { return realm.parts.people.missing_player(req) }
+    let rows = tx.ask("${MAIL_SELECT} ${SELECT_VISIBLE_MAIL}", [.Some(mail_id.clone()), .Some(actor_acc.clone())])?
+    let .Some(row) = rows.get(0) else { return realm.parts.people.err_done(req, 404, "NOT_FOUND", "Mail not found") }
+    let recipient_acc = (row.get_text(4) ?? fail .BadRow) ?? fail .BadRow
+    let is_read = (row.get_bool(11) ?? fail .BadRow) ?? fail .BadRow
+    let should_mark = recipient_acc == actor_acc && !is_read
+    let entry = read_mail_row(row, if should_mark { .Some(true) } else { .None })?
+    if should_mark {
+        let updated = tx.ask(MARK_MAIL_READ, [.Some(mail_id.clone())])?
+        if updated.rows_affected() != .Some(1) { fail .BadRow }
+    }
+    realm.parts.json(200, .Object([("mail", entry)]))
+}
+
+fn delete_mail(
+    mut tx: realm.works.Tx, actor_id: str, mail_id: str, req: str,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some(actor_acc) = realm.shared.news.player_account(mut tx, actor_id)? else { return realm.parts.people.missing_player(req) }
+    let rows = tx.ask(SELECT_MAIL_FOR_DELETE, [.Some(mail_id.clone()), .Some(actor_acc.clone())])?
+    let .Some(row) = rows.get(0) else { return realm.parts.people.err_done(req, 404, "NOT_FOUND", "Mail not found") }
+    let sender_acc = (row.get_text(0) ?? fail .BadRow) ?? fail .BadRow
+    let recipient_acc = (row.get_text(1) ?? fail .BadRow) ?? fail .BadRow
+    let deleted_by_sender = (row.get_bool(2) ?? fail .BadRow) ?? fail .BadRow
+    let deleted_by_recipient = (row.get_bool(3) ?? fail .BadRow) ?? fail .BadRow
+
+    let is_sender = sender_acc == actor_acc
+    let is_recipient = recipient_acc == actor_acc
+    let other_deleted: bool = if is_sender { deleted_by_recipient } else { deleted_by_sender }
+    let sql: str = if other_deleted {
+        HARD_DELETE_MAIL.clone()
+    } else if is_sender && !is_recipient {
+        SOFT_DELETE_SENDER.clone()
+    } else {
+        SOFT_DELETE_RECIPIENT.clone()
+    }
+    let updated = tx.ask(sql, [.Some(mail_id.clone())])?
+    if updated.rows_affected() != .Some(1) { fail .BadRow }
+    realm.parts.json(200, .Object([("success", .Flag(true))]))
+}

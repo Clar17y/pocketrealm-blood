@@ -1,0 +1,185 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.rounds.layout
+
+const THEMES: [str; 4] = ["spider_nest", "wolf_pack", "bandit_camp", "corrupted_grove"]
+
+fn theme(id: Option<str>) -> Option<u32> {
+    match (std.slice.find_index(THEMES, { s => Option<str>.Some(s.clone()) == id })) {
+        .Some(i) => .Some(i.to_u32())
+        .None => .None
+    }
+}
+
+fn name(id: Option<str>) -> Option<str> {
+    match theme(id) {
+        .Some(x) => .Some(realm.shared.hand.raidfight.data.theme(x))
+        .None => .None
+    }
+}
+
+fn deed(index: u32) -> str fails { realm.works.Fault } {
+    match index {
+        0 => "boss_physical_attack"
+        1 => "boss_poison_spray"
+        2 => "boss_root"
+        3 => "boss_impale"
+        4 => "boss_fear_howl"
+        5 => "boss_summon_adds"
+        6 => "boss_frenzy"
+        7 => "boss_magic_attack"
+        8 => "boss_venom_cloud"
+        9 => "boss_wither"
+        10 => "boss_mark_for_death"
+        11 => "boss_cocoon_burst"
+        12 => "boss_death_bloom"
+        13 => "boss_smoke_bomb"
+        14 => "boss_rally"
+        15 => "boss_earthquake"
+        16 => "boss_shadow_bleed"
+        17 => "boss_execution_strike"
+        18 => "boss_terrifying_howl"
+        19 => "boss_weaken"
+        20 => "boss_regenerate"
+        21 => "boss_shield_wall"
+        22 => "boss_throwing_knives"
+        23 => "boss_desperate_fury"
+        24 => "boss_bark_shield"
+        25 => "boss_nature_curse"
+        26 => "boss_blight_cloud"
+        27 => "boss_blight_wave"
+        _ => fail .BadRow
+    }
+}
+
+// Same packing as raidfight. The two high bits indicate an area attack and a telegraph.
+fn pattern(index: u32) -> realm.json.Json fails { realm.works.Fault } {
+    let steps: Vec<u32> = match index {
+        0 => [0, 0, 33]
+        1 => [0, 2, 0]
+        2 => [0, 33, 0, 2]
+        3 => [0, 3, 0, 36]
+        4 => [0, 33, 5, 0, 6, 0]
+        5 => [0, 0]
+        6 => [7, 40, 7]
+        7 => [33, 0, 41, 0, 5, 0]
+        8 => [0, 10, 3, 33, 5, 107]
+        9 => [6, 3, 33, 108, 3, 5]
+        10 => [0, 0, 0]
+        11 => [0, 45, 0]
+        12 => [0, 0, 14, 0, 111]
+        13 => [7, 36, 7, 0]
+        14 => [0, 14, 0, 3, 5, 0]
+        15 => [0, 0]
+        16 => [7, 48, 7]
+        17 => [14, 0, 0, 0, 5, 0]
+        18 => [10, 0, 17, 36, 5, 0]
+        19 => [6, 17, 36, 114, 17, 0]
+        20 => [0, 0, 2]
+        21 => [0, 0, 0]
+        22 => [0, 3, 45, 0]
+        23 => [7, 51, 7, 20]
+        24 => [0, 14, 0, 3, 5, 21]
+        25 => [0, 0]
+        26 => [0, 54, 0]
+        27 => [14, 0, 45, 0, 5, 0]
+        28 => [10, 0, 17, 5, 21, 111]
+        29 => [6, 17, 5, 119, 17, 0]
+        30 => [0, 0, 0]
+        31 => [7, 33, 7]
+        32 => [0, 111, 24, 20]
+        33 => [7, 41, 25, 20]
+        34 => [111, 0, 2, 20, 5, 0]
+        35 => [0, 2]
+        36 => [7, 58, 7]
+        37 => [41, 7, 25, 7, 5, 20]
+        38 => [123, 25, 7, 7, 5, 20]
+        39 => [6, 7, 123, 108, 20, 25]
+        _ => fail .BadRow
+    }
+    let result: Vec<realm.json.Json> = []
+    for step in steps {
+        let id = deed(step % 32)?
+        let mode: str = if step & 32 == 0 { "single_target" } else { "aoe" }
+        result.push(if step & 64 == 0 {
+            .Object([("actionId", .Text(id.clone())), ("targetMode", .Text(mode.clone()))])
+        } else {
+            .Object([("actionId", .Text(id.clone())), ("targetMode", .Text(mode.clone())), ("isTelegraphed", .Flag(true))])
+        })
+    }
+    .List(move result)
+}
+
+fn enemy(
+    m: realm.rows.world.mob_templates.MobTemplate, move id: str, theme: u32, code: u32,
+) -> realm.json.Json fails { realm.works.Fault } {
+    let index = theme.saturating_mul(10).saturating_add(code)
+    let stats: realm.json.Json = .Object([
+        ("hp", .Number(m.hp.to_f64())), ("maxHp", .Number(m.hp.to_f64())),
+        ("attack", .Number(m.accuracy.to_f64())), ("accuracy", .Number(m.accuracy.to_f64())),
+        ("defence", .Number(m.defence.to_f64())), ("magicDefence", .Number(m.magic_defence.to_f64())),
+        ("dodge", .Number(m.evasion.to_f64())), ("evasion", .Number(0.0)),
+        ("damageMin", .Number(m.damage_min.to_f64())), ("damageMax", .Number(m.damage_max.to_f64())),
+        ("speed", .Number(0.0)), ("damageType", .Text(m.damage_type.clone())),
+    ])
+    let mob: realm.json.Json = .Object([
+        ("id", .Text(move id)), ("mobTemplateId", .Text(m.id.clone())), ("name", .Text(m.name.clone())),
+        ("prefix", .Null), ("hp", .Number(m.hp.to_f64())), ("maxHp", .Number(m.hp.to_f64())), ("stats", stats),
+        ("actionTemplate", pattern(index)?), ("activeEffects", .List([])),
+    ])
+    if code == 7 {
+        let phases: Vec<realm.json.Json> = [
+            .Object([("hpThreshold", .Number(0.25)), ("template", pattern(index.saturating_add(2))?)]),
+            .Object([("hpThreshold", .Number(0.50)), ("template", pattern(index.saturating_add(1))?)]),
+        ]
+        if mob is .Object(_) {
+            let .Object(fields) = std.mem.replace(mut mob, .Null) else { assert false }
+            fields.push(("phaseTemplates", .List(move phases)))
+            mob = .Object(move fields)
+        }
+    }
+    mob
+}
+
+fn choose(mut tx: realm.works.Tx) -> str fails { realm.works.Fault } {
+    let _ = tx.rng.unit()
+    realm.carry.at(THEMES, realm.raids.theme(tx.rng.x).to_u64()).cloned() ?? fail .BadRow
+}
+
+fn generate(
+    mut tx: realm.works.Tx, theme: u32, tier: u32,
+) -> Vec<realm.json.Json> needs { realm.sql.Database } fails { realm.works.Fault } {
+    if tier < 1 || tier > 3 || realm.raids.themes(tier) == 0 { fail .BadRow }
+    let sql = "${realm.rows.world.mob_templates.TABLE.select()} WHERE is_expedition_mob"
+    let templates: Vec<realm.rows.world.mob_templates.MobTemplate> = []
+    for x in (tx.ask(sql, [])?).list { templates.push(realm.rows.world.mob_templates.MobTemplate.read(x)?) }
+    let frames: [(u32, u32, u32, (u32, u32, u32), (u32, u32, u32), (u32, u32, u32), (u32, u32, u32), (u32, u32, u32)); 8] = [(0, 0, 0, (0, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0)); 8]
+    let (count, seed) = realm.raids.generate(tier, tx.rng.x, mut frames)
+    tx.rng.x = seed
+    tx.rng.count = tx.rng.count.saturating_add(18)
+    let rooms: Vec<realm.json.Json> = []
+    let some: u64 = count.to_u64()
+    for room in 0..realm.carry.part(frames, some).len() {
+        let f = realm.carry.part(frames, some)[room]
+        let kind: str = match f.0 {
+            0 => "trash"
+            1 => "elite"
+            4 => "final_boss"
+            _ => fail .BadRow
+        }
+        let mobs: Vec<realm.json.Json> = []
+        let items = [f.3, f.4, f.5, f.6, f.7]
+        let n: u64 = f.1.to_u64()
+        for i in 0..realm.carry.part(items, n).len() {
+            let code = realm.carry.part(items, n)[i].0
+            let spec = realm.shared.hand.raidfight.enemy(theme, code) ?? fail .BadRow
+            let found: Option<view realm.rows.world.mob_templates.MobTemplate> = for m in templates { if m.name == spec.name { break .Some(m) } } else { .None }
+            let .Some(m) = found else { fail .BadRow }
+            mobs.push(enemy(m, "mob-$room-$i", theme, code)?)
+        }
+        rooms.push(.Object([
+            ("roomIndex", .Number(room.to_u32().to_f64())), ("roomType", .Text(kind.clone())),
+            ("mobs", .List(move mobs)),
+        ]))
+    }
+    rooms
+}

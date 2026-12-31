@@ -1,0 +1,90 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.attributes
+
+@derive(Copy, Eq)
+struct Stats {
+    vitality: u32,
+    strength: u32,
+    dexterity: u32,
+    intelligence: u32,
+    luck: u32,
+    evasion: u32,
+}
+
+fn starter() -> Stats { Stats { vitality: 5, strength: 0, dexterity: 0, intelligence: 0, luck: 0, evasion: 0 } }
+
+// Widen before summing even for malformed saves with several u32::MAX fields.
+fn allocated(s: Stats) -> u64 {
+    s.vitality.to_u64() + s.strength.to_u64() + s.dexterity.to_u64() + s.intelligence.to_u64() + s.luck.to_u64() + s.evasion.to_u64()
+}
+
+fn valid(s: Stats) -> bool { s.vitality >= 5 && allocated(s) <= 104 }
+
+/// Named characters can spend their entire budget outside Vitality.
+fn valid_build(s: Stats) -> bool { allocated(s) <= 104 }
+
+// Include unspent points in the same ceiling as all six allocated fields.
+fn funded(s: Stats, balance: u32, named: bool, earned: u32) -> bool {
+    earned <= 56 && (named || s.vitality >= 5) && allocated(s) + balance.to_u64() <= 104 + earned.to_u64()
+}
+
+/// Check a snapshot against the achievement points already claimed by this character.
+fn extended(s: Stats, named: bool, earned: u32) -> bool { funded(s, 0, named, earned) }
+
+fn spend(s: Stats, balance: u32, attr: u32, quantity: u32) -> (Stats, u32) {
+    let next = s
+    match attr {
+        0 => { next.vitality += quantity }
+        1 => { next.strength += quantity }
+        2 => { next.dexterity += quantity }
+        3 => { next.intelligence += quantity }
+        4 => { next.luck += quantity }
+        _ => { next.evasion += quantity }
+    }
+    (next, balance - quantity)
+}
+
+/// Claimed points raise the ceiling only. The caller has already credited the balance.
+fn rewarded(
+    s: Stats, balance: u32, attr: u32, quantity: u32, named: bool, earned: u32,
+) -> (Stats, u32) fails { realm.carry.Why } {
+    if quantity == 0 { fail realm.carry.Why { text: "INVALID_POINTS" } }
+    if attr > 5 { fail realm.carry.Why { text: "INVALID_ATTRIBUTE" } }
+    if !funded(s, balance, named, earned) { fail realm.carry.Why { text: "INVALID_STATE" } }
+    if quantity > balance { fail realm.carry.Why { text: "INSUFFICIENT_ATTRIBUTE_POINTS" } }
+    spend(s, balance, attr, quantity)
+}
+
+/// Legacy preset. The five starting points are already spent on Vitality.
+fn grant(s: Stats, balance: u32, attr: u32, quantity: u32) -> (Stats, u32) fails { realm.carry.Why } { rewarded(s, balance, attr, quantity, false, 0)? }
+
+/// Named start. IDs follow Stats field order and balance includes unspent starting points.
+fn allocate(s: Stats, balance: u32, attr: u32, quantity: u32) -> (Stats, u32) fails { realm.carry.Why } { rewarded(s, balance, attr, quantity, true, 0)? }
+
+fn cap(vitality: u32, health: u32) -> u32 { 100 + vitality * 5 + health }
+
+/// Zero indicates invalid stats or an unknown equipment bit.
+fn maximum(s: Stats, mask: u32) -> u32 {
+    if mask > 15 || !valid(s) { return 0 }
+    cap(s.vitality, realm.kit.stats(mask).health)
+}
+
+fn melee(s: Stats, hp: u32, level: u32, gear: realm.kit.Bonus, maximum: u32) -> realm.damage.Player {
+    let zero: f64 = 0.0
+    realm.damage.player(
+        0, 3, level, 1, 1, gear.attack, 0, 0, s.strength, s.dexterity, s.intelligence, 0, hp, maximum,
+        gear.armour, 0, gear.dodge, s.evasion, zero, zero,
+    )
+}
+
+/// The caller supplies current effective HP, Melee level and functioning gear.
+fn combat(s: Stats, hp: u32, level: u32, mask: u32) -> realm.damage.Player fails { realm.carry.Why } {
+    if !valid(s) { fail realm.carry.Why { text: "INVALID_STATE" } }
+    if mask > 15 { fail realm.carry.Why { text: "invalid equipment" } }
+    let gear = realm.kit.stats(mask)
+    let limit = cap(s.vitality, gear.health)
+    if hp == 0 || hp > limit || level == 0 || level > 100 {
+        fail realm.carry.Why { text: "invalid combat stats" }
+    }
+    melee(s, hp, level, gear, limit)
+}

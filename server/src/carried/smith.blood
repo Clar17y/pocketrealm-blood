@@ -1,0 +1,184 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.smith
+
+@derive(Copy, Eq)
+struct Roll { code: u32, rarity: u32, maximum: u32, next: u32, draws: u32 }
+
+@derive(Copy, Eq)
+struct Details {
+    kind: u32,
+    rarity: u32,
+    /// Keys 10 and 11 use whole percentage points. Divide each by 100
+    /// before adding to the item's running total, in this order.
+    picks: [(u32, u32); 3],
+}
+
+/// Extract the wardrobe ID from either representation without validating it.
+fn kind(code: u32) -> u32 { code % 256 }
+
+fn craftable(id: u32) -> bool { id >= 1 && id <= 40 || id >= 44 && id <= 135 || id >= 139 && id <= 143 }
+
+// Wardrobe orders belt, ring, neck. The bonus pools order neck, belt, ring.
+fn category(slot: u32) -> (u32, u32) {
+    let position: u32 = match slot {
+        8 => 9
+        9 => 10
+        10 => 8
+        _ => slot
+    }
+    (if slot == 1 { 1 } else { 2 }, position)
+}
+
+fn bases(p: realm.relics.Piece, slots: u32) -> (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32) {
+    (p.attack, p.magic_power, p.ranged_power, p.armour, p.health, p.dodge, p.accuracy, p.luck, p.magic_defence, slots)
+}
+
+fn bounded(b: (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32)) -> bool {
+    b.0 <= 1_000_000 && b.1 <= 1_000_000 && b.2 <= 1_000_000 && b.3 <= 1_000_000 && b.4 <= 1_000_000 && b.5 <= 1_000_000 && b.6 <= 1_000_000 && b.7 <= 1_000_000 && b.8 <= 1_000_000 && b.9 <= 1_000_000
+}
+
+fn member(pool: u32, key: u32) -> bool {
+    pool % 16 == key || pool / 16 % 16 == key || pool / 256 % 16 == key || pool / 4096 % 16 == key || pool / 65536 % 16 == key || pool / 1048576 % 16 == key || pool / 16777216 % 16 == key
+}
+
+fn legal(key: u32, base: u32, points: u32) -> bool {
+    if key == 10 { return points >= 3 && points <= 5 }
+    if key == 11 { return points >= 10 && points <= 20 }
+    // Draw zero is attainable. At the other end even the largest LCG
+    // word is strictly below a half tie at 30% (e.g. 15 armour gives 2..4).
+    let low = std.num.max(1u32, (base + 5) / 10)
+    let high = std.num.max(1u32, (3 * base + 4) / 10)
+    low <= points && points <= high
+}
+
+fn unpack(byte: u32) -> (u32, u32) {
+    let key = byte / 16
+    let digit = byte % 16
+    (key, if key == 11 { digit + 9 } else { digit })
+}
+
+fn valid(pool: u32, b: (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32), pick: (u32, u32)) -> bool {
+    let key = pick.0
+    let points = pick.1
+    if key == 0 || key > 12 || !member(pool, key) { return false }
+    let base = realm.bonuses.base(key, b.0, b.1, b.2, b.3, b.4, b.5, b.6, b.7, b.8, b.9)
+    legal(key, base, points)
+}
+
+fn layout(a: u32, b: u32, c: u32) -> u32 {
+    if a == 0 || b == 0 && c != 0 { return 0 }
+    if a == 255 { if b == 0 { 1 } else { 0 } } else if c != 0 { 4 } else if b != 0 { 3 } else { 2 }
+}
+
+fn decode(code: u32) -> Option<Details> {
+    let id = kind(code)
+    if !craftable(id) { return .None }
+    let a = code / 256 % 256
+    let b = code / 65536 % 256
+    let c = code / 16777216
+    let rarity = layout(a, b, c)
+    if rarity == 0 { return .None }
+    if rarity == 1 { return .Some(Details { kind: id, rarity, picks: [(0, 0); 3] }) }
+    let p: realm.relics.Piece = match realm.wardrobe.data.piece(id) {
+        .Some(p) => p.clone()
+        .None => return .None
+    }
+    let stats = bases(p, realm.wardrobe.data.inventory_slots(id))
+    if !bounded(stats) { return .None }
+    let (item, slot) = category(realm.wardrobe.data.slot(id))
+    let pool = realm.bonuses.pool(item, slot, stats.0, stats.1, stats.2, stats.3, stats.4)
+    let first = unpack(a)
+    let second = unpack(b)
+    let third = unpack(c)
+    if !valid(pool, stats, first) || b != 0 && !valid(pool, stats, second) || c != 0 && !valid(pool, stats, third) {
+        return .None
+    }
+    .Some(Details { kind: id, rarity, picks: [first, second, third] })
+}
+
+fn fp(n: u32) -> f64 { n.to_f64() }
+
+fn maximum(base: u32, level: u32, required: u32) -> u32 {
+    let percent = (level - required) / 10 * 5
+    (fp(base) * (fp(1) + fp(percent) / fp(100))).to_u32()
+}
+
+fn points(key: u32, value: f64) -> u32 { if key == 10 || key == 11 { (value * fp(100)).round().to_u32() } else { value.to_u32() } }
+
+fn field(key: u32, value: u32) -> u32 {
+    let offset: u32 = if key == 11 { 9 } else { 0 }
+    if key > 12 || value < offset || value > offset + 15 { return 256 }
+    key * 16 + (value - offset)
+}
+
+fn pack(id: u32, a: u32, b: u32, c: u32) -> u32 { id + 256 * a + 65536 * b + 16777216 * c }
+
+fn initial(seed: u32) -> (f64, f64, f64, f64, f64, f64, f64, f64) {
+    let one = realm.wilds.next(seed)
+    let two = realm.wilds.next(one)
+    let three = realm.wilds.next(two)
+    let z = fp(0)
+    (realm.wilds.draw(one), realm.wilds.draw(two), realm.wilds.draw(three), z, z, z, z, z)
+}
+
+// These tapes are pure lookahead. Only the end word for the selected
+// tier advances the stream. On a miss even words two and three are unused.
+fn continuation(seed: u32, tier: u32) -> ((f64, f64, f64, f64, f64, f64, f64, f64), u32, u32) {
+    let z = fp(0)
+    if tier == 0 { return ((z, z, z, z, z, z, z, z), realm.wilds.next(seed), 1) }
+    let discarded = realm.wilds.next(realm.wilds.next(realm.wilds.next(seed)))
+    let a = realm.wilds.next(discarded)
+    let b = realm.wilds.next(a)
+    let c = realm.wilds.next(b)
+    let d = realm.wilds.next(c)
+    let e = realm.wilds.next(d)
+    let f = realm.wilds.next(e)
+    let end: u32 = if tier == 1 { b } else if tier == 2 { d } else { f }
+    ((realm.wilds.draw(a), realm.wilds.draw(b), realm.wilds.draw(c), realm.wilds.draw(d), realm.wilds.draw(e), realm.wilds.draw(f), z, z), end, 3 + 2 * tier)
+}
+
+fn factor(champion: bool) -> u64 { if champion { 0x3ff1_9999_9999_999a } else { 0x3ff0_0000_0000_0000 } }
+
+// With mask zero no supplied entry is read. Reuse the same tape in both
+// arguments so no separate array of placeholder draws is needed.
+fn critical(
+    item: u32, slot: u32, b: (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32), level: u32, required: u32,
+    luck: u32, champion: bool, t: (f64, f64, f64, f64, f64, f64, f64, f64),
+) -> (u32, u32) {
+    let hit = realm.craft.crit(item, slot, b, level, required, luck, 1, factor(champion), 0, 0, 0, t, t)
+    (hit.tier, hit.used)
+}
+
+fn stored(
+    item: u32, slot: u32, b: (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32), tier: u32,
+    t: (f64, f64, f64, f64, f64, f64, f64, f64),
+) -> (u32, u32, u32, u32) {
+    let picks = realm.craft.bonus(item, slot, b, tier, 0, t, t)
+    let a = field(picks.p0.key, points(picks.p0.key, picks.p0.value))
+    let b1 = field(picks.p1.key, points(picks.p1.key, picks.p1.value))
+    let c = field(picks.p2.key, points(picks.p2.key, picks.p2.value))
+    (a, b1, c, picks.used)
+}
+
+/// Use the production level and the recipe requirement before the award.
+fn roll(
+    kind: u32, level: u32, required: u32, luck: u32, champion: bool, seed: u32,
+) -> Roll fails { realm.carry.Why } {
+    if !craftable(kind) { fail realm.carry.Why { text: "NOT_FOUND" } }
+    if required == 0 || level < required || level > 100 {
+        fail realm.carry.Why { text: "INVALID_LEVEL" }
+    }
+    if luck > 1_000_000 { fail realm.carry.Why { text: "INVALID_LUCK" } }
+    let p = realm.wardrobe.data.piece(kind) ?? fail realm.carry.Why { text: "NOT_FOUND" }
+    let stats = bases(p, realm.wardrobe.data.inventory_slots(kind))
+    if !bounded(stats) { fail realm.carry.Why { text: "INVALID_STATE" } }
+    let (item, slot) = category(realm.wardrobe.data.slot(kind))
+    let maximum = realm.smith.maximum(p.durability, level, required)
+    let (tier, used) = critical(item, slot, stats, level, required, luck, champion, initial(seed))
+    let (tape, end, draws) = continuation(seed, tier)
+    let (a, b, c, more): (u32, u32, u32, u32) = if tier == 0 { (255, 0, 0, 0) } else { stored(item, slot, stats, tier, tape) }
+    if used + more != draws || a >= 256 || b >= 256 || c >= 256 || layout(a, b, c) != tier + 1 {
+        fail realm.carry.Why { text: "INVALID_STATE" }
+    }
+    Roll { code: pack(kind, a, b, c), rarity: tier + 1, maximum, next: end, draws }
+}

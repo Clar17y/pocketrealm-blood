@@ -1,0 +1,85 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.events.chat_messages
+
+const ID: str = "id"
+const CHANNEL_TYPE: str = "channel_type"
+const CHANNEL_ID: str = "channel_id"
+const PLAYER_ID: str = "player_id"
+const USERNAME: str = "username"
+const MESSAGE: str = "message"
+const MESSAGE_TYPE: str = "message_type"
+const CREATED_AT: str = "created_at"
+const COLUMNS: str = "id,channel_type,channel_id,player_id,username,message,message_type,(extract(epoch from created_at)*1000)::bigint AS rattle_created_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "chat_messages", projection: COLUMNS.clone(), unique: [],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "channel_type", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(16) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "channel_id", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(64) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "player_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "username", cast: "text", key: 0, fill: .Required, definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "message", cast: "text", key: 0, fill: .Required, definition: "character varying(200) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "message_type", cast: "text", key: 0, fill: .Database,
+            definition: "character varying(8) NOT NULL 'player'::character varying",
+        },
+        realm.rows.common.Column {
+            name: "created_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+    ],
+}
+
+@derive(Default)
+struct ChatMessage {
+    id: str,
+    channel_type: str,
+    channel_id: str,
+    player_id: str,
+    username: str,
+    message: str,
+    message_type: str,
+    created_at: i64,
+}
+
+impl realm.rows.common.Record for ChatMessage {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> ChatMessage fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        ChatMessage {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            channel_type: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            channel_id: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            player_id: realm.rows.common.text(row, 3)? ?? fail .BadRow,
+            username: realm.rows.common.text(row, 4)? ?? fail .BadRow,
+            message: realm.rows.common.text(row, 5)? ?? fail .BadRow,
+            message_type: realm.rows.common.text(row, 6)? ?? fail .BadRow,
+            created_at: realm.rows.common.ms(row, 7)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: ChatMessage) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.channel_type.clone()))
+        values.push(.Some(me.channel_id.clone()))
+        values.push(.Some(me.player_id.clone()))
+        values.push(.Some(me.username.clone()))
+        values.push(.Some(me.message.clone()))
+        values.push(.Some(me.message_type.clone()))
+        values.push(.Some("${me.created_at}"))
+        values
+    }
+}

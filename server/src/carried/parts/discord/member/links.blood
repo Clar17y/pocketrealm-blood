@@ -1,0 +1,173 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.discord.member.links
+
+fn digest(secret: str, code: str) -> str {
+    realm.jwt.names.hex(realm.crypto.hmac_sha256(realm.carry.bytes(secret), realm.carry.bytes(code)))
+}
+
+fn issue(
+    mut tx: realm.works.Tx, request: str, secret: str, guild: str, user: str,
+) -> realm.works.Done
+    needs { realm.sql.Database, std.sys.Clock, std.sys.Random } fails { realm.works.Fault } {
+    for _attempt in 0..realm.parts.discord.member.pure.ATTEMPTS {
+        let bytes = realm.crypto.array_8() ?? fail .BadRow
+        let code = realm.parts.discord.member.pure.code(bytes)
+        let hash = digest(secret, code)
+        let now = tx.fresh_time()
+        let expires = realm.parts.discord.member.pure.expiry(now, false)
+        let rows = tx.ask(
+            "INSERT INTO discord_link_codes(id,discord_guild_id,discord_user_id,code_hash,expires_at,created_at)\n            VALUES(gen_random_uuid()::text,$1,$2,$3,TIMESTAMP 'epoch'+$4::bigint*INTERVAL '1 ms',\n                TIMESTAMP 'epoch'+$5::bigint*INTERVAL '1 ms') ON CONFLICT(code_hash) DO NOTHING RETURNING id",
+            [.Some(guild.clone()), .Some(user.clone()), .Some(hash.clone()), .Some("$expires"), .Some("$now")],
+        )?
+        if !rows.is_empty() {
+            return realm.parts.json(
+                201,
+                .Object([("code", .Text(move code)), ("expiresAt", .Text(realm.online.turns.iso(expires)))]),
+            )
+        }
+    }
+    realm.parts.discord.member.error(
+        request, 500, "DISCORD_LINK_CODE_GENERATION_FAILED",
+        "Discord link code generation failed after repeated collisions",
+    )
+}
+
+const FIELDS: str = "id,discord_user_id,discord_guild_id,(extract(epoch FROM linked_at)*1000)::bigint,\n    (extract(epoch FROM role_synced_at)*1000)::bigint"
+
+fn link(row: realm.sql.Row) -> realm.json.Json fails { realm.works.Fault } {
+    .Object([
+        ("id", .Text(realm.parts.discord.member.required(row, 0)?)),
+        ("discordUserId", .Text(realm.parts.discord.member.required(row, 1)?)),
+        ("discordGuildId", .Text(realm.parts.discord.member.required(row, 2)?)),
+        ("linkedAt", .Text(realm.parts.discord.member.date(row, 3)?)),
+        ("roleSyncedAt", match (match realm.rows.common.ms(row, 4)? {
+            .Some(x) => Option<str>.Some(realm.online.turns.iso_ms(x)?)
+            .None => Option<str>.None
+        }) {
+            .Some(it) => .Text(move it)
+            .None => .Null
+        }),
+    ])
+}
+
+fn status(
+    mut tx: realm.works.Tx, account: str, unlink: bool,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let now = tx.now
+    let rows: realm.sql.Rows = if unlink {
+        tx.ask(
+            "UPDATE discord_account_links SET unlinked_at=TIMESTAMP 'epoch'+$2::bigint*INTERVAL '1 ms',\n            role_synced_at=NULL,updated_at=TIMESTAMP 'epoch'+$2::bigint*INTERVAL '1 ms'\n            WHERE account_id=$1 AND unlinked_at IS NULL RETURNING ${FIELDS}",
+            [.Some(account.clone()), .Some("$now")],
+        )?
+    } else {
+        tx.ask(
+            "SELECT ${FIELDS} FROM discord_account_links WHERE account_id=$1 AND unlinked_at IS NULL\n            ORDER BY linked_at DESC LIMIT 1",
+            [.Some(account.clone())],
+        )?
+    }
+    let current: Option<realm.json.Json> = match rows.get(0) {
+        .Some(x) => .Some(link(x)?)
+        .None => .None
+    }
+    let body: realm.json.Json = if unlink {
+        .Object([("unlinked", .Flag(current.is_some())), ("link", move current ?? .Null)])
+    } else {
+        .Object([("linked", .Flag(current.is_some())), ("link", move current ?? .Null)])
+    }
+    realm.parts.json(200, body)
+}
+
+fn waiting(mut tx: realm.works.Tx, guild: str) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT ${FIELDS} FROM discord_account_links WHERE discord_guild_id=$1\n        AND unlinked_at IS NULL AND role_synced_at IS NULL ORDER BY linked_at",
+        [.Some(guild.clone())],
+    )?
+    realm.parts.json(200, .Object([("links", .List(realm.rows.common.map_rows(rows, { x1 => try link(x1) })?))]))
+}
+
+fn sync(mut tx: realm.works.Tx, request: str, id: str) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let now = tx.now
+    let rows = tx.ask(
+        "UPDATE discord_account_links SET role_synced_at=TIMESTAMP 'epoch'+$2::bigint*INTERVAL '1 ms',\n        updated_at=TIMESTAMP 'epoch'+$2::bigint*INTERVAL '1 ms' WHERE id=$1 AND unlinked_at IS NULL RETURNING ${FIELDS}",
+        [.Some(id.clone()), .Some("$now")],
+    )?
+    if rows.get(0) is .Some(row) { return realm.parts.json(200, .Object([("link", link(row)?)])) }
+    if (tx.ask("SELECT id FROM discord_account_links WHERE id=$1", [.Some(id.clone())])?).is_empty() {
+        return realm.parts.discord.member.error(request, 404, "DISCORD_LINK_NOT_FOUND", "Discord account link not found")
+    }
+    realm.parts.discord.member.error(request, 409, "DISCORD_LINK_INACTIVE", "Discord account link is inactive")
+}
+
+fn conflict(
+    mut tx: realm.works.Tx, request: str, guild: str, user: str, account: str,
+) -> Option<realm.works.Done> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT discord_guild_id=$1 AND discord_user_id=$2 AS same_user FROM discord_account_links\n        WHERE unlinked_at IS NULL AND ((discord_guild_id=$1 AND discord_user_id=$2) OR account_id=$3)\n        ORDER BY same_user DESC LIMIT 1",
+        [.Some(guild.clone()), .Some(user.clone()), .Some(account.clone())],
+    )?
+    let .Some(row) = rows.get(0) else { return .None }
+    .Some(if realm.rows.common.flag(row, 0)? ?? fail .BadRow {
+        realm.parts.discord.member.error(
+            request, 409, "DISCORD_USER_ALREADY_LINKED", "Discord user is already linked to a PocketRealm account",
+        )
+    } else {
+        realm.parts.discord.member.error(
+            request, 409, "DISCORD_ACCOUNT_ALREADY_LINKED",
+            "PocketRealm account is already linked to a Discord user",
+        )
+    })
+}
+
+fn claim(
+    mut tx: realm.works.Tx, request: str, account: str, player: str, secret: str, code: str,
+) -> realm.works.Done
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    if secret.is_empty() {
+        return realm.parts.discord.member.error(
+            request, 400, "DISCORD_LINK_CODE_INVALID", "Discord link code expired or invalid",
+        )
+    }
+    let now = tx.now
+    // A refusal rolls the consumption back. A second claimant waits and rechecks used_at.
+    let codes = tx.ask(
+        "UPDATE discord_link_codes SET used_at=TIMESTAMP 'epoch'+$2::bigint*INTERVAL '1 ms'\n        WHERE code_hash=$1 AND used_at IS NULL AND expires_at>TIMESTAMP 'epoch'+$2::bigint*INTERVAL '1 ms'\n        RETURNING discord_guild_id,discord_user_id",
+        [.Some(digest(secret, code)), .Some("$now")],
+    )?
+    let .Some(row) = codes.get(0) else {
+        return realm.parts.discord.member.error(
+            request, 400, "DISCORD_LINK_CODE_INVALID", "Discord link code expired or invalid",
+        )
+    }
+    let guild = realm.parts.discord.member.required(row, 0)?
+    let user = realm.parts.discord.member.required(row, 1)?
+    if conflict(mut tx, request, guild, user, account)? is .Some(reason) { return reason.clone() }
+    let inserted = tx.ask(
+        "INSERT INTO discord_account_links\n        (id,discord_guild_id,discord_user_id,account_id,linked_at,created_at,updated_at)\n        SELECT gen_random_uuid()::text,$1,$2,$3,t,t,t FROM (SELECT TIMESTAMP 'epoch'+$4::bigint*INTERVAL '1 ms' AS t) times\n        ON CONFLICT DO NOTHING RETURNING ${FIELDS}",
+        [.Some(guild.clone()), .Some(user.clone()), .Some(account.clone()), .Some("$now")],
+    )?
+    let .Some(row) = inserted.get(0) else { return conflict(mut tx, request, guild, user, account)? ?? fail .Replan }
+    if (tx.ask("SELECT id FROM players WHERE id=$1", [.Some(player.clone())])?).is_empty() {
+        return realm.parts.discord.member.error(request, 404, "PLAYER_NOT_FOUND", "Player not found")
+    }
+    let first = tx.ask(
+        "INSERT INTO player_achievements(player_id,achievement_id,unlocked_at)\n        VALUES($1,$2,TIMESTAMP 'epoch'+$3::bigint*INTERVAL '1 ms') ON CONFLICT DO NOTHING RETURNING player_id",
+        [.Some(player.clone()), .Some(realm.parts.discord.member.pure.TITLE.clone()), .Some("$now")],
+    )?
+    let done = realm.parts.json(
+        201,
+        .Object([("link", link(row)?), ("titleAchievementId", .Text(realm.parts.discord.member.pure.TITLE.clone()))]),
+    )
+    if !first.is_empty() {
+        let badge = realm.shared.progress.Achievement {
+            id: realm.parts.discord.member.pure.TITLE.clone(), title: "Linked Adventurer", category: "general",
+        }
+        // The original has already saved the link when it writes the activity log.
+        if (tx.aside({ mut tx => try { realm.shared.progress.emit(mut tx, player, [badge.clone()], mut done.live)? } })?).is_none() {
+            done = realm.parts.discord.member.error(request, 500, "INTERNAL_ERROR", "Internal server error")
+            done.save_refusal = true
+        }
+    }
+    done
+}

@@ -1,0 +1,49 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.items.player_zone_discoveries
+
+const ID: str = "id"
+const PLAYER_ID: str = "player_id"
+const ZONE_ID: str = "zone_id"
+const DISCOVERED_AT: str = "discovered_at"
+const COLUMNS: str = "id,player_id,zone_id,(extract(epoch from discovered_at)*1000)::bigint AS rattle_discovered_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "player_zone_discoveries", projection: COLUMNS.clone(), unique: ["player_id+zone_id"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "player_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "zone_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "discovered_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+    ],
+}
+
+@derive(Default)
+struct PlayerZoneDiscovery { id: str, player_id: str, zone_id: str, discovered_at: i64 }
+
+impl realm.rows.common.Record for PlayerZoneDiscovery {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> PlayerZoneDiscovery fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        PlayerZoneDiscovery {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            player_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            zone_id: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            discovered_at: realm.rows.common.ms(row, 3)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: PlayerZoneDiscovery) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.player_id.clone()))
+        values.push(.Some(me.zone_id.clone()))
+        values.push(.Some("${me.discovered_at}"))
+        values
+    }
+}

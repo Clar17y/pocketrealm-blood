@@ -1,0 +1,246 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.office.season
+
+enum Page { Active, Archives, Hall(str), List }
+
+@derive(Copy)
+enum Change { Bootstrap, Activate, End(realm.carry.Instant), Evaluate(realm.carry.Instant) }
+
+const ACTIVE_SLOT: i64 = 0x5345_4153_4f4e
+
+fn locks(id: str, change: Change) -> realm.works.Locks fails { realm.works.Fault } {
+    let roots: Vec<realm.works.Root> = [.Season(id.clone())]
+    if change is .Activate | .End(_) { roots.push(.Slot(ACTIVE_SLOT)) }
+    realm.works.Locks { roots: move roots, due: false }
+}
+
+fn roster(mut db: realm.works.Tx, id: str) -> Vec<str>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let found = db.ask(
+        "SELECT p.id FROM players p WHERE p.season_id=$1::text OR (p.season_id IS NULL AND NOT p.is_bot AND EXISTS (SELECT 1 FROM players s WHERE s.season_id=$1::text AND s.account_id=p.account_id AND NOT s.is_bot))",
+        [.Some(id.clone())],
+    )?
+    let players: Vec<str> = []
+    for row in found.list { players.push(realm.rows.common.text(row, 0)? ?? fail .BadRow) }
+    players
+}
+
+fn new_season(
+    name: str, starts: str, ends: str, overrides: Option<Vec<(str, Vec<(str, f64)>)>>,
+    features: Option<Vec<str>>,
+) -> realm.rows.accounts.seasons.Season {
+    let values: realm.json.Json = match overrides {
+        .Some(groups) => {
+            let out: Vec<(str, realm.json.Json)> = []
+            for (group, fields) in groups {
+                let numbers: Vec<(str, realm.json.Json)> = []
+                for (k, v) in fields {
+                    let stored = realm.shared.progress.stored_number(v) ?? v
+                    numbers.push((k.clone(), .Number(stored)))
+                }
+                out.push((group.clone(), .Object(move numbers)))
+            }
+            .Object(move out)
+        }
+        .None => .Null
+    }
+    let list: Vec<realm.json.Json> = []
+    if features is .Some(x) { for it in x { list.push(.Text(it.clone())) } }
+    realm.rows.accounts.seasons.Season {
+        name: name.clone(), starts_at: realm.parts.office.pure.parse_iso_ms(starts) ?? 0,
+        ends_at: realm.parts.office.pure.parse_iso_ms(ends) ?? 0,
+        constant_overrides: .Some(realm.parts.encode(values)),
+        features: .Some(realm.parts.encode(.List(move list))), ..realm.rows.accounts.seasons.Season.default(),
+    }
+}
+
+fn summary(
+    s: realm.rows.accounts.seasons.Season, page: Page,
+) -> realm.json.Json fails { realm.works.Fault } {
+    let data: realm.json.Json = .Object([
+        ("id", .Text(s.id.clone())), ("name", .Text(s.name.clone())), ("status", .Text(s.status.clone())),
+        ("startsAt", .Text(realm.online.turns.iso_ms(s.starts_at)?)),
+        ("endsAt", .Text(realm.online.turns.iso_ms(s.ends_at)?)),
+    ])
+    if !(page is .Archives) {
+        realm.parts.office.append(mut data, "constantOverrides", decoded(s.constant_overrides)?)
+        realm.parts.office.append(mut data, "features", decoded(s.features)?)
+    }
+    if page is .List {
+        realm.parts.office.append(mut data, "createdAt", .Text(realm.online.turns.iso_ms(s.created_at)?))
+    }
+    data
+}
+
+fn decoded(field: Option<str>) -> realm.json.Json fails { realm.works.Fault } { realm.json.read(realm.carry.bytes(field.clone() ?? "null")) ?? fail .BadRow }
+
+fn cached(move data: realm.json.Json) -> realm.works.Done {
+    let done = realm.parts.json(200, data)
+    done.headers.push(("Cache-Control", "public, max-age=3600"))
+    done
+}
+
+fn hall(mut tx: realm.works.Tx, id: str) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT category,rank,username,value,(extract(epoch from created_at)*1000)::bigint FROM hall_of_fame_entries WHERE season_id=$1::text ORDER BY category,rank",
+        [.Some(id.clone())],
+    )?
+    let entries: Vec<realm.json.Json> = []
+    for row in rows.list {
+        entries.push(.Object([
+            ("category", .Text(realm.rows.common.text(row, 0)? ?? fail .BadRow)),
+            ("rank", .Number((realm.rows.common.int(row, 1)? ?? fail .BadRow).to_f64())),
+            ("username", .Text(realm.rows.common.text(row, 2)? ?? fail .BadRow)),
+            ("value", .Number(realm.rows.common.real(row, 3)? ?? fail .BadRow)),
+            ("createdAt", .Text(realm.online.turns.iso_ms(realm.rows.common.big(row, 4)? ?? fail .BadRow)?)),
+        ]))
+    }
+    cached(.Object([("entries", .List(move entries))]))
+}
+
+const READY: str = "EXISTS (SELECT 1 FROM zones z WHERE z.season_id=s.id AND z.is_starter) AND EXISTS (SELECT 1 FROM item_templates t WHERE t.season_id=s.id) AND EXISTS (SELECT 1 FROM mob_templates m WHERE m.season_id=s.id) AND EXISTS (SELECT 1 FROM crafting_recipes c WHERE c.season_id=s.id)"
+
+fn select() -> str { realm.rows.accounts.seasons.TABLE.select() }
+
+fn prepared(mut tx: realm.works.Tx) -> Vec<str> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask("SELECT s.id FROM seasons s WHERE ${READY}", [])?
+    let ids: Vec<str> = []
+    for row in rows.list { ids.push(realm.rows.common.text(row, 0)? ?? fail .BadRow) }
+    ids
+}
+
+fn page(mut tx: realm.works.Tx, page: Page) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let tail: str = match page {
+        .Hall(id) => return hall(mut tx, id)?
+        .Active => "WHERE status='active' ORDER BY starts_at DESC LIMIT 1"
+        .Archives => "WHERE status IN ('ended','archived') ORDER BY ends_at DESC"
+        .List => "ORDER BY created_at DESC"
+    }
+    let rows = tx.ask("${select()} $tail", [])?
+    let ready: Vec<str> = if page is .List { prepared(mut tx)? } else { [] }
+    let list: Vec<realm.json.Json> = []
+    for row in rows.list {
+        let season = realm.rows.accounts.seasons.Season.read(row)?
+        let data = summary(season, page)?
+        if page is .List {
+            realm.parts.office.append(mut data, "isBootstrapped", .Flag(ready.contains(season.id)))
+        }
+        list.push(move data)
+    }
+    match page {
+        .Active => realm.parts.json(200, .Object([("season", list.try_pop() ?? realm.json.Json.Null)]))
+        .Archives => cached(.Object([("archives", .List(move list))]))
+        _ => realm.parts.json(200, .Object([("seasons", .List(move list))]))
+    }
+}
+
+fn identity(season: realm.rows.accounts.seasons.Season) -> realm.json.Json { .Object([("seasonId", .Text(season.id.clone())), ("name", .Text(season.name.clone()))]) }
+
+fn realm.parts.office.Office.audit(
+    me: realm.parts.office.Office, mut tx: realm.works.Tx, action: str, move details: realm.json.Json,
+) needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let .Some(admin) = me.claims else { fail .BadRow }
+    if admin.season is .Some(season) {
+        let found = tx.ask(
+            realm.parts.office.merge.PREVIOUS_SENDER,
+            [.Some(season.clone()), .Some(admin.account.clone()), .Some(admin.player.clone())],
+        )?
+        if found.get(0) is .Some(row) {
+            let recipient = realm.rows.common.text(row, 0)? ?? fail .BadRow
+            if (try realm.carry.binary_search(tx.players, recipient)).is_err() { fail .Replan }
+            return realm.shared.progress.admin_audit(mut tx, recipient, action, details)?
+        }
+    }
+    realm.shared.progress.admin_audit(mut tx, admin.player, action, details)?
+}
+
+fn realm.parts.office.Office.create_season(
+    me: realm.parts.office.Office, mut tx: realm.works.Tx, input: realm.rows.accounts.seasons.Season,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let season = realm.rows.common.create(input, mut tx, ["features"])?
+    me.audit(mut tx, "create_season", identity(season))?
+    realm.parts.json(201, .Object([("season", summary(season, .List)?)]))
+}
+
+fn realm.parts.office.Office.change_season(
+    me: realm.parts.office.Office, mut tx: realm.works.Tx, id: str, change: Change,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Clock, std.sys.Random } fails { realm.works.Fault } {
+    let rows = tx.ask("${select()} WHERE id=$1::text", [.Some(id.clone())])?
+    let .Some(row) = rows.get(0) else { return me.error(500, "INTERNAL_ERROR", "Internal server error") }
+    let season = realm.rows.accounts.seasons.Season.read(row)?
+    let status: u32 = match season.status {
+        "upcoming" => realm.seasons.UPCOMING
+        "active" => realm.seasons.ACTIVE
+        "ended" => realm.seasons.ENDED
+        _ => realm.seasons.ARCHIVED
+    }
+    match change {
+        .Bootstrap => {
+            let existing = !(tx.ask(
+                "SELECT 1 FROM zones WHERE season_id=$1::text UNION ALL SELECT 1 FROM item_templates WHERE season_id=$1::text UNION ALL SELECT 1 FROM mob_templates WHERE season_id=$1::text UNION ALL SELECT 1 FROM crafting_recipes WHERE season_id=$1::text LIMIT 1",
+                [.Some(id.clone())],
+            )?).is_empty()
+            match realm.seasons.prepare(status, existing) {
+                1 => return me.error(400, "SEASON_NOT_UPCOMING", "Season must be upcoming to bootstrap")
+                2 => return me.error(409, "SEASON_ALREADY_BOOTSTRAPPED", "Season already bootstrapped")
+                _ => ()
+            }
+            if me.bootstrap(mut tx, id)? is .Some(error) { return error.clone() }
+            me.audit(mut tx, "bootstrap_season", .Object([("seasonId", .Text(id.clone()))]))?
+            realm.parts.json(200, .Object([("message", .Text("Season bootstrapped")), ("seasonId", .Text(id.clone()))]))
+        }
+        .Activate => {
+            // The original also checks the active set in a serializable transaction.
+            tx.strict()?
+            let ready = !(tx.ask("SELECT s.id FROM seasons s WHERE s.id=$1::text AND ${READY}", [.Some(id.clone())])?).is_empty()
+            let other = !(tx.ask(
+                "SELECT id FROM seasons WHERE status IN ('active','ending') AND id<>$1::text LIMIT 1",
+                [.Some(id.clone())],
+            )?).is_empty()
+            match realm.seasons.activate(status, ready, other) {
+                1 => return me.error(400, "SEASON_NOT_UPCOMING", "Season must be upcoming to activate")
+                2 => return me.error(400, "SEASON_NOT_BOOTSTRAPPED", "Season must be bootstrapped before activation")
+                3 => return me.error(409, "ACTIVE_SEASON_EXISTS", "Another season is already active")
+                _ => ()
+            }
+            let _ = tx.ask("UPDATE seasons SET status='active' WHERE id=$1::text", [.Some(id.clone())])?
+            season.status = "active"
+            me.audit(mut tx, "activate_season", identity(season))?
+            realm.parts.json(200, .Object([("season", summary(season, .List)?)]))
+        }
+        .End(since) => {
+            if season.status != "ending" && realm.seasons.finish(status) != 0 {
+                return me.error(400, "SEASON_NOT_ACTIVE", "Season is not active")
+            }
+            if realm.parts.office.rewards.ensure_board(mut tx, id, since)? is .Some(partial) {
+                let _ = tx.ask("UPDATE seasons SET status='ending' WHERE id=$1::text", [.Some(id.clone())])?
+                return partial.clone()
+            }
+            let _ = tx.ask("UPDATE seasons SET status='ended' WHERE id=$1::text", [.Some(id.clone())])?
+            let _ = tx.ask(
+                "UPDATE world_events SET status='cancelled' WHERE status='active' AND zone_id IN (SELECT id FROM zones WHERE season_id=$1::text)",
+                [.Some(id.clone())],
+            )?
+            me.audit(mut tx, "end_season", identity(season))?
+            realm.parts.json(200, .Object([("message", .Text("Season ended. Run merge when ready."))]))
+        }
+        .Evaluate(since) => {
+            if realm.seasons.settle(status) != 0 {
+                return me.error(400, "SEASON_NOT_ENDED", "Season must be ended before evaluating rewards")
+            }
+            if realm.parts.office.rewards.ensure_board(mut tx, id, since)? is .Some(partial) {
+                return partial.clone()
+            }
+            let count = realm.parts.office.rewards.evaluate(mut tx, id)?
+            me.audit(
+                mut tx, "evaluate_season_rewards",
+                .Object([("seasonId", .Text(id.clone())), ("hallOfFameEntries", .Number(count))]),
+            )?
+            realm.parts.json(200, .Object([("message", .Text("Rewards evaluated")), ("hallOfFameEntries", .Number(count))]))
+        }
+    }
+}

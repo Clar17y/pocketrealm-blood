@@ -1,0 +1,292 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.entry
+
+/// A request that never came to the board. The failure is for the log and nobody else.
+struct Stop { error: realm.api.Refusal, failure: Option<realm.works.Failure> }
+
+fn Stop.from_refusal(move error: realm.api.Refusal) -> Stop { Stop { error: move error, failure: .None } }
+
+fn failed(error: realm.sql.Trouble, statement: str) -> Stop { Stop { error: internal(), failure: .Some(realm.works.Failure.of(error, statement)) } }
+
+struct Request {
+    mail: Option<realm.post.Mailbox>,
+    path: str,
+    input: realm.api.input.Input,
+    id: str,
+    seed: u32,
+    key: Vec<u8>,
+    ttl: realm.parts.entry.identity.Lifetimes,
+    account: str,
+    players: Vec<str>,
+    previous: Option<str>,
+    valid: bool,
+    replacement: Option<str>,
+    /// Redis has a count of failed sign-ins, or it has counted this letter. So the own table need not.
+    counted: bool,
+}
+
+fn handles(route: realm.api.routes.Route) -> bool {
+    realm.parts.entry.outside.handles(route.path) || route.path.starts_with("/api/v1/auth/") || route.path is "/api/v1/game/bootstrap" | "/api/v1/premium/status"
+}
+
+fn route(
+    route: realm.api.routes.Route, move input: realm.api.input.Input, move claims: Option<realm.jwt.Claims>,
+    move id: str, seed: u32, key: [u8], now: u64, ttl: realm.parts.entry.identity.Lifetimes,
+) -> Request fails { realm.api.Refusal } {
+    let actor: Option<realm.jwt.Claims> = match input {
+        .Refresh { refresh_token } => {
+            .Some(realm.jwt.check(realm.carry.bytes(refresh_token), now / 1000, key) ?? fail internal())
+        }
+        .Logout { refresh_token } => match refresh_token {
+            .Some(s) => match realm.jwt.check(realm.carry.bytes(s), now / 1000, key) {
+                .Some(x) => .Some(move x)
+                .None => .None
+            }
+            .None => .None
+        }
+        .Register { .. } | .Email { .. } | .ResetPassword { .. } | .Token { .. } => .None
+        _ if route.path == "/api/v1/auth/login" => .None
+        _ => claims
+    }
+    let account: str = ""
+    let players: Vec<str> = []
+    if actor is .Some(actor) {
+        account = actor.account.clone()
+        players.push(actor.player.clone())
+    }
+    if input is .SwitchPlayer { player_id } { players.push(player_id.clone()) }
+    Request {
+        mail: .None, path: route.path.clone(), input: move input, id: move id, seed, key: realm.carry.list(key),
+        ttl, account: move account, players: move players, previous: .None, valid: false, replacement: .None,
+        counted: false,
+    }
+}
+
+fn internal() -> realm.api.Refusal { realm.api.refusal(500, "INTERNAL_ERROR", "Internal server error") }
+
+fn invalid() -> realm.api.Refusal { realm.api.refusal(401, "INVALID_CREDENTIALS", "Invalid credentials") }
+
+fn locked() -> realm.api.Refusal { realm.api.refusal(423, "ACCOUNT_LOCKED", "Account temporarily locked, try again later") }
+
+fn missing() -> realm.api.Refusal { realm.api.refusal(404, "NOT_FOUND", "Account not found") }
+
+fn duplicate() -> realm.api.Refusal { realm.api.refusal(409, "USER_EXISTS", "Username or email already taken") }
+
+fn bad_reset() -> realm.api.Refusal { realm.api.refusal(400, "INVALID_TOKEN", "Invalid or expired reset token") }
+
+// The door lets in 100 KiB, but the hashes want to know a bound. Nobody owns the hash of an empty text.
+const LONGEST: u64 = 1_048_576
+
+fn digest(value: str) -> str {
+    let bytes = realm.carry.bytes(value)
+    let bytes: Vec<u8> = if bytes.len() < LONGEST { realm.carry.list(bytes) } else { [] }
+    realm.jwt.names.hex(realm.digest.sha256(bytes))
+}
+
+fn text(row: realm.sql.Row, i: u64) -> str fails { realm.works.Fault } {
+    match (try row.get_text(i)).ok() ?? .None {
+        .Some(x) => x.to_owned()
+        .None => fail .BadRow
+    }
+}
+
+fn time(now: u64) -> i64 fails { realm.works.Fault } { realm.carry.u64_to_i64(now) ?? fail .BadRow }
+
+fn revoke(id: str, reason: str) -> realm.works.Live {
+    realm.works.Live {
+        to: .Revoke(id.clone()), event: "session:revoked",
+        json: realm.parts.encode(.Object([("reason", .Text(reason.clone()))])),
+    }
+}
+
+fn Request.catch_up(me: Request) -> Option<u32> {
+    if me.path is "/api/v1/auth/login" | "/api/v1/auth/refresh" { .Some(me.seed) } else { .None }
+}
+
+fn Request.password(me: Request) -> bool {
+    me.input is .Credentials { .. } | .Register { .. } | .ResetPassword { .. } | .ChangePassword { .. }
+}
+
+fn Request.signs_in(me: Request) -> bool { me.path == "/api/v1/auth/login" }
+
+/// Whose password this is about, as far as it is known before the first read.
+fn Request.subject(me: Request) -> str {
+    match me.input {
+        .Credentials { email, .. } if me.signs_in() => "mail/$email"
+        .Register { email, .. } => "mail/$email"
+        .ResetPassword { token, .. } => "token/$token"
+        _ => "account/${me.account}"
+    }
+}
+
+fn Request.player(me: Request) -> str fails { realm.works.Fault } {
+    match realm.carry.first(me.players) {
+        .Some(x) => x.to_owned()
+        .None => fail .BadRow
+    }
+}
+
+fn Request.error(me: Request, move error: realm.api.Refusal) -> realm.works.Done { realm.parts.refused(error, me.id) }
+
+fn Request.hash(me: Request) -> str fails { realm.works.Fault } { me.replacement.clone() ?? fail .BadRow }
+
+fn account(
+    mut tx: realm.works.Tx, id: str,
+) -> Option<realm.rows.accounts.accounts.Account> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let query = "${realm.rows.accounts.accounts.TABLE.select()} WHERE id = $1 FOR NO KEY UPDATE"
+    match (tx.ask(query, [.Some(id.clone())])?).get(0) {
+        .Some(x) => .Some(realm.rows.accounts.accounts.Account.read(x)?)
+        .None => .None
+    }
+}
+
+fn Request.players(me: Request) -> Vec<str> { me.players.clone() }
+
+fn Request.shared_keys(me: Request) -> Vec<str> { if me.account.is_empty() { [] } else { ["account/${me.account}"] } }
+
+fn Request.mode(me: Request) -> realm.works.Mode {
+    match me.path {
+        "/api/v1/auth/characters" | "/api/v1/auth/season-archives" | "/api/v1/premium/status" => .One
+        "/api/v1/game/bootstrap" => .View
+        "/api/v1/notifications/subscribe" | "/api/v1/notifications/unsubscribe" => .Write
+        path if realm.parts.entry.outside.handles(path) => .One
+        _ => .Write
+    }
+}
+
+fn Request.seed(me: Request) -> u32 { me.seed }
+
+fn Request.enter(
+    mut me: Request, mut base: realm.works.Tx,
+) -> Option<realm.works.Done> needs { realm.link.Redis, realm.sql.Database } fails { realm.works.Failure } {
+    let .Some(store) = realm.link.shared() else { return .None }
+    me.ask_all(store, mut base)?
+}
+
+fn Request.run(me: Request, mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.push.Push, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    if realm.parts.entry.outside.handles(me.path) { return me.outside(mut tx)? }
+    match me.input {
+        .Register { username, email, .. } => return me.start(mut tx, username, .Some(email.clone()), .None)?
+        .Logout { refresh_token } => return me.logout(mut tx, refresh_token)?
+        .Email { email } => return me.forgot(mut tx, email)?
+        .Token { token } => return me.verify(mut tx, token)?
+        .Empty if me.mode() == .One => return me.r#view(mut tx)?
+        .Empty if me.path == "/api/v1/game/bootstrap" => return me.bootstrap(mut tx)?
+        _ => ()
+    }
+    let a: realm.rows.accounts.accounts.Account = match (account(mut tx, me.account)?, me.input.clone()) {
+        (.Some(a), _) => a
+        // A session can outlive its account. These two look for a season and for a hero, and never for the account.
+        (.None, .SwitchPlayer { .. } | .Username { .. }) => realm.rows.accounts.accounts.Account {
+            id: me.account.clone(), ..realm.rows.accounts.accounts.Account.default(),
+        }
+        (.None, input) => return me.error(match input {
+            .Refresh { .. } => realm.parts.entry.identity.bad_refresh()
+            .ResetPassword { .. } => bad_reset()
+            _ if me.path == "/api/v1/auth/login" => invalid()
+            _ => missing()
+        })
+    }
+    if me.previous is .Some(hash) && hash != a.password_hash { return me.error(invalid()) }
+    match me.input {
+        .Credentials { email, .. } if me.path == "/api/v1/auth/login" => me.login(mut tx, a, email)?
+        .Credentials { email, .. } => me.change_email(mut tx, a, email)?
+        .ChangePassword { .. } => me.update_password(mut tx, a, .None)?
+        .ResetPassword { token, .. } => me.update_password(mut tx, a, .Some(token.clone()))?
+        .Refresh { refresh_token } => me.refresh(mut tx, a, refresh_token)?
+        .SwitchPlayer { player_id } => me.switch(mut tx, a, player_id)?
+        .Username { username } => me.start(mut tx, username, .None, .Some(a.clone()))?
+        .Empty => me.resend(mut tx, a)?
+        _ => fail .BadRow
+    }
+}
+
+// By hand, from tools/carry/by_hand.
+
+/// The first row that a statement finds. There is no transaction yet.
+fn first_row(mut link: realm.sql.Link, statement: str, values: [Option<str>]) -> Option<realm.sql.Row>
+    needs { realm.sql.Database } fails { Stop } {
+    let rows = realm.sql.Database.ask(mut link, statement, values) catch { error => fail failed(error, link.last()) }
+    rows.get(0).cloned()
+}
+
+fn wanted(row: realm.sql.Row, i: u64) -> str fails { Stop } {
+    text(row, i) catch { _ => fail Stop.from_refusal(internal()) }
+}
+
+/// Asks what the work on passwords has to know. Gives the request, the password that has to be right and the new one.
+fn Request.asked(move me: Request, mut link: realm.sql.Link) -> (Request, Option<str>, Option<str>)
+    needs { realm.sql.Database } fails { Stop } {
+    let login = me.signs_in()
+    let current: Option<str> = .None
+    let change: Option<str> = .None
+    me.input = match move std.mem.replace(mut me.input, .Empty) {
+        .Register { email, username, password } => {
+            let taken = first_row(
+                mut link,
+                "SELECT 1 FROM accounts WHERE email = $1 UNION ALL SELECT 1 FROM players WHERE username = $2 AND season_id IS NULL LIMIT 1",
+                [.Some(email.clone()), .Some(username.clone())],
+            )?
+            if taken.is_some() { fail Stop.from_refusal(duplicate()) }
+            change = .Some(move password)
+            .Register { email: move email, username: move username, password: "" }
+        }
+        .ResetPassword { token, password } => {
+            let row = first_row(
+                mut link, "SELECT account_id FROM password_reset_tokens WHERE token_hash = $1 AND used_at IS NULL",
+                [.Some(digest(token))],
+            )? ?? fail Stop.from_refusal(bad_reset())
+            me.account = wanted(row, 0)?
+            change = .Some(move password)
+            .ResetPassword { token: move token, password: "" }
+        }
+        .Credentials { email, password } => {
+            current = .Some(move password)
+            .Credentials { email: move email, password: "" }
+        }
+        .ChangePassword { current_password, new_password } => {
+            current = .Some(move current_password)
+            change = .Some(move new_password)
+            .ChangePassword { current_password: "", new_password: "" }
+        }
+        _ => fail Stop.from_refusal(internal())
+    }
+    if current.is_some() {
+        let row = (if login {
+            let .Credentials { email, .. } = me.input else { fail Stop.from_refusal(internal()) }
+            first_row(mut link, "SELECT id, password_hash FROM accounts WHERE email = $1", [.Some(email.clone())])?
+        } else {
+            first_row(mut link, "SELECT id, password_hash FROM accounts WHERE id = $1", [.Some(me.account.clone())])?
+        }) ?? fail Stop.from_refusal(if login { invalid() } else { missing() })
+        me.account = wanted(row, 0)?
+        me.previous = .Some(wanted(row, 1)?)
+    }
+    (move me, move current, move change)
+}
+
+// No transaction. The connection is gone before bcrypt begins. Only the stored hash and the result
+// of the comparison cross into the write, which checks the locked account again.
+fn Request.prepare(move me: Request) -> Request
+    needs { realm.sql.Database, std.sys.Random } fails { Stop } {
+    let link = realm.sql.Database.open(.None) catch { error => fail failed(error, "connect") }
+    let asked = try me.asked(mut link)
+    realm.sql.Database.close(move link)
+    let (me, current, change) = asked?
+    if current is .Some(password) && me.previous is .Some(stored) {
+        let password = realm.carry.bytes(password)
+        me.valid = password.len() < LONGEST && realm.bcrypt.text.matches(password, realm.carry.bytes(stored))
+        if !me.signs_in() && !me.valid {
+            let message: str = if change.is_some() { "Current password is incorrect" } else { "Invalid password" }
+            fail Stop.from_refusal(realm.api.refusal(401, "INVALID_CREDENTIALS", message))
+        }
+    }
+    if change is .Some(password) {
+        let password = realm.carry.bytes(password)
+        if password.len() >= LONGEST { fail Stop.from_refusal(internal()) }
+        let salt = realm.crypto.array_16() catch { _ => fail Stop.from_refusal(internal()) }
+        let hash = realm.bcrypt.text.hash(password, salt, 10)
+        me.replacement = .Some(hash.into_str() catch { _ => fail Stop.from_refusal(internal()) })
+    }
+    me
+}

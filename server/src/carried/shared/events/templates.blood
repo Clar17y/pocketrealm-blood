@@ -1,0 +1,113 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.events.templates
+
+const COUNT: u64 = realm.worldevents.data.COUNT.to_u64()
+
+@derive(Eq)
+struct Template {
+    index: u64,
+    kind: str,
+    r#scope: str,
+    title: str,
+    description: str,
+    effect_type: str,
+    effect_value: f64,
+    weight: u32,
+    targeting: str,
+    fixed_target: Option<str>,
+}
+
+const FIXED_TARGETS: [str; 43] = [
+    "Abominations", "Bandits", "Bats", "Boars", "Crawlers", "Elementals", "Fae", "Goblins", "Golems",
+    "Harpies", "Serpents", "Spiders", "Spirits", "Swamp Beasts", "Treants", "Undead", "Vermin", "Witches",
+    "Wolves", "Abyssal Kelp", "Ancient Ore", "Bogwood Log", "Cave Moss", "Copper Ore", "Crystal Wood",
+    "Dark Iron Ore", "Elderwood Log", "Forest Sage", "Fungal Wood", "Glowcap Mushroom", "Gravemoss",
+    "Iron Ore", "Maple Log", "Mithril Ore", "Moonpetal", "Oak Log", "Petrified Wood", "Sandstone",
+    "Shimmer Fern", "Starbloom", "Tin Ore", "Willow Log", "Windbloom",
+]
+
+fn effect_name(code: u32) -> str {
+    match code {
+        1 => "damage_up"
+        2 => "damage_down"
+        3 => "hp_up"
+        4 => "hp_down"
+        5 => "spawn_rate_up"
+        6 => "spawn_rate_down"
+        7 => "drop_rate_up"
+        8 => "drop_rate_down"
+        9 => "yield_up"
+        _ => "yield_down"
+    }
+}
+
+fn weight(index: u64) -> u32 {
+    match index {
+        0 | 2 | 6 | 8 | 12 | 14 => 15
+        4 => 20
+        n if n >= 15 && n <= 57 => 8
+        at if at >= 58 && at <= 67 => 6
+        _ => 10
+    }
+}
+
+fn targeting(index: u64) -> str {
+    match index {
+        n if (n >= 0 && n <= 3 || n >= 6 && n <= 11) => "zone"
+        at if (at >= 4 && at <= 5 || at >= 34 && at <= 57 || at >= 64 && at <= 67) => "resource"
+        _ => "family"
+    }
+}
+
+fn fixed_target(index: u64) -> Option<str> {
+    let offset = (try index.checked_sub(15)).ok()?
+    realm.carry.at(FIXED_TARGETS, offset).cloned()
+}
+
+fn get(index: u64) -> Option<Template> {
+    if index >= COUNT { return .None }
+    let i = index.to_u32()
+    let (code, percent) = realm.worldevents.effect(i)
+    let (title, description) = realm.worldevents.data.text(i)
+    .Some(Template {
+        index, kind: if code <= 6 { "mob" } else { "resource" },
+        r#scope: if index < 15 { "zone" } else { "world" }, title: title.clone(),
+        description: description.clone(), effect_type: effect_name(code),
+        effect_value: percent.to_f64() / 100.0, weight: weight(index), targeting: targeting(index),
+        fixed_target: fixed_target(index),
+    })
+}
+
+fn r#all() -> Vec<Template> {
+    let out: Vec<Template> = [it.clone() for x in 0..COUNT if get(x) is .Some(it)]
+    out
+}
+
+fn duration_hours(index: u64) -> f64 {
+    realm.worldevents.lifetime(realm.carry.u64_to_u32(index) ?? std.u32.MAX).to_f64() / 3_600_000.0
+}
+
+fn to_json(t: Template) -> realm.json.Json {
+    let obj: realm.json.Json = .Object([
+        ("id", .Number(t.index.to_u32().to_f64())), ("type", .Text(t.kind.clone())),
+        ("scope", .Text(t.r#scope.clone())), ("title", .Text(t.title.clone())),
+        ("description", .Text(t.description.clone())), ("effectType", .Text(t.effect_type.clone())),
+        ("effectValue", .Number(t.effect_value)), ("weight", .Number(t.weight.to_f64())),
+        ("targeting", .Text(t.targeting.clone())),
+    ])
+    if t.fixed_target is .Some(fixed) {
+        if obj is .Object(_) {
+            let .Object(fields) = std.mem.replace(mut obj, .Null) else { assert false }
+            fields.push(("fixedTarget", .Text(fixed.clone())))
+            obj = .Object(move fields)
+        }
+    }
+    obj
+}
+
+fn pick_weighted(eligible: [u64], word: u32) -> Option<u64> {
+    if eligible.is_empty() { return .None }
+    let weights: Vec<f64> = [weight(i).to_f64() for i in eligible]
+    let index = (try realm.spawns.pick(weights, realm.wilds.draw(word)).index.checked_sub(1)).ok()?
+    realm.carry.at(eligible, index).cloned()
+}

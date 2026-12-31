@@ -1,0 +1,326 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.battle.session
+
+fn list(v: realm.json.Json, k: str) -> Vec<realm.json.Json> fails { realm.works.Fault } {
+    match v.get(k) {
+        .Some(.List(a)) => a.clone()
+        _ => fail .BadRow
+    }
+}
+
+fn number(v: realm.json.Json, k: str) -> f64 fails { realm.works.Fault } {
+    match v.get(k) {
+        .Some(.Number(n)) if n.is_finite() => n
+        _ => fail .BadRow
+    }
+}
+
+fn uint(v: realm.json.Json, k: str) -> u32 fails { realm.works.Fault } {
+    let n = number(v, k)?
+    if n.to_u32().to_f64() != n { fail .BadRow }
+    n.to_u32()
+}
+
+fn array_3(v: realm.json.Json, key: str) -> [u32; 3] fails { realm.works.Fault } {
+    if (list(v, key)?).len() != 3 { fail .BadRow }
+    padded_3(v, key)?
+}
+
+fn array_4(v: realm.json.Json, key: str) -> [u32; 4] fails { realm.works.Fault } {
+    if (list(v, key)?).len() != 4 { fail .BadRow }
+    padded_4(v, key)?
+}
+
+fn array_6(v: realm.json.Json, key: str) -> [u32; 6] fails { realm.works.Fault } {
+    if (list(v, key)?).len() != 6 { fail .BadRow }
+    padded_6(v, key)?
+}
+
+fn array_7(v: realm.json.Json, key: str) -> [u32; 7] fails { realm.works.Fault } {
+    if (list(v, key)?).len() != 7 { fail .BadRow }
+    padded_7(v, key)?
+}
+
+fn array_12(v: realm.json.Json, key: str) -> [u32; 12] fails { realm.works.Fault } {
+    if (list(v, key)?).len() != 12 { fail .BadRow }
+    padded_12(v, key)?
+}
+
+fn padded_3(v: realm.json.Json, key: str) -> [u32; 3] fails { realm.works.Fault } {
+    let values = list(v, key)?
+    if values.len() > 3 { fail .BadRow }
+    let result: [u32; 3] = [0; 3]
+    for i in 0..std.num.min(result.len(), values.len()) {
+        let value = values[i]
+        let .Number(n) = value else { fail .BadRow }
+        if n != n.to_u32().to_f64() { fail .BadRow }
+        result[i] = n.to_u32()
+    }
+    result
+}
+
+fn padded_4(v: realm.json.Json, key: str) -> [u32; 4] fails { realm.works.Fault } {
+    let values = list(v, key)?
+    if values.len() > 4 { fail .BadRow }
+    let result: [u32; 4] = [0; 4]
+    for i in 0..std.num.min(result.len(), values.len()) {
+        let value = values[i]
+        let .Number(n) = value else { fail .BadRow }
+        if n != n.to_u32().to_f64() { fail .BadRow }
+        result[i] = n.to_u32()
+    }
+    result
+}
+
+fn padded_6(v: realm.json.Json, key: str) -> [u32; 6] fails { realm.works.Fault } {
+    let values = list(v, key)?
+    if values.len() > 6 { fail .BadRow }
+    let result: [u32; 6] = [0; 6]
+    for i in 0..std.num.min(result.len(), values.len()) {
+        let value = values[i]
+        let .Number(n) = value else { fail .BadRow }
+        if n != n.to_u32().to_f64() { fail .BadRow }
+        result[i] = n.to_u32()
+    }
+    result
+}
+
+fn padded_7(v: realm.json.Json, key: str) -> [u32; 7] fails { realm.works.Fault } {
+    let values = list(v, key)?
+    if values.len() > 7 { fail .BadRow }
+    let result: [u32; 7] = [0; 7]
+    for i in 0..std.num.min(result.len(), values.len()) {
+        let value = values[i]
+        let .Number(n) = value else { fail .BadRow }
+        if n != n.to_u32().to_f64() { fail .BadRow }
+        result[i] = n.to_u32()
+    }
+    result
+}
+
+fn padded_12(v: realm.json.Json, key: str) -> [u32; 12] fails { realm.works.Fault } {
+    let values = list(v, key)?
+    if values.len() > 12 { fail .BadRow }
+    let result: [u32; 12] = [0; 12]
+    for i in 0..std.num.min(result.len(), values.len()) {
+        let value = values[i]
+        let .Number(n) = value else { fail .BadRow }
+        if n != n.to_u32().to_f64() { fail .BadRow }
+        result[i] = n.to_u32()
+    }
+    result
+}
+
+fn padded_17(v: realm.json.Json, key: str) -> [u32; 17] fails { realm.works.Fault } {
+    let values = list(v, key)?
+    if values.len() > 17 { fail .BadRow }
+    let result: [u32; 17] = [0; 17]
+    for i in 0..std.num.min(result.len(), values.len()) {
+        let value = values[i]
+        let .Number(n) = value else { fail .BadRow }
+        if n != n.to_u32().to_f64() { fail .BadRow }
+        result[i] = n.to_u32()
+    }
+    result
+}
+
+fn real(n: f64) -> f64 { std.f64.from_bits(n.to_bits()) }
+
+fn effects(values: [realm.parts.battle.siteplay.round.Active]) -> Vec<realm.json.Json> {
+    let out: Vec<realm.json.Json> = []
+    for a in values {
+        out.push(.Object([
+            ("name", .Text(a.name.clone())), ("stat", .Text(a.stat.clone())), ("gain", .Number(a.gain.to_f64())),
+            ("loss", .Number(a.loss.to_f64())), ("left", .Number(a.left.to_f64())),
+            ("damage", .Number(a.damage.to_f64())), ("physical", .Flag(a.physical)),
+            ("skill", .Number(a.skill.to_f64())),
+        ]))
+    }
+    out
+}
+
+fn restore(
+    v: realm.json.Json,
+) -> Vec<realm.parts.battle.siteplay.round.Active> fails { realm.works.Fault } {
+    let result: Vec<realm.parts.battle.siteplay.round.Active> = []
+    for a in list(v, "effects")? {
+        let key: (str, str) = (realm.shared.foes.text(a, "name")?, realm.shared.foes.text(a, "stat")?)
+        let items2: Vec<(str, str)> = []
+        for x in 0..realm.rotations.data.COUNT {
+            if realm.shared.hand.tactics.data.effect(x) is .Some(e) { items2.push((e.name.clone(), e.stat.clone())) }
+        }
+        for k in 1u32..=7 {
+            if realm.parts.battle.siteplay.data.aftermath(k, false) is .Some(e) { items2.push((e.name.clone(), e.stat.clone())) }
+        }
+        let items: Vec<(str, str)> = []
+        for it in items2 { items.push(it.clone()) }
+        for item in [
+            ("Resist Potion", "defence"), ("Resist Potion (Magic)", "magicDefence"),
+            ("Elixir of Power", "attackPercent"), ("Potion Sickness", "potionSickness"),
+        ] { items.push(item.clone()) }
+        let found: Option<(str, str)> = for pair in items { if pair == key { break .Some(pair.clone()) } } else { .None }
+        let .Some((name, stat)) = move found else { fail .BadRow }
+        result.push(realm.parts.battle.siteplay.round.Active {
+            name: name.clone(), stat: stat.clone(), gain: uint(a, "gain")?, loss: uint(a, "loss")?,
+            left: uint(a, "left")?, damage: uint(a, "damage")?, physical: a.get("physical") is .Some(.Flag(true)),
+            skill: uint(a, "skill")?,
+        })
+    }
+    result
+}
+
+// Only an older world has potions of the kinds 15 and 16. Without them a room is saved as it was before they were known,
+// so that the version before this one can continue it.
+fn potions(r#all: [u32; 17]) -> Vec<u32> {
+    let some: u64 = 14
+    let older = std.slice.any(realm.carry.rest(r#all, some), { n => n > 0 })
+    let some2: u64 = if older { 17 } else { 14 }
+    let out: Vec<u32> = [x for x in realm.carry.part(r#all, some2)]
+    out
+}
+
+struct Room {
+    base: realm.json.Json,
+    fight: realm.parts.battle.siteplay.round.Fight,
+    logs: Vec<realm.json.Json>,
+    consumed: Vec<str>,
+}
+
+fn Room.open(move base: realm.json.Json, seed: u32, manual: bool) -> Room fails { realm.works.Fault } {
+    let a = array_6(base, "attributes")?
+    let stats = realm.attributes.Stats {
+        vitality: a[0], strength: a[1], dexterity: a[2], intelligence: a[3], luck: a[4], evasion: a[5],
+    }
+    let skills = array_4(base, "skills")?
+    let melee = skills[0]
+    let ranged = skills[1]
+    let magic = skills[2]
+    let broken = skills[3]
+    let form = realm.styles.Form { ranged, magic, broken }
+    // The pools depend on the skills alone, so they come from bare hands.
+    let hero = realm.parts.battle.siteplay.round.hero(stats, 1, melee, 0, [0; 12], realm.styles.Form { broken: 0, ..form }) ?? fail .BadRow
+    hero.stats = realm.shared.hand.rewarded(
+        stats, uint(base, "hp")?, melee, uint(base, "mask")?, array_12(base, "worn")?, form, true,
+    ) ?? fail .BadRow
+    if base.get("guildDamage").is_some() {
+        let damage = number(base, "guildDamage")?
+        let defence = number(base, "guildDefence")?
+        hero.stats.low = realm.guildworks.boosted(hero.stats.low, damage)
+        hero.stats.high = realm.guildworks.boosted(hero.stats.high, damage)
+        hero.stats.defence = realm.guildworks.boosted(hero.stats.defence, defence)
+        hero.stats.magic_defence = realm.guildworks.boosted(hero.stats.magic_defence, defence)
+    }
+    let party: Vec<realm.dens.Slot> = []
+    for member in list(base, "party")? {
+        party.push(realm.dens.Slot {
+            mob: uint(member, "mob")?, role: uint(member, "rank")?, room: uint(base, "room")?,
+            prefix: uint(member, "modifier")?,
+        })
+    }
+    let marks: Vec<(u32, u32)> = []
+    for mark in list(base, "marks")? { marks.push((uint(mark, "kind")?, uint(mark, "target")?)) }
+    let stamina = uint(base, "stamina")?
+    let mana = uint(base, "mana")?
+    let stock = padded_17(base, "stock")?
+    // The released rule lets only neighbours into a room together. So each monster enters alone and joins the first.
+    let (first, others): (realm.dens.Slot, Vec<realm.dens.Slot>) = match realm.carry.split_first(party) {
+        .Some((other, others)) => { if others.len() < 5 { (other, realm.carry.list(others)) } else { fail .BadRow } }
+        .None => fail .BadRow
+    }
+    let fight = realm.parts.battle.siteplay.round.open(move hero, marks, [first], stamina, mana, stock, seed, manual) ?? fail .BadRow
+    for place in others {
+        realm.carry.extend(mut fight.foes, ({
+            let hero = realm.parts.battle.siteplay.round.hero(stats, 1, melee, 0, [0; 12], realm.styles.Form { broken: 0, ..form }) ?? fail .BadRow
+            realm.parts.battle.siteplay.round.open(move hero, marks, [place], stamina, mana, stock, seed, manual) ?? fail .BadRow
+        }).foes)
+    }
+    let items = list(base, "party")?
+    for i in 0..std.num.min(items.len(), fight.foes.len()) {
+        let member = items[i]
+        // Older sessions keep the catalogue stats and event marks used when they started.
+        if member.get("stats").is_some() {
+            fight.foes[i].configure(array_7(member, "stats")?) ?? fail .BadRow
+        }
+        if member.get("cap").is_some() {
+            fight.foes[i].cap = uint(member, "cap")?
+            fight.foes[i].hp = fight.foes[i].cap
+            fight.foes[i].xp = uint(member, "xp")?
+        }
+    }
+    Room { base: move base, fight: move fight, logs: [], consumed: [] }
+}
+
+fn Room.snapshot(me: Room) -> realm.json.Json {
+    let f = me.fight
+    let foes: Vec<realm.json.Json> = []
+    for m in f.foes {
+        foes.push(.Object([("hp", .Number(m.hp.to_f64())), ("effects", .List(effects(m.effects)))]))
+    }
+    .Object([
+        ("base", me.base.clone()), ("logs", .List(me.logs.clone())), ("round", .Number(f.rounds.to_f64())),
+        ("hp", .Number(f.hp.to_f64())), ("stamina", .Number(real(f.stamina))), ("mana", .Number(real(f.mana))),
+        ("effects", .List(effects(f.effects))), ("foes", .List(move foes)),
+        ("damage", .List(realm.json.Json.list_of_whole(realm.carry.list(f.damage)))),
+        ("cost", .List(realm.json.Json.list_of_whole(realm.carry.list(f.cost)))),
+        ("stock", .List(realm.json.Json.list_of_whole(potions(f.stock)))),
+        ("used", .List(realm.json.Json.list_of_whole(potions(f.consumed)))),
+        ("bottles", .List(realm.json.Json.list_of_text(me.consumed.clone()))),
+        ("playerHits", .Number(f.player_hits.to_f64())), ("mobHits", .Number(f.mob_hits.to_f64())),
+    ])
+}
+
+fn Room.resume(state: realm.json.Json, seed: u32) -> Room fails { realm.works.Fault } {
+    let room = Room.open((state.get("base") ?? fail .BadRow).to_owned(), seed, true)?
+    room.logs = realm.carry.list(list(state, "logs")?)
+    for id in list(state, "bottles")? {
+        let .Text(value) = id else { fail .BadRow }
+        room.consumed.push(value.clone())
+    }
+    room.fight.rounds = uint(state, "round")?
+    room.fight.hp = uint(state, "hp")?
+    room.fight.stamina = number(state, "stamina")?
+    room.fight.mana = number(state, "mana")?
+    room.fight.stock = padded_17(state, "stock")?
+    room.fight.consumed = padded_17(state, "used")?
+    room.fight.damage = array_3(state, "damage")?
+    room.fight.cost = array_3(state, "cost")?
+    room.fight.player_hits = uint(state, "playerHits")?
+    room.fight.mob_hits = uint(state, "mobHits")?
+    room.fight.effects = restore(state)?
+    let foes = list(state, "foes")?
+    if foes.len() != room.fight.foes.len() || room.fight.rounds.to_u64() != room.logs.len() {
+        fail .BadRow
+    }
+    for i in 0..std.num.min(room.fight.foes.len(), foes.len()) {
+        let saved = foes[i]
+        room.fight.foes[i].hp = uint(saved, "hp")?
+        room.fight.foes[i].effects = restore(saved)?
+    }
+    room
+}
+
+fn Room.save(me: Room, mut tx: realm.works.Tx, player: str, id: str)
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let expires = realm.carry.u64_to_i64(tx.now.saturating_add(302_400_000)) ?? fail .BadRow
+    let state = realm.parts.encode(me.snapshot())
+    let _ = tx.ask(
+        "INSERT INTO rattle.room_fights(player_id,site_id,expires_ms,state)\n            VALUES($1::text,$2::text,$3::bigint,$4::text::jsonb)\n            ON CONFLICT (player_id,site_id) DO UPDATE SET expires_ms=EXCLUDED.expires_ms,state=EXCLUDED.state",
+        [.Some(player.clone()), .Some(id.clone()), .Some("$expires"), .Some(state.clone())],
+    )?
+}
+
+fn Room.read(mut tx: realm.works.Tx, player: str, id: str) -> Option<Room>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let now = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
+    let _ = tx.ask(
+        "DELETE FROM rattle.room_fights WHERE player_id=$1::text AND expires_ms<=$2::bigint",
+        [.Some(player.clone()), .Some("$now")],
+    )?
+    let rows = tx.ask(
+        "SELECT state::text FROM rattle.room_fights WHERE player_id=$1::text AND site_id=$2::text",
+        [.Some(player.clone()), .Some(id.clone())],
+    )?
+    let .Some(row) = rows.get(0) else { return .None }
+    let state = realm.parts.battle.parse(realm.rows.common.text(row, 0)? ?? fail .BadRow)?
+    .Some(Room.resume(state, tx.rng.x)?)
+}

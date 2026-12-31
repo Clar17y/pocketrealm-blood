@@ -1,0 +1,79 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.world.chest_drop_tables
+
+const ID: str = "id"
+const MOB_FAMILY_ID: str = "mob_family_id"
+const ZONE_ID: str = "zone_id"
+const CHEST_RARITY: str = "chest_rarity"
+const ITEM_TEMPLATE_ID: str = "item_template_id"
+const DROP_CHANCE: str = "drop_chance"
+const MIN_QUANTITY: str = "min_quantity"
+const MAX_QUANTITY: str = "max_quantity"
+const COLUMNS: str = "id,mob_family_id,zone_id,chest_rarity,item_template_id,drop_chance::text AS rattle_drop_chance,min_quantity,max_quantity"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "chest_drop_tables", projection: COLUMNS.clone(), unique: [],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "mob_family_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column { name: "zone_id", cast: "text", key: 0, fill: .Required, definition: "text NULL -" },
+        realm.rows.common.Column {
+            name: "chest_rarity", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(16) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "item_template_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "drop_chance", cast: "numeric", key: 0, fill: .Required, definition: "numeric(5,4) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "min_quantity", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 1",
+        },
+        realm.rows.common.Column {
+            name: "max_quantity", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 1",
+        },
+    ],
+}
+
+@derive(Default)
+struct ChestDropTable {
+    id: str,
+    mob_family_id: str,
+    zone_id: Option<str>,
+    chest_rarity: str,
+    item_template_id: str,
+    drop_chance: str,
+    min_quantity: i32,
+    max_quantity: i32,
+}
+
+impl realm.rows.common.Record for ChestDropTable {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> ChestDropTable fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        ChestDropTable {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            mob_family_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            zone_id: realm.rows.common.text(row, 2)?, chest_rarity: realm.rows.common.text(row, 3)? ?? fail .BadRow,
+            item_template_id: realm.rows.common.text(row, 4)? ?? fail .BadRow,
+            drop_chance: realm.rows.common.decimal(row, 5)? ?? fail .BadRow,
+            min_quantity: realm.rows.common.int(row, 6)? ?? fail .BadRow,
+            max_quantity: realm.rows.common.int(row, 7)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: ChestDropTable) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.mob_family_id.clone()))
+        values.push(me.zone_id.clone())
+        values.push(.Some(me.chest_rarity.clone()))
+        values.push(.Some(me.item_template_id.clone()))
+        values.push(.Some(me.drop_chance.clone()))
+        values.push(.Some("${me.min_quantity}"))
+        values.push(.Some("${me.max_quantity}"))
+        values
+    }
+}

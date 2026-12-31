@@ -1,0 +1,152 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.friends
+
+const SEND: u32 = 1
+const ACCEPT: u32 = 2
+const DECLINE: u32 = 3
+const REMOVE: u32 = 4
+const BLOCK: u32 = 5
+const UNBLOCK: u32 = 6
+const PENDING: u32 = 1
+const ACCEPTED: u32 = 2
+const BLOCKED: u32 = 3
+
+@derive(Copy, Eq)
+struct Edge { id: u32, r#from: u32, to: u32, kind: u32, created: u64, accepted: u64 }
+
+fn enrolled(players: u32, id: u32) -> bool { id > 0 && id <= players }
+
+/// Player identities have already been resolved to local account numbers.
+/// The services test identical IDs even before looking up either account.
+fn address(players: u32, actor: u32, target: u32, blocking: bool) -> u32 {
+    if actor == target { return if blocking { 9 } else { 1 } }
+    if !enrolled(players, actor) || !enrolled(players, target) { return 2 }
+    0
+}
+
+fn capacity(mine: u32, other: u32) -> u32 { if mine >= 50 { 7 } else if other >= 50 { 8 } else { 0 } }
+
+/// Called after address resolution. Kind zero denotes an empty pair.
+fn admission(kind: u32, outgoing: u32, mine: u32, other: u32) -> u32 {
+    if kind == BLOCKED { return 3 }
+    if kind == ACCEPTED { return 4 }
+    if kind == PENDING { return 5 }
+    if outgoing >= 20 { return 6 }
+    capacity(mine, other)
+}
+
+/// For an exact ID match, sender and receiver indicate the actor's role.
+fn authority(op: u32, kind: u32, sender: bool, receiver: bool) -> bool {
+    if op == ACCEPT { return kind == PENDING && receiver }
+    if op == DECLINE { return kind == PENDING && (sender || receiver) }
+    if op == REMOVE { return kind == ACCEPTED && (sender || receiver) }
+    op == UNBLOCK && kind == BLOCKED && sender
+}
+
+/// For the same unordered pair, preserve the reverse block (0), reuse
+/// an existing forward block (1), or retire a friendship or request (2).
+fn block_effect(kind: u32, forward: bool) -> u32 { if kind != BLOCKED { 2 } else if forward { 1 } else { 0 } }
+
+/// Friendships reserve both directions. Blocks reserve only their own.
+fn vacant(kind: u32, forward: bool, reverse: bool) -> bool { !forward && (kind == BLOCKED || !reverse) }
+
+fn accepted(row: Edge, now: u64) -> Edge {
+    Edge { id: row.id, r#from: row.r#from, to: row.to, kind: ACCEPTED, created: row.created, accepted: now }
+}
+
+fn fresh(next: u32, actor: u32, target: u32, blocking: bool, now: u64) -> Edge {
+    Edge {
+        id: next, r#from: actor, to: target, kind: if blocking { BLOCKED } else { PENDING }, created: now,
+        accepted: 0,
+    }
+}
+
+fn check(code: u32) fails { realm.carry.Why } {
+    match code {
+        0 => ()
+        1 => fail realm.carry.Why { text: "SELF_REQUEST" }
+        2 => fail realm.carry.Why { text: "NOT_FOUND" }
+        3 => fail realm.carry.Why { text: "BLOCKED" }
+        4 => fail realm.carry.Why { text: "ALREADY_FRIENDS" }
+        5 => fail realm.carry.Why { text: "ALREADY_PENDING" }
+        6 => fail realm.carry.Why { text: "MAX_PENDING" }
+        7 => fail realm.carry.Why { text: "MAX_FRIENDS" }
+        8 => fail realm.carry.Why { text: "TARGET_MAX_FRIENDS" }
+        9 => fail realm.carry.Why { text: "SELF_BLOCK" }
+        _ => fail realm.carry.Why { text: "INVALID_FORM" }
+    }
+}
+
+/// Both accounts must have been found in the external roster.
+fn visible(rows: [Edge], actor: u32, target: u32) -> bool {
+    if actor == target { return false }
+    for row in rows {
+        if row.kind == BLOCKED && row.r#from == target && row.to == actor { return false }
+    }
+    true
+}
+
+fn counts(rows: [Edge], actor: u32) -> (u32, u32) {
+    let pending: u32 = 0
+    let friends: u32 = 0
+    for row in rows {
+        if row.kind == PENDING && row.r#from == actor { pending = pending.saturating_add(1) }
+        if row.kind == ACCEPTED && (row.r#from == actor || row.to == actor) {
+            friends = friends.saturating_add(1)
+        }
+    }
+    (pending, friends)
+}
+
+fn connect(
+    mut rows: Vec<Edge>, actor: u32, target: u32, blocking: bool, next: u32, now: u64,
+) -> u32 fails { realm.carry.Why } {
+    let kind: u32 = 0
+    let retire: u32 = 0
+    for row in rows {
+        let forward = row.r#from == actor && row.to == target
+        if forward || row.r#from == target && row.to == actor {
+            kind = row.kind
+            if blocking {
+                let effect = block_effect(kind, forward)
+                if effect == 1 { return row.id }
+                if effect == 2 { retire = row.id }
+            }
+        }
+    }
+    if !blocking {
+        let (outgoing, mine) = counts(rows, actor)
+        check(admission(kind, outgoing, mine, counts(rows, target).1))?
+    } else if retire != 0 { rows.retain({ r => r.id != retire }) }
+    rows.push(fresh(next, actor, target, blocking, now))
+    next
+}
+
+/// Apply one action to a valid ledger. The caller checks the next revision
+/// and monotone timestamp before entry. Refusals leave every row unchanged.
+fn apply(
+    mut rows: Vec<Edge>, players: u32, actor: u32, op: u32, arg: u32, next: u32, now: u64,
+) -> u32 fails { realm.carry.Why } {
+    if op == SEND || op == BLOCK {
+        check(address(players, actor, arg, op == BLOCK))?
+        return connect(mut rows, actor, arg, op == BLOCK, next, now)?
+    }
+    if op != ACCEPT && op != DECLINE && op != REMOVE && op != UNBLOCK {
+        fail realm.carry.Why { text: "INVALID_FORM" }
+    }
+    if !enrolled(players, actor) { fail realm.carry.Why { text: "NOT_FOUND" } }
+    for i in 0..rows.len() {
+        if i >= rows.len() { fail realm.carry.Why { text: "NOT_FOUND" } }
+        let row = rows[i]
+        if row.id != arg { continue }
+        if !authority(op, row.kind, row.r#from == actor, row.to == actor) {
+            fail realm.carry.Why { text: "NOT_FOUND" }
+        }
+        if op == ACCEPT {
+            check(capacity(counts(rows, actor).1, counts(rows, row.r#from).1))?
+            rows[i] = accepted(row, now)
+        } else { rows.retain({ r => r.id != arg }) }
+        return arg
+    }
+    fail realm.carry.Why { text: "NOT_FOUND" }
+}

@@ -1,0 +1,83 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.accounts.hall_of_fame_entries
+
+const ID: str = "id"
+const SEASON_ID: str = "season_id"
+const CATEGORY: str = "category"
+const RANK: str = "rank"
+const ACCOUNT_ID: str = "account_id"
+const USERNAME: str = "username"
+const VALUE: str = "value"
+const CREATED_AT: str = "created_at"
+const COLUMNS: str = "id,season_id,category,rank,account_id,username,value,(extract(epoch from created_at)*1000)::bigint AS rattle_created_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "hall_of_fame_entries", projection: COLUMNS.clone(), unique: ["season_id+category+rank"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "season_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "category", cast: "text", key: 0, fill: .Required, definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "rank", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "account_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "username", cast: "text", key: 0, fill: .Required, definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "value", cast: "double precision", key: 0, fill: .Required,
+            definition: "double precision NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "created_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+    ],
+}
+
+@derive(Default)
+struct HallOfFameEntry {
+    id: str,
+    season_id: str,
+    category: str,
+    rank: i32,
+    account_id: str,
+    username: str,
+    value: f64,
+    created_at: i64,
+}
+
+impl realm.rows.common.Record for HallOfFameEntry {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> HallOfFameEntry fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        HallOfFameEntry {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            season_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            category: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            rank: realm.rows.common.int(row, 3)? ?? fail .BadRow,
+            account_id: realm.rows.common.text(row, 4)? ?? fail .BadRow,
+            username: realm.rows.common.text(row, 5)? ?? fail .BadRow,
+            value: realm.rows.common.real(row, 6)? ?? fail .BadRow,
+            created_at: realm.rows.common.ms(row, 7)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: HallOfFameEntry) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.season_id.clone()))
+        values.push(.Some(me.category.clone()))
+        values.push(.Some("${me.rank}"))
+        values.push(.Some(me.account_id.clone()))
+        values.push(.Some(me.username.clone()))
+        values.push(.Some(realm.sql.real(me.value)))
+        values.push(.Some("${me.created_at}"))
+        values
+    }
+}

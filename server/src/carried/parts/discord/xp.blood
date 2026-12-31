@@ -1,0 +1,233 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.discord.xp
+
+fn route(input: realm.api.input.Input, id: str, seed: u32) -> Option<realm.acts.Act> {
+    .Some(match input {
+        .DiscordXp { discord_guild_id, discord_user_id, channel_id, message_id, message_fingerprint } => {
+            let event = realm.rows.outside.discord_xp_events.DiscordXpEvent {
+                discord_guild_id: discord_guild_id.clone(), discord_user_id: discord_user_id.clone(),
+                message_id: message_id.clone(), channel_id: channel_id.clone(),
+                message_fingerprint: message_fingerprint.clone(), reason: "chat_message",
+                ..realm.rows.outside.discord_xp_events.DiscordXpEvent.default(),
+            }
+            realm.parts.discord.desk.job(id, seed, .Write, .XpMessage { event: move event })
+        }
+        .DiscordAdjustment { discord_guild_id, actor_discord_user_id, target_discord_user_id, amount, reason } => {
+            let change = Change {
+                guild: discord_guild_id.clone(), actor: actor_discord_user_id.clone(),
+                user: target_discord_user_id.clone(), amount, reason: reason.clone(),
+            }
+            realm.parts.discord.desk.job(id, seed, .Write, .XpApply { change: move change })
+        }
+        .DiscordRole { profile_id, discord_guild_id, discord_user_id, synced_at, .. } => {
+            let profile = profile_id.clone()
+            let guild = discord_guild_id.clone()
+            let user = discord_user_id.clone()
+            let synced = synced_at.clone()
+            realm.parts.discord.desk.job(
+                id, seed, .Write,
+                .XpRoute { profile: move profile, user: move user, guild: move guild, synced: move synced },
+            )
+        }
+        _ => return .None
+    })
+}
+
+fn errand_message(
+    mut tx: realm.works.Tx, req: str, event: realm.rows.outside.discord_xp_events.DiscordXpEvent,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } { message(mut tx, event)? }
+
+fn errand_apply(
+    mut tx: realm.works.Tx, req: str, change: Change,
+) -> realm.works.Done
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } { change.apply(mut tx, req)? }
+
+fn errand_route(
+    mut tx: realm.works.Tx, req: str, profile: str, user: str, guild: str, synced: Option<str>,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let stamp: str = match synced {
+        .Some(s) => realm.parts.discord.rules.role_time(s) ?? fail .BadRow
+        .None => realm.online.turns.iso(tx.now)
+    }
+    let now = tx.now
+    let rows = tx.ask(
+        "UPDATE discord_community_profiles SET last_role_sync_at=$4::text::timestamp,\n                    updated_at=TIMESTAMP 'epoch'+$5::bigint*INTERVAL '1 ms'\n                    WHERE id=$1::text AND discord_guild_id=$2::text AND discord_user_id=$3::text",
+        [.Some(profile.clone()), .Some(guild.clone()), .Some(user.clone()), .Some(stamp.clone()), .Some("$now")],
+    )?
+    if rows.rows_affected() != .Some(1) {
+        return realm.parts.discord.member.error(
+            req, 404, "DISCORD_XP_PROFILE_NOT_FOUND", "Discord community profile not found",
+        )
+    }
+    realm.parts.json(
+        200,
+        .Object([("roleSync", .Object([("profileId", .Text(profile.clone())), ("lastRoleSyncAt", .Text(move stamp))]))]),
+    )
+}
+
+@derive(Default)
+struct Profile { id: Option<str>, xp: i32, level: i32, daily: i32, excluded: bool }
+
+/// Lock the pair even before its first grant. A competing debit then reads the committed balance once.
+fn profile(mut tx: realm.works.Tx, guild: str, user: str) -> Profile
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let _ = tx.ask(
+        "SELECT pg_advisory_xact_lock(71004,hashtext($1::text||':'||$2::text))",
+        [.Some(guild.clone()), .Some(user.clone())],
+    )?
+    let now = tx.now
+    let rows = tx.ask(
+        "SELECT id,xp,level,excluded_from_xp,\n        CASE WHEN daily_xp_date=(TIMESTAMP 'epoch'+$3::bigint*INTERVAL '1 ms')::date THEN daily_xp ELSE 0 END\n        FROM discord_community_profiles WHERE discord_guild_id=$1::text AND discord_user_id=$2::text FOR UPDATE",
+        [.Some(guild.clone()), .Some(user.clone()), .Some("$now")],
+    )?
+    let .Some(r) = rows.get(0) else { return Profile { level: 1, ..Profile.default() } }
+    Profile {
+        id: .Some(realm.parts.discord.member.required(r, 0)?),
+        xp: {
+            let i: u64 = 1
+            realm.rows.common.int(r, i)? ?? fail .BadRow
+        },
+        level: {
+            let i: u64 = 2
+            realm.rows.common.int(r, i)? ?? fail .BadRow
+        },
+        daily: {
+            let i: u64 = 4
+            realm.rows.common.int(r, i)? ?? fail .BadRow
+        },
+        excluded: realm.rows.common.flag(r, 3)? ?? fail .BadRow,
+    }
+}
+
+fn skipped(reason: str) -> realm.works.Done {
+    realm.parts.json(
+        200,
+        .Object([("result", .Object([("eligible", .Flag(false)), ("reason", .Text(reason.clone()))]))]),
+    )
+}
+
+fn message(
+    mut tx: realm.works.Tx, event: realm.rows.outside.discord_xp_events.DiscordXpEvent,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let _ = tx.ask(
+        "SELECT pg_advisory_xact_lock(71003,hashtext($1::text||':'||$2::text))",
+        [.Some(event.discord_guild_id.clone()), .Some(event.message_id.clone())],
+    )?
+    if !(tx.ask(
+        "SELECT 1 FROM discord_xp_events WHERE discord_guild_id=$1::text AND message_id=$2::text",
+        [.Some(event.discord_guild_id.clone()), .Some(event.message_id.clone())],
+    )?).is_empty() { return skipped("already_processed") }
+    let old = profile(mut tx, event.discord_guild_id, event.discord_user_id)?
+    if old.excluded { return skipped("excluded_from_xp") }
+    let now = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
+    if !(tx.ask(
+        "SELECT 1 FROM discord_xp_events WHERE discord_guild_id=$1::text AND discord_user_id=$2::text\n        AND message_fingerprint=$3::text AND created_at>=TIMESTAMP 'epoch'+$4::bigint*INTERVAL '1 ms' LIMIT 1",
+        [
+            .Some(event.discord_guild_id.clone()), .Some(event.discord_user_id.clone()),
+            .Some(event.message_fingerprint.clone()),
+            .Some("${now.saturating_sub(realm.parts.discord.rules.WINDOW_MS)}"),
+        ],
+    )?).is_empty() { return skipped("duplicate_fingerprint") }
+    let _ = tx.rng.unit()
+    let xp = realm.parts.discord.rules.grant(std.num.max(old.daily, 0).to_u32(), tx.rng.x).to_i32()
+    if xp == 0 { return skipped("daily_cap") }
+    let balance = old.xp.checked_add(xp) ?? fail .BadRow
+    let next = realm.parts.discord.rules.level(balance)
+    let rows = tx.ask(
+        "INSERT INTO discord_community_profiles(id,discord_guild_id,discord_user_id,xp,level,daily_xp,\n        daily_xp_date,last_xp_granted_at,created_at,updated_at)\n        SELECT gen_random_uuid()::text,$1::text,$2::text,$3::integer,$4::integer,$5::integer,t::date,t,t,t\n        FROM (SELECT TIMESTAMP 'epoch'+$6::bigint*INTERVAL '1 ms' AS t) clock\n        ON CONFLICT(discord_guild_id,discord_user_id) DO UPDATE SET xp=EXCLUDED.xp,level=EXCLUDED.level,\n            daily_xp=EXCLUDED.daily_xp,daily_xp_date=EXCLUDED.daily_xp_date,last_xp_granted_at=EXCLUDED.last_xp_granted_at,\n            updated_at=EXCLUDED.updated_at RETURNING id",
+        [
+            .Some(event.discord_guild_id.clone()), .Some(event.discord_user_id.clone()), .Some("$balance"),
+            .Some("$next"), .Some("${old.daily.saturating_add(xp)}"), .Some("$now"),
+        ],
+    )?
+    let id = realm.parts.discord.member.required(rows.get(0) ?? fail .BadRow, 0)?
+    let _ = realm.rows.common.create(
+        realm.rows.outside.discord_xp_events.DiscordXpEvent { xp, ..event.clone() }, mut tx, [],
+    )?
+    realm.parts.json(
+        200,
+        .Object([("result", .Object([
+            ("eligible", .Flag(true)), ("reason", .Text("granted")), ("xpGranted", .Number(xp.to_f64())),
+            ("previousLevel", .Number(old.level.to_f64())), ("newLevel", .Number(next.to_f64())),
+            ("profileId", .Text(move id)),
+        ]))]),
+    )
+}
+
+struct Change { guild: str, actor: str, user: str, amount: f64, reason: str }
+
+fn Change.audit(
+    me: Change, mut tx: realm.works.Tx, metadata: realm.json.Json, failed: bool,
+) needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let _ = realm.rows.common.create(
+        realm.rows.outside.discord_bot_audit_events.DiscordBotAuditEvent {
+            guild_id: me.guild.clone(), actor_discord_user_id: .Some(me.actor.clone()),
+            target_discord_user_id: .Some(me.user.clone()), command: "/staff xp-adjust",
+            status: if failed { "failed" } else { "success" },
+            error_code: if failed { .Some("DISCORD_STAFF_XP_ADJUST_FAILED") } else { .None },
+            metadata: .Some(realm.parts.encode(metadata)),
+            ..realm.rows.outside.discord_bot_audit_events.DiscordBotAuditEvent.default(),
+        },
+        mut tx, [],
+    )?
+}
+
+fn Change.apply(
+    me: Change, mut tx: realm.works.Tx, req: str,
+) -> realm.works.Done
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    if tx.aside({ mut tx => try { me.save(mut tx)? } })? is .Some(.Some(done)) { return done.clone() }
+    let meta: realm.json.Json = .Object([("amount", .Number(me.amount)), ("reason", .Text(me.reason.clone()))])
+    let _ = tx.aside({ mut tx => try { me.audit(mut tx, meta, true)? } })?
+    realm.parts.discord.desk.internal(req)
+}
+
+fn Change.save(me: Change, mut tx: realm.works.Tx) -> Option<realm.works.Done>
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let old = profile(mut tx, me.guild, me.user)?
+    let .Some(next) = realm.parts.discord.rules.adjustment(old.xp, me.amount.to_i64()) else { return .None }
+    let applied = next.saturating_sub(old.xp)
+    let previous = std.num.max(old.xp, 0)
+    let before = realm.parts.discord.rules.level(previous)
+    let after = realm.parts.discord.rules.level(next)
+    let now = tx.now
+    let id: Option<str> = if old.id is .Some(id) {
+        if me.amount >= 0.0 || applied != 0 || after != old.level {
+            let _ = tx.ask(
+                "UPDATE discord_community_profiles SET xp=$2::integer,level=$3::integer,\n                    updated_at=TIMESTAMP 'epoch'+$4::bigint*INTERVAL '1 ms' WHERE id=$1::text",
+                [.Some(id.clone()), .Some("$next"), .Some("$after"), .Some("$now")],
+            )?
+        }
+        .Some(id.clone())
+    } else if next > 0 {
+        let rows = tx.ask(
+            "INSERT INTO discord_community_profiles(id,discord_guild_id,discord_user_id,xp,level,created_at,updated_at)\n                SELECT gen_random_uuid()::text,$1::text,$2::text,$3::integer,$4::integer,t,t\n                FROM (SELECT TIMESTAMP 'epoch'+$5::bigint*INTERVAL '1 ms' AS t) clock RETURNING id",
+            [.Some(me.guild.clone()), .Some(me.user.clone()), .Some("$next"), .Some("$after"), .Some("$now")],
+        )?
+        .Some(realm.parts.discord.member.required(rows.get(0) ?? fail .BadRow, 0)?)
+    } else { .None }
+    let details: realm.json.Json = .Object([
+        ("amount", .Number(me.amount)), ("previousXp", .Number(previous.to_f64())),
+        ("newXp", .Number(next.to_f64())), ("previousLevel", .Number(before.to_f64())),
+        ("newLevel", .Number(after.to_f64())), ("reason", .Text(me.reason.clone())),
+    ])
+    if details is .Object(_) {
+        let .Object(fields) = std.mem.replace(mut details, .Null) else { assert false }
+        fields.push(("appliedAmount", .Number(applied.to_f64())))
+        details = .Object(move fields)
+    }
+    me.audit(mut tx, details, false)?
+    if details is .Object(_) {
+        let .Object(fields) = std.mem.replace(mut details, .Null) else { assert false }
+        let _ = fields.try_pop()
+        fields.push(("profileId", match move id {
+            .Some(x) => .Text(move x)
+            .None => .Null
+        }))
+        fields.push(("targetDiscordUserId", .Text(me.user.clone())))
+        details = .Object(move fields)
+    }
+    .Some(realm.parts.json(200, .Object([("adjustment", details)])))
+}

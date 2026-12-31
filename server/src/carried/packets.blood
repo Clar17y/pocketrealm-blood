@@ -1,0 +1,128 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.packets
+
+@derive(Eq)
+enum Packet {
+    /// The server's first: the name of the session, its times and the ways to upgrade.
+    Open(realm.json.Json),
+    Close,
+    Ping,
+    Pong,
+    /// The client tries a WebSocket while polling goes on.
+    PingProbe,
+    PongProbe,
+    /// From now on everything goes through the WebSocket.
+    Upgrade,
+    /// Ends a waiting request without any news.
+    Nothing,
+    /// The client's sign-in, or the server's answer with the name of the socket.
+    Connect(realm.json.Json),
+    /// The sign-in failed.
+    Refused(realm.json.Json),
+    Disconnect,
+    Event(str, Vec<realm.json.Json>),
+}
+
+fn mark(packet: Packet) -> Vec<u8> {
+    match packet {
+        .Open(_) => b"0"
+        .Close => b"1"
+        .Ping => b"2"
+        .Pong => b"3"
+        .PingProbe => b"2probe"
+        .PongProbe => b"3probe"
+        .Upgrade => b"5"
+        .Nothing => b"6"
+        .Connect(_) => b"40"
+        .Disconnect => b"41"
+        .Event(_, _) => b"42"
+        .Refused(_) => b"44"
+    }
+}
+
+fn push_all(mut out: Vec<u8>, prefix: [u8], value: realm.json.Json) {
+    realm.carry.extend(mut out, prefix)
+    realm.json.push_value(mut out, value)
+}
+
+fn push_packet(mut out: Vec<u8>, packet: Packet) {
+    let prefix = mark(packet)
+    match packet {
+        .Open(value) | .Connect(value) | .Refused(value) => push_all(mut out, prefix, value)
+        .Event(name, values) => {
+            realm.carry.extend(mut out, prefix)
+            out.push('[')
+            realm.json.push_text(mut out, name)
+            for value in values {
+                out.push(',')
+                realm.json.push_value(mut out, value)
+            }
+            out.push(']')
+        }
+        _ => realm.carry.extend(mut out, prefix)
+    }
+}
+
+/// Socket.IO keeps these names for itself and refuses an event with one of them.
+fn reserved(name: str) -> bool {
+    name is "connect" | "connect_error" | "disconnect" | "disconnecting" | "newListener" | "removeListener"
+}
+
+fn read_event(text: [u8]) -> Option<Packet> {
+    let .List(items) = realm.json.read(text)? else { return .None }
+    let list: Vec<realm.json.Json> = []
+    for x in move items { list.push(move x) }
+    let items = realm.carry.walk(move list)
+    let .Text(name) = items.next()? else { return .None }
+    if reserved(name) { return .None }
+    let out: Vec<realm.json.Json> = []
+    while items.next() is .Some(it) { out.push(move it) }
+    .Some(.Event(move name, move out))
+}
+
+fn read_connect(text: [u8]) -> Option<Packet> {
+    match realm.json.read(text)? {
+        .Object(fields) => .Some(.Connect(.Object(move fields)))
+        _ => .None
+    }
+}
+
+fn read_packet(text: [u8]) -> Option<Packet> {
+    if text.len() >= 1 && text[0] == '0' {
+        let rest = text[1..]
+        .Some(.Open(realm.json.read(rest)?))
+    } else if text.len() == 1 && text[0] == '1' { .Some(.Close) } else if text.len() == 1 && text[0] == '2' { .Some(.Ping) } else if text.len() == 1 && text[0] == '3' { .Some(.Pong) } else if realm.carry.same(text, b"2probe") { .Some(.PingProbe) } else if realm.carry.same(text, b"3probe") { .Some(.PongProbe) } else if text.len() == 1 && text[0] == '5' { .Some(.Upgrade) } else if text.len() == 1 && text[0] == '6' { .Some(.Nothing) } else if realm.carry.same(text, b"40") { .Some(.Connect(.Object([]))) } else if text.len() >= 2 && text[0] == '4' && text[1] == '0' {
+        let rest = text[2..]
+        read_connect(rest)
+    } else if text.len() == 2 && text[0] == '4' && text[1] == '1' { .Some(.Disconnect) } else if text.len() >= 2 && text[0] == '4' && text[1] == '2' {
+        let rest = text[2..]
+        read_event(rest)
+    } else if text.len() >= 2 && text[0] == '4' && text[1] == '4' {
+        let rest = text[2..]
+        .Some(.Refused(realm.json.read(rest)?))
+    } else { .None }
+}
+
+/// Stands between two packets of one request or answer. No JSON text has this byte.
+fn separator() -> u8 { 30 }
+
+fn push_packets(mut out: Vec<u8>, packets: [Packet]) {
+    for i in 0..packets.len() {
+        let packet = packets[i]
+        if i > 0 { out.push(separator()) }
+        push_packet(mut out, packet)
+    }
+}
+
+// By hand, from tools/carry/by_hand.
+
+fn read_packets(text: [u8]) -> Option<Vec<Packet>> {
+    let out: Vec<Packet> = []
+    let from: u64 = 0
+    loop {
+        let to = std.bytes.find_byte(text, from, text.len(), separator())
+        out.push(read_packet(text[from..to])?)
+        if to == text.len() { return .Some(move out) }
+        from = to + 1
+    }
+}

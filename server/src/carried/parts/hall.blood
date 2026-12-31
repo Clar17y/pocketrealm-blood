@@ -1,0 +1,247 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.hall
+
+enum Action {
+    AdminTreasury(i32),
+    MyGuild,
+    Create { name: str, tag: str, description: Option<str> },
+    Search { query: Option<str>, page: f64 },
+    GetGuild(str),
+    UpdateSettings { id: str, patch: realm.parts.hall.core.SettingsPatch },
+    Disband(str),
+    Join(str),
+    Leave(str),
+    Request(str),
+    ListRequests(str),
+    RespondRequest { id: str, request_id: str, accept: bool },
+    Kick { id: str, target_id: str },
+    Promote { id: str, target_id: str },
+    Demote { id: str, target_id: str },
+    Transfer { id: str, target_id: str },
+    Log { id: str, page: Result<f64, realm.api.Refusal> },
+    GetUpgrades(str),
+    ActivateUpgrade { id: str, upgrade_key: str, tier: i32 },
+    GetContracts(str),
+    GetProjects(str),
+    StartProject { id: str, project_key: str },
+    ContributeTurns { id: str, project_id: str, amount: i32, source: str },
+    ContributeMaterials { id: str, project_id: str, template_id: str, quantity: i32 },
+    GetSpecialization(str),
+    SelectSpecialization { id: str, path: str },
+    RespecSpecialization { id: str, path: str },
+}
+
+struct Hall { player: str, players: Vec<str>, request: str, seed: u32, action: Action }
+
+fn whole_i32(value: f64) -> i32 fails { realm.api.Refusal } {
+    if !value.is_finite() || value.fract() != 0.0 || value < std.i32.MIN.to_f64() || value > std.i32.MAX.to_f64() {
+        fail realm.api.refusal(400, "VALIDATION_ERROR", "Invalid numeric value")
+    }
+    value.to_i32()
+}
+
+fn handles(route: realm.api.routes.Route) -> bool {
+    route.path is "/api/v1/admin/guild/treasury" | "/api/v1/guild" || route.path.starts_with("/api/v1/guild/")
+}
+
+/// A refused page has lost the path in the checked input. Admission still has both.
+fn refused_log(
+    sender: realm.jwt.Claims, guild: str, error: realm.api.Refusal, request: str, seed: u32,
+) -> realm.acts.Act {
+    .Hall(Hall {
+        player: sender.player.clone(), players: [sender.player.clone()], request: request.clone(), seed,
+        action: .Log { id: guild.clone(), page: .Err(error.clone()) },
+    })
+}
+
+/// The action behind a checked request, or None if the address belongs to another part.
+fn route(
+    route: realm.api.routes.Route, input: realm.api.input.Input, claims: Option<realm.jwt.Claims>, id: str,
+    seed: u32,
+) -> Option<realm.acts.Act> fails { realm.api.Refusal } {
+    let action: Action = match (route.method, route.path.clone(), input.clone()) {
+        (.Post, "/api/v1/admin/guild/treasury", .Amount { amount }) => .AdminTreasury(whole_i32(amount)?)
+        (.Get, "/api/v1/guild", .Empty) => .MyGuild
+        (.Post, "/api/v1/guild", .FoundGuild { name, tag, description }) => .Create {
+            name: name.clone(), tag: tag.clone(),
+            description: match description.clone() {
+                .Some(x) => x
+                .None => .None
+            },
+        }
+        (.Get, "/api/v1/guild/search", .GuildSearch { search, page }) => .Search { query: search.clone(), page }
+        (.Get, "/api/v1/guild/:id", .Id { id: gid }) => .GetGuild(gid.clone())
+        (.Patch, "/api/v1/guild/:id", .ChangeGuild { id: gid, recruitment_mode, min_level_requirement, tax_rate, description }) => .UpdateSettings {
+            id: gid.clone(),
+            patch: realm.parts.hall.core.SettingsPatch {
+                recruitment_mode: recruitment_mode.clone(),
+                min_level_requirement: match min_level_requirement {
+                    .Some(it) => .Some(whole_i32(it)?)
+                    .None => .None
+                },
+                tax_rate: match tax_rate {
+                    .Some(item) => .Some(whole_i32(item)?)
+                    .None => .None
+                },
+                description: description.clone(),
+            },
+        }
+        (.Delete, "/api/v1/guild/:id", .Id { id: gid }) => .Disband(gid.clone())
+        (.Post, "/api/v1/guild/:id/join", .Id { id: gid }) => .Join(gid.clone())
+        (.Post, "/api/v1/guild/:id/leave", .Id { id: gid }) => .Leave(gid.clone())
+        (.Post, "/api/v1/guild/:id/request", .Id { id: gid }) => .Request(gid.clone())
+        (.Get, "/api/v1/guild/:id/requests", .Id { id: gid }) => .ListRequests(gid.clone())
+        (.Post, "/api/v1/guild/:id/requests/:requestId/accept", .GuildRequest { id: gid, request_id }) => { .RespondRequest { id: gid.clone(), request_id: request_id.clone(), accept: true } }
+        (.Post, "/api/v1/guild/:id/requests/:requestId/reject", .GuildRequest { id: gid, request_id }) => { .RespondRequest { id: gid.clone(), request_id: request_id.clone(), accept: false } }
+        (.Post, "/api/v1/guild/:id/kick", .GuildTarget { id: gid, target_id }) => { .Kick { id: gid.clone(), target_id: target_id.clone() } }
+        (.Post, "/api/v1/guild/:id/promote", .GuildTarget { id: gid, target_id }) => { .Promote { id: gid.clone(), target_id: target_id.clone() } }
+        (.Post, "/api/v1/guild/:id/demote", .GuildTarget { id: gid, target_id }) => { .Demote { id: gid.clone(), target_id: target_id.clone() } }
+        (.Post, "/api/v1/guild/:id/transfer", .GuildTarget { id: gid, target_id }) => { .Transfer { id: gid.clone(), target_id: target_id.clone() } }
+        (.Get, "/api/v1/guild/:id/log", .GuildLog { id: gid, page }) => .Log { id: gid.clone(), page: .Ok(page) }
+        (.Get, "/api/v1/guild/:id/upgrades", .Id { id: gid }) => .GetUpgrades(gid.clone())
+        (.Post, "/api/v1/guild/:id/upgrades/activate", .Upgrade { id: gid, upgrade_key, tier }) => {
+            .ActivateUpgrade { id: gid.clone(), upgrade_key: upgrade_key.clone(), tier: whole_i32(tier)? }
+        }
+        (.Get, "/api/v1/guild/:id/contracts", .Id { id: gid }) => .GetContracts(gid.clone())
+        (.Get, "/api/v1/guild/:id/projects", .Id { id: gid }) => .GetProjects(gid.clone())
+        (.Post, "/api/v1/guild/:id/projects/start", .Project { id: gid, project_key }) => { .StartProject { id: gid.clone(), project_key: project_key.clone() } }
+        (.Post, "/api/v1/guild/:id/projects/:projectId/contribute/turns", .ContributeTurns { id: gid, project_id, amount, source }) => .ContributeTurns {
+            id: gid.clone(), project_id: project_id.clone(), amount: whole_i32(amount.min(std.i32.MAX.to_f64()))?,
+            source: source.clone(),
+        }
+        (.Post, "/api/v1/guild/:id/projects/:projectId/contribute/materials", .ContributeMaterials { id: gid, project_id, template_id, quantity }) => .ContributeMaterials {
+            id: gid.clone(), project_id: project_id.clone(), template_id: template_id.clone(),
+            quantity: whole_i32(quantity.min(std.i32.MAX.to_f64()))?,
+        }
+        (.Get, "/api/v1/guild/:id/specialization", .Id { id: gid }) => .GetSpecialization(gid.clone())
+        (.Post, "/api/v1/guild/:id/specialization/select", .Path { id: gid, path }) => { .SelectSpecialization { id: gid.clone(), path: path.clone() } }
+        (.Post, "/api/v1/guild/:id/specialization/respec", .Path { id: gid, path }) => { .RespecSpecialization { id: gid.clone(), path: path.clone() } }
+        _ => return .None
+    }
+    let .Some(sender) = claims else { return .None }
+    let players: Vec<str> = match action {
+        .Search { .. } | .GetGuild(_) => []
+        .Kick { target_id, .. } | .Promote { target_id, .. } | .Demote { target_id, .. } | .Transfer { target_id, .. } => { [sender.player.clone(), target_id.clone()] }
+        _ => [sender.player.clone()]
+    }
+    players.sort_unstable()
+    players.dedup()
+    .Some(
+        .Hall(Hall { player: sender.player.clone(), players: move players, request: id.clone(), seed, action: move action }),
+    )
+}
+
+/// The database refuses to look for a text with a zero character. No row has such an ID, so nothing needs a lock.
+fn lockable(id: str) -> Option<str> { if !id.contains("\0") { .Some(id.clone()) } else { .None } }
+
+fn Hall.target_guild(me: Hall) -> Option<str> {
+    match me.action {
+        .UpdateSettings { id, .. } | .Disband(id) | .Join(id) | .Leave(id) | .Request(id) | .RespondRequest { id, .. } | .Kick { id, .. } | .Promote { id, .. } | .Demote { id, .. } | .Transfer { id, .. } | .ActivateUpgrade { id, .. } | .GetContracts(id) | .StartProject { id, .. } | .ContributeTurns { id, .. } | .ContributeMaterials { id, .. } | .SelectSpecialization { id, .. } | .RespecSpecialization { id, .. } => { lockable(id) }
+        _ => .None
+    }
+}
+
+fn Hall.players(me: Hall) -> Vec<str> { me.players.clone() }
+
+fn Hall.shared_keys(me: Hall) -> Vec<str> {
+    if me.mode() != .Write { return [] }
+    match me.target_guild() {
+        .Some(gid) => ["guild/$gid"]
+        .None => []
+    }
+}
+
+fn Hall.mode(me: Hall) -> realm.works.Mode {
+    match me.action {
+        .MyGuild | .Search { .. } | .GetGuild(_) | .ListRequests(_) | .Log { .. } | .GetUpgrades(_) | .GetProjects(_) | .GetSpecialization(_) | .GetContracts(_) => { .View }
+        _ => .Write
+    }
+}
+
+fn Hall.seed(me: Hall) -> u32 { me.seed }
+
+fn Hall.locks(
+    me: Hall, mut db: realm.works.Tx, _as_of: u64,
+) -> realm.works.Locks needs { realm.sql.Database } fails { realm.works.Fault } {
+    let locks: realm.works.Locks = realm.works.Locks.default()
+    let items = me.target_guild()
+    if me.action is .Disband(_) && items is .Some(id) {
+        for row in (db.ask(realm.parts.hall.core.OPEN_RUNS, [.Some(id.clone()), .Some(me.player.clone())])?).list {
+            let run = (row.get_text(0) ?? fail .BadRow) ?? fail .BadRow
+            locks.roots.push(.Run(run.to_owned()))
+        }
+    }
+    locks
+}
+
+fn Hall.roster(
+    me: Hall, mut db: realm.works.Tx, _roots: [realm.works.Root],
+) -> Vec<str> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let ids: Vec<str> = []
+    if me.action is .RespondRequest { request_id, accept: true, .. } {
+        let .Some(request) = lockable(request_id) else { return ids }
+        let rows = db.ask("SELECT player_id FROM guild_join_requests WHERE id = $1::text", [.Some(request.clone())])?
+        if rows.get(0) is .Some(row) {
+            if (row.get_text(0) ?? fail .BadRow) is .Some(pid) { ids.push(pid.to_owned()) }
+        }
+    }
+    ids
+}
+
+fn Hall.guilds(me: Hall, mut db: realm.works.Tx, ids: [str]) -> Vec<str>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    // The worker calls this only for a write, including a View retry to generate contracts.
+    if (me.action is .Create { .. }) { return [] }
+    let out: Vec<str> = []
+    if me.target_guild() is .Some(gid) { out.push(gid.clone()) }
+    if !ids.is_empty() {
+        let id_vec: Vec<str> = realm.carry.list(ids)
+        let rows = db.ask(
+            "SELECT guild_id FROM guild_members WHERE player_id = ANY($1::text[])",
+            [.Some(realm.sql.array_of_text(id_vec))],
+        )?
+        for row in rows.list {
+            if (row.get_text(0) ?? fail .BadRow) is .Some(gid) { out.push(gid.to_owned()) }
+        }
+    }
+    out
+}
+
+fn Hall.run(this: Hall, mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let req = this.request
+    let me = this.player
+    match this.action {
+        .AdminTreasury(amount) => realm.parts.hall.core.admin_grant_treasury(mut tx, req, me, amount)?
+        .MyGuild => realm.parts.hall.core.get_my_guild(mut tx, me)?
+        .Create { name, tag, description } => { realm.parts.hall.core.create_guild(mut tx, req, me, name, tag, description)? }
+        .Search { query, page } => realm.parts.hall.core.search_guilds(mut tx, query, page)?
+        .GetGuild(gid) => realm.parts.hall.core.get_guild(mut tx, req, gid)?
+        .UpdateSettings { id, patch } => realm.parts.hall.core.update_settings(mut tx, req, me, id, patch)?
+        .Disband(gid) => realm.parts.hall.core.disband_guild(mut tx, req, me, gid)?
+        .Join(gid) => realm.parts.hall.membership.join_guild(mut tx, req, me, gid)?
+        .Leave(_) => realm.parts.hall.membership.leave_guild(mut tx, req, me)?
+        .Request(gid) => realm.parts.hall.membership.request_join(mut tx, req, me, gid)?
+        .ListRequests(gid) => realm.parts.hall.membership.list_requests(mut tx, req, me, gid)?
+        .RespondRequest { request_id, accept, .. } => { realm.parts.hall.membership.respond_request(mut tx, req, me, request_id, accept)? }
+        .Kick { target_id, .. } => realm.parts.hall.membership.kick_member(mut tx, req, me, target_id)?
+        .Promote { target_id, .. } => realm.parts.hall.membership.promote_member(mut tx, req, me, target_id)?
+        .Demote { target_id, .. } => realm.parts.hall.membership.demote_member(mut tx, req, me, target_id)?
+        .Transfer { target_id, .. } => realm.parts.hall.membership.transfer_leadership(mut tx, req, me, target_id)?
+        .Log { id, page } => realm.parts.hall.core.get_guild_log(mut tx, req, me, id, page)?
+        .GetUpgrades(gid) => realm.parts.hall.works.get_upgrades(mut tx, req, me, gid)?
+        .ActivateUpgrade { id, upgrade_key, tier } => { realm.parts.hall.works.activate_upgrade(mut tx, req, me, id, upgrade_key, tier)? }
+        .GetContracts(gid) => realm.parts.hall.works.get_contracts(mut tx, req, me, gid)?
+        .GetProjects(gid) => realm.parts.hall.works.get_projects(mut tx, req, me, gid)?
+        .StartProject { id, project_key } => realm.parts.hall.works.start_project(mut tx, req, me, id, project_key)?
+        .ContributeTurns { id, project_id, amount, source } => {
+            realm.parts.hall.works.contribute_turns(mut tx, req, me, id, project_id, amount, source)?
+        }
+        .ContributeMaterials { id, project_id, template_id, quantity } => {
+            realm.parts.hall.works.contribute_materials(mut tx, req, me, id, project_id, template_id, quantity)?
+        }
+        .GetSpecialization(gid) => realm.parts.hall.works.get_specialization(mut tx, req, me, gid)?
+        .SelectSpecialization { id, path } => realm.parts.hall.works.select_specialization(mut tx, req, me, id, path)?
+        .RespecSpecialization { id, path } => realm.parts.hall.works.respec_specialization(mut tx, req, me, id, path)?
+    }
+}

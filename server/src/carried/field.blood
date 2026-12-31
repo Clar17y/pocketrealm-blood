@@ -1,0 +1,391 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.field
+
+const FIRST: u64 = 946_684_800_000
+const END: u64 = 4_102_444_800_000
+const MAX_ELAPSED: u64 = 31_536_000_999
+const MAX_PROGRESS: u32 = 1_000_000_000
+const MAX_STOCK: u32 = 1_000_000
+const MAX_GOLD: u32 = 2_147_483_647
+const CAPACITY: u32 = 80
+
+/// A knockout returns home without a free travel route.
+const NO_RETURN: u32 = 2
+
+@derive(Copy, Eq)
+struct Skill { xp: u32, window: u32, reset_at: u64, points: u32 }
+
+@derive(Copy, Eq)
+struct Node { remaining: u32, decayed: u32 }
+
+/// Mining, woodcutting and foraging share the same index across arrays.
+/// Stock slots 3 through 5 hold the corresponding bonus items.
+@derive(Copy, Eq)
+struct Field {
+    zone: u32,
+    previous: u32,
+    discovered_at: u64,
+    seed: u32,
+    gold: u32,
+    character_xp: u32,
+    attributes: u32,
+    nodes: [Node; 3],
+    skills: [Skill; 3],
+    stock: [u32; 6],
+    /// How many of the next grants a scroll raises. Only an action in progress
+    /// sets it, never a stored record.
+    boost: u32,
+}
+
+@derive(Copy, Eq)
+struct Change {
+    field: Field,
+    spent: u32,
+    actions: u32,
+    yielded: u32,
+    raw: u32,
+    remaining: u32,
+    gems: u32,
+    skill_xp: u32,
+    character_xp: u32,
+    earned: u32,
+}
+
+/// What a guild changes about one batch: its tax in percent, the extra yield
+/// and the extra experience.
+@derive(Copy)
+struct Terms { tax: u32, harvest: f64, training: f64 }
+
+/// Without a guild.
+fn untaxed() -> Terms { Terms { tax: 0, harvest: fp(0), training: fp(0) } }
+
+fn new_field(now: u64) -> Field {
+    Field {
+        zone: 0, previous: 0, discovered_at: 0, seed: 12_345, gold: 0, character_xp: 0, attributes: 0,
+        nodes: [Node { remaining: 0, decayed: 0 }; 3],
+        skills: [Skill { xp: 0, window: 0, reset_at: now, points: 0 }; 3], stock: [0; 6], boost: 0,
+    }
+}
+
+fn proposal(f: Field) -> Change {
+    Change {
+        field: f, spent: 0, actions: 0, yielded: 0, raw: 0, remaining: 0, gems: 0, skill_xp: 0, character_xp: 0,
+        earned: 0,
+    }
+}
+
+fn level(xp: u32) -> u32 { realm.progression.level_from_xp(xp.to_u64()) }
+
+/// Represent a long campaign interval inside the original kernel domain.
+/// Ten seconds leave both rates' fractional carry unchanged.
+fn represented_age(ms: u64) -> u64 { if ms <= MAX_ELAPSED { ms } else { 1_000_000_000 + ms % 10_000 } }
+
+fn raw_age(start: u64, now: u64) -> u64 fails { realm.carry.Why } {
+    if start < FIRST || start > now || now >= END { fail realm.carry.Why { text: "CLOCK_RANGE" } }
+    now - start
+}
+
+fn elapsed(start: u64, now: u64) -> u64 fails { realm.carry.Why } {
+    let age = raw_age(start, now)?
+    if age > MAX_ELAPSED { fail realm.carry.Why { text: "CLOCK_RANGE" } }
+    age
+}
+
+fn validate_skill(skill: Skill, now: u64) fails { realm.carry.Why } {
+    if skill.xp > MAX_PROGRESS || skill.window > MAX_PROGRESS || skill.points > MAX_PROGRESS {
+        fail realm.carry.Why { text: "INVALID_STATE" }
+    }
+    let _ = elapsed(skill.reset_at, now)?
+}
+
+fn fp(n: u32) -> f64 { n.to_f64() }
+
+// Keep fractional hours right up to the final truncation, as in calculateNodeDecay.
+fn decay_target(age: u64) -> u32 {
+    let ms: f64 = age.to_f64()
+    let hours = ms / fp(3_600_000)
+    (hours * (fp(65) / fp(100))).to_u32()
+}
+
+fn validate_node(node: Node, target: u32) fails { realm.carry.Why } {
+    if node.remaining > CAPACITY || node.decayed > CAPACITY - node.remaining {
+        fail realm.carry.Why { text: "INVALID_STATE" }
+    }
+    if node.decayed > target { fail realm.carry.Why { text: "CLOCK_RANGE" } }
+}
+
+fn checked_one(node: Node, at: u64, now: u64) -> u32 fails { realm.carry.Why } {
+    let target = decay_target(represented_age(raw_age(at, now)?))
+    validate_node(node, target)?
+    target
+}
+
+// Only the starter nodes use zero to mean never discovered.
+fn checked_decay(f: Field, now: u64) -> u32 fails { realm.carry.Why } {
+    if f.zone > 1 || f.previous > NO_RETURN || f.previous == NO_RETURN && f.zone != 0 || f.gold > MAX_GOLD || f.character_xp > MAX_PROGRESS || f.attributes > MAX_PROGRESS {
+        fail realm.carry.Why { text: "INVALID_STATE" }
+    }
+    let target: u32 = if f.discovered_at == 0 {
+        if f.zone != 0 || f.previous != 0 { fail realm.carry.Why { text: "INVALID_STATE" } }
+        0
+    } else {
+        if f.zone == f.previous { fail realm.carry.Why { text: "INVALID_STATE" } }
+        decay_target(elapsed(f.discovered_at, now)?)
+    }
+    let nodes = f.nodes
+    for node in nodes {
+        if f.discovered_at == 0 && (node.remaining != 0 || node.decayed != 0) {
+            fail realm.carry.Why { text: "INVALID_STATE" }
+        }
+        validate_node(node, target)?
+    }
+    let skills = f.skills
+    for skill in skills { validate_skill(skill, now)? }
+    let stock = f.stock
+    for count in stock { if count > MAX_STOCK { fail realm.carry.Why { text: "INVALID_STATE" } } }
+    target
+}
+
+fn validate(f: Field, now: u64) fails { realm.carry.Why } { let _ = checked_decay(f, now)? }
+
+fn capacity(node: Node, target: u32) -> u32 {
+    let loss = target.saturating_sub(node.decayed)
+    node.remaining.saturating_sub(loss)
+}
+
+fn available(f: Field, now: u64, index: u32) -> u32 fails { realm.carry.Why } {
+    let target = checked_decay(f, now)?
+    if index >= 3 { fail realm.carry.Why { text: "INVALID_NODE" } }
+    capacity(f.nodes[index.to_u64()], target)
+}
+
+/// Read a separate deposit using its original discovery timestamp.
+fn available_one(node: Node, at: u64, now: u64) -> u32 fails { realm.carry.Why } {
+    let target = checked_one(node, at, now)?
+    capacity(node, target)
+}
+
+/// Cost, new location and return destination for the two-zone route.
+fn route(current: u32, previous: u32, destination: u32) -> (u32, u32, u32) {
+    let fare: u32 = if destination == previous { 0 } else { 50 }
+    (fare, destination, current)
+}
+
+fn travel(f: Field, now: u64, destination: u32, recovering: bool) -> Change fails { realm.carry.Why } {
+    validate(f, now)?
+    if destination > 1 { fail realm.carry.Why { text: "INVALID_ZONE" } }
+    if destination == f.zone { fail realm.carry.Why { text: "ALREADY_IN_ZONE" } }
+    if recovering { fail realm.carry.Why { text: "IS_RECOVERING" } }
+
+    let change = proposal(f)
+    let (fare, zone, previous) = route(f.zone, f.previous, destination)
+    change.spent = fare
+    change.field.previous = previous
+    change.field.zone = zone
+    if destination == 1 && f.discovered_at == 0 {
+        change.field.discovered_at = now
+        change.field.nodes = [Node { remaining: CAPACITY, decayed: 0 }; 3]
+    }
+    validate(change.field, now)?
+    change
+}
+
+fn roll_gems(seed: u32, actions: u32, chance: f64) -> (u32, u32) {
+    let word = seed
+    let drawn: u32 = 0
+    let found: u32 = 0
+    let scale: f64 = 4_294_967_296.0
+    while drawn < actions {
+        word = word.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
+        found += realm.rolls.hit(chance, fp(word) / scale)
+        drawn += 1
+    }
+    (word, found)
+}
+
+/// Award one batch. The caller owns the selected skill slot, which may
+/// belong to the workshop. Return both updated records and the two gains.
+fn award(
+    f: Field, now: u64, skill: Skill, before: u32, category: u32, raw: u32,
+) -> (Field, Skill, u32, u32) fails { realm.carry.Why } { award_with(f, now, skill, before, category, raw, fp(0))? }
+
+/// The same with a guild's bonus. It raises both gains, but the window still
+/// counts the gain before the bonus.
+fn award_with(
+    f: Field, now: u64, skill: Skill, before: u32, category: u32, raw: u32, extra: f64,
+) -> (Field, Skill, u32, u32) fails { realm.carry.Why } {
+    let f = f
+    // Translate both grant timestamps by the same offset. Only the UTC
+    // hour uses wall time. The stored reset is updated only on a reset.
+    let age = elapsed(skill.reset_at, now)?
+    if age > MAX_ELAPSED || skill.xp > MAX_PROGRESS || skill.window > MAX_PROGRESS || f.character_xp > MAX_PROGRESS || f.attributes > MAX_PROGRESS {
+        fail realm.carry.Why { text: "INVALID_STATE" }
+    }
+    let hour = (now / 3_600_000 % 24).to_u32()
+    // Every grant uses up one charge, even one that pays nothing.
+    let (raised, boost) = realm.shop.charge(f.boost)
+    let rank = level(f.character_xp)
+    let grant = realm.progression.grant(
+        category, skill.xp, before, skill.window, raw, 0, 0, f.character_xp, rank, f.attributes, 0, age, hour,
+    )
+    let gain = realm.guildworks.trained(grant.base_gain, extra, if raised { realm.shop.XP_PERCENT } else { 0 })
+    let own = realm.progression.compute_character(gain)
+    let limit = MAX_PROGRESS.to_u64()
+    let after = skill.xp.to_u64() + gain.to_u64()
+    let character = f.character_xp.to_u64() + own.to_u64()
+    let points = skill.points.to_u64() + realm.progression.level_from_xp(after).saturating_sub(before).to_u64()
+    let attributes = f.attributes.to_u64() + realm.progression.level_from_xp(character).saturating_sub(rank).to_u64()
+    if after > limit || grant.window_after > limit || points > limit || character > limit || attributes > limit {
+        fail realm.carry.Why { text: "PROGRESS_LIMIT" }
+    }
+    let updated = Skill {
+        xp: after.to_u32(), window: grant.window_after.to_u32(),
+        reset_at: if grant.reset == 0 { skill.reset_at } else { now }, points: points.to_u32(),
+    }
+    f.boost = boost
+    f.character_xp = character.to_u32()
+    f.attributes = attributes.to_u32()
+    (f, updated, gain, own)
+}
+
+fn gather(
+    f: Field, now: u64, index: u32, offer: u32, champion: bool, recovering: bool,
+) -> Change fails { realm.carry.Why } { gather_with_luck(f, now, index, offer, champion, recovering, 0)? }
+
+fn gather_with_luck(
+    f: Field, now: u64, index: u32, offer: u32, champion: bool, recovering: bool, luck: u32,
+) -> Change fails { realm.carry.Why } { gather_under(f, now, index, offer, champion, recovering, luck, fp(1), 0)? }
+
+/// A zone event above one raises the yield, even beyond what the node holds.
+/// One below makes every action cost more. A scroll adds its percentage to the
+/// yield of each action.
+fn gather_under(
+    f: Field, now: u64, index: u32, offer: u32, champion: bool, recovering: bool, luck: u32, event: f64,
+    scroll: u32,
+) -> Change fails { realm.carry.Why } {
+    gather_taxed(f, now, index, offer, champion, recovering, luck, event, untaxed(), scroll)?
+}
+
+/// As [`gather_under`], for a member of a guild.
+fn gather_taxed(
+    f: Field, now: u64, index: u32, offer: u32, champion: bool, recovering: bool, luck: u32, event: f64,
+    terms: Terms, scroll: u32,
+) -> Change fails { realm.carry.Why } {
+    let target = checked_decay(f, now)?
+    if recovering { fail realm.carry.Why { text: "IS_RECOVERING" } }
+    if index >= 3 { fail realm.carry.Why { text: "INVALID_NODE" } }
+    let i = index.to_u64()
+    let (change, updated) = gather_batch(f, now, i, f.nodes[i], target, offer, champion, luck, event, terms, scroll)?
+    change.field.nodes[i] = updated
+    validate(change.field, now)?
+    change
+}
+
+/// The host supplies a projected field and the deposit's original timestamp.
+/// On commit, replace just that deposit or remove it if remaining is zero.
+fn gather_one(
+    f: Field, now: u64, index: u32, node: Node, at: u64, offer: u32, champion: bool, recovering: bool,
+) -> (Change, Node) fails { realm.carry.Why } { gather_one_with_luck(f, now, index, node, at, offer, champion, recovering, 0)? }
+
+fn gather_one_with_luck(
+    f: Field, now: u64, index: u32, node: Node, at: u64, offer: u32, champion: bool, recovering: bool,
+    luck: u32,
+) -> (Change, Node) fails { realm.carry.Why } { gather_one_under(f, now, index, node, at, offer, champion, recovering, luck, fp(1), 0)? }
+
+/// As [`gather_under`], for one deposit.
+fn gather_one_under(
+    f: Field, now: u64, index: u32, node: Node, at: u64, offer: u32, champion: bool, recovering: bool,
+    luck: u32, event: f64, scroll: u32,
+) -> (Change, Node) fails { realm.carry.Why } {
+    gather_one_taxed(f, now, index, node, at, offer, champion, recovering, luck, event, untaxed(), scroll)?
+}
+
+/// As [`gather_taxed`], for one deposit.
+fn gather_one_taxed(
+    f: Field, now: u64, index: u32, node: Node, at: u64, offer: u32, champion: bool, recovering: bool,
+    luck: u32, event: f64, terms: Terms, scroll: u32,
+) -> (Change, Node) fails { realm.carry.Why } {
+    validate(f, now)?
+    let target = checked_one(node, at, now)?
+    if recovering { fail realm.carry.Why { text: "IS_RECOVERING" } }
+    if index >= 3 { fail realm.carry.Why { text: "INVALID_NODE" } }
+    let (change, updated) = gather_batch(f, now, index.to_u64(), node, target, offer, champion, luck, event, terms, scroll)?
+    validate(change.field, now)?
+    validate_node(updated, target)?
+    (change, updated)
+}
+
+fn gather_batch(
+    f: Field, now: u64, i: u64, node: Node, target: u32, offer: u32, champion: bool, luck: u32, event: f64,
+    terms: Terms, scroll: u32,
+) -> (Change, Node) fails { realm.carry.Why } {
+    // Zero stored units denote an absent row. Elapsed decay may instead
+    // exhaust a still-present node between visits.
+    if node.remaining == 0 { fail realm.carry.Why { text: "NOT_FOUND" } }
+    let remaining = capacity(node, target)
+    if remaining == 0 { fail realm.carry.Why { text: "NODE_DEPLETED" } }
+    if offer < 30 || offer > 95_040 { fail realm.carry.Why { text: "INVALID_TURNS" } }
+    if f.zone != 1 { fail realm.carry.Why { text: "WRONG_ZONE" } }
+
+    let skill = f.skills[i]
+    let before = level(skill.xp)
+    let base = fp(1) + fp(before - 1) * (fp(1) / fp(10))
+    let units = base * realm.guildworks.harvest(terms.harvest, scroll)
+    let units: f64 = if champion { units * (fp(11) / fp(10)) } else { units }
+    // The tax comes on top of the turns that work, so it lowers the offer.
+    let plan = realm.events.gather(realm.guildworks.lowered(offer, terms.tax), remaining, units, event)
+    if plan.actions == 0 {
+        fail realm.carry.Why { text: if terms.tax == 0 { "INSUFFICIENT_TURNS" } else { "TAXED_OFFER" } }
+    }
+    if plan.actions > CAPACITY || plan.spent > offer.to_u64() {
+        fail realm.carry.Why { text: "INVALID_STATE" }
+    }
+    let chance = realm.rolls.gem(before, 1, luck, if champion { 1 } else { 0 })
+    let (seed, gems) = roll_gems(f.seed, plan.actions, chance)
+    let material = f.stock[i].to_u64() + plan.quantity.to_u64()
+    let bonus = f.stock[i + 3].to_u64() + gems.to_u64()
+    if material > MAX_STOCK.to_u64() || bonus > MAX_STOCK.to_u64() {
+        fail realm.carry.Why { text: "STOCK_LIMIT" }
+    }
+
+    let (next, updated, skill_xp, character_xp) = award_with(f, now, skill, before, 1, plan.actions * 5, terms.training)?
+    next.stock[i] = material.to_u32()
+    next.stock[i + 3] = bonus.to_u32()
+    next.seed = seed
+    next.skills[i] = updated
+    let change = Change {
+        field: next, spent: realm.guildworks.raised(plan.spent.to_u32(), terms.tax), actions: plan.actions,
+        yielded: plan.quantity, raw: plan.raw, remaining: plan.remaining, gems, skill_xp, character_xp,
+        earned: 0,
+    }
+    (change, Node { remaining: plan.remaining, decayed: target })
+}
+
+/// Return remaining stock, new gold and earnings for a common backpack stack.
+fn sell_stack(
+    stock: u32, quantity: u32, base: u32, gold: u32,
+) -> (u32, u32, u32) fails { realm.carry.Why } {
+    if stock == 0 { fail realm.carry.Why { text: "NOT_FOUND" } }
+    if stock > MAX_STOCK || quantity > MAX_STOCK { fail realm.carry.Why { text: "INVALID_QUANTITY" } }
+    // Owned common stack, no equipment, stash, binding or durability.
+    let sale = realm.sales.sale(1, 0, 0, 0, base, 0, 65_536, 0, stock, quantity, 0, gold.to_u64())
+    if sale.status != 0 { fail realm.carry.Why { text: "INVALID_QUANTITY" } }
+    if sale.fits == 0 || sale.gold_after > MAX_GOLD.to_u64() {
+        fail realm.carry.Why { text: "GOLD_LIMIT" }
+    }
+    (sale.remaining, sale.gold_after.to_u32(), sale.earned.to_u32())
+}
+
+fn sell(f: Field, now: u64, item: u32, quantity: u32) -> Change fails { realm.carry.Why } {
+    validate(f, now)?
+    if f.zone != 0 { fail realm.carry.Why { text: "NOT_IN_TOWN" } }
+    if item >= 6 { fail realm.carry.Why { text: "INVALID_ITEM" } }
+    let i = item.to_u64()
+    let (remaining, gold, earned) = sell_stack(f.stock[i], quantity, 1, f.gold)?
+    let change = proposal(f)
+    change.field.stock[i] = remaining
+    change.field.gold = gold
+    change.earned = earned
+    validate(change.field, now)?
+    change
+}

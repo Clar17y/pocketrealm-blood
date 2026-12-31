@@ -1,0 +1,336 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.hand.pvp
+
+const DRAW: u32 = 0
+const WIN: u32 = 1
+const LOSS: u32 = 2
+
+// Both sides of a fight still stand.
+const OPEN: u32 = 3
+
+const LEVEL: u32 = 10
+const SCOUT: u32 = 100
+const SPAR: u32 = 200
+
+/// Fights and unread scouting notices that each member keeps.
+const FIGHTS: u32 = 100
+
+const NOTICES: u32 = 50
+const COOLDOWN: u64 = 21_600_000
+const REVENGE: u64 = 604_800_000
+
+fn fp(n: u32) -> f64 { n.to_f64() }
+
+fn frac(n: u32, d: u32) -> f64 { fp(n) / fp(d) }
+
+fn lower(own: u32) -> u32 {
+    let own = own.to_u64()
+    std.num.min(own * 3 / 4, own.saturating_sub(100)).to_u32()
+}
+
+fn upper(own: u32) -> u64 {
+    let own = own.to_u64()
+    std.num.max((own * 5 + 3) / 4, own + 100)
+}
+
+/// Whether a rating lies in the bracket after this many widening steps.
+fn close(own: u32, steps: u32, rating: u32) -> bool {
+    let span = 50 * steps.to_u64()
+    let rating = rating.to_u64()
+    if rating < lower(own).to_u64().saturating_sub(span) { return false }
+    if upper(own) + span < rating { return false }
+    true
+}
+
+fn tally(own: u32, steps: u32, ratings: [u32]) -> u32 {
+    if ratings.len() == 0 { 0 } else {
+        let rating = ratings[0]
+        let rest = ratings[1..]
+        let others = tally(own, steps, rest)
+        if close(own, steps, rating) { 1 + others } else { others }
+    }
+}
+
+fn reach(left: u32, steps: u32, own: u32, ratings: [u32]) -> u32 {
+    if left == 0 { return steps }
+    if tally(own, steps, ratings) < 10 { reach(left - 1, steps + 1, own, ratings) } else { steps }
+}
+
+/// How often the ladder widens for the ratings of all available opponents.
+fn widening(own: u32, ratings: [u32]) -> u32 {
+    if ratings.len() > 64 { return 0 }
+    reach(10, 0, own, ratings)
+}
+
+/// Until six hours after the attacker's last fight against this defender.
+fn waiting(last: u64, now: u64) -> bool { last != 0 && now < last + COOLDOWN }
+
+/// The opponent attacked during the last seven days, whoever won.
+fn owed(last: u64, now: u64) -> bool { last != 0 && now <= last + REVENGE }
+
+fn price(revenge: bool) -> u32 { if revenge { 250 } else { 500 } }
+
+/// Zero admits. Otherwise the number of the first failed check.
+fn scouting(site: bool, away: bool, down: bool, town: bool, known: bool, turns: u32) -> u32 {
+    if site { return 1 }
+    if away { return 2 }
+    if down { return 3 }
+    if !town { return 4 }
+    if !known { return 5 }
+    if turns < SCOUT { 6 } else { 0 }
+}
+
+fn challenger(site: bool, away: bool, same: bool, down: bool, hp: u32, town: bool, level: u32) -> u32 {
+    if site { return 1 }
+    if away { return 2 }
+    if same { return 3 }
+    if down { return 4 }
+    if hp == 0 { return 5 }
+    if !town { return 6 }
+    if level < LEVEL { 7 } else { 0 }
+}
+
+fn opponent(waits: bool, known: bool, level: u32, own: u32, rating: u32) -> u32 {
+    if waits { return 8 }
+    if !known { return 9 }
+    if level < LEVEL { return 10 }
+    if close(own, 0, rating) { 0 } else { 11 }
+}
+
+fn admission(first: u32, second: u32, turns: u32, cost: u32) -> u32 {
+    if first != 0 { return first }
+    if second != 0 { return second }
+    if turns < cost { 12 } else { 0 }
+}
+
+/// Everything the challenge service checks before it spends turns.
+@derive(Copy, Eq)
+struct Challenge {
+    site: bool,
+    away: bool,
+    same: bool,
+    down: bool,
+    hp: u32,
+    town: bool,
+    level: u32,
+    waits: bool,
+    known: bool,
+    target: u32,
+    own: u32,
+    rating: u32,
+    revenge: bool,
+    turns: u32,
+}
+
+fn challenge(c: Challenge) -> u32 {
+    admission(
+        challenger(c.site, c.away, c.same, c.down, c.hp, c.town, c.level),
+        opponent(c.waits, c.known, c.target, c.own, c.rating), c.turns, price(c.revenge),
+    )
+}
+
+fn sparring(friends: bool, down: bool, blocked: bool, turns: u32) -> u32 {
+    if !friends { return 1 }
+    if down { return 2 }
+    if blocked { return 3 }
+    if turns < SPAR { 4 } else { 0 }
+}
+
+fn score(outcome: u32) -> f64 { if outcome == WIN { fp(1) } else if outcome == DRAW { frac(1, 2) } else { fp(0) } }
+
+fn expected(own: u32, other: u32) -> f64 {
+    let exponent = (fp(other) - fp(own)) / fp(400)
+    let odds = realm.power.evaluate(realm.power.key_bits(fp(10)), realm.power.key_bits(exponent))
+    fp(1) / (fp(1) + odds)
+}
+
+/// Points for and against the attacker. At most one of them is positive.
+fn points(outcome: u32, own: u32, other: u32) -> (u32, u32) {
+    let score = realm.shared.hand.pvp.score(outcome)
+    let chance = expected(own, other)
+    // f64::round takes halves away from zero, so a loss rounds down instead.
+    let up: u32 = (fp(32) * (score - chance)).round().to_u32()
+    let down: u32 = (fp(32) * (chance - score) - frac(1, 2)).ceil().to_u32()
+    (std.num.min(up, 32), std.num.min(down, 32))
+}
+
+/// New ratings of attacker and defender.
+fn ratings(own: u32, other: u32, up: u32, down: u32) -> (u32, u32) {
+    (own.saturating_add(up).saturating_sub(down), other.saturating_sub(up).saturating_add(down))
+}
+
+/// The same result from the other side.
+fn mirrored(outcome: u32) -> u32 { if outcome == WIN { LOSS } else if outcome == LOSS { WIN } else { DRAW } }
+
+@derive(Copy, Eq)
+struct Standing {
+    rating: u32,
+    wins: u32,
+    losses: u32,
+    draws: u32,
+    streak: u32,
+    best_streak: u32,
+    best_rating: u32,
+}
+
+const NEW: Standing = Standing { rating: 1000, wins: 0, losses: 0, draws: 0, streak: 0, best_streak: 0, best_rating: 1000 }
+
+/// Enter one result from this member's side together with the new rating.
+fn enter(s: Standing, outcome: u32, rating: u32) -> Standing {
+    let streak: u32 = if outcome == DRAW { s.streak } else if outcome == WIN { s.streak.saturating_add(1) } else { 0 }
+    Standing {
+        rating, wins: if outcome == WIN { s.wins.saturating_add(1) } else { s.wins },
+        losses: if outcome == LOSS { s.losses.saturating_add(1) } else { s.losses },
+        draws: if outcome == DRAW { s.draws.saturating_add(1) } else { s.draws }, streak,
+        best_streak: std.num.max(s.best_streak, streak), best_rating: std.num.max(s.best_rating, rating),
+    }
+}
+
+/// Whether the original request survives to give quest and achievement credit.
+fn credited(outcome: u32) -> bool { outcome != WIN }
+
+// Single steps of a fight. Module fight puts them in order.
+
+/// The attacker also acts first on equal initiative.
+fn leads(speed: u32, other: u32, seed: u32) -> bool {
+    let mine = realm.wilds.next(seed)
+    let theirs = realm.wilds.next(mine)
+    let own = realm.wilds.roll(1, 20, mine).to_u64() + speed.to_u64()
+    realm.wilds.roll(1, 20, theirs).to_u64() + other.to_u64() <= own
+}
+
+fn pay(pool: f64, cost: u32, overdraw: bool) -> f64 {
+    let left = pool - fp(cost)
+    if overdraw { left } else { fp(0).max(left) }
+}
+
+fn potion(action: u32) -> bool { action >= 6 && action < 12 }
+
+fn usable(action: u32, other: u32) -> u32 { realm.tactics.fallback(action, other, potion(action)) }
+
+/// The first two fields are for the log only.
+@derive(Copy)
+struct Blow { face: u32, sample: f64, raw: u32, damage: u32, critical: u32, last: u32 }
+
+fn land(a: (u32, u32, u32, u32, u32, u32, f64, bool, f64, f64), face: u32, sample: f64, word: u32) -> Blow {
+    let blow = realm.wilds.next(word)
+    let last = realm.wilds.next(blow)
+    let luck = realm.wilds.draw(last)
+    let raw = realm.tactics.scale(realm.wilds.roll(a.2, a.3, blow), a.4, a.6)
+    let hit = realm.damage.mitigate_scaled_with_bonuses(raw, a.5, luck, a.8, a.9)
+    Blow {
+        face, sample, raw, last, damage: if a.7 { realm.wilds.guarded(hit) } else { hit },
+        critical: realm.damage.compute_critical(a.8, luck),
+    }
+}
+
+fn chance(accuracy: u32, avoid: u32) -> f64 {
+    realm.curves.chance(0, realm.power.key_bits(fp(accuracy)), realm.power.key_bits(fp(avoid))).value
+}
+
+fn strike(a: (u32, u32, u32, u32, u32, u32, f64, bool, f64, f64), seed: u32) -> Blow {
+    let die = realm.wilds.next(seed)
+    let face = realm.wilds.roll(1, 20, die)
+    if face == 1 { return Blow { face, sample: fp(1), raw: 0, damage: 0, critical: 0, last: die } }
+    if face == 20 { return land(a, face, fp(0), die) }
+    let check = realm.wilds.next(die)
+    let sample = realm.wilds.draw(check)
+    if sample < chance(a.0, a.1) { land(a, face, sample, check) } else {
+        Blow { face, sample, raw: 0, damage: 0, critical: 0, last: check }
+    }
+}
+
+fn tick(amount: u32, armour: u32) -> u32 {
+    // A draw of one never lands a critical hit.
+    realm.damage.mitigate_scaled(amount, armour, fp(1))
+}
+
+fn wound(h: (u32, u32), hit: u32) -> (u32, u32) { (h.0.saturating_sub(hit), h.1 + hit.saturating_sub(h.0)) }
+
+fn mend(cap: u32, h: (u32, u32), amount: u32) -> (u32, u32) { (std.num.min(cap, h.0 + amount.saturating_sub(h.1)), h.1.saturating_sub(amount)) }
+
+fn verdict(mine: u32, theirs: u32) -> u32 {
+    if mine == 0 { if theirs == 0 { DRAW } else { LOSS } } else if theirs == 0 { WIN } else { OPEN }
+}
+
+/// How an attacker without HP gets away, and with how much.
+fn escape(evasion: u32, level: u32, cap: u32, draw: f64) -> (bool, u32) {
+    // Only the chance is shared. That kernel's own outcome allows a knockout.
+    let chance = realm.escape.defeat(evasion, level, cap, 0, draw).chance
+    let clean = frac(4, 5) * (fp(1) - chance) <= draw
+    if !clean { return (false, 1) }
+    let hp: u32 = (fp(cap) * frac(3, 20)).to_u32()
+    (true, std.num.max(hp, 1))
+}
+
+/// The attacker's pools after a challenge, then the hits dealt and taken by
+/// the attacker and by the defender. An escape leaves `saved` HP.
+fn remains(
+    hp: u32, saved: u32, stamina: f64, mana: f64, mine: u32, theirs: u32,
+) -> ((u32, u32, u32), (u32, u32), (u32, u32)) {
+    let hp: u32 = if hp == 0 { saved } else { hp }
+    ((hp, stamina.to_u32(), mana.to_u32()), (mine, theirs), (theirs, mine))
+}
+
+/// What a challenge leaves behind.
+@derive(Copy)
+struct Aftermath {
+    /// Whether an attacker without HP got away unhurt.
+    clean: Option<bool>,
+    /// The attacker's HP, stamina and mana in whole points. The defender keeps
+    /// all of its own.
+    pools: [u32; 3],
+    /// Hits dealt and taken by each side, which wear its gear.
+    hits: [(u32, u32); 2],
+    /// The last word drawn.
+    seed: u32,
+}
+
+/// The step from a fight to both campaigns. The level is the defender's.
+fn aftermath(
+    f: realm.shared.hand.pvp.fight.Fight, attacker: realm.shared.hand.pvp.fight.Loadout, level: u32,
+) -> Aftermath fails { realm.carry.Why } {
+    let (clean, saved, seed): (Option<bool>, u32, u32) = if f.hp[0] != 0 { (.None, 0, f.seed) } else {
+        let word = realm.wilds.next(f.seed)
+        let (clean, hp) = escape(
+            attacker.stats.evasion, level, (realm.shared.hand.pvp.fight.fighter(attacker)?).hp,
+            realm.wilds.draw(word),
+        )
+        (.Some(clean), hp, word)
+    }
+    let pair = remains(f.hp[0], saved, f.stamina[0], f.mana[0], f.hits[0], f.hits[1])
+    let hp = pair.0.0
+    let stamina = pair.0.1
+    let mana = pair.0.2
+    let mine = pair.1
+    let theirs = pair.2
+    Aftermath { clean, pools: [hp, stamina, mana], hits: [mine, theirs], seed }
+}
+
+/// Count this member's newer fights. The other side decides for itself.
+fn kept(newer: u32) -> bool { newer < FIGHTS }
+
+fn pages(total: u32) -> u32 { std.num.max((total.to_u64() + 9) / 10, 1).to_u32() }
+
+/// Gear, attributes and combat levels, added as a scouting report does.
+fn might(gear: realm.outfit.Stats, s: realm.attributes.Stats, melee: u32, form: realm.styles.Form) -> u32 {
+    let parts: [u32; 17] = [
+        gear.attack, gear.ranged_power, gear.magic_power, gear.armour, gear.magic_defence, gear.health,
+        gear.dodge, gear.accuracy, s.vitality, s.strength, s.dexterity, s.intelligence, s.luck, s.evasion,
+        melee, form.ranged, form.magic,
+    ]
+    let sum: u32 = 0
+    for part in parts { sum = sum.saturating_add(part) }
+    sum
+}
+
+/// Normal actions that attack, defend and support. Conditions do not count.
+fn breakdown(slots: [realm.rotations.Slot]) -> [u32; 3] {
+    let counts: [u32; 3] = [0; 3]
+    for slot in slots {
+        let .Some(action) = realm.rotations.data.action(slot.normal) else { continue }
+        let at: u64 = if action.category == "offensive" { 0 } else if action.category == "defensive" { 1 } else { 2 }
+        counts[at] = counts[at].saturating_add(1)
+    }
+    counts
+}

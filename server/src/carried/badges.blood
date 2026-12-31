@@ -1,0 +1,212 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.badges
+
+const NONE: u32 = 155
+const METRICS: u64 = 55
+
+@derive(Eq)
+struct Definition {
+    id: str,
+    category: str,
+    title: str,
+    description: str,
+    flavor: str,
+    honor: str,
+    style: str,
+    threshold: u32,
+    tier: u32,
+    secret: bool,
+    metric: u32,
+    points: u32,
+    turns: u32,
+    item: u32,
+}
+
+@derive(Copy, Eq)
+struct Book { at: [u64; 155], claimed: [bool; 155], active: u32 }
+
+const EMPTY: Book = Book { at: [0; 155], claimed: [false; 155], active: NONE }
+
+@derive(Copy, Eq)
+struct Chain { id: u32, current: u32, total: u32, completed: u32 }
+
+fn visible(d: Definition, owned: bool) -> Definition {
+    let shown = d.clone()
+    if !owned {
+        if d.secret {
+            shown.title = "???"
+            shown.description = "???"
+        }
+        shown.flavor = ""
+        shown.honor = ""
+        shown.style = ""
+    }
+    shown.clone()
+}
+
+fn clamp(value: u64, threshold: u32) -> u32 { if value >= threshold.to_u64() { threshold } else { value.to_u32() } }
+
+fn progress(d: Definition, values: [u64; 55]) -> u32 {
+    if d.metric >= 55 { return 0 }
+    clamp(values[d.metric.to_u64()], d.threshold)
+}
+
+fn fresh(at: u64, subscribed: bool, value: u64, threshold: u32) -> bool { at == 0 && subscribed && value >= threshold.to_u64() }
+
+/// The caller supplies the event mask. Comparison fixtures can exercise
+/// producers that do not exist in the local game.
+fn check(mut b: Book, values: [u64; 55], mask: u64, now: u64) -> Vec<u32> {
+    let added: Vec<u32> = []
+    if now == 0 { return added }
+    for id in 0..realm.badges.data.COUNT {
+        let i = id.to_u64()
+        if b.at[i] != 0 { continue }
+        if realm.badges.data.definition(id) is .Some(d) {
+            if d.metric >= 55 { continue }
+            let subscribed = mask & (1u64 << d.metric) != 0
+            if fresh(b.at[i], subscribed, values[d.metric.to_u64()], d.threshold) {
+                b.at[i] = now
+                added.push(id)
+            }
+        }
+    }
+    added
+}
+
+fn priority(at: u64, claimed: bool, reward: bool) -> u32 { if at == 0 { 1 } else if reward && !claimed { 0 } else { 2 } }
+
+fn has_reward(d: Definition) -> bool { d.points != 0 || d.turns != 0 || d.item != 0 }
+
+fn rank(b: Book, id: u32) -> u32 {
+    let reward: bool = match realm.badges.data.definition(id) {
+        .Some(d) => has_reward(d)
+        .None => false
+    }
+    priority(b.at[id.to_u64()], b.claimed[id.to_u64()], reward)
+}
+
+fn unclaimed(b: Book) -> u32 {
+    let count: u32 = 0
+    for id in 0..realm.badges.data.COUNT { if rank(b, id) == 0 { count = count.saturating_add(1) } }
+    count
+}
+
+// Scan in the generated stable (tier ?? threshold) order. Only completed,
+// settled entries tie in favor of the later member.
+fn prefer(best: u32, next: u32) -> bool { best == 2 || next < best }
+
+fn chains(b: Book) -> Vec<Chain> {
+    let result: Vec<Chain> = []
+    for group in 0..realm.badges.data.GROUPS {
+        let (ids, total) = realm.badges.data.group(group)
+        let chain = Chain { id: NONE, current: 0, total, completed: 0 }
+        let best: u32 = 2
+        for pos in 0..total {
+            let id = ids[pos.to_u64()]
+            if id >= realm.badges.data.COUNT { continue }
+            let next = rank(b, id)
+            if next != 1 { chain.completed = chain.completed.saturating_add(1) }
+            if prefer(best, next) {
+                chain.id = id
+                chain.current = pos + 1
+                best = next
+            }
+        }
+        result.push(chain)
+    }
+    result
+}
+
+fn title_status(id: u32, named: bool, at: u64) -> u32 { if id == NONE { 0 } else if !named { 1 } else if at == 0 { 2 } else { 0 } }
+
+fn title(b: Book, id: u32) -> u32 {
+    let named: bool = match realm.badges.data.definition(id) {
+        .Some(d) => d.honor != ""
+        .None => false
+    }
+    let at: u64 = if id < realm.badges.data.COUNT { b.at[id.to_u64()] } else { 0 }
+    title_status(id, named, at)
+}
+
+fn select(mut b: Book, id: u32) fails { realm.carry.Why } {
+    match title(b, id) {
+        0 => ()
+        1 => fail realm.carry.Why { text: "NO_TITLE_REWARD" }
+        _ => fail realm.carry.Why { text: "NOT_UNLOCKED" }
+    }
+    b.active = id
+}
+
+fn claim_status(at: u64, claimed: bool) -> u32 { if at == 0 { 1 } else if claimed { 2 } else { 0 } }
+
+/// The original service consumes even a rewardless claim. The local caller
+/// commits only a fulfilled reward together with this mutation.
+fn claim(mut b: Book, id: u32) -> Definition fails { realm.carry.Why } {
+    if id >= realm.badges.data.COUNT { fail realm.carry.Why { text: "NOT_FOUND" } }
+    let d: Definition = match realm.badges.data.definition(id) {
+        .Some(d) => d.clone()
+        .None => fail realm.carry.Why { text: "NOT_FOUND" }
+    }
+    let i = id.to_u64()
+    match claim_status(b.at[i], b.claimed[i]) {
+        0 => ()
+        1 => fail realm.carry.Why { text: "NOT_UNLOCKED" }
+        _ => fail realm.carry.Why { text: "ALREADY_CLAIMED" }
+    }
+    b.claimed[i] = true
+    d.clone()
+}
+
+fn prestige_id(product: u32) -> u32 { if product == 16 { 153 } else if product == 17 { 154 } else { NONE } }
+
+fn prestige(mut b: Book, product: u32, now: u64) -> u32 fails { realm.carry.Why } {
+    let id = prestige_id(product)
+    if id >= realm.badges.data.COUNT { fail realm.carry.Why { text: "SHOP_ITEM_NOT_FOUND" } }
+    if b.at[id.to_u64()] == 0 {
+        if now == 0 { fail realm.carry.Why { text: "CLOCK_RANGE" } }
+        b.at[id.to_u64()] = now
+    }
+    id
+}
+
+/// Metric 15 has no source. Metric 16 counts salvaged gear.
+/// Metric 17 counts beaten world bosses, 18 Arena wins and 19 the best streak
+/// there. 20 to 23 follow the guild and 24 to 27 count casino play.
+/// 28 is graduation and 29 to 35 count weekly crowns by group of rankings.
+fn local(metric: u32) -> bool { metric < 15 || metric >= 16 && metric < 55 }
+
+/// A displayed counter can reach a threshold before its first subscription.
+/// Validate recorded awards without inferring any from the counters alone.
+fn valid(b: Book, values: [u64; 55], started: u64, updated: u64) -> bool { recorded(b, values, started, updated, false, false) }
+
+/// The application additionally requires the separate payment history.
+fn valid_paid(b: Book, values: [u64; 55], started: u64, updated: u64) -> bool { recorded(b, values, started, updated, true, false) }
+
+/// Each claimed item also needs a matching, durable delivery record.
+fn valid_delivered(b: Book, values: [u64; 55], started: u64, updated: u64) -> bool { recorded(b, values, started, updated, true, true) }
+
+fn recorded(b: Book, values: [u64; 55], started: u64, updated: u64, points: bool, gear: bool) -> bool {
+    if started < 946_684_800_000 || started > updated || updated >= 4_102_444_800_000 || title(b, b.active) != 0 {
+        return false
+    }
+    for id in 0..realm.badges.data.COUNT {
+        let i = id.to_u64()
+        let at = b.at[i]
+        if at == 0 {
+            if b.claimed[i] { return false }
+            continue
+        }
+        if at < started || at > updated { return false }
+        let d: Definition = match realm.badges.data.definition(id) {
+            .Some(d) => d.clone()
+            .None => return false
+        }
+        if b.claimed[i] && d.turns == 0 && (!points || d.points == 0) && (!gear || d.item == 0) {
+            return false
+        }
+        if id != prestige_id(16) && id != prestige_id(17) {
+            if !local(d.metric) || progress(d, values) != d.threshold { return false }
+        }
+    }
+    true
+}

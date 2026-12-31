@@ -1,0 +1,98 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.api.heads.combat
+
+fn get_logs(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let query = realm.api.check.Fields.new(call.query)
+    let page = realm.api.heads.page(mut query)
+    let page_size = realm.api.heads.page_size(mut query)
+    let outcome: Option<str> = match query.at("outcome").given() {
+        .Some(it) => .Some(it.one_of(mut query, ["victory", "defeat", "fled"]))
+        .None => .None
+    }
+    let source: Option<str> = match query.at("source").given() {
+        .Some(it) => .Some(it.one_of(
+            mut query,
+            ["zone_combat", "encounter_site", "encounter_site_room", "exploration_ambush", "travel_ambush"],
+        ))
+        .None => .None
+    }
+    let zone_id: Option<str> = match query.at("zoneId").given() {
+        .Some(it) => .Some(it.text(mut query).uuid(mut query).get())
+        .None => .None
+    }
+    let mob_template_id: Option<str> = match query.at("mobTemplateId").given() {
+        .Some(it) => .Some(it.text(mut query).uuid(mut query).get())
+        .None => .None
+    }
+    let sort: str = match query.at("sort").given() {
+        .Some(it) => it.one_of(mut query, ["recent", "xp"])
+        .None => "recent"
+    }
+    let search: Option<str> = match query.at("search").given() {
+        .Some(it) => .Some(it.text(mut query).trim().least(mut query, 1).most(mut query, 64).get())
+        .None => .None
+    }
+    query.end()?
+    .Logs {
+        page, page_size, outcome: move outcome, source: move source, zone_id: move zone_id,
+        mob_template_id: move mob_template_id, sort: move sort, search: move search,
+    }
+}
+
+fn get_sites(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let query = realm.api.check.Fields.new(call.query)
+    let zone_id: Option<str> = match query.at("zoneId").given() {
+        .Some(it) => .Some(it.text(mut query).uuid(mut query).get())
+        .None => .None
+    }
+    let mob_family_id: Option<str> = match query.at("mobFamilyId").given() {
+        .Some(it) => .Some(it.text(mut query).uuid(mut query).get())
+        .None => .None
+    }
+    let sort: str = match query.at("sort").given() {
+        .Some(it) => it.one_of(mut query, ["recent", "danger"])
+        .None => "danger"
+    }
+    let page = realm.api.heads.page(mut query)
+    let page_size = realm.api.heads.page_size(mut query)
+    query.end() ?? fail realm.api.refusal(400, "INVALID_QUERY", "Invalid encounter site query parameters")
+    .Sites { zone_id: move zone_id, mob_family_id: move mob_family_id, sort: move sort, page, page_size }
+}
+
+fn post_sites_abandon(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let zone_id: Option<str> = match body.at("zoneId").given() {
+        .Some(it) => .Some(it.text(mut body).uuid(mut body).get())
+        .None => .None
+    }
+    body.end()?
+    .Abandon { zone_id: move zone_id }
+}
+
+fn site(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let id = site_id(call)?
+    .Id { id: move id }
+}
+
+fn post_sites_id_round(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let id = site_id(call)?
+    let body = realm.api.check.Fields.new(call.body)
+    let action: Option<str> = match body.at("action").given() {
+        .Some(it) => .Some(it.one_of(mut body, ["template"]))
+        .None => .None
+    }
+    let target_mob_slot: Option<f64> = match body.at("targetMobSlot").given() {
+        .Some(it) => .Some(it.whole(mut body).get())
+        .None => .None
+    }
+    body.end()?
+    .SiteRound { id: move id, action: move action, target_mob_slot }
+}
+
+// The site routes parse a string directly. Its error path is empty.
+fn site_id(call: realm.api.Call) -> str fails { realm.api.Refusal } {
+    let id = realm.api.heads.address(call, "id")
+    if realm.api.text.is_uuid(id) { id } else {
+        fail realm.api.refusal(400, "VALIDATION_ERROR", ": Invalid uuid")
+    }
+}

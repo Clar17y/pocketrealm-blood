@@ -1,0 +1,486 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.office.wheel
+
+const CURRENT: Vec<u8> = b"roulette:current_round"
+const RESOLVED: Vec<u8> = b"roulette:resolved_round"
+const PHASE: Vec<u8> = b"roulette:last_phase"
+
+/// Shows a result, but only while the table still has its round. Otherwise a newer one has begun.
+const SHOW: Vec<u8> = b"if redis.call('GET',KEYS[1])==ARGV[1] then redis.call('SET',KEYS[2],ARGV[2],'EX',5); redis.call('DEL',KEYS[1]); redis.call('SET',KEYS[3],'result','EX',70); return 1 end return 0"
+
+/// A page can spend the whole phase fetching bets. Check both the round and the phase it saw.
+const ANNOUNCE: Vec<u8> = b"local current=redis.call('GET',KEYS[1]); if current~=ARGV[1] and (current or ARGV[2]=='' or redis.call('GET',KEYS[2])~=ARGV[2]) then return 0 end; if (redis.call('GET',KEYS[3]) or '')~=ARGV[3] then return 0 end; redis.call('SET',KEYS[3],ARGV[4],'EX',70); return 1"
+
+/// Removes a text that names no round, unless somebody has just replaced it.
+const CLEAR: Vec<u8> = b"if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0"
+
+/// A draw at second 60 on a clock one second ahead leaves five seconds to commit.
+const LAST_SAVE_MS: i64 = 54_000
+
+/// Milliseconds between the looks of a visitor while another server draws, 3 seconds together. Most draws end in the first.
+const PAUSES: [u64; 9] = [50, 100, 150, 300, 480, 480, 480, 480, 480]
+
+/// After this many looks the draw is slow, or its server is gone. A waiting visitor holds a worker that others need,
+/// so then only a few may stay.
+const SHORT: u64 = 3
+
+const CHAIRS: u64 = 2
+
+/// A round, with the start that all servers count from.
+@derive(Eq)
+struct Round { id: str, started: i64 }
+
+fn Round.age(me: Round, now: i64) -> i64 { std.num.max(now.saturating_sub(me.started), 0) }
+
+fn Round.phase(me: Round, now: i64) -> u32 { realm.parts.office.pure.wheel_phase(me.age(now).unsigned_abs(), false, 0) }
+
+/// Whether Redis names the phase that our clock reaches within a second. The clock of another server may be that much
+/// faster, and the phase never goes back.
+fn Round.is_ahead(me: Round, now: i64, last: Option<Vec<u8>>) -> bool {
+    last == .Some(
+        realm.carry.list(realm.carry.bytes(realm.parts.office.casino.phase_name(me.phase(now.saturating_add(1_000))))),
+    )
+}
+
+/// Whether a bet that is saved now might miss the draw.
+fn Round.too_late(me: Round, now: i64) -> bool { me.age(now) >= LAST_SAVE_MS }
+
+/// The text of `current_round`, or with a number that of `resolved_round`, as the original writes it.
+fn Round.text(me: Round, result: Option<i32>) -> str {
+    let value: realm.json.Json = .Object([("roundId", .Text(me.id.clone())), ("startedAt", .Number(me.started.to_f64()))])
+    if result is .Some(number) {
+        realm.parts.office.append(mut value, "result", .Number(number.to_f64()))
+    }
+    realm.parts.encode(value)
+}
+
+fn Round.read(text: [u8]) -> Option<(Round, Option<i32>)> {
+    // Nobody writes more than an ID and two numbers.
+    if text.len() > 1_000 { return .None }
+    let value = realm.json.read(text)?
+    let (.Some(.Text(id)), .Some(.Number(started))) = (value.get("roundId").cloned(), value.get("startedAt").cloned()) else { return .None }
+    // The last moment that a date of JavaScript can hold.
+    if !(started >= 0.0 && started <= 8.64e15) { return .None }
+    let result: Option<i32> = match value.get("result") {
+        .Some(.Number(number)) if number >= 0.0 && number <= 36.0 => .Some(number.to_i32())
+        _ => .None
+    }
+    .Some((Round { id: id.clone(), started: started.to_i64() }, result))
+}
+
+fn Draw.public(me: Draw) -> bool { me.table.is_some() }
+
+/// What `enter` leaves for the transaction.
+enum Plan { Bet(Round), Draw(Draw) }
+
+/// Where a visitor finds the wheel.
+@derive(Eq)
+enum Seat {
+    Running(Round),
+    Over(Round, i32),
+    /// It is time to draw, and this server has the lock. With the exact text of `current_round`.
+    Ours(Round, Vec<u8>),
+    /// Another server draws and has not finished in time.
+    Taken,
+}
+
+/// What Redis says about the table.
+struct Table { current: Option<Vec<u8>>, shown: Option<Vec<u8>>, phase: Option<Vec<u8>> }
+
+fn look(store: realm.link.Store) -> Table needs { realm.link.Redis } fails { realm.works.Failure } {
+    let .List(items) = try {
+        store.ask(
+            [b"MGET", realm.carry.list(CURRENT), realm.carry.list(RESOLVED), realm.carry.list(PHASE)],
+            realm.link.PATIENCE,
+        )?
+    } catch { e => fail realm.waits.away(e) } else { fail realm.waits.away(realm.link.Away {}) }
+    let list: Vec<Option<Vec<u8>>> = []
+    for item in move items {
+        list.push(match move item {
+            .Text(text) => .Some(move text)
+            _ => .None
+        })
+    }
+    let texts = realm.carry.walk(move list)
+    Table {
+        current: match texts.next() {
+            .Some(x) => x
+            .None => .None
+        },
+        shown: match texts.next() {
+            .Some(it) => it
+            .None => .None
+        },
+        phase: match texts.next() {
+            .Some(x2) => x2
+            .None => .None
+        },
+    }
+}
+
+fn take(store: realm.link.Store, id: str) -> bool needs { realm.link.Redis } fails { realm.works.Failure } {
+    try { realm.waits.claim(store, realm.carry.bytes("roulette:lock:$id"), b"1", 30)? } catch { e => fail realm.waits.away(e) }
+}
+
+/// True for the one who changes the phase, and only that one announces it.
+fn change_phase(
+    store: realm.link.Store, round: Round, result: Option<i32>, last: Option<Vec<u8>>, phase: str,
+) -> bool needs { realm.link.Redis } {
+    if last == .Some(realm.carry.list(realm.carry.bytes(phase))) { return false }
+    let current = round.text(.None)
+    let shown: str = match result {
+        .Some(number) => round.text(.Some(number))
+        .None => ""
+    }
+    (try store.ask(
+        [
+            b"EVAL", realm.carry.list(ANNOUNCE), b"3", realm.carry.list(CURRENT), realm.carry.list(RESOLVED),
+            realm.carry.list(PHASE), realm.carry.list(realm.carry.bytes(current)),
+            realm.carry.list(realm.carry.bytes(shown)), last.clone() ?? [],
+            realm.carry.list(realm.carry.bytes(phase)),
+        ],
+        realm.link.PATIENCE,
+    )) == .Ok(.Number(1))
+}
+
+/// The round of a visitor, and the last phase. Begins one if there is none, and takes the lock if it is time to draw.
+fn find(
+    store: realm.link.Store, mut rounds: realm.works.Tx, now: i64,
+) -> (Seat, Option<Vec<u8>>)
+    needs { realm.link.Redis, realm.parts.office.wheel.Chairs, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Clock, std.sys.Random } fails { realm.works.Failure } {
+    let whole = look(store)?
+    let named: Option<(Round, Option<i32>)> = match whole.current {
+        .Some(x) => match Round.read(x) {
+            .Some(it) => .Some(move it)
+            .None => .None
+        }
+        .None => .None
+    }
+    let over: Option<(Round, Option<i32>)> = match whole.shown {
+        .Some(item) => match Round.read(item) {
+            .Some(x2) => .Some(move x2)
+            .None => .None
+        }
+        .None => .None
+    }
+    let seat: Seat = match (move named, move over) {
+        (.Some((round, _)), _) if round.phase(now) != 3 => .Running(move round)
+        (_, .Some((round, .Some(result)))) => .Over(move round, result)
+        (.Some((round, _)), _) => if take(store, round.id)? {
+            .Ours(move round, move whole.current ?? [])
+        } else { wait(mut rounds, move round)? }
+        (.None, _) => {
+            if whole.current is .Some(text) {
+                let _ = try {
+                    store.ask(
+                        [b"EVAL", realm.carry.list(CLEAR), b"1", realm.carry.list(CURRENT), text.clone()], realm.link.PATIENCE,
+                    )?
+                } catch { e => fail realm.waits.away(e) }
+            }
+            open(store, mut rounds, now)?
+        }
+    }
+    (move seat, move whole.phase)
+}
+
+fn open(
+    store: realm.link.Store, mut rounds: realm.works.Tx, now: i64,
+) -> Seat
+    needs { realm.link.Redis, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Failure } {
+    let round = rounds_begin(mut rounds)?
+    let text = round.text(.None)
+    // If the answer is lost, Redis may name this row. So it stays, and at worst it is a round without bets.
+    if (try { realm.waits.claim(store, CURRENT, realm.carry.bytes(text), 70)? } catch { e => fail realm.waits.away(e) }) {
+        return .Running(move round)
+    }
+    // Somebody was faster. Nobody has heard of our row, so it has no bets.
+    rounds_discard(mut rounds, round.id)?
+    match (match (look(store)?).current {
+        .Some(x) => match Round.read(x) {
+            .Some(it) => Option<(Round, Option<i32>)>.Some(move it)
+            .None => Option<(Round, Option<i32>)>.None
+        }
+        .None => Option<(Round, Option<i32>)>.None
+    }) {
+        .Some((other, _)) if other.phase(now) != 3 => .Running(move other)
+        _ => fail realm.works.Failure.new(.Busy, "wheel", "")
+    }
+}
+
+/// The first of these rounds that this server may draw. Without rounds it asks Redis nothing.
+fn pick(
+    store: realm.link.Store, move due: Vec<Round>, now: i64,
+) -> Option<Draw> needs { realm.link.Redis } fails { realm.works.Failure } {
+    if due.is_empty() { return .None }
+    let whole = look(store)?
+    let named: Option<(Round, Option<i32>)> = match whole.current {
+        .Some(x) => match Round.read(x) {
+            .Some(it) => .Some(move it)
+            .None => .None
+        }
+        .None => .None
+    }
+    for round in move due {
+        let round = move round
+        let table: Option<Vec<u8>> = .None
+        if (match named {
+            .Some((other, rest)) => if other.id == round.id { Option<(Round, Option<i32>)>.Some((other.clone(), rest)) } else { Option<(Round, Option<i32>)>.None }
+            .None => Option<(Round, Option<i32>)>.None
+        }) is .Some((other, _)) {
+            // Everybody counts from the start that Redis names. It can be a little later than that of the row.
+            if other.phase(now) != 3 { continue }
+            round = other.clone()
+            table = whole.current.clone()
+        }
+        if take(store, round.id)? { return .Some(Draw.new(move round, move table, whole.phase)) }
+    }
+    .None
+}
+
+// Rounds that nobody has drawn, although they have bets. The original forgets one whenever a newer round takes its place.
+// A whole day is looked through, for example after Redis or all servers were away.
+fn due(mut desk: realm.works.Tx) -> Vec<Round> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let now = realm.waits.time(desk)
+    let rows = desk.ask(
+        "SELECT r.id, (extract(epoch from r.started_at)*1000)::bigint FROM roulette_rounds r\n        WHERE r.resolved_at IS NULL AND r.result IS NULL\n        AND r.started_at <= timestamp 'epoch' + ($1::bigint - 60000) * interval '1 ms'\n        AND r.started_at > timestamp 'epoch' + $2::bigint * interval '1 ms'\n        AND EXISTS (SELECT 1 FROM roulette_bets b WHERE b.round_id=r.id) ORDER BY r.started_at LIMIT 5",
+        [.Some("$now"), .Some("${now.saturating_sub(realm.parts.office.admin.MS_PER_DAY)}")],
+    )?
+    realm.rows.common.map_rows(rows, { row =>
+        try {
+            Round {
+                id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+                started: realm.rows.common.big(row, 1)? ?? fail .BadRow,
+            }
+        }
+    })?
+}
+
+fn rounds_begin(mut me: realm.works.Tx) -> Round
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Failure } {
+    let made = try realm.rows.common.create(realm.rows.quests.roulette_rounds.RouletteRound.default(), mut me, [])
+    {
+        let row = realm.waits.said(me, move made)?
+        Round { id: move row.id, started: row.started_at }
+    }
+}
+
+fn rounds_discard(mut me: realm.works.Tx, id: str)
+    needs { realm.sql.Database } fails { realm.works.Failure } {
+    let gone = try me.ask("DELETE FROM roulette_rounds WHERE id=$1::text", [.Some(id.clone())])
+    {
+        let _ = realm.waits.said(me, move gone)?
+        ()
+    }
+}
+
+fn rounds_result(mut me: realm.works.Tx, id: str) -> Option<i32>
+    needs { realm.sql.Database } fails { realm.works.Failure } {
+    let found = try {
+        let rows = me.ask("SELECT result FROM roulette_rounds WHERE id=$1::text", [.Some(id.clone())])?
+        (match rows.get(0) {
+            .Some(row) => try realm.rows.common.int(row, 0)
+            .None => Result<Option<i32>, realm.works.Fault>.Ok(.None)
+        })?
+    }
+    realm.waits.said(me, move found)?
+}
+
+fn rounds_pause(mut me: realm.works.Tx, ms: u64)
+    needs { std.sys.Clock } { realm.carry.sleep(realm.carry.Span.from_millis(ms)) }
+
+fn locks(mut db: realm.works.Tx, plan: Plan) -> realm.works.Locks
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    match plan {
+        // SHARE keeps every draw away until the bet is saved. The round comes before the player, as in a draw.
+        .Bet(round) => {
+            let _ = db.ask("SELECT id FROM roulette_rounds WHERE id=$1::text FOR SHARE", [.Some(round.id.clone())])?
+            realm.works.Locks.default()
+        }
+        // A bet that is not saved yet holds the key of its round. Only UPDATE waits for it, and it lets no new one in.
+        .Draw(draw) => {
+            let _ = db.ask("SELECT id FROM roulette_rounds WHERE id=$1::text FOR UPDATE", [.Some(draw.round.id.clone())])?
+            realm.works.Locks { roots: [.Wheel(draw.round.id.clone())], due: false }
+        }
+    }
+}
+
+/// The page of the wheel. It needs a transaction only to draw.
+fn realm.parts.office.Office.find_page(
+    mut me: realm.parts.office.Office, store: realm.link.Store, mut desk: realm.works.Tx,
+) -> Option<realm.works.Done>
+    needs { realm.link.Redis, realm.parts.office.wheel.Chairs, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Clock, std.sys.Random } fails { realm.works.Failure } {
+    let now = realm.waits.time(desk)
+    let (seat, last) = find(store, mut desk, now)?
+    let (round, result): (Round, Option<i32>) = match move seat {
+        .Running(round) => (move round, .None)
+        .Over(round, result) => (move round, .Some(result))
+        .Ours(round, table) => return me.plan(.Draw(Draw.new(move round, .Some(move table), last)))
+        .Taken => return .Some(me.taken())
+    }
+    let name = realm.parts.office.casino.phase_name(if result.is_some() { 4 } else { round.phase(now) })
+    let remaining: i64 = if result.is_some() { 0 } else {
+        realm.parts.office.casino.ROUND_DURATION_MS.saturating_sub(round.age(now))
+    }
+    let bets = try realm.parts.office.casino.public_bets(mut desk, round.id)
+    let bets = realm.waits.said(desk, move bets)?
+    let ahead = result.is_none() && round.is_ahead(now, last)
+    let live: Vec<realm.works.Live> = if !ahead && change_phase(store, round, result, last, name) {
+        [realm.parts.office.casino.phase_message(round.id, name, remaining, result, bets)]
+    } else { [] }
+    let page = try realm.parts.office.casino.round_page(round.id, name, result, round.started, remaining, move bets, move live)
+    .Some(realm.waits.said(desk, move page)?)
+}
+
+/// Everything that a bet needs to know before it locks the player. The place and the form come first. The gold
+/// is compared later, so a bet without enough of it can begin a round, as in the original.
+fn realm.parts.office.Office.find_bet(
+    mut me: realm.parts.office.Office, store: realm.link.Store, mut desk: realm.works.Tx,
+    input: realm.parts.office.casino.PlaceBet,
+) -> Option<realm.works.Done>
+    needs { realm.link.Redis, realm.parts.office.wheel.Chairs, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Clock, std.sys.Random } fails { realm.works.Failure } {
+    let checked = try me.check_bet(mut desk, input)
+    if realm.waits.said(desk, move checked)? is .Err(refusal) { return .Some(refusal.clone()) }
+    let now = realm.waits.time(desk)
+    match find(store, mut desk, now)? {
+        (.Running(round), _) if round.phase(now) == 1 => me.plan(.Bet(move round))
+        (.Ours(round, table), last) => me.plan(.Draw(Draw.new(move round, .Some(move table), last)))
+        (.Taken, _) => .Some(me.taken())
+        _ => .Some(me.closed())
+    }
+}
+
+fn realm.parts.office.Office.plan(
+    mut me: realm.parts.office.Office, move plan: Plan,
+) -> Option<realm.works.Done> {
+    let _ = if me.wheel is .None { me.wheel = .Some(move plan) }
+    .None
+}
+
+fn realm.parts.office.Office.taken(me: realm.parts.office.Office) -> realm.works.Done { me.error(409, "LOCK_CONTENTION", "Round resolution in progress, retry later") }
+
+/// The clock's plan. Redis is asked only if a round with bets waits, and its silence only means another try in a second.
+fn find_due(
+    store: realm.link.Store, mut desk: realm.works.Tx, mut plan: Option<Plan>,
+) -> Option<realm.works.Done> needs { realm.link.Redis, realm.sql.Database } fails { realm.works.Failure } {
+    let due = try realm.parts.office.wheel.due(mut desk)
+    let due = realm.waits.said(desk, move due)?
+    match try pick(store, move due, realm.waits.time(desk)) {
+        .Ok(.Some(draw)) => {
+            let _ = if plan is .None { plan = .Some(.Draw(move draw)) }
+            .None
+        }
+        _ => .Some(realm.parts.office.no_content([]))
+    }
+}
+
+/// After the last try.
+fn finish(plan: Option<Plan>, known: bool) needs { realm.link.Redis, realm.parts.office.wheel.Drawn } {
+    let items = realm.link.shared()
+    if items is .Some(store) && plan is .Some(.Draw(draw)) { draw.finish(store, known) }
+}
+
+/// What a draw has to tell. Nobody hears the number of a round that is not on the table.
+fn news(draw: Draw, result: i32, mut live: Vec<realm.works.Live>) {
+    if !draw.public() { live.retain({ message => message.event != "casino:result" }) }
+    if draw.news {
+        live.push(realm.parts.office.casino.phase_message(draw.round.id, "result", 0, .Some(result), []))
+    }
+}
+
+// By hand, from tools/carry/by_hand.
+
+// In place of Rattle's SEATED, Chair, Chair.take, Chair.Drop.
+
+/// How many visitors wait for a slow draw. A waiting visitor holds a worker that others need.
+shareable service Chairs {
+    fn take() -> bool;
+    fn leave();
+}
+
+layer Chairs.Live: Chairs {
+    let taken: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
+
+    fn take() -> bool {
+        taken.with_mutex({ mut n =>
+            let free = n < CHAIRS
+            if free { n += 1 }
+            free
+        })
+    }
+    fn leave() { taken.with_mutex({ mut n => n = n.saturating_sub(1) }) }
+}
+
+/// The number of each round that this server is drawing, once its transaction has it. Gone again if the transaction is.
+shareable service Drawn {
+    fn note(round: str, number: i32);
+    fn take(round: str) -> Option<i32>;
+}
+
+layer Drawn.Live: Drawn {
+    let numbers: std.sync.Shared<std.sync.Mutex<std.Map<str, i32>>> = std.sync.Shared.new_mutex(std.Map.new())
+
+    fn note(round: str, number: i32) { numbers.with_mutex({ mut all => all.insert(round.clone(), number) }) }
+    fn take(round: str) -> Option<i32> { numbers.with_mutex({ mut all => all.remove(round) }) }
+}
+
+/// A round that this server has to draw, because it got the lock. Nobody gives that lock back: it runs out by itself.
+struct Draw {
+    round: Round,
+    /// The exact text of `current_round`, if the round is on the table. Only then may others hear the result,
+    /// because a website settles the bets that it shows with every result it hears.
+    table: Option<Vec<u8>>,
+    /// Whether somebody still has to announce the result phase. A visitor of another server who finds the number in the
+    /// row first can announce it too. That is the same phase twice, but nobody hears it later than the result.
+    news: bool,
+}
+
+fn Draw.new(move round: Round, move table: Option<Vec<u8>>, last: Option<Vec<u8>>) -> Draw {
+    let news = table.is_some() && !(last is .Some(phase) && phase[..] == b"result")
+    Draw { round: move round, table: move table, news }
+}
+
+/// Remembers the number until the end of this try.
+fn Draw.note(me: Draw, mut tx: realm.works.Tx, result: i32) needs { Drawn } fails { realm.works.Fault } {
+    Drawn.note(me.round.id, result)
+    tx.if_undone(.Number(me.round.id.clone()))?
+}
+
+/// After the transaction. If nobody knows how it ended, the lock keeps others away for longer than the round stays
+/// on the table, so an original can't draw it again.
+fn Draw.finish(me: Draw, store: realm.link.Store, known: bool) needs { Drawn, realm.link.Redis } {
+    let drawn = Drawn.take(me.round.id)
+    if !known { return }
+    let .Some(result) = drawn else { return }
+    let .Some(table) = me.table else { return }
+    let shown = me.round.text(.Some(result))
+    let _ = try store.ask(
+        [
+            b"EVAL", realm.carry.list(SHOW), b"3", realm.carry.list(CURRENT), realm.carry.list(RESOLVED),
+            realm.carry.list(PHASE), table.clone(), realm.carry.list(realm.carry.bytes(shown)),
+        ],
+        realm.link.PATIENCE,
+    )
+}
+
+/// Looks for the number that another server draws. After the first looks only a few may stay.
+fn wait(mut rounds: realm.works.Tx, move round: Round) -> Seat
+    needs { Chairs, realm.sql.Database, std.sys.Clock } fails { realm.works.Failure } {
+    let seated = false
+    let result = try look_again(mut rounds, round.id, mut seated)
+    if seated { Chairs.leave() }
+    match result? {
+        .Some(number) => .Over(move round, number)
+        .None => .Taken
+    }
+}
+
+fn look_again(mut rounds: realm.works.Tx, id: str, mut seated: bool) -> Option<i32>
+    needs { Chairs, realm.sql.Database, std.sys.Clock } fails { realm.works.Failure } {
+    for looks in 0..PAUSES.len() {
+        if rounds_result(mut rounds, id)? is .Some(result) { return .Some(result) }
+        if looks == SHORT { seated = Chairs.take() }
+        if looks >= SHORT && !seated { return .None }
+        rounds_pause(mut rounds, PAUSES[looks])
+    }
+    rounds_result(mut rounds, id)?
+}

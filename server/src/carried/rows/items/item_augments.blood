@@ -1,0 +1,69 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.items.item_augments
+
+const ID: str = "id"
+const ITEM_ID: str = "item_id"
+const AUGMENT_TYPE: str = "augment_type"
+const SOURCE_KEY: str = "source_key"
+const METADATA: str = "metadata"
+const APPLIED_AT: str = "applied_at"
+const COLUMNS: str = "id,item_id,augment_type,source_key,metadata::text AS metadata,(extract(epoch from applied_at)*1000)::bigint AS rattle_applied_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "item_augments", projection: COLUMNS.clone(), unique: ["item_id+augment_type"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "item_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "augment_type", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(64) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "source_key", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(64) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "metadata", cast: "jsonb", key: 0, fill: .Required, definition: "jsonb NULL -",
+        },
+        realm.rows.common.Column {
+            name: "applied_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+    ],
+}
+
+@derive(Default)
+struct ItemAugment {
+    id: str,
+    item_id: str,
+    augment_type: str,
+    source_key: str,
+    metadata: Option<str>,
+    applied_at: i64,
+}
+
+impl realm.rows.common.Record for ItemAugment {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> ItemAugment fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        ItemAugment {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            item_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            augment_type: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            source_key: realm.rows.common.text(row, 3)? ?? fail .BadRow, metadata: realm.rows.common.text(row, 4)?,
+            applied_at: realm.rows.common.ms(row, 5)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: ItemAugment) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.item_id.clone()))
+        values.push(.Some(me.augment_type.clone()))
+        values.push(.Some(me.source_key.clone()))
+        values.push(me.metadata.clone())
+        values.push(.Some("${me.applied_at}"))
+        values
+    }
+}

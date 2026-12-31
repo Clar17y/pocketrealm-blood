@@ -1,0 +1,67 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.api.heads.travel
+
+fn fight(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let zone_id = body.at("zoneId").text(mut body).uuid(mut body).get()
+    let mob_template_id: Option<str> = match body.at("mobTemplateId").given() {
+        .Some(it) => .Some(it.text(mut body).uuid(mut body).get())
+        .None => .None
+    }
+    let attack_skill: Option<str> = match body.at("attackSkill").given() {
+        .Some(it) => .Some(it.one_of(mut body, realm.api.heads.SKILLS))
+        .None => .None
+    }
+    body.end()?
+    .Fight { zone_id: move zone_id, mob_template_id: move mob_template_id, attack_skill: move attack_skill }
+}
+
+fn estimate_exploration(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let query = realm.api.check.Fields.new(call.query)
+    let turns = query.at("turns").coerced(mut query).get()
+    let zone_id: Option<str> = match query.at("zoneId").given() {
+        .Some(it) => .Some(it.text(mut query).uuid(mut query).get())
+        .None => .None
+    }
+    query.end()?
+    // Start checks these limits later, after the activity, health and zone checks.
+    if turns < 100.0 {
+        fail realm.api.refusal(400, "INVALID_TURNS", "Minimum exploration is 100 turns")
+    }
+    if turns > 2500.0 {
+        fail realm.api.refusal(400, "INVALID_TURNS", "Maximum exploration is 2500 turns")
+    }
+    .Estimate { turns, zone_id: move zone_id }
+}
+
+fn explore(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let zone_id = body.at("zoneId").text(mut body).uuid(mut body).get()
+    let turns = body.at("turns").whole(mut body).get()
+    let tier: Option<f64> = match body.at("tier").given() {
+        .Some(it) => .Some(it.whole(mut body).least(mut body, 1).get())
+        .None => .None
+    }
+    let tracking_family_id: Option<str> = match body.at("trackingFamilyId").given() {
+        .Some(it) => .Some(it.text(mut body).uuid(mut body).get())
+        .None => .None
+    }
+    let prospecting_resource_node_id: Option<str> = match body.at("prospectingResourceNodeId").given() {
+        .Some(it) => .Some(it.text(mut body).uuid(mut body).get())
+        .None => .None
+    }
+    let both = tracking_family_id is .Some(id) && !id.is_empty() && (prospecting_resource_node_id is .Some(id) && !id.is_empty())
+    body.refuse_if(both, "prospectingResourceNodeId", "Choose either mob tracking or resource prospecting.")
+    body.end()?
+    .Explore {
+        zone_id: move zone_id, turns, tier, tracking_family_id: move tracking_family_id,
+        prospecting_resource_node_id: move prospecting_resource_node_id,
+    }
+}
+
+fn travel(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let zone_id = body.at("zoneId").text(mut body).uuid(mut body).get()
+    body.end()?
+    .Zone { zone_id: move zone_id }
+}

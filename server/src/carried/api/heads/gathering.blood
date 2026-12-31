@@ -1,0 +1,39 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.api.heads.gathering
+
+fn post_mine(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let player_node_id = body.at("playerNodeId").text(mut body).uuid(mut body).get()
+    let turns = body.at("turns").whole(mut body).positive(mut body).get()
+    body.end()?
+    .Mine { player_node_id: move player_node_id, turns }
+}
+
+fn get_nodes(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let query = realm.api.check.Fields.new(call.query)
+    let zone_id: Option<str> = match query.at("zoneId").given() {
+        .Some(it) => .Some(it.text(mut query).uuid(mut query).get())
+        .None => .None
+    }
+    let resource_type: Option<str> = match query.at("resourceType").given() {
+        .Some(it) => {
+            .Some(it.text(mut query).trim().lower().like(mut query, realm.api.text.is_name, "Invalid").most(mut query, 32).get())
+        }
+        .None => .None
+    }
+    let skill_required: Option<str> = match query.at("skillRequired").given() {
+        .Some(it) => {
+            .Some(it.text(mut query).trim().lower().like(mut query, is_gathering_skill, "Invalid gathering skill").get())
+        }
+        .None => .None
+    }
+    let page = realm.api.heads.page(mut query)
+    let page_size = realm.api.heads.page_size(mut query)
+    query.end()?
+    .Nodes {
+        zone_id: move zone_id, resource_type: move resource_type, skill_required: move skill_required, page,
+        page_size,
+    }
+}
+
+fn is_gathering_skill(name: str) -> bool { name is "mining" | "foraging" | "woodcutting" }

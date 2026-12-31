@@ -1,0 +1,113 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.accounts.accounts
+
+const ID: str = "id"
+const EMAIL: str = "email"
+const PASSWORD_HASH: str = "password_hash"
+const ROLE: str = "role"
+const CREATED_AT: str = "created_at"
+const LAST_ACTIVE_AT: str = "last_active_at"
+const ACTIVE_PLAYER_ID: str = "active_player_id"
+const EMAIL_VERIFIED: str = "email_verified"
+const PREMIUM_TRIAL_CLAIMED: str = "premium_trial_claimed"
+const IS_PREMIUM: str = "is_premium"
+const PREMIUM_EXPIRES_AT: str = "premium_expires_at"
+const COLUMNS: str = "id,email,password_hash,role,(extract(epoch from created_at)*1000)::bigint AS rattle_created_at,(extract(epoch from last_active_at)*1000)::bigint AS rattle_last_active_at,active_player_id,email_verified,premium_trial_claimed,is_premium,(extract(epoch from premium_expires_at)*1000)::bigint AS rattle_premium_expires_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "accounts", projection: COLUMNS.clone(), unique: ["email", "active_player_id"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "email", cast: "text", key: 0, fill: .Required, definition: "character varying(255) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "password_hash", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(255) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "role", cast: "text", key: 0, fill: .Database,
+            definition: "character varying(16) NOT NULL 'player'::character varying",
+        },
+        realm.rows.common.Column {
+            name: "created_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+        realm.rows.common.Column {
+            name: "last_active_at", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NULL -",
+        },
+        realm.rows.common.Column {
+            name: "active_player_id", cast: "text", key: 0, fill: .Required, definition: "text NULL -",
+        },
+        realm.rows.common.Column {
+            name: "email_verified", cast: "boolean", key: 0, fill: .Database, definition: "boolean NOT NULL false",
+        },
+        realm.rows.common.Column {
+            name: "premium_trial_claimed", cast: "boolean", key: 0, fill: .Database,
+            definition: "boolean NOT NULL false",
+        },
+        realm.rows.common.Column {
+            name: "is_premium", cast: "boolean", key: 0, fill: .Database, definition: "boolean NOT NULL false",
+        },
+        realm.rows.common.Column {
+            name: "premium_expires_at", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NULL -",
+        },
+    ],
+}
+
+@derive(Default)
+struct Account {
+    id: str,
+    email: str,
+    password_hash: str,
+    role: str,
+    created_at: i64,
+    last_active_at: Option<i64>,
+    active_player_id: Option<str>,
+    email_verified: bool,
+    premium_trial_claimed: bool,
+    is_premium: bool,
+    premium_expires_at: Option<i64>,
+}
+
+impl realm.rows.common.Record for Account {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> Account fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        Account {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            email: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            password_hash: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            role: realm.rows.common.text(row, 3)? ?? fail .BadRow,
+            created_at: realm.rows.common.ms(row, 4)? ?? fail .BadRow,
+            last_active_at: realm.rows.common.ms(row, 5)?, active_player_id: realm.rows.common.text(row, 6)?,
+            email_verified: realm.rows.common.flag(row, 7)? ?? fail .BadRow,
+            premium_trial_claimed: realm.rows.common.flag(row, 8)? ?? fail .BadRow,
+            is_premium: realm.rows.common.flag(row, 9)? ?? fail .BadRow,
+            premium_expires_at: realm.rows.common.ms(row, 10)?,
+        }
+    }
+    fn values(me: Account) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.email.clone()))
+        values.push(.Some(me.password_hash.clone()))
+        values.push(.Some(me.role.clone()))
+        values.push(.Some("${me.created_at}"))
+        values.push(match me.last_active_at {
+            .Some(x) => .Some("$x")
+            .None => .None
+        })
+        values.push(me.active_player_id.clone())
+        values.push(.Some(if me.email_verified { "t" } else { "f" }))
+        values.push(.Some(if me.premium_trial_claimed { "t" } else { "f" }))
+        values.push(.Some(if me.is_premium { "t" } else { "f" }))
+        values.push(match me.premium_expires_at {
+            .Some(it) => .Some("$it")
+            .None => .None
+        })
+        values
+    }
+}

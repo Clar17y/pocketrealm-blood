@@ -1,0 +1,116 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.world.encounter_sites
+
+const ID: str = "id"
+const PLAYER_ID: str = "player_id"
+const ZONE_ID: str = "zone_id"
+const MOB_FAMILY_ID: str = "mob_family_id"
+const NAME: str = "name"
+const SIZE: str = "size"
+const MOBS: str = "mobs"
+const DISCOVERED_AT: str = "discovered_at"
+const SOURCE_LOG_ID: str = "source_log_id"
+const CURRENT_ROOM: str = "current_room"
+const ROOM_STRATEGY: str = "room_strategy"
+const ROOM_CARRY_STATE: str = "room_carry_state"
+const TOTAL_ROOMS: str = "total_rooms"
+const COLUMNS: str = "id,player_id,zone_id,mob_family_id,name,size,mobs::text AS mobs,(extract(epoch from discovered_at)*1000)::bigint AS rattle_discovered_at,source_log_id,current_room,room_strategy::text AS room_strategy,room_carry_state::text AS room_carry_state,total_rooms"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "encounter_sites", projection: COLUMNS.clone(), unique: [],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "player_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "zone_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "mob_family_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "name", cast: "text", key: 0, fill: .Required, definition: "character varying(128) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "size", cast: "text", key: 0, fill: .Required, definition: "character varying(16) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "mobs", cast: "jsonb", key: 0, fill: .Required, definition: "jsonb NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "discovered_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+        realm.rows.common.Column {
+            name: "source_log_id", cast: "text", key: 0, fill: .Required, definition: "text NULL -",
+        },
+        realm.rows.common.Column {
+            name: "current_room", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 1",
+        },
+        realm.rows.common.Column {
+            name: "room_strategy", cast: "jsonb", key: 0, fill: .Required, definition: "jsonb NULL -",
+        },
+        realm.rows.common.Column {
+            name: "room_carry_state", cast: "jsonb", key: 0, fill: .Required, definition: "jsonb NULL -",
+        },
+        realm.rows.common.Column {
+            name: "total_rooms", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 1",
+        },
+    ],
+}
+
+@derive(Default)
+struct EncounterSite {
+    id: str,
+    player_id: str,
+    zone_id: str,
+    mob_family_id: str,
+    name: str,
+    size: str,
+    mobs: str,
+    discovered_at: i64,
+    source_log_id: Option<str>,
+    current_room: i32,
+    room_strategy: Option<str>,
+    room_carry_state: Option<str>,
+    total_rooms: i32,
+}
+
+impl realm.rows.common.Record for EncounterSite {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> EncounterSite fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        EncounterSite {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            player_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            zone_id: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            mob_family_id: realm.rows.common.text(row, 3)? ?? fail .BadRow,
+            name: realm.rows.common.text(row, 4)? ?? fail .BadRow,
+            size: realm.rows.common.text(row, 5)? ?? fail .BadRow,
+            mobs: realm.rows.common.text(row, 6)? ?? fail .BadRow,
+            discovered_at: realm.rows.common.ms(row, 7)? ?? fail .BadRow,
+            source_log_id: realm.rows.common.text(row, 8)?,
+            current_room: realm.rows.common.int(row, 9)? ?? fail .BadRow,
+            room_strategy: realm.rows.common.text(row, 10)?, room_carry_state: realm.rows.common.text(row, 11)?,
+            total_rooms: realm.rows.common.int(row, 12)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: EncounterSite) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.player_id.clone()))
+        values.push(.Some(me.zone_id.clone()))
+        values.push(.Some(me.mob_family_id.clone()))
+        values.push(.Some(me.name.clone()))
+        values.push(.Some(me.size.clone()))
+        values.push(.Some(me.mobs.clone()))
+        values.push(.Some("${me.discovered_at}"))
+        values.push(me.source_log_id.clone())
+        values.push(.Some("${me.current_room}"))
+        values.push(me.room_strategy.clone())
+        values.push(me.room_carry_state.clone())
+        values.push(.Some("${me.total_rooms}"))
+        values
+    }
+}

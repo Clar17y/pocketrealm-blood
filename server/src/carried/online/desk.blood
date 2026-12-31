@@ -1,0 +1,106 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.online.desk
+
+/// Maximum retries after the first attempt.
+const MOST: u32 = 2
+
+/// Where an action is.
+@derive(Copy, Eq)
+enum Step {
+    /// Anywhere before the COMMIT.
+    Body,
+    Commit,
+    /// Somebody looks for its receipt, through the unique index.
+    Receipt,
+}
+
+/// What came back.
+@derive(Copy, Eq)
+enum Reply {
+    /// It is done, or the receipt is there.
+    Done,
+    /// There is no receipt.
+    Missing,
+    /// Two transactions were in each other's way, and this one has been undone.
+    Clash,
+    /// It has taken too long and has been undone.
+    Slow,
+    /// The database has refused it for any other reason.
+    Refused,
+    /// There is no complete answer.
+    Lost,
+}
+
+/// What the worker does now.
+@derive(Copy, Eq)
+enum Next {
+    Commit,
+    /// It is saved. The player gets the answer.
+    Saved,
+    /// Nothing is saved. Once more from the start.
+    Again,
+    /// Nothing is saved. The player may try again later.
+    Busy,
+    /// Nothing is saved, and it would fail again.
+    Broken,
+    /// Nobody knows. Look for the receipt.
+    Ask,
+}
+
+fn again(tries: u32) -> Next { if tries < MOST { .Again } else { .Busy } }
+
+/// What a reply means for the whole action.
+///
+/// The database keeps nothing before the COMMIT, and a complete answer to that is true. So is what
+/// the search for the receipt finds. Then the player hears that the action is saved only if it is,
+/// and it starts again only if the attempt before is not.
+fn after(step: Step, reply: Reply, tries: u32) -> Next {
+    match step {
+        .Body => match reply {
+            .Done => .Commit
+            .Clash | .Lost => again(tries)
+            .Slow => .Busy
+            .Missing | .Refused => .Broken
+        }
+        .Commit => match reply {
+            .Done => .Saved
+            .Clash => again(tries)
+            .Slow => .Busy
+            .Missing | .Refused => .Broken
+            .Lost => .Ask
+        }
+        .Receipt => match reply {
+            .Done => .Saved
+            .Missing => again(tries)
+            .Clash | .Slow | .Refused | .Lost => .Ask
+        }
+    }
+}
+
+// By hand, from tools/carry/by_hand.
+
+fn has(keys: [u64], key: u64) -> bool {
+    for other in keys { if other == key { return true } }
+    false
+}
+
+/// Whether nobody of these is busy.
+fn free(keys: [u64], busy: [u64]) -> bool {
+    for key in keys { if has(busy, key) { return false } }
+    true
+}
+
+/// Adds those who aren't there yet, so that the list never gets longer than there are players.
+fn join(mut taken: Vec<u64>, keys: [u64]) { for key in keys { if !has(taken, key) { taken.push(key) } } }
+
+/// The place of the first action that nobody is in the way of, or the number of all actions. Those in the way are the
+/// busy players and also the players of every older action, so nobody is overtaken by his own later action, and an
+/// action of two players isn't overtaken for ever.
+fn pick(waiting: [Vec<u64>], busy: [u64]) -> u64 {
+    let taken = busy.to_vec()
+    for i in 0..waiting.len() {
+        if free(waiting[i], taken) { return i }
+        join(mut taken, waiting[i])
+    }
+    waiting.len()
+}

@@ -1,0 +1,165 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.resources
+
+struct Pool {
+    level: u32,
+    maximum: u32,
+    passive: f64,
+    combat: f64,
+    per_turn: f64,
+    current: u32,
+    recovery_cost: u32,
+    exit_hp: u32,
+}
+
+struct Rest { used: u32, credit: f64, restored: f64 }
+
+fn fp_u32(n: u32) -> f64 { n.to_f64() }
+
+fn fp_u64(n: u64) -> f64 { n.to_f64() }
+
+fn frac_u32(n: u32, d: u32) -> f64 { fp_u32(n) / fp_u32(d) }
+
+fn r#linear(base: f64, slope: f64, level: u32) -> f64 {
+    let scaled: f64 = fp_u32(level) * slope
+    base + scaled
+}
+
+fn compute_level(kind: u32, a: u32, b: u32, c: u32) -> u32 { if kind == 1 { (a + b + c) / 3 } else { a } }
+
+/// Equipment can break without rewriting stored HP. Expose the same base
+/// to callers checking how much HP could have been stored before the break.
+fn base_hp(vitality: u32) -> u32 { 100 + 5 * vitality }
+
+fn compute_limit(kind: u32, level: u32, bonus: u32) -> u32 {
+    let base: u32 = if kind < 1 { base_hp(level) } else if kind < 2 { 100 + 3 * level } else { 50 + 3 * level }
+    base + bonus
+}
+
+fn compute_passive(kind: u32, level: u32) -> f64 {
+    if kind < 1 {
+        r#linear(frac_u32(2, 5), frac_u32(1, 25), level)
+    } else if kind < 2 {
+        r#linear(fp_u32(1), frac_u32(1, 50), level)
+    } else {
+        r#linear(frac_u32(1, 2), frac_u32(3, 200), level)
+    }
+}
+
+fn compute_combat(kind: u32, level: u32) -> f64 {
+    if kind < 1 { fp_u32(0) } else if kind < 2 {
+        r#linear(fp_u32(10), frac_u32(1, 5), level)
+    } else {
+        r#linear(fp_u32(5), frac_u32(3, 20), level)
+    }
+}
+
+fn compute_heal(kind: u32, level: u32) -> f64 {
+    if kind < 1 {
+        r#linear(fp_u32(2), frac_u32(1, 5), level)
+    } else if kind < 2 {
+        r#linear(fp_u32(5), frac_u32(3, 10), level)
+    } else {
+        r#linear(fp_u32(3), frac_u32(1, 5), level)
+    }
+}
+
+fn compute_gain(elapsed: u64, rate: f64) -> u32 {
+    let seconds: f64 = fp_u64(elapsed) / fp_u64(1000)
+    let product: f64 = seconds * rate
+    product.to_u32()
+}
+
+fn clamp_added(stored: u32, gain: u32, cap: u32) -> u32 {
+    let total: u64 = stored.to_u64() + gain.to_u64()
+    let limit: u64 = cap.to_u64()
+    let clamped: u64 = if total < limit { total } else { limit }
+    clamped.to_u32()
+}
+
+fn compute_current(kind: u32, stored: u32, elapsed: u64, recovering: u32, rate: f64, cap: u32) -> u32 {
+    if kind == 0 && recovering == 1 { stored } else {
+        clamp_added(stored, compute_gain(elapsed, rate), cap)
+    }
+}
+
+fn compute_cost(kind: u32, cap: u32) -> u32 { if kind < 1 { cap } else { 0 } }
+
+fn compute_exit_hp(kind: u32, cap: u32) -> u32 { if kind < 1 { cap / 4 } else { 0 } }
+
+fn read_pool(
+    kind: u32, a: u32, b: u32, c: u32, bonus: u32, stored: u32, elapsed: u64, recovering: u32,
+) -> Pool {
+    let level = compute_level(kind, a, b, c)
+    read_at_level(kind, level, bonus, stored, elapsed, recovering)
+}
+
+/// Read an already resolved level. Skills stop at 100. Vitality can reach 160,
+/// and shared fights average the Evasion attribute into stamina, up to 120.
+fn read_at_level(kind: u32, level: u32, bonus: u32, stored: u32, elapsed: u64, recovering: u32) -> Pool {
+    let maximum = compute_limit(kind, level, bonus)
+    let passive = compute_passive(kind, level)
+    let combat = compute_combat(kind, level)
+    let per_turn = compute_heal(kind, level)
+    let current = compute_current(kind, stored, elapsed, recovering, passive, maximum)
+    let recovery_cost = compute_cost(kind, maximum)
+    let exit_hp = compute_exit_hp(kind, maximum)
+
+    Pool { level, maximum, passive, combat, per_turn, current, recovery_cost, exit_hp }
+}
+
+fn compute_credit(kind: u32, level: u32, maximum: u32, current: u32, turns: u32, rate: f64) -> f64 {
+    let missing: u32 = maximum - current
+    let potential: f64 = rate * fp_u32(turns)
+    let amount: f64 = fp_u32(missing).min(potential)
+    if kind < 1 { amount } else { amount.floor() }
+}
+
+fn compute_used(kind: u32, level: u32, turns: u32, credit: f64, rate: f64) -> u32 {
+    let ratio: f64 = credit / rate
+    let ceiled: f64 = ratio.ceil()
+    let needed: u32 = ceiled.to_u32()
+    let floor_used: u32 = if 0 < turns { 1 } else { 0 }
+    if needed < floor_used { floor_used } else { needed }
+}
+
+fn compute_restored(maximum: u32, current: u32, credit: f64) -> f64 {
+    let sum: f64 = fp_u32(current) + credit
+    sum.min(fp_u32(maximum))
+}
+
+fn rest(kind: u32, level: u32, maximum: u32, current: u32, turns: u32) -> Rest { rest_at_level(kind, level, maximum, current, turns) }
+
+/// Use the same level domain as read_at_level, including vitality 101..160.
+fn rest_at_level(kind: u32, level: u32, maximum: u32, current: u32, turns: u32) -> Rest {
+    let rate = compute_heal(kind, level)
+    let credit = compute_credit(kind, level, maximum, current, turns, rate)
+    let used = compute_used(kind, level, turns, credit, rate)
+    let restored = compute_restored(maximum, current, credit)
+
+    Rest { used, credit, restored }
+}
+
+fn tax_factor(rate: u32) -> f64 { fp_u32(1) - frac_u32(rate, 100) }
+
+fn compute_effective(turns: u32, rate: u32, factor: f64) -> u32 {
+    if 0 < rate {
+        let product: f64 = fp_u32(turns) * factor
+        product.to_u32()
+    } else { turns }
+}
+
+fn compute_inflated(turns: u32, rate: u32, factor: f64) -> u32 {
+    if 0 < rate {
+        let quotient: f64 = fp_u32(turns) / factor
+        let ceiled: f64 = quotient.ceil()
+        ceiled.to_u32()
+    } else { turns }
+}
+
+fn tax(turns: u32, rate: u32) -> (u32, u32) {
+    let factor = tax_factor(rate)
+    let eff = compute_effective(turns, rate, factor)
+    let inf = compute_inflated(turns, rate, factor)
+    (eff, inf)
+}

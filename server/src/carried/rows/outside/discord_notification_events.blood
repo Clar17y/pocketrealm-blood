@@ -1,0 +1,103 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.outside.discord_notification_events
+
+const ID: str = "id"
+const DISCORD_GUILD_ID: str = "discord_guild_id"
+const DISCORD_USER_ID: str = "discord_user_id"
+const TYPE: str = "type"
+const PAYLOAD: str = "payload"
+const DEDUP_KEY: str = "dedup_key"
+const ATTEMPTS: str = "attempts"
+const CREATED_AT: str = "created_at"
+const DELIVERED_AT: str = "delivered_at"
+const FAILED_AT: str = "failed_at"
+const COLUMNS: str = "id,discord_guild_id,discord_user_id,type,payload::text AS payload,dedup_key,attempts,(extract(epoch from created_at)*1000)::bigint AS rattle_created_at,(extract(epoch from delivered_at)*1000)::bigint AS rattle_delivered_at,(extract(epoch from failed_at)*1000)::bigint AS rattle_failed_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "discord_notification_events", projection: COLUMNS.clone(), unique: ["dedup_key"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "discord_guild_id", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "discord_user_id", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(32) NULL -",
+        },
+        realm.rows.common.Column {
+            name: "type", cast: "text", key: 0, fill: .Required, definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "payload", cast: "jsonb", key: 0, fill: .Required, definition: "jsonb NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "dedup_key", cast: "text", key: 0, fill: .Required, definition: "character varying(128) NULL -",
+        },
+        realm.rows.common.Column {
+            name: "attempts", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "created_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+        realm.rows.common.Column {
+            name: "delivered_at", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NULL -",
+        },
+        realm.rows.common.Column {
+            name: "failed_at", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NULL -",
+        },
+    ],
+}
+
+@derive(Default)
+struct DiscordNotificationEvent {
+    id: str,
+    discord_guild_id: str,
+    discord_user_id: Option<str>,
+    kind: str,
+    payload: str,
+    dedup_key: Option<str>,
+    attempts: i32,
+    created_at: i64,
+    delivered_at: Option<i64>,
+    failed_at: Option<i64>,
+}
+
+impl realm.rows.common.Record for DiscordNotificationEvent {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> DiscordNotificationEvent fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        DiscordNotificationEvent {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            discord_guild_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            discord_user_id: realm.rows.common.text(row, 2)?, kind: realm.rows.common.text(row, 3)? ?? fail .BadRow,
+            payload: realm.rows.common.text(row, 4)? ?? fail .BadRow, dedup_key: realm.rows.common.text(row, 5)?,
+            attempts: realm.rows.common.int(row, 6)? ?? fail .BadRow,
+            created_at: realm.rows.common.ms(row, 7)? ?? fail .BadRow, delivered_at: realm.rows.common.ms(row, 8)?,
+            failed_at: realm.rows.common.ms(row, 9)?,
+        }
+    }
+    fn values(me: DiscordNotificationEvent) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.discord_guild_id.clone()))
+        values.push(me.discord_user_id.clone())
+        values.push(.Some(me.kind.clone()))
+        values.push(.Some(me.payload.clone()))
+        values.push(me.dedup_key.clone())
+        values.push(.Some("${me.attempts}"))
+        values.push(.Some("${me.created_at}"))
+        values.push(match me.delivered_at {
+            .Some(x) => .Some("$x")
+            .None => .None
+        })
+        values.push(match me.failed_at {
+            .Some(it) => .Some("$it")
+            .None => .None
+        })
+        values
+    }
+}

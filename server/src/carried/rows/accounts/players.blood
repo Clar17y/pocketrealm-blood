@@ -1,0 +1,380 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.accounts.players
+
+const ID: str = "id"
+const USERNAME: str = "username"
+const ACCOUNT_ID: str = "account_id"
+const SEASON_ID: str = "season_id"
+const IS_BOT: str = "is_bot"
+const CREATED_AT: str = "created_at"
+const LAST_ACTIVE_AT: str = "last_active_at"
+const CHARACTER_XP: str = "character_xp"
+const CHARACTER_LEVEL: str = "character_level"
+const ATTRIBUTE_POINTS: str = "attribute_points"
+const ATTRIBUTES: str = "attributes"
+const GOLD: str = "gold"
+const CURRENT_HP: str = "current_hp"
+const LAST_HP_REGEN_AT: str = "last_hp_regen_at"
+const IS_RECOVERING: str = "is_recovering"
+const RECOVERY_COST: str = "recovery_cost"
+const CURRENT_STAMINA: str = "current_stamina"
+const LAST_STAMINA_REGEN_AT: str = "last_stamina_regen_at"
+const CURRENT_MANA: str = "current_mana"
+const LAST_MANA_REGEN_AT: str = "last_mana_regen_at"
+const TUTORIAL_STEP: str = "tutorial_step"
+const COMBAT_LOG_SPEED_MS: str = "combat_log_speed_ms"
+const EXPLORATION_SPEED_MS: str = "exploration_speed_ms"
+const AUTO_SKIP_KNOWN_COMBAT: str = "auto_skip_known_combat"
+const DEFAULT_EXPLORE_TURNS: str = "default_explore_turns"
+const QUICK_REST_HEAL_PERCENT: str = "quick_rest_heal_percent"
+const DEFAULT_REFINING_MAX: str = "default_refining_max"
+const LOW_HP_WARNING: str = "low_hp_warning"
+const CONFIRM_RARITY: str = "confirm_rarity"
+const LOOT_REVEAL_RARITY: str = "loot_reveal_rarity"
+const FORGE_CONFIRM_RARITY: str = "forge_confirm_rarity"
+const SHOW_NPC_DIALOGUE: str = "show_npc_dialogue"
+const SHOW_ITEM_FLAVOUR_TEXT: str = "show_item_flavour_text"
+const SHOW_BESTIARY_LORE: str = "show_bestiary_lore"
+const NOTIFY_PVP_ATTACK: str = "notify_pvp_attack"
+const NOTIFY_PVP_SCOUT: str = "notify_pvp_scout"
+const NOTIFY_BOSS_APPEARED: str = "notify_boss_appeared"
+const NOTIFY_BOSS_KILLED: str = "notify_boss_killed"
+const NOTIFY_TURN_BANK_FULL: str = "notify_turn_bank_full"
+const NOTIFY_EXPEDITION_STARTED: str = "notify_expedition_started"
+const NOTIFY_EXPEDITION_FINISHED: str = "notify_expedition_finished"
+const CURRENT_ZONE_ID: str = "current_zone_id"
+const LAST_TRAVELLED_FROM_ZONE_ID: str = "last_travelled_from_zone_id"
+const HOME_TOWN_ID: str = "home_town_id"
+const ACTIVE_TITLE: str = "active_title"
+const ACTIVE_ENCOUNTER_SITE_ID: str = "active_encounter_site_id"
+const EXPEDITION_TOKENS: str = "expedition_tokens"
+const COLUMNS: str = "id,username,account_id,season_id,is_bot,(extract(epoch from created_at)*1000)::bigint AS rattle_created_at,(extract(epoch from last_active_at)*1000)::bigint AS rattle_last_active_at,character_xp,character_level,attribute_points,attributes::text AS attributes,gold,current_hp,(extract(epoch from last_hp_regen_at)*1000)::bigint AS rattle_last_hp_regen_at,is_recovering,recovery_cost,current_stamina,(extract(epoch from last_stamina_regen_at)*1000)::bigint AS rattle_last_stamina_regen_at,current_mana,(extract(epoch from last_mana_regen_at)*1000)::bigint AS rattle_last_mana_regen_at,tutorial_step,combat_log_speed_ms,exploration_speed_ms,auto_skip_known_combat,default_explore_turns,quick_rest_heal_percent,default_refining_max,low_hp_warning,confirm_rarity,loot_reveal_rarity,forge_confirm_rarity,show_npc_dialogue,show_item_flavour_text,show_bestiary_lore,notify_pvp_attack,notify_pvp_scout,notify_boss_appeared,notify_boss_killed,notify_turn_bank_full,notify_expedition_started,notify_expedition_finished,current_zone_id,last_travelled_from_zone_id,home_town_id,active_title,active_encounter_site_id,expedition_tokens"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "players", projection: COLUMNS.clone(), unique: ["account_id+season_id"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "username", cast: "text", key: 0, fill: .Required, definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "account_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column { name: "season_id", cast: "text", key: 0, fill: .Required, definition: "text NULL -" },
+        realm.rows.common.Column {
+            name: "is_bot", cast: "boolean", key: 0, fill: .Database, definition: "boolean NOT NULL false",
+        },
+        realm.rows.common.Column {
+            name: "created_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+        realm.rows.common.Column {
+            name: "last_active_at", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NULL -",
+        },
+        realm.rows.common.Column {
+            name: "character_xp", cast: "bigint", key: 0, fill: .Database, definition: "bigint NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "character_level", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 1",
+        },
+        realm.rows.common.Column {
+            name: "attribute_points", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "attributes", cast: "jsonb", key: 0, fill: .Database,
+            definition: "jsonb NOT NULL '{\"luck\": 0, \"evasion\": 0, \"strength\": 0, \"vitality\": 0, \"dexterity\": 0, \"intelligence\": 0}'::jsonb",
+        },
+        realm.rows.common.Column {
+            name: "gold", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "current_hp", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 100",
+        },
+        realm.rows.common.Column {
+            name: "last_hp_regen_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+        realm.rows.common.Column {
+            name: "is_recovering", cast: "boolean", key: 0, fill: .Database, definition: "boolean NOT NULL false",
+        },
+        realm.rows.common.Column {
+            name: "recovery_cost", cast: "integer", key: 0, fill: .Required, definition: "integer NULL -",
+        },
+        realm.rows.common.Column {
+            name: "current_stamina", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 100",
+        },
+        realm.rows.common.Column {
+            name: "last_stamina_regen_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+        realm.rows.common.Column {
+            name: "current_mana", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 50",
+        },
+        realm.rows.common.Column {
+            name: "last_mana_regen_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+        realm.rows.common.Column {
+            name: "tutorial_step", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "combat_log_speed_ms", cast: "integer", key: 0, fill: .Database,
+            definition: "integer NOT NULL 800",
+        },
+        realm.rows.common.Column {
+            name: "exploration_speed_ms", cast: "integer", key: 0, fill: .Database,
+            definition: "integer NOT NULL 800",
+        },
+        realm.rows.common.Column {
+            name: "auto_skip_known_combat", cast: "boolean", key: 0, fill: .Database,
+            definition: "boolean NOT NULL false",
+        },
+        realm.rows.common.Column {
+            name: "default_explore_turns", cast: "integer", key: 0, fill: .Database,
+            definition: "integer NOT NULL 100",
+        },
+        realm.rows.common.Column {
+            name: "quick_rest_heal_percent", cast: "integer", key: 0, fill: .Database,
+            definition: "integer NOT NULL 100",
+        },
+        realm.rows.common.Column {
+            name: "default_refining_max", cast: "boolean", key: 0, fill: .Database,
+            definition: "boolean NOT NULL false",
+        },
+        realm.rows.common.Column {
+            name: "low_hp_warning", cast: "boolean", key: 0, fill: .Database, definition: "boolean NOT NULL true",
+        },
+        realm.rows.common.Column {
+            name: "confirm_rarity", cast: "text", key: 0, fill: .Database,
+            definition: "character varying(16) NOT NULL 'uncommon'::character varying",
+        },
+        realm.rows.common.Column {
+            name: "loot_reveal_rarity", cast: "text", key: 0, fill: .Database,
+            definition: "character varying(16) NOT NULL 'uncommon'::character varying",
+        },
+        realm.rows.common.Column {
+            name: "forge_confirm_rarity", cast: "text", key: 0, fill: .Database,
+            definition: "character varying(16) NOT NULL 'rare'::character varying",
+        },
+        realm.rows.common.Column {
+            name: "show_npc_dialogue", cast: "boolean", key: 0, fill: .Database,
+            definition: "boolean NOT NULL true",
+        },
+        realm.rows.common.Column {
+            name: "show_item_flavour_text", cast: "boolean", key: 0, fill: .Database,
+            definition: "boolean NOT NULL true",
+        },
+        realm.rows.common.Column {
+            name: "show_bestiary_lore", cast: "boolean", key: 0, fill: .Database,
+            definition: "boolean NOT NULL true",
+        },
+        realm.rows.common.Column {
+            name: "notify_pvp_attack", cast: "boolean", key: 0, fill: .Database,
+            definition: "boolean NOT NULL true",
+        },
+        realm.rows.common.Column {
+            name: "notify_pvp_scout", cast: "boolean", key: 0, fill: .Database, definition: "boolean NOT NULL true",
+        },
+        realm.rows.common.Column {
+            name: "notify_boss_appeared", cast: "boolean", key: 0, fill: .Database,
+            definition: "boolean NOT NULL true",
+        },
+        realm.rows.common.Column {
+            name: "notify_boss_killed", cast: "boolean", key: 0, fill: .Database,
+            definition: "boolean NOT NULL true",
+        },
+        realm.rows.common.Column {
+            name: "notify_turn_bank_full", cast: "boolean", key: 0, fill: .Database,
+            definition: "boolean NOT NULL true",
+        },
+        realm.rows.common.Column {
+            name: "notify_expedition_started", cast: "boolean", key: 0, fill: .Database,
+            definition: "boolean NOT NULL true",
+        },
+        realm.rows.common.Column {
+            name: "notify_expedition_finished", cast: "boolean", key: 0, fill: .Database,
+            definition: "boolean NOT NULL true",
+        },
+        realm.rows.common.Column {
+            name: "current_zone_id", cast: "text", key: 0, fill: .Required, definition: "text NULL -",
+        },
+        realm.rows.common.Column {
+            name: "last_travelled_from_zone_id", cast: "text", key: 0, fill: .Required, definition: "text NULL -",
+        },
+        realm.rows.common.Column {
+            name: "home_town_id", cast: "text", key: 0, fill: .Required, definition: "text NULL -",
+        },
+        realm.rows.common.Column {
+            name: "active_title", cast: "text", key: 0, fill: .Required, definition: "text NULL -",
+        },
+        realm.rows.common.Column {
+            name: "active_encounter_site_id", cast: "text", key: 0, fill: .Required, definition: "text NULL -",
+        },
+        realm.rows.common.Column {
+            name: "expedition_tokens", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+    ],
+}
+
+@derive(Default)
+struct Player {
+    id: str,
+    username: str,
+    account_id: str,
+    season_id: Option<str>,
+    is_bot: bool,
+    created_at: i64,
+    last_active_at: Option<i64>,
+    character_xp: i64,
+    character_level: i32,
+    attribute_points: i32,
+    attributes: str,
+    gold: i32,
+    current_hp: i32,
+    last_hp_regen_at: i64,
+    is_recovering: bool,
+    recovery_cost: Option<i32>,
+    current_stamina: i32,
+    last_stamina_regen_at: i64,
+    current_mana: i32,
+    last_mana_regen_at: i64,
+    tutorial_step: i32,
+    combat_log_speed_ms: i32,
+    exploration_speed_ms: i32,
+    auto_skip_known_combat: bool,
+    default_explore_turns: i32,
+    quick_rest_heal_percent: i32,
+    default_refining_max: bool,
+    low_hp_warning: bool,
+    confirm_rarity: str,
+    loot_reveal_rarity: str,
+    forge_confirm_rarity: str,
+    show_npc_dialogue: bool,
+    show_item_flavour_text: bool,
+    show_bestiary_lore: bool,
+    notify_pvp_attack: bool,
+    notify_pvp_scout: bool,
+    notify_boss_appeared: bool,
+    notify_boss_killed: bool,
+    notify_turn_bank_full: bool,
+    notify_expedition_started: bool,
+    notify_expedition_finished: bool,
+    current_zone_id: Option<str>,
+    last_travelled_from_zone_id: Option<str>,
+    home_town_id: Option<str>,
+    active_title: Option<str>,
+    active_encounter_site_id: Option<str>,
+    expedition_tokens: i32,
+}
+
+impl realm.rows.common.Record for Player {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> Player fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        Player {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            username: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            account_id: realm.rows.common.text(row, 2)? ?? fail .BadRow, season_id: realm.rows.common.text(row, 3)?,
+            is_bot: realm.rows.common.flag(row, 4)? ?? fail .BadRow,
+            created_at: realm.rows.common.ms(row, 5)? ?? fail .BadRow,
+            last_active_at: realm.rows.common.ms(row, 6)?,
+            character_xp: realm.rows.common.big(row, 7)? ?? fail .BadRow,
+            character_level: realm.rows.common.int(row, 8)? ?? fail .BadRow,
+            attribute_points: realm.rows.common.int(row, 9)? ?? fail .BadRow,
+            attributes: realm.rows.common.text(row, 10)? ?? fail .BadRow,
+            gold: realm.rows.common.int(row, 11)? ?? fail .BadRow,
+            current_hp: realm.rows.common.int(row, 12)? ?? fail .BadRow,
+            last_hp_regen_at: realm.rows.common.ms(row, 13)? ?? fail .BadRow,
+            is_recovering: realm.rows.common.flag(row, 14)? ?? fail .BadRow,
+            recovery_cost: realm.rows.common.int(row, 15)?,
+            current_stamina: realm.rows.common.int(row, 16)? ?? fail .BadRow,
+            last_stamina_regen_at: realm.rows.common.ms(row, 17)? ?? fail .BadRow,
+            current_mana: realm.rows.common.int(row, 18)? ?? fail .BadRow,
+            last_mana_regen_at: realm.rows.common.ms(row, 19)? ?? fail .BadRow,
+            tutorial_step: realm.rows.common.int(row, 20)? ?? fail .BadRow,
+            combat_log_speed_ms: realm.rows.common.int(row, 21)? ?? fail .BadRow,
+            exploration_speed_ms: realm.rows.common.int(row, 22)? ?? fail .BadRow,
+            auto_skip_known_combat: realm.rows.common.flag(row, 23)? ?? fail .BadRow,
+            default_explore_turns: realm.rows.common.int(row, 24)? ?? fail .BadRow,
+            quick_rest_heal_percent: realm.rows.common.int(row, 25)? ?? fail .BadRow,
+            default_refining_max: realm.rows.common.flag(row, 26)? ?? fail .BadRow,
+            low_hp_warning: realm.rows.common.flag(row, 27)? ?? fail .BadRow,
+            confirm_rarity: realm.rows.common.text(row, 28)? ?? fail .BadRow,
+            loot_reveal_rarity: realm.rows.common.text(row, 29)? ?? fail .BadRow,
+            forge_confirm_rarity: realm.rows.common.text(row, 30)? ?? fail .BadRow,
+            show_npc_dialogue: realm.rows.common.flag(row, 31)? ?? fail .BadRow,
+            show_item_flavour_text: realm.rows.common.flag(row, 32)? ?? fail .BadRow,
+            show_bestiary_lore: realm.rows.common.flag(row, 33)? ?? fail .BadRow,
+            notify_pvp_attack: realm.rows.common.flag(row, 34)? ?? fail .BadRow,
+            notify_pvp_scout: realm.rows.common.flag(row, 35)? ?? fail .BadRow,
+            notify_boss_appeared: realm.rows.common.flag(row, 36)? ?? fail .BadRow,
+            notify_boss_killed: realm.rows.common.flag(row, 37)? ?? fail .BadRow,
+            notify_turn_bank_full: realm.rows.common.flag(row, 38)? ?? fail .BadRow,
+            notify_expedition_started: realm.rows.common.flag(row, 39)? ?? fail .BadRow,
+            notify_expedition_finished: realm.rows.common.flag(row, 40)? ?? fail .BadRow,
+            current_zone_id: realm.rows.common.text(row, 41)?,
+            last_travelled_from_zone_id: realm.rows.common.text(row, 42)?,
+            home_town_id: realm.rows.common.text(row, 43)?, active_title: realm.rows.common.text(row, 44)?,
+            active_encounter_site_id: realm.rows.common.text(row, 45)?,
+            expedition_tokens: realm.rows.common.int(row, 46)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: Player) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.username.clone()))
+        values.push(.Some(me.account_id.clone()))
+        values.push(me.season_id.clone())
+        values.push(.Some(if me.is_bot { "t" } else { "f" }))
+        values.push(.Some("${me.created_at}"))
+        values.push(match me.last_active_at {
+            .Some(x) => .Some("$x")
+            .None => .None
+        })
+        values.push(.Some("${me.character_xp}"))
+        values.push(.Some("${me.character_level}"))
+        values.push(.Some("${me.attribute_points}"))
+        values.push(.Some(me.attributes.clone()))
+        values.push(.Some("${me.gold}"))
+        values.push(.Some("${me.current_hp}"))
+        values.push(.Some("${me.last_hp_regen_at}"))
+        values.push(.Some(if me.is_recovering { "t" } else { "f" }))
+        values.push(match me.recovery_cost {
+            .Some(it) => .Some("$it")
+            .None => .None
+        })
+        values.push(.Some("${me.current_stamina}"))
+        values.push(.Some("${me.last_stamina_regen_at}"))
+        values.push(.Some("${me.current_mana}"))
+        values.push(.Some("${me.last_mana_regen_at}"))
+        values.push(.Some("${me.tutorial_step}"))
+        values.push(.Some("${me.combat_log_speed_ms}"))
+        values.push(.Some("${me.exploration_speed_ms}"))
+        values.push(.Some(if me.auto_skip_known_combat { "t" } else { "f" }))
+        values.push(.Some("${me.default_explore_turns}"))
+        values.push(.Some("${me.quick_rest_heal_percent}"))
+        values.push(.Some(if me.default_refining_max { "t" } else { "f" }))
+        values.push(.Some(if me.low_hp_warning { "t" } else { "f" }))
+        values.push(.Some(me.confirm_rarity.clone()))
+        values.push(.Some(me.loot_reveal_rarity.clone()))
+        values.push(.Some(me.forge_confirm_rarity.clone()))
+        values.push(.Some(if me.show_npc_dialogue { "t" } else { "f" }))
+        values.push(.Some(if me.show_item_flavour_text { "t" } else { "f" }))
+        values.push(.Some(if me.show_bestiary_lore { "t" } else { "f" }))
+        values.push(.Some(if me.notify_pvp_attack { "t" } else { "f" }))
+        values.push(.Some(if me.notify_pvp_scout { "t" } else { "f" }))
+        values.push(.Some(if me.notify_boss_appeared { "t" } else { "f" }))
+        values.push(.Some(if me.notify_boss_killed { "t" } else { "f" }))
+        values.push(.Some(if me.notify_turn_bank_full { "t" } else { "f" }))
+        values.push(.Some(if me.notify_expedition_started { "t" } else { "f" }))
+        values.push(.Some(if me.notify_expedition_finished { "t" } else { "f" }))
+        values.push(me.current_zone_id.clone())
+        values.push(me.last_travelled_from_zone_id.clone())
+        values.push(me.home_town_id.clone())
+        values.push(me.active_title.clone())
+        values.push(me.active_encounter_site_id.clone())
+        values.push(.Some("${me.expedition_tokens}"))
+        values
+    }
+}

@@ -1,0 +1,62 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.world.zone_mob_families
+
+const ZONE_ID: str = "zone_id"
+const MOB_FAMILY_ID: str = "mob_family_id"
+const DISCOVERY_WEIGHT: str = "discovery_weight"
+const MIN_SIZE: str = "min_size"
+const MAX_SIZE: str = "max_size"
+const COLUMNS: str = "zone_id,mob_family_id,discovery_weight,min_size,max_size"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "zone_mob_families", projection: COLUMNS.clone(), unique: [],
+    columns: [
+        realm.rows.common.Column {
+            name: "zone_id", cast: "text", key: 1, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "mob_family_id", cast: "text", key: 2, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "discovery_weight", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 100",
+        },
+        realm.rows.common.Column {
+            name: "min_size", cast: "text", key: 0, fill: .Required, definition: "character varying(16) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "max_size", cast: "text", key: 0, fill: .Required, definition: "character varying(16) NOT NULL -",
+        },
+    ],
+}
+
+@derive(Default)
+struct ZoneMobFamily {
+    zone_id: str,
+    mob_family_id: str,
+    discovery_weight: i32,
+    min_size: str,
+    max_size: str,
+}
+
+impl realm.rows.common.Record for ZoneMobFamily {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> ZoneMobFamily fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        ZoneMobFamily {
+            zone_id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            mob_family_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            discovery_weight: realm.rows.common.int(row, 2)? ?? fail .BadRow,
+            min_size: realm.rows.common.text(row, 3)? ?? fail .BadRow,
+            max_size: realm.rows.common.text(row, 4)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: ZoneMobFamily) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.zone_id.clone()))
+        values.push(.Some(me.mob_family_id.clone()))
+        values.push(.Some("${me.discovery_weight}"))
+        values.push(.Some(me.min_size.clone()))
+        values.push(.Some(me.max_size.clone()))
+        values
+    }
+}

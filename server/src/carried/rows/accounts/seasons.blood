@@ -1,0 +1,84 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.accounts.seasons
+
+const ID: str = "id"
+const NAME: str = "name"
+const STATUS: str = "status"
+const STARTS_AT: str = "starts_at"
+const ENDS_AT: str = "ends_at"
+const CONSTANT_OVERRIDES: str = "constant_overrides"
+const FEATURES: str = "features"
+const CREATED_AT: str = "created_at"
+const COLUMNS: str = "id,name,status,(extract(epoch from starts_at)*1000)::bigint AS rattle_starts_at,(extract(epoch from ends_at)*1000)::bigint AS rattle_ends_at,constant_overrides::text AS constant_overrides,features::text AS features,(extract(epoch from created_at)*1000)::bigint AS rattle_created_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "seasons", projection: COLUMNS.clone(), unique: [],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "name", cast: "text", key: 0, fill: .Required, definition: "character varying(64) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "status", cast: "text", key: 0, fill: .Database,
+            definition: "character varying(16) NOT NULL 'upcoming'::character varying",
+        },
+        realm.rows.common.Column {
+            name: "starts_at", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "ends_at", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "constant_overrides", cast: "jsonb", key: 0, fill: .Required, definition: "jsonb NULL -",
+        },
+        realm.rows.common.Column {
+            name: "features", cast: "jsonb", key: 0, fill: .Database, definition: "jsonb NULL '[]'::jsonb",
+        },
+        realm.rows.common.Column {
+            name: "created_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+    ],
+}
+
+@derive(Default)
+struct Season {
+    id: str,
+    name: str,
+    status: str,
+    starts_at: i64,
+    ends_at: i64,
+    constant_overrides: Option<str>,
+    features: Option<str>,
+    created_at: i64,
+}
+
+impl realm.rows.common.Record for Season {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> Season fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        Season {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            name: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            status: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            starts_at: realm.rows.common.ms(row, 3)? ?? fail .BadRow,
+            ends_at: realm.rows.common.ms(row, 4)? ?? fail .BadRow,
+            constant_overrides: realm.rows.common.text(row, 5)?, features: realm.rows.common.text(row, 6)?,
+            created_at: realm.rows.common.ms(row, 7)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: Season) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.name.clone()))
+        values.push(.Some(me.status.clone()))
+        values.push(.Some("${me.starts_at}"))
+        values.push(.Some("${me.ends_at}"))
+        values.push(me.constant_overrides.clone())
+        values.push(me.features.clone())
+        values.push(.Some("${me.created_at}"))
+        values
+    }
+}

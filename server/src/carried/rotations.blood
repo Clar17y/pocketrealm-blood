@@ -1,0 +1,139 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rotations
+
+const LIGHT_ATTACK: u32 = 0
+const DEFEND: u32 = 3
+const STAMINA_POTION: u32 = 7
+
+@derive(Eq)
+struct Slot { normal: u32, condition: u32, resource: u32, threshold: u32, effect: str, then: u32 }
+
+/// Matches for the selected actor and slot. A positive match sets both
+/// named and buff. The named debuff conditions use named alone.
+@derive(Copy, Default)
+struct Flags { named: bool, buff: bool, debuff: bool, dot: bool, pinned: bool }
+
+@derive(Copy)
+struct Choice { index: u32, intended: u32, actual: u32, reason: u32, pinned: bool, alternate: u32 }
+
+fn plain(index: u32) -> Slot {
+    Slot { normal: index, condition: 0, resource: 0, threshold: 0, effect: "", then: realm.rotations.data.COUNT }
+}
+
+fn shape(kind: u32, pool: u32, threshold: u32, named: bool, present: bool) -> bool {
+    if kind > 8 || (kind != 0) != present { return false }
+    if kind == 1 || kind == 2 { return pool < 3 && threshold <= 100 && !named }
+    pool == 0 && threshold == 0 && named == (kind >= 3 && kind <= 6)
+}
+
+fn unlocked(a: realm.rotations.data.Action, book: [u32; 4]) -> bool { a.unlock == realm.talents.data.COUNT || realm.talents.has(book, a.unlock) }
+
+fn available(index: u32, book: [u32; 4]) -> bool {
+    match realm.rotations.data.action(index) {
+        .Some(a) => unlocked(a, book)
+        .None => false
+    }
+}
+
+// The registry is dense. COUNT denotes absence only in the then field.
+fn admission(id: u32, allowed: bool) -> u32 { if id >= realm.rotations.data.COUNT { 1 } else if !allowed { 2 } else { 0 } }
+
+fn check_action(index: u32, book: Option<[u32; 4]>) fails { realm.carry.Why } {
+    let allowed: bool = match book {
+        .Some(b) => available(index, b)
+        .None => true
+    }
+    match admission(index, allowed) {
+        0 => ()
+        1 => fail realm.carry.Why { text: "UNKNOWN_ACTION" }
+        _ => fail realm.carry.Why { text: "ACTION_UNAVAILABLE" }
+    }
+}
+
+fn check(slot: Slot, book: Option<[u32; 4]>) fails { realm.carry.Why } {
+    let present = slot.then != realm.rotations.data.COUNT
+    if !shape(slot.condition, slot.resource, slot.threshold, slot.effect.len() != 0, present) {
+        fail realm.carry.Why { text: "INVALID_SLOT" }
+    }
+    check_action(slot.normal, book)?
+    if present { check_action(slot.then, book)? }
+}
+
+fn valid(slot: Slot) -> bool { (try check(slot, .None)).is_ok() }
+
+fn validate(slots: [Slot], book: [u32; 4]) fails { realm.carry.Why } {
+    if slots.len() == 0 { fail realm.carry.Why { text: "EMPTY_TEMPLATE" } }
+    for slot in slots { check(slot, .Some(book))? }
+}
+
+fn limit(champion: bool) -> u32 { if champion { 20 } else { 5 } }
+
+fn create(count: u32, champion: bool, slots: [Slot], book: [u32; 4]) fails { realm.carry.Why } {
+    if count >= limit(champion) { fail realm.carry.Why { text: "TEMPLATE_LIMIT" } }
+    validate(slots, book)?
+}
+
+fn deletion(found: bool, active: bool) -> u32 { if !found { 1 } else if active { 2 } else { 0 } }
+
+fn removal(found: bool, active: bool) fails { realm.carry.Why } {
+    match deletion(found, active) {
+        0 => ()
+        1 => fail realm.carry.Why { text: "NOT_FOUND" }
+        _ => fail realm.carry.Why { text: "ACTIVE_TEMPLATE" }
+    }
+}
+
+fn position(round: u32, count: u32) -> u32 { (round - 1) % count }
+
+fn kind(id: u32, allowed: bool) -> u32 { if !allowed { 0 } else if id == STAMINA_POTION { 2 } else { 1 } }
+
+fn costs(index: u32, book: [u32; 4]) -> (u32, u32, u32) {
+    match realm.rotations.data.action(index) {
+        .Some(a) => (kind(index, unlocked(a, book)), a.stamina, a.mana)
+        .None => (0, 0, 0)
+    }
+}
+
+// The resolver uses different branch codes for the selected and alternate
+// actions. Translate them back to registry indices before exposing a choice.
+fn picked(branch: u32, normal: u32, other: u32) -> u32 { if branch == 0 { normal } else if branch == 1 { other } else { DEFEND } }
+
+fn alternate(branch: u32, normal: u32, other: u32) -> u32 {
+    if branch == 1 { normal } else if branch == 2 { other } else { realm.rotations.data.COUNT }
+}
+
+fn flag(value: bool) -> u32 { if value { 1 } else { 0 } }
+
+/// One-based round and pools in HP, stamina, mana order. An empty list
+/// represents a character with no active template.
+fn choose(
+    slots: [Slot], book: [u32; 4], round: u32, current: [u32; 3], maximum: [u32; 3], flags: Flags,
+) -> Choice fails { realm.carry.Why } {
+    if round == 0 { fail realm.carry.Why { text: "INVALID_ROUND" } }
+    for slot in slots { check(slot, .None)? }
+
+    // No u32 round can reach a slot beyond the first u32::MAX entries.
+    let count: u32 = if slots.len() == 0 { 1 } else {
+        std.num.min(slots.len(), 4_294_967_295).to_u32()
+    }
+    let index = position(round, count)
+    let default_slot = plain(LIGHT_ATTACK)
+    let slot: Slot = if slots.len() == 0 { default_slot.clone() } else { slots[index.to_u64()].clone() }
+    if slot.resource >= 3 { fail realm.carry.Why { text: "INVALID_SLOT" } }
+    let pool = slot.resource.to_u64()
+    let met = realm.actions.condition(
+        slot.condition, current[pool], maximum[pool], slot.threshold, flag(flags.named), flag(flags.buff),
+        flag(flags.debuff), flag(flags.dot),
+    )
+    let (ak, asc, amc) = costs(slot.normal, book)
+    let (bk, bsc, bmc) = costs(slot.then, book)
+    let decision = realm.actions.choose(
+        round, count, slot.condition, met, flag(flags.pinned), flag(slot.then != realm.rotations.data.COUNT),
+        current[1], current[2], ak, asc, amc, bk, bsc, bmc,
+    )
+    Choice {
+        index: decision.index, intended: picked(decision.intended, slot.normal, slot.then),
+        actual: picked(decision.actual, slot.normal, slot.then), reason: decision.reason,
+        pinned: decision.forced != 0, alternate: alternate(decision.alternate, slot.normal, slot.then),
+    }
+}

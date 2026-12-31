@@ -1,0 +1,278 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.rounds.raid_finish
+
+@derive(Default)
+struct Credits { a: Vec<(str, u32)> }
+
+fn Credits.settle(
+    move me: Credits, mut tx: realm.works.Tx, move done: realm.works.Done,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let awards: Vec<(str, u32)> = [(guild.clone(), amount) for (guild, amount) in me.a]
+    realm.shared.settle.settle_expeditions(mut tx, awards)?
+    done
+}
+
+fn remove_bots(
+    mut tx: realm.works.Tx, party: [realm.rows.guilds.guild_expedition_members.GuildExpeditionMember],
+) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let ids: Vec<str> = [m.player_id.clone() for m in party]
+    let _ = tx.ask("DELETE FROM players WHERE id=ANY($1::text[]) AND is_bot", [.Some(realm.sql.array_of_text(ids))])?
+}
+
+fn window(
+    mut tx: realm.works.Tx, e: realm.rows.guilds.guild_expeditions.GuildExpedition,
+    party: [realm.rows.guilds.guild_expedition_members.GuildExpeditionMember],
+)
+    needs { realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let step = realm.raids.window(
+        party.len().to_u32(), 0, std.num.max(e.wipe_count, 0).to_u32(), std.num.min(tx.now, 4_102_444_800_000),
+    )
+    if step.status == realm.raids.RUNNING {
+        return realm.parts.rounds.expedition.start(mut tx, e, party, false)?
+    }
+    failed(mut tx, e, party, "Tier ${e.tier} expedition failed - not enough participants (${party.len()}/5)")?
+}
+
+fn failed(
+    mut tx: realm.works.Tx, e: realm.rows.guilds.guild_expeditions.GuildExpedition,
+    party: [realm.rows.guilds.guild_expedition_members.GuildExpeditionMember], reason: str,
+)
+    needs { realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let now = tx.now
+    let _ = tx.ask(
+        "UPDATE guild_expeditions SET status='failed',completed_at=TIMESTAMP 'epoch'+$2::bigint*INTERVAL '1 ms',\n        next_round_at=NULL WHERE id=$1::text",
+        [.Some(e.id.clone()), .Some("$now")],
+    )?
+    realm.shared.tax.add_log(
+        mut tx, e.guild_id, "expedition_failed", reason,
+        .Some(.Object([("expeditionId", .Text(e.id.clone()))])),
+    )?
+    remove_bots(mut tx, party)?
+    realm.parts.rounds.orders.step(mut tx, realm.parts.rounds.orders.run(e.id), e.round_number)?
+}
+
+fn archive(
+    mut tx: realm.works.Tx, e: realm.rows.guilds.guild_expeditions.GuildExpedition,
+    party: [realm.rows.guilds.guild_expedition_members.GuildExpeditionMember], won: bool,
+) -> str needs { realm.sql.Database } fails { realm.works.Fault } {
+    let attempts = realm.parts.rounds.expedition.array(e.expedition_attempt_logs)
+    let logs = realm.parts.rounds.expedition.array(e.round_summaries)
+    if !logs.is_empty() || won {
+        let participants: Vec<realm.json.Json> = []
+        for m in party {
+            let rows = tx.ask("SELECT username FROM players WHERE id=$1::text", [.Some(m.player_id.clone())])?
+            let username = realm.rows.common.text(rows.get(0) ?? fail .BadRow, 0)? ?? fail .BadRow
+            participants.push(.Object([
+                ("playerId", .Text(m.player_id.clone())), ("username", .Text(move username)),
+                ("totalDamage", .Number(m.total_damage.to_f64())), ("totalHealing", .Number(m.total_healing.to_f64())),
+            ]))
+        }
+        let attempt: realm.json.Json = .Object([
+            ("attempt", .Number(e.wipe_count.saturating_add(1).to_f64())),
+            ("roomReached", .Number(e.current_room.to_f64())), ("roundLogs", .List(move logs)),
+            ("participants", .List(move participants)),
+        ])
+        if won {
+            if attempt is .Object(_) {
+                let .Object(fields) = std.mem.replace(mut attempt, .Null) else { assert false }
+                fields.push(("outcome", .Text("completed")))
+                attempt = .Object(move fields)
+            }
+        }
+        attempts.push(move attempt)
+    }
+    realm.parts.encode(.List(move attempts))
+}
+
+fn finished(
+    mut tx: realm.works.Tx, e: realm.rows.guilds.guild_expeditions.GuildExpedition,
+    party: [realm.rows.guilds.guild_expedition_members.GuildExpeditionMember], attempts: Option<i32>,
+)
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.shared.news.notices.Discord, realm.sql.Database, std.sys.Stdio } fails { realm.works.Fault } {
+    for member in party {
+        realm.shared.news.notices.notify_player(mut tx, member.player_id, .Finished(e.tier, attempts))?
+    }
+    realm.parts.rounds.expedition.cooldown(mut tx, e, party)?
+}
+
+fn wipe(
+    mut tx: realm.works.Tx, e: realm.rows.guilds.guild_expeditions.GuildExpedition,
+    party: [realm.rows.guilds.guild_expedition_members.GuildExpeditionMember],
+)
+    needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let logs = archive(mut tx, e, party, false)?
+    let now = tx.now
+    let wipes = realm.carry.i32_to_u32(e.wipe_count) ?? fail .BadRow
+    // The rule needs only the threshold. Keep the imported count for the archive and the guild.
+    let step = realm.raids.wiped(e.current_room.to_u32(), std.num.min(wipes, 2), std.num.min(now, 4_102_444_800_000))
+    let attempts = e.wipe_count.saturating_add(1)
+    if step.status == realm.raids.FAILED {
+        let _ = tx.ask(
+            "UPDATE guild_expeditions SET status='failed',wipe_count=$2::integer,expedition_attempt_logs=$3::jsonb,\n            completed_at=TIMESTAMP 'epoch'+$4::bigint*INTERVAL '1 ms',next_round_at=NULL WHERE id=$1::text",
+            [.Some(e.id.clone()), .Some("$attempts"), .Some(logs.clone()), .Some("$now")],
+        )?
+        realm.shared.tax.add_log(
+            mut tx, e.guild_id, "expedition_failed", "Expedition failed after $attempts attempts",
+            .Some(.Object([("expeditionId", .Text(e.id.clone())), ("wipeCount", .Number(attempts.to_f64()))])),
+        )?
+        realm.push.finish(mut tx, .Failed(e.tier, e.id.clone(), attempts), { =>
+            let out: Vec<str> = [m.player_id.clone() for m in party]
+            out
+        })?
+        return finished(mut tx, e, party, .Some(attempts))?
+    }
+    let theme = realm.parts.rounds.layout.theme(e.theme_id) ?? fail .BadRow
+    let rooms = realm.parts.rounds.layout.generate(mut tx, theme, e.tier.to_u32())?
+    let count = rooms.len().to_i32()
+    let _ = tx.ask("DELETE FROM guild_expedition_members WHERE expedition_id=$1::text", [.Some(e.id.clone())])?
+    let _ = tx.ask(
+        "UPDATE guild_expeditions SET status='recruiting',wipe_count=$2::integer,expedition_attempt_logs=$3::jsonb,\n        current_room=0,total_rooms=$4::integer,room_definitions=$5::jsonb,room_start_snapshot=NULL,round_number=0,\n        round_summaries=NULL,next_round_at=TIMESTAMP 'epoch'+$6::bigint*INTERVAL '1 ms' WHERE id=$1::text",
+        [
+            .Some(e.id.clone()), .Some("$attempts"), .Some(logs.clone()), .Some("$count"),
+            .Some(realm.parts.encode(.List(move rooms))), .Some("${step.next}"),
+        ],
+    )?
+    remove_bots(mut tx, party)?
+    realm.shared.tax.add_log(
+        mut tx, e.guild_id, "expedition_wipe",
+        "Expedition wipe in room ${e.current_room.saturating_add(1)} (attempt $attempts/3)",
+        .Some(.Object([
+            ("expeditionId", .Text(e.id.clone())), ("roomIndex", .Number(e.current_room.to_f64())),
+            ("attempt", .Number(attempts.to_f64())),
+        ])),
+    )?
+}
+
+fn kind(room: realm.json.Json) -> u32 {
+    match room.get("roomType") {
+        .Some(.Text(s)) => match s {
+            "elite" => 1
+            "mini_boss" => 2
+            "event" => 3
+            "final_boss" => 4
+            _ => 0
+        }
+        _ => 0
+    }
+}
+
+fn tokens(
+    mut tx: realm.works.Tx, e: realm.rows.guilds.guild_expeditions.GuildExpedition, ids: Vec<str>,
+    amount: u32, track: bool,
+) needs { realm.sql.Database } fails { realm.works.Fault } {
+    if amount == 0 { return }
+    let n = amount.to_i32()
+    let _ = tx.ask(
+        "UPDATE players SET expedition_tokens=expedition_tokens+$2::integer WHERE id=ANY($1::text[])",
+        [.Some(realm.sql.array_of_text(ids)), .Some("$n")],
+    )?
+    if track {
+        let _ = tx.ask(
+            "UPDATE guild_expedition_members SET tokens_earned=tokens_earned+$2::integer WHERE expedition_id=$1::text",
+            [.Some(e.id.clone()), .Some("$n")],
+        )?
+    }
+}
+
+fn rewards(
+    mut tx: realm.works.Tx, room: realm.json.Json, tier: i32,
+    party: [realm.rows.guilds.guild_expedition_members.GuildExpeditionMember],
+) needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let scale: f64 = match kind(room) {
+        0 => 1.0
+        2 => 2.0
+        4 => 3.0
+        _ => 1.5
+    }
+    let sum: f64 = 0.0
+    for m in party { sum += m.room_damage.to_f64() + m.room_healing.to_f64() }
+    let count = std.num.max(party.len(), 1).to_f64()
+    for m in party {
+        let ratio: f64 = if sum > 0.0 {
+            (m.room_damage.to_f64() + m.room_healing.to_f64()) / sum
+        } else { 1.0 / count }
+        let multiplier = (ratio * count * scale).clamp(0.5, 2.0)
+        for mob in realm.parts.rounds.expedition.mobs(room) {
+            let .Some(.Text(id)) = mob.get("mobTemplateId") else { fail .BadRow }
+            let _ = realm.shared.fighters.loot.loot(mut tx, m.player_id, id, tier.saturating_mul(5), multiplier, false)?
+        }
+    }
+}
+
+fn rest(
+    mut tx: realm.works.Tx, mut e: realm.rows.guilds.guild_expeditions.GuildExpedition,
+    mut party: [realm.rows.guilds.guild_expedition_members.GuildExpeditionMember], step: realm.raids.Step,
+) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let hp = realm.raids.REST[0]
+    let stamina = realm.raids.REST[1]
+    let mana = realm.raids.REST[2]
+    for m in mut party {
+        m.current_hp = {
+            let n = m.current_hp
+            let cap = m.max_hp
+            realm.raids.rest(std.num.max(n, 0).to_u32(), std.num.max(cap, 0).to_u32(), hp).to_i32()
+        }
+        m.current_stamina = {
+            let n = m.current_stamina
+            let cap = m.max_stamina
+            realm.raids.rest(std.num.max(n, 0).to_u32(), std.num.max(cap, 0).to_u32(), stamina).to_i32()
+        }
+        m.current_mana = {
+            let n = m.current_mana
+            let cap = m.max_mana
+            realm.raids.rest(std.num.max(n, 0).to_u32(), std.num.max(cap, 0).to_u32(), mana).to_i32()
+        }
+        let _ = tx.ask(
+            "UPDATE guild_expedition_members SET room_damage=0,room_healing=0,is_knocked_out=false,threat_value=0,\n            target_mob_id=NULL,active_effects='[]'::jsonb,current_hp=$2::integer,current_stamina=$3::integer,current_mana=$4::integer\n            WHERE id=$1::text",
+            [.Some(m.id.clone()), .Some("${m.current_hp}"), .Some("${m.current_stamina}"), .Some("${m.current_mana}")],
+        )?
+    }
+    e.current_room = step.room.to_i32()
+    let snapshot = realm.parts.encode(realm.parts.rounds.expedition.snapshot(e, party))
+    let _ = tx.ask(
+        "UPDATE guild_expeditions SET current_room=$2::integer,round_number=0,room_start_snapshot=$3::jsonb,\n        next_round_at=TIMESTAMP 'epoch'+$4::bigint*INTERVAL '1 ms' WHERE id=$1::text",
+        [.Some(e.id.clone()), .Some("${e.current_room}"), .Some(snapshot.clone()), .Some("${step.next}")],
+    )?
+}
+
+fn clear(
+    mut tx: realm.works.Tx, mut e: realm.rows.guilds.guild_expeditions.GuildExpedition,
+    mut party: [realm.rows.guilds.guild_expedition_members.GuildExpeditionMember], auto: bool,
+    mut credits: Credits,
+) -> u32
+    needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let rooms = realm.parts.rounds.expedition.array(.Some(e.room_definitions.clone()))
+    let room = rooms.get_view(e.current_room.to_u64()) ?? fail .BadRow
+    let ids: Vec<str> = [m.player_id.clone() for m in party]
+    let tier = e.tier.to_u32()
+    let normal = realm.raids.tokens(kind(room), tier)
+    tokens(mut tx, e, ids, normal, true)?
+    rewards(mut tx, room, e.tier, party)?
+    credits.a.push((e.guild_id.clone(), realm.raids.ROOM_EXPERIENCE))
+    if e.total_rooms.to_u64() != rooms.len() { fail .BadRow }
+    let now = tx.now
+    let step = realm.raids.cleared(
+        e.current_room.to_u32(), e.total_rooms.to_u32(), e.wipe_count.to_u32(),
+        std.num.min(now, 4_102_444_800_000),
+    )
+    if step.status == realm.raids.COMPLETED {
+        let logs = archive(mut tx, e, party, true)?
+        let _ = tx.ask(
+            "UPDATE guild_expeditions SET status='completed',expedition_attempt_logs=$2::jsonb,\n            completed_at=TIMESTAMP 'epoch'+$3::bigint*INTERVAL '1 ms',next_round_at=NULL WHERE id=$1::text",
+            [.Some(e.id.clone()), .Some(logs.clone()), .Some("$now")],
+        )?
+        let kinds: Vec<u32> = [kind(x) for x in rooms[..]]
+        if kinds.len() > 8 { fail .BadRow }
+        tokens(mut tx, e, ids, realm.raids.completion(kinds, tier), true)?
+        credits.a.push((e.guild_id.clone(), realm.raids.VICTORY_EXPERIENCE))
+        realm.shared.tax.add_log(
+            mut tx, e.guild_id, "expedition_completed", "Tier ${e.tier} expedition completed!",
+            .Some(.Object([("expeditionId", .Text(e.id.clone()))])),
+        )?
+        realm.push.finish(mut tx, .Victory(e.tier, e.id.clone()), { => ids.clone() })?
+        finished(mut tx, e, party, .None)?
+    } else { rest(mut tx, mut e, mut party, step)? }
+    let extra: u32 = if auto { realm.raids.bonus(normal) } else { 0 }
+    tokens(mut tx, e, ids, extra, false)?
+    normal.saturating_add(extra)
+}

@@ -1,0 +1,131 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.actions
+
+struct Choice {
+    index: u32,
+    intended: u32,
+    actual: u32,
+    forced: u32,
+    exhausted: u32,
+    reason: u32,
+    alternate: u32,
+}
+
+struct Interaction { miss: u32, multiplier: f64, reduction: f64 }
+
+struct Resource { debit: u32, value: f64, next: u64 }
+
+fn fp(n: u32) -> f64 { n.to_f64() }
+
+fn bit(mask: u32, place: u32) -> u32 { mask / place % 2 }
+
+fn both(a: u32, b: u32) -> u32 { if 0 < a && 0 < b { 1 } else { 0 } }
+
+fn matches(mode: u32, x: u32) -> u32 {
+    if bit(x, 1) == 0 { 0 } else if mode < 1 { bit(x, 2) } else if mode < 2 { both(bit(x, 2), bit(x, 4)) } else if mode < 3 {
+        if 0 < bit(x, 16) + bit(x, 128) { 0 } else { bit(x, 8) }
+    } else if mode < 4 { both(bit(x, 128), bit(x, 256)) } else { both(bit(x, 32), bit(x, 64)) }
+}
+
+fn any_hit(mode: u32, effects: [u32]) -> u32 {
+    for x in effects { if 0 < matches(mode, x) { return 1 } }
+    0
+}
+
+fn compute_percentage(current: u32, cap: u32) -> f64 {
+    if 0 < cap {
+        let ratio: f64 = fp(current) / fp(cap)
+        ratio * fp(100)
+    } else { fp(0) }
+}
+
+fn condition(
+    kind: u32, current: u32, cap: u32, threshold: u32, named: u32, buff: u32, debuff: u32, dot: u32,
+) -> u32 {
+    if kind == 0 { 0 } else if kind == 1 {
+        if compute_percentage(current, cap) < fp(threshold) { 1 } else { 0 }
+    } else if kind == 2 {
+        if fp(threshold) < compute_percentage(current, cap) { 1 } else { 0 }
+    } else if kind == 3 { buff } else if kind == 4 { named } else if kind == 5 { 1 - buff } else if kind == 6 { 1 - named } else if kind == 7 { if 0 < debuff + dot { 1 } else { 0 } } else { dot }
+}
+
+fn compute_index(round: u32, count: u32) -> u32 { (round - 1) % count }
+
+fn compute_reason(kind: u32, s: u32, m: u32, cs: u32, cm: u32) -> u32 {
+    if kind == 0 {
+        4
+    } else if m < cm {
+        if s < cs { 3 } else { 2 }
+    } else if kind == 2 {
+        0
+    } else if s < cs {
+        1
+    } else {
+        0
+    }
+}
+
+fn compute_branch(cond_kind: u32, met: u32, present: u32) -> u32 { both(cond_kind, both(met, present)) }
+
+fn compute_why(pin: u32, branch: u32, a: u32, b: u32) -> u32 { if 0 < pin { 0 } else if 0 < branch { b } else { a } }
+
+fn compute_exhausted(reason: u32) -> u32 { if 0 < reason { 1 } else { 0 } }
+
+fn compute_picked(pin: u32, exhausted: u32, branch: u32) -> u32 { if 0 < pin + exhausted { 2 } else { branch } }
+
+fn compute_alternate(cond_kind: u32, present: u32, actual: u32, branch: u32, a: u32, b: u32) -> u32 {
+    if cond_kind == 0 || present == 0 || actual >= 2 {
+        0
+    } else if branch > 0 {
+        if a == 0 { 1 } else { 0 }
+    } else if b == 0 {
+        2
+    } else {
+        0
+    }
+}
+
+fn choose(
+    round: u32, count: u32, condition: u32, met: u32, pin: u32, present: u32, s: u32, m: u32, ak: u32,
+    asc: u32, amc: u32, bk: u32, bsc: u32, bmc: u32,
+) -> Choice {
+    let index = compute_index(round, count)
+    let intended = compute_branch(condition, met, present)
+    let a_reason = compute_reason(ak, s, m, asc, amc)
+    let b_reason = compute_reason(bk, s, m, bsc, bmc)
+    let reason = compute_why(pin, intended, a_reason, b_reason)
+    let exhausted = compute_exhausted(reason)
+    let actual = compute_picked(pin, exhausted, intended)
+    let alternate = compute_alternate(condition, present, actual, intended, a_reason, b_reason)
+
+    Choice { index, intended, actual, forced: pin, exhausted, reason, alternate }
+}
+
+fn compute_miss(attack: u32, magic: u32, avoid: u32, ward: u32) -> u32 { if 0 < magic { ward } else { both(attack, avoid) } }
+
+fn compute_bonus(attack: u32, channel: u32) -> f64 { if 0 < both(attack, channel) { fp(3) / fp(2) } else { fp(1) } }
+
+fn interact(attack: u32, magic: u32, avoid: u32, ward: u32, channel: u32, reduction: f64) -> Interaction {
+    let miss = compute_miss(attack, magic, avoid, ward)
+    let multiplier = compute_bonus(attack, channel)
+
+    Interaction { miss, multiplier, reduction }
+}
+
+fn compute_debit(defined: u32, exhausted: u32, paid: u32) -> u32 { if defined > 0 && exhausted == 0 && paid == 0 { 1 } else { 0 } }
+
+fn compute_restored(current: u32, cap: u32, cost: u32, regen: f64, charge: u32) -> f64 {
+    let post: f64 = if 0 < charge { fp(current) - fp(cost) } else { fp(current) }
+    let after: f64 = post + regen
+    fp(cap).min(after)
+}
+
+fn resource(
+    current: u32, cap: u32, cost: u32, regen: f64, defined: u32, exhausted: u32, paid: u32, round: u32,
+) -> Resource {
+    let debit = compute_debit(defined, exhausted, paid)
+    let value = compute_restored(current, cap, cost, regen, debit)
+    let next: u64 = round.to_u64() + 1
+
+    Resource { debit, value, next }
+}

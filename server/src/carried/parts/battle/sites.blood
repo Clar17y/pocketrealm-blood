@@ -1,0 +1,241 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.battle.sites
+
+struct Query { zone: Option<str>, family: Option<str>, danger: bool, page: f64, size: f64 }
+
+fn lockout(mut tx: realm.works.Tx, player: str, site: Option<str>)
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let id: Option<str> = match site {
+        .Some(x) => .Some(x.clone())
+        .None => .None
+    }
+    let _ = tx.ask(
+        "UPDATE players SET active_encounter_site_id=$2::text WHERE id=$1::text",
+        [.Some(player.clone()), id.clone()],
+    )?
+}
+
+fn release(mut tx: realm.works.Tx, player: str, site: str)
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    if !tx.shared() { return lockout(mut tx, player, .None)? }
+    let _ = tx.ask(
+        "UPDATE players SET active_encounter_site_id=NULL WHERE id=$1::text AND active_encounter_site_id=$2::text",
+        [.Some(player.clone()), .Some(site.clone())],
+    )?
+}
+
+fn abandon(
+    mut tx: realm.works.Tx, player: str, zone: Option<str>, site: Option<str>,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let result = tx.ask(
+        "DELETE FROM encounter_sites WHERE player_id=$1::text AND ($2::text IS NULL OR zone_id=$2)\n        AND ($3::text IS NULL OR id=$3)",
+        [.Some(player.clone()), zone.clone(), site.clone()],
+    )?
+    if site is .Some(id) { release(mut tx, player, id)? }
+    let count = result.rows_affected() ?? fail .BadRow
+    realm.parts.json(200, .Object([("success", .Flag(true)), ("abandoned", .Number(count.to_f64()))]))
+}
+
+fn labels(
+    mut tx: realm.works.Tx, row: realm.rows.world.encounter_sites.EncounterSite,
+) -> (str, str) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let labels = tx.ask(
+        "SELECT z.name,f.name FROM zones z CROSS JOIN mob_families f WHERE z.id=$1::text AND f.id=$2::text",
+        [.Some(row.zone_id.clone()), .Some(row.mob_family_id.clone())],
+    )?
+    let r = labels.get(0) ?? fail .BadRow
+    (realm.rows.common.text(r, 0)? ?? fail .BadRow, realm.rows.common.text(r, 1)? ?? fail .BadRow)
+}
+
+fn options(move values: Vec<(str, str)>) -> Vec<realm.json.Json> {
+    let seen: realm.carry.TreeSet<str> = realm.carry.TreeSet.new()
+    values.retain({ it => seen.insert(it.0.clone()) })
+    values.sort_by({ a, b => a.1.cmp(b.1) })
+    let out: Vec<realm.json.Json> = []
+    for (id, name) in move values { out.push(.Object([("id", .Text(move id)), ("name", .Text(move name))])) }
+    out
+}
+
+// combat/sites.ts:93. Sites of the same moment come as PostgreSQL finds them, and that depends on the conditions.
+// The table's name makes it sort by the column, which has an index, and not by the number that is read for it.
+fn found(
+    mut tx: realm.works.Tx, player: str, zone: Option<str>, family: Option<str>,
+) -> Vec<realm.rows.world.encounter_sites.EncounterSite>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let sql = "${realm.rows.world.encounter_sites.TABLE.select()} WHERE player_id=$1::text"
+    let args: Vec<Option<str>> = [.Some(player.clone())]
+    for (column, id) in [("zone_id", zone.clone()), ("mob_family_id", family.clone())] {
+        if id is .Some(id) {
+            args.push(.Some(id.clone()))
+            sql.push(" AND $column=$$${args.len()}::text")
+        }
+    }
+    sql.push(" ORDER BY encounter_sites.discovered_at DESC")
+    let out: Vec<realm.rows.world.encounter_sites.EncounterSite> = []
+    for x in (tx.ask(sql, args)?).list { out.push(realm.rows.world.encounter_sites.EncounterSite.read(x)?) }
+    out
+}
+
+fn list(mut tx: realm.works.Tx, player: str, q: Query) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let zones: Vec<(str, str)> = []
+    let families: Vec<(str, str)> = []
+    for site in move found(mut tx, player, .None, .None)? {
+        let mobs = realm.shared.ground.parse_mobs(realm.parts.battle.parse(site.mobs)?)?
+        let _ = realm.shared.ground.decay(mut mobs, site.discovered_at, tx.now)?
+        if (realm.shared.ground.count(mobs)?).alive == 0 { continue }
+        let (zone, family) = labels(mut tx, site)?
+        zones.push((move site.zone_id, move zone))
+        families.push((move site.mob_family_id, move family))
+    }
+    let active: Vec<(realm.rows.world.encounter_sites.EncounterSite, realm.shared.ground.Site, str, str)> = []
+    for site in move found(mut tx, player, q.zone, q.family)? {
+        let .Some(state) = realm.shared.ground.persist_decay(mut tx, site)? else { continue }
+        let (zone, family) = labels(mut tx, site)?
+        active.push((move site, move state, move zone, move family))
+    }
+    if q.zone is .Some(id) {
+        if (!std.slice.any(zones, { it => it.0 == id })) {
+            let here = tx.ask(
+                "SELECT z.name FROM players p JOIN zones z ON z.id=p.current_zone_id\n                WHERE p.id=$1::text AND z.id=$2::text",
+                [.Some(player.clone()), .Some(id.clone())],
+            )?
+            if here.get(0) is .Some(row) {
+                zones.push((id.clone(), realm.rows.common.text(row, 0)? ?? fail .BadRow))
+            }
+        }
+    }
+    if q.danger { active.sort_by({ a, b => b.1.counts.alive.cmp(a.1.counts.alive) }) }
+    let page = realm.parts.battle.history.pagination(q.page, q.size, active.len().to_f64())
+    let items: Vec<realm.json.Json> = []
+    let offset = q.page.to_u64().saturating_sub(1).saturating_mul(q.size.to_u64())
+    let some: u64 = q.size.to_u64()
+    for i in 0..std.num.min(active.len().saturating_sub(offset), some) {
+        let pair = active[i + offset]
+        items.push(preview(mut tx, pair.0.clone(), pair.1.clone(), pair.2.clone(), pair.3.clone())?)
+    }
+    realm.parts.json(
+        200,
+        .Object([
+            ("encounterSites", .List(move items)), ("pagination", page),
+            ("filters", .Object([("zones", .List(options(move zones))), ("mobFamilies", .List(options(move families)))])),
+        ]),
+    )
+}
+
+fn prefix(key: Option<str>) -> u32 {
+    (std.slice.find_index(realm.shared.foes.PREFIXES, { s => Option<str>.Some(s.clone()) == key }) ?? 0).to_u32()
+}
+
+// The preview and the persisted room both apply prefix, zone, then role.
+fn vitals(
+    row: realm.rows.world.mob_templates.MobTemplate, slot: realm.shared.ground.Mob, multiplier: f64,
+) -> (u32, u32) fails { realm.works.Fault } {
+    let k = prefix(slot.prefix)
+    let base = realm.prefixes.apply(
+        k, std.num.max(row.hp, 1).to_u32(), 0, 0, 0, 0, 1, 1, std.num.max(row.xp_reward, 0).to_u32(), 0,
+    )
+    let (hp, xp): (u32, u32) = match slot.role {
+        "elite" => (160, 140)
+        "mini_boss" => (240, 200)
+        _ => (100, 100)
+    }
+    (realm.wilds.promoted(realm.shared.foes.scaled(base.hp.to_f64(), multiplier)?, hp, 1), realm.wilds.promoted(base.xp, xp, 1))
+}
+
+fn preview(
+    mut tx: realm.works.Tx, move row: realm.rows.world.encounter_sites.EncounterSite,
+    move state: realm.shared.ground.Site, move zone: str, move family: str,
+) -> realm.json.Json needs { realm.sql.Database } fails { realm.works.Fault } {
+    let (effects, _) = realm.parts.battle.wild.modifiers(mut tx, row.zone_id, .Some(row.mob_family_id.clone()))?
+    let rooms: realm.carry.TreeMap<i32, (u32, u32)> = realm.carry.TreeMap.new()
+    let current: Vec<realm.json.Json> = []
+    for mob in state.mobs {
+        let at = rooms.slot(mob.room, (0, 0))
+        rooms.vals[at].1 = rooms.vals[at].1.saturating_add(1)
+        if mob.status != .Alive { continue }
+        rooms.vals[at].0 = rooms.vals[at].0.saturating_add(1)
+        if mob.room != row.current_room { continue }
+        let (name, hp): (str, u32) = if realm.parts.battle.wild.find(mut tx, mob.template_id)? is .Some(template) {
+            let (hp, _) = vitals(template, mob, effects.multipliers.mob_hp)?
+            (template.name.clone(), hp)
+        } else { ("Unknown", 0) }
+        current.push(.Object([
+            ("slot", .Number(mob.slot.to_f64())), ("name", .Text(move name)),
+            ("prefix", match mob.prefix.clone() {
+                .Some(x) => .Text(move x)
+                .None => .Null
+            }),
+            ("role", .Text(mob.role.clone())), ("hp", .Number(hp.to_f64())), ("maxHp", .Number(hp.to_f64())),
+        ]))
+    }
+    let counts: Vec<realm.json.Json> = []
+    for i in 0..rooms.keys.len() {
+        let r = rooms.keys[i]
+        let alive = rooms.vals[i].0
+        let total = rooms.vals[i].1
+        counts.push(.Object([("room", .Number(r.to_f64())), ("alive", .Number(alive.to_f64())), ("total", .Number(total.to_f64()))]))
+    }
+    let next = state.next.clone()
+    let name: Option<str> = match next {
+        .Some(m) => match realm.parts.battle.wild.find(mut tx, m.template_id)? {
+            .Some(t) => .Some(move t.name)
+            .None => .None
+        }
+        .None => .None
+    }
+    let display: Option<str> = match (match next {
+        .Some(it) => match name {
+            .Some(item) => Option<(realm.shared.ground.Mob, str)>.Some((it.clone(), item.clone()))
+            .None => Option<(realm.shared.ground.Mob, str)>.None
+        }
+        .None => Option<(realm.shared.ground.Mob, str)>.None
+    }) {
+        .Some((m, n)) => {
+            let role: str = match m.role {
+                "elite" => "Elite "
+                "mini_boss" => "Mini-Boss "
+                _ => ""
+            }
+            .Some(realm.shared.foes.display("$role$n", m.prefix))
+        }
+        .None => .None
+    }
+    let n = move state.counts
+    .Object([
+        ("encounterSiteId", .Text(move row.id)), ("zoneId", .Text(move row.zone_id)),
+        ("zoneName", .Text(move zone)), ("mobFamilyId", .Text(move row.mob_family_id)),
+        ("mobFamilyName", .Text(move family)), ("siteName", .Text(move row.name)),
+        ("size", .Text(move row.size)), ("totalMobs", .Number(n.total.to_f64())),
+        ("aliveMobs", .Number(n.alive.to_f64())), ("defeatedMobs", .Number(n.defeated.to_f64())),
+        ("decayedMobs", .Number(n.decayed.to_f64())),
+        ("nextMobTemplateId", match next {
+            .Some(m) => .Text(m.template_id.clone())
+            .None => .Null
+        }),
+        ("nextMobName", match move name {
+            .Some(x2) => .Text(move x2)
+            .None => .Null
+        }),
+        ("nextMobPrefix", match next {
+            .Some(m) => match m.prefix.clone() {
+                .Some(x3) => .Text(move x3)
+                .None => .Null
+            }
+            .None => .Null
+        }),
+        ("nextMobRole", match next {
+            .Some(m) => .Text(m.role.clone())
+            .None => .Null
+        }),
+        ("nextMobDisplayName", match move display {
+            .Some(x4) => .Text(move x4)
+            .None => .Null
+        }),
+        ("discoveredAt", .Text(realm.online.turns.iso(std.num.max(row.discovered_at, 0).to_u64()))),
+        ("totalRooms", .Number(row.total_rooms.to_f64())), ("currentRoom", .Number(row.current_room.to_f64())),
+        ("roomMobCounts", .List(move counts)), ("currentRoomMobs", .List(move current)),
+        ("eventModifiers", .List(move effects.badges)),
+        ("totalTurnCost", .Number(n.alive.saturating_mul(50).to_f64())),
+    ])
+}

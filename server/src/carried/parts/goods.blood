@@ -1,0 +1,319 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.goods
+
+enum Action {
+    InventoryList,
+    PlayerEquipment,
+    EquipInit,
+    Equip { item_id: str, slot: str },
+    Unequip { slot: str },
+    DeleteItem { id: str, quantity: Option<i32> },
+    UseConsumable { item_id: str },
+    LootGet { session_id: str },
+    LootClaim { session_id: str, selected_indices: Vec<i32> },
+    StashList,
+    StashDeposit { item_id: str, quantity: Option<i32> },
+    StashDepositBatch { item_ids: Vec<str> },
+    StashWithdraw { item_id: str, quantity: Option<i32> },
+    StashWithdrawBatch { item_ids: Vec<str> },
+    Sell { item_id: str, quantity: Option<i32> },
+    SellBulk { item_ids: Vec<str> },
+    Repair { item_id: str },
+    RepairEquipped,
+    VexList,
+    VexPurchase { exchange_key: str, target_item_id: Option<str> },
+    Salvage(Vec<str>, bool),
+    Forge(str, str, bool),
+    Craft(str, u32),
+    Grant(str, str, u32),
+    CraftingRecipes,
+    AdminTemplates { search: Option<str>, kind: Option<str> },
+}
+
+struct Goods { player: str, username: str, request: str, seed: u32, action: Action }
+
+fn opt_qty(q: Option<f64>) -> Option<i32> {
+    match q {
+        .Some(n) => .Some(n.to_i32())
+        .None => .None
+    }
+}
+
+fn handles(route: realm.api.routes.Route) -> bool {
+    route.path is "/api/v1/inventory" | "/api/v1/player/equipment" | "/api/v1/equipment/init" | "/api/v1/equipment/equip" | "/api/v1/equipment/unequip" | "/api/v1/inventory/:id" | "/api/v1/inventory/use" | "/api/v1/inventory/loot/:sessionId" | "/api/v1/inventory/loot/claim" | "/api/v1/inventory/stash" | "/api/v1/inventory/stash/deposit" | "/api/v1/inventory/stash/deposit/batch" | "/api/v1/inventory/stash/withdraw" | "/api/v1/inventory/stash/withdraw/batch" | "/api/v1/inventory/sell" | "/api/v1/inventory/sell/bulk" | "/api/v1/inventory/repair" | "/api/v1/inventory/repair-equipped" | "/api/v1/vex/exchanges" | "/api/v1/vex/exchanges/:exchangeKey/purchase" | "/api/v1/crafting/forge/upgrade" | "/api/v1/crafting/forge/reroll" | "/api/v1/crafting/salvage" | "/api/v1/crafting/salvage/batch" | "/api/v1/crafting/craft" | "/api/v1/admin/items/grant" | "/api/v1/crafting/recipes" | "/api/v1/admin/items/templates"
+}
+
+/// The action behind a checked request, or None if the address belongs to another part.
+fn route(
+    route: realm.api.routes.Route, input: realm.api.input.Input, claims: Option<realm.jwt.Claims>, id: str,
+    seed: u32,
+) -> Option<realm.acts.Act> fails { realm.api.Refusal } {
+    let action: Action = match (route.method, route.path.clone(), input.clone()) {
+        (.Get, "/api/v1/inventory", .Empty) => .InventoryList
+        (.Get, "/api/v1/player/equipment", .Empty) => .PlayerEquipment
+        (.Post, "/api/v1/equipment/init", .Empty) => .EquipInit
+        (.Post, "/api/v1/equipment/equip", .Equip { item_id, slot }) => { .Equip { item_id: item_id.clone(), slot: slot.clone() } }
+        (.Post, "/api/v1/equipment/unequip", .Unequip { slot }) => .Unequip { slot: slot.clone() }
+        (.Delete, "/api/v1/inventory/:id", .Discard { id, quantity }) => { .DeleteItem { id: id.clone(), quantity: opt_qty(quantity) } }
+        (.Post, "/api/v1/inventory/use", .Item { item_id }) => .UseConsumable { item_id: item_id.clone() }
+        (.Get, "/api/v1/inventory/loot/:sessionId", .Session { session_id }) => { .LootGet { session_id: session_id.clone() } }
+        (.Post, "/api/v1/inventory/loot/claim", .Loot { session_id, selected_indices }) => {
+            let out: Vec<i32> = [n.to_i32() for n in selected_indices]
+            .LootClaim { session_id: session_id.clone(), selected_indices: move out }
+        }
+        (.Get, "/api/v1/inventory/stash", .Empty) => .StashList
+        (.Post, "/api/v1/inventory/stash/deposit", .Stack { item_id, quantity }) => { .StashDeposit { item_id: item_id.clone(), quantity: opt_qty(quantity) } }
+        (.Post, "/api/v1/inventory/stash/deposit/batch", .Items { item_ids }) => { .StashDepositBatch { item_ids: item_ids.clone() } }
+        (.Post, "/api/v1/inventory/stash/withdraw", .Stack { item_id, quantity }) => { .StashWithdraw { item_id: item_id.clone(), quantity: opt_qty(quantity) } }
+        (.Post, "/api/v1/inventory/stash/withdraw/batch", .Items { item_ids }) => { .StashWithdrawBatch { item_ids: item_ids.clone() } }
+        (.Post, "/api/v1/inventory/sell", .Stack { item_id, quantity }) => { .Sell { item_id: item_id.clone(), quantity: opt_qty(quantity) } }
+        (.Post, "/api/v1/inventory/sell/bulk", .Items { item_ids }) => .SellBulk { item_ids: item_ids.clone() }
+        (.Post, "/api/v1/inventory/repair", .Item { item_id }) => .Repair { item_id: item_id.clone() }
+        (.Post, "/api/v1/inventory/repair-equipped", .Empty) => .RepairEquipped
+        (.Get, "/api/v1/vex/exchanges", .Empty) => .VexList
+        (.Post, "/api/v1/vex/exchanges/:exchangeKey/purchase", .Vex { exchange_key, target_item_id }) => {
+            .VexPurchase { exchange_key: exchange_key.clone(), target_item_id: target_item_id.clone() }
+        }
+        (.Post, "/api/v1/crafting/forge/upgrade", .Forge { item_id, sacrificial_item_id }) => { .Forge(item_id.clone(), sacrificial_item_id.clone(), false) }
+        (.Post, "/api/v1/crafting/forge/reroll", .Forge { item_id, sacrificial_item_id }) => { .Forge(item_id.clone(), sacrificial_item_id.clone(), true) }
+        (.Post, "/api/v1/crafting/salvage", .Item { item_id }) => .Salvage([item_id.clone()], false)
+        (.Post, "/api/v1/crafting/salvage/batch", .Items { item_ids }) => .Salvage(item_ids.clone(), true)
+        (.Post, "/api/v1/crafting/craft", .Craft { recipe_id, quantity }) => { .Craft(recipe_id.clone(), quantity.to_u32()) }
+        (.Post, "/api/v1/admin/items/grant", .GrantItem { template_id, rarity, quantity }) => { .Grant(template_id.clone(), rarity.clone(), quantity.to_u32()) }
+        (.Get, "/api/v1/crafting/recipes", .Empty) => .CraftingRecipes
+        (.Get, "/api/v1/admin/items/templates", .ItemFilter { search, kind }) => { .AdminTemplates { search: search.clone(), kind: kind.clone() } }
+        _ => return .None
+    }
+    let .Some(sender) = claims else { return .None }
+    .Some(.Goods(Goods {
+        player: sender.player.clone(), username: sender.username.clone(), request: id.clone(), seed,
+        action: move action,
+    }))
+}
+
+fn Goods.players(me: Goods) -> Vec<str> { [me.player.clone()] }
+
+fn Goods.mode(me: Goods) -> realm.works.Mode {
+    match me.action {
+        .StashList | .AdminTemplates { .. } => .One
+        .PlayerEquipment => .View
+        .InventoryList | .LootGet { .. } | .VexList | .CraftingRecipes => .Snapshot
+        _ => .Write
+    }
+}
+
+fn Goods.seed(me: Goods) -> u32 { me.seed }
+
+fn Goods.run(me: Goods, mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    match me.action {
+        .InventoryList => me.inventory_list(mut tx)?
+        .PlayerEquipment => me.player_equipment(mut tx)?
+        .EquipInit => me.equip_init(mut tx)?
+        .Equip { item_id, slot } => me.equip(mut tx, item_id, slot)?
+        .Unequip { slot } => me.unequip(mut tx, slot)?
+        .DeleteItem { id, quantity } => me.delete_item(mut tx, id, quantity)?
+        .UseConsumable { item_id } => me.use_consumable(mut tx, item_id)?
+        .LootGet { session_id } => me.loot_get(mut tx, session_id)?
+        .LootClaim { session_id, selected_indices } => me.loot_claim(mut tx, session_id, selected_indices)?
+        .StashList => me.stash_list(mut tx)?
+        .StashDeposit { item_id, quantity } => me.stash_deposit(mut tx, item_id, quantity)?
+        .StashDepositBatch { item_ids } => me.stash_deposit_batch(mut tx, item_ids)?
+        .StashWithdraw { item_id, quantity } => me.stash_withdraw(mut tx, item_id, quantity)?
+        .StashWithdrawBatch { item_ids } => me.stash_withdraw_batch(mut tx, item_ids)?
+        .Sell { item_id, quantity } => me.sell(mut tx, item_id, quantity)?
+        .SellBulk { item_ids } => me.sell_bulk(mut tx, item_ids)?
+        .Repair { item_id } => me.repair(mut tx, item_id)?
+        .RepairEquipped => me.repair_equipped(mut tx)?
+        .VexList => me.vex_list(mut tx)?
+        .VexPurchase { exchange_key, target_item_id } => me.vex_purchase(mut tx, exchange_key, target_item_id)?
+        .Craft(_, _) | .Forge(_, _, _) | .Salvage(_, _) => me.workshop(mut tx)?
+        .Grant(id, rank, qty) => me.grant(mut tx, id, rank, qty)?
+        .CraftingRecipes => me.crafting_recipes(mut tx)?
+        .AdminTemplates { search, kind } => me.admin_templates(mut tx, search, kind)?
+    }
+}
+
+fn Goods.error(me: Goods, status: u16, code: str, message: str) -> realm.works.Done { realm.parts.refused(realm.api.refusal(status, code, message), me.request) }
+
+fn Goods.r#fail(me: Goods, err: realm.api.Refusal) -> realm.works.Done { realm.parts.refused(err, me.request) }
+
+fn is_skill_type(value: str) -> bool { realm.carry.contains(realm.shared.growth.SKILLS, value) }
+
+fn append(mut value: realm.json.Json, key: str, move field: realm.json.Json) {
+    if value is .Object(_) {
+        let .Object(fields) = std.mem.replace(mut value, .Null) else { assert false }
+        fields.push((key.clone(), move field))
+        value = .Object(move fields)
+    }
+}
+
+fn raw_template(
+    t: realm.rows.items.item_templates.ItemTemplate,
+) -> realm.json.Json fails { realm.works.Fault } {
+    let base_stats = realm.json.read(realm.carry.bytes(t.base_stats)) ?? fail .BadRow
+    let consumable_effect: realm.json.Json = match t.consumable_effect {
+        .Some(raw) => realm.json.read(realm.carry.bytes(raw)) ?? fail .BadRow
+        .None => .Null
+    }
+    .Object([
+        ("id", .Text(t.id.clone())), ("name", .Text(t.name.clone())),
+        ("seasonId", match t.season_id.clone() {
+            .Some(x) => .Text(move x)
+            .None => .Null
+        }),
+        ("itemType", .Text(t.item_type.clone())),
+        ("weightClass", match t.weight_class.clone() {
+            .Some(it) => .Text(move it)
+            .None => .Null
+        }),
+        ("setId", match t.set_id.clone() {
+            .Some(item) => .Text(move item)
+            .None => .Null
+        }),
+        ("slot", match t.slot.clone() {
+            .Some(x2) => .Text(move x2)
+            .None => .Null
+        }),
+        ("tier", .Number(t.tier.to_f64())), ("baseStats", base_stats),
+        ("requiredSkill", match t.required_skill.clone() {
+            .Some(x3) => .Text(move x3)
+            .None => .Null
+        }),
+        ("requiredLevel", .Number(t.required_level.to_f64())),
+        ("maxDurability", .Number(t.max_durability.to_f64())), ("stackable", .Flag(t.stackable)),
+        ("consumableEffect", consumable_effect),
+        ("sellPrice", match t.sell_price {
+            .Some(x4) => .Number(x4.to_f64())
+            .None => .Null
+        }),
+        ("flavorText", match t.flavor_text.clone() {
+            .Some(x5) => .Text(move x5)
+            .None => .Null
+        }),
+    ])
+}
+
+fn raw_item(item: realm.rows.items.items.Item) -> realm.json.Json fails { realm.works.Fault } {
+    let bonus_stats: realm.json.Json = match item.bonus_stats {
+        .Some(raw) => realm.json.read(realm.carry.bytes(raw)) ?? fail .BadRow
+        .None => .Null
+    }
+    .Object([
+        ("id", .Text(item.id.clone())), ("templateId", .Text(item.template_id.clone())),
+        ("ownerId", .Text(item.owner_id.clone())), ("rarity", .Text(item.rarity.clone())),
+        ("currentDurability", match item.current_durability {
+            .Some(x) => .Number(x)
+            .None => .Null
+        }),
+        ("maxDurability", match item.max_durability {
+            .Some(it) => .Number(it.to_f64())
+            .None => .Null
+        }),
+        ("quantity", .Number(item.quantity.to_f64())), ("bonusStats", bonus_stats),
+        ("createdAt", .Text(realm.online.turns.iso_ms(item.created_at)?)), ("inStash", .Flag(item.in_stash)),
+        ("isSoulbound", .Flag(item.is_soulbound)),
+    ])
+}
+
+fn raw_item_with_template(
+    item: realm.rows.items.items.Item, template: realm.rows.items.item_templates.ItemTemplate,
+    equipped_slot: Option<Option<str>>,
+) -> realm.json.Json fails { realm.works.Fault } {
+    let obj = raw_item(item)?
+    append(mut obj, "template", raw_template(template)?)
+    if equipped_slot is .Some(slot) {
+        append(
+            mut obj, "equippedSlot",
+            match (match slot {
+                .Some(x) => Option<str>.Some(x.clone())
+                .None => Option<str>.None
+            }) {
+                .Some(it) => .Text(move it)
+                .None => .Null
+            },
+        )
+    }
+    obj
+}
+
+fn load_item_with_template(
+    mut tx: realm.works.Tx, item_id: str,
+) -> Option<(realm.rows.items.items.Item, realm.rows.items.item_templates.ItemTemplate)>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let sql = "SELECT ${realm.shared.bag.JOINED_ITEM_COLS} FROM public.items i JOIN public.item_templates t ON t.id = i.template_id WHERE i.id = $1::text"
+    let rows = tx.ask(sql, [.Some(item_id.clone())])?
+    match rows.get(0) {
+        .Some(row) => .Some(realm.shared.bag.read_joined(row, 0)?)
+        .None => .None
+    }
+}
+
+// A repeated ID moves or sells only once. Keep the order of its first occurrence.
+fn batch_items(
+    mut tx: realm.works.Tx, player: str, ids: [str], stash: bool,
+) -> Vec<(realm.rows.items.items.Item, realm.rows.items.item_templates.ItemTemplate)>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let sql = "SELECT ${realm.shared.bag.JOINED_ITEM_COLS}\n        FROM (SELECT id,min(pos) AS first_pos FROM unnest($2::text[]) WITH ORDINALITY AS ids(id,pos) GROUP BY id) wanted\n        JOIN items i ON i.id=wanted.id JOIN item_templates t ON t.id=i.template_id\n        WHERE i.owner_id=$1::text AND i.in_stash=$3::boolean\n          AND ($3::boolean OR NOT EXISTS (SELECT 1 FROM player_equipment e WHERE e.player_id=i.owner_id AND e.item_id=i.id))\n        ORDER BY wanted.first_pos"
+    let rows = tx.ask(sql, [
+        .Some(player.clone()), .Some(realm.sql.array_of_text(realm.carry.list(ids))),
+        .Some(if stash { "t" } else { "f" }),
+    ])?
+    let items: Vec<(realm.rows.items.items.Item, realm.rows.items.item_templates.ItemTemplate)> = []
+    for row in rows.list { items.push(realm.shared.bag.read_joined(row, 0)?) }
+    items
+}
+
+fn is_equipped(mut tx: realm.works.Tx, player: str, item_id: str) -> bool
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT 1 FROM public.player_equipment WHERE player_id=$1::text AND item_id=$2::text LIMIT 1",
+        [.Some(player.clone()), .Some(item_id.clone())],
+    )?
+    rows.get(0).is_some()
+}
+
+fn assert_not_recovering(
+    mut tx: realm.works.Tx, player: str,
+) -> Result<realm.shared.pools.Hp, realm.api.Refusal>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some(hp) = realm.shared.pools.hp(mut tx, player)? else { return .Err(realm.api.refusal(404, "NOT_FOUND", "Player not found")) }
+    if hp.recovering {
+        return .Err(realm.api.refusal(400, "IS_RECOVERING", "Cannot perform action while recovering"))
+    }
+    .Ok(hp)
+}
+
+fn assert_in_town(
+    mut tx: realm.works.Tx, player: str,
+) -> Result<(), realm.api.Refusal> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT p.current_zone_id,z.zone_type FROM players p\n        LEFT JOIN zones z ON z.id=p.current_zone_id WHERE p.id=$1::text",
+        [.Some(player.clone())],
+    )?
+    let .Some(row) = match rows.get(0) {
+        .Some(r) => if (match (try realm.rows.common.text(r, 0)).ok() {
+            .Some(x) => x
+            .None => Option<str>.None
+        }).is_some() { Option<realm.sql.Row>.Some(r.to_owned()) } else { Option<realm.sql.Row>.None }
+        .None => Option<realm.sql.Row>.None
+    } else { return .Err(realm.api.refusal(400, "NO_ZONE", "Not in a zone")) }
+    let ztype = realm.rows.common.text(row, 1)?
+    if ztype != .Some("town") {
+        return .Err(realm.api.refusal(403, "NOT_IN_TOWN", "Must be in a town for this action"))
+    }
+    .Ok(())
+}
+
+fn turn_spend_json(
+    previous: u64, spent: u32, current: u64, last: u64, wait: Option<u64>,
+) -> realm.json.Json {
+    .Object([
+        ("previousTurns", .Number(previous.to_f64())), ("spent", .Number(spent.to_f64())),
+        ("currentTurns", .Number(current.to_f64())), ("lastRegenAt", .Text(realm.online.turns.iso(last))),
+        ("timeToCapMs", match wait {
+            .Some(x) => .Number(x.to_f64())
+            .None => .Null
+        }),
+    ])
+}

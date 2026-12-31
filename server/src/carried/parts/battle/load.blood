@@ -1,0 +1,89 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.battle.load
+
+// Combatants carry the name of the applied variant. Site labels can also show an unknown stored prefix.
+fn variant(name: str, modifier: u32) -> str {
+    realm.shared.foes.display(name, realm.carry.at(realm.shared.foes.PREFIXES, modifier.to_u64()).cloned())
+}
+
+fn mob(
+    row: realm.rows.world.mob_templates.MobTemplate, zone: str, hp: f64, damage: f64,
+) -> realm.roster.Mob fails { realm.works.Fault } {
+    // The enemies of the expeditions stand in one zone and can be fought there by their ID. They know no spells,
+    // so any other monster without spells lends them its place in the roster. All their numbers come from the row.
+    let known: Option<realm.roster.Mob> = if row.is_expedition_mob {
+        match realm.roster.data.mob(0) {
+            .Some(m) => if m.spells == 0 { .Some(m.clone()) } else { .None }
+            .None => .None
+        }
+    } else {
+        let found: Option<realm.roster.Mob> = for x in 0..realm.roster.data.MOB_COUNT {
+            if realm.roster.data.mob(x) is .Some(m) {
+                if m.name == row.name && realm.atlas.name(m.zone) == zone && m.boss == row.is_boss { break .Some(m.clone()) }
+            }
+        } else { .None }
+        found
+    }
+    realm.shared.foes.stats(known.clone() ?? fail .BadRow, row, hp, damage)?
+}
+
+struct ResultLog {
+    battle: realm.shared.hand.tactics.Battle,
+    log: Vec<realm.json.Json>,
+    used: Vec<realm.json.Json>,
+    ids: Vec<str>,
+}
+
+// The guild rounds first. The scroll then rounds down the already raised defence.
+fn defence(
+    armor: f64, guild: f64, buffs: realm.shared.growth.CombatBuffs,
+) -> f64 fails { realm.works.Fault } {
+    if armor <= 0.0 || buffs.defence.bonus <= 0.0 { return guild }
+    let base = (armor * (1.0 + guild)).round()
+    let (_, _, raised) = realm.shared.growth.apply_combat(buffs, 0.0, 0.0, base)?
+    if raised > base { raised / armor - 1.0 } else { guild }
+}
+
+fn play(
+    mut tx: realm.works.Tx, username: str, hp: realm.shared.pools.Hp, prep: realm.shared.fighters.Prepared,
+    mob: realm.roster.Mob, name: str, prefix: u32, remaining: u32, limit: u32,
+    buffs: realm.shared.growth.CombatBuffs,
+) -> ResultLog fails { realm.works.Fault } {
+    let levels = prep.scaling.levels
+    let form = realm.styles.Form { ranged: levels.ranged.to_u32(), magic: levels.magic.to_u32(), broken: 0 }
+    let (mask, worn) = realm.shared.fighters.load.gear(prep)
+    let plan: Vec<realm.rotations.Slot> = []
+    for x in prep.template { plan.push(realm.shared.fighters.load.slot(x)?) }
+    let book = realm.shared.fighters.load.book(prep.unlocked_actions)?
+    let (quantities, bottles) = realm.shared.foes.stock(prep.potions)?
+    let boost = defence(prep.equipment.armor, prep.guild.defense_boost, buffs)?
+    let might = realm.shared.hand.tactics.Might {
+        damage: prep.guild.combat_damage, defence: boost, ..realm.shared.hand.tactics.alone(),
+    }
+    let battle = realm.shared.hand.tactics.hunt_detail(
+        prep.progression.attributes, hp.current, prep.resources.stamina.current, prep.resources.mana.current,
+        levels.melee.to_u32(), mask, worn, form, mob, prefix, remaining, limit, tx.rng.x, plan, book,
+        quantities, might, true,
+    ) ?? fail .BadRow
+    if battle.hp_cap != hp.max { fail .BadRow }
+    tx.rng.x = battle.fight.seed
+    tx.rng.count = tx.rng.count.saturating_add(battle.fight.used.to_u64())
+    let drunk = realm.shared.foes.drunk(battle.steps, bottles)?
+    let log = realm.shared.foes.journal.render(battle, username, name, drunk)?
+    let used: Vec<realm.json.Json> = []
+    let ids: Vec<str> = []
+    for event in battle.events {
+        if event.kind != .Potion || event.enemy { continue }
+        let index = (event.round.checked_sub(1) ?? fail .BadRow).to_u64()
+        let bottle = (match drunk.get_view(index).cloned() {
+            .Some(it) => it.clone()
+            .None => Option<realm.shared.foes.Bottle>.None
+        }) ?? fail .BadRow
+        used.push(.Object([
+            ("templateId", .Text(bottle.id.clone())), ("name", .Text(bottle.name.clone())),
+            ("healAmount", .Number(event.gain.to_f64())), ("round", .Number(event.round.to_f64())),
+        ]))
+        ids.push(bottle.id.clone())
+    }
+    ResultLog { battle: move battle, log: move log, used: move used, ids: move ids }
+}

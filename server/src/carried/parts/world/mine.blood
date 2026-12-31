@@ -1,0 +1,239 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.world.mine
+
+fn normalized(name: str) -> str {
+    let out = realm.carry.words(name)
+    realm.carry.lower(std.text.join(out, "_"))
+}
+
+fn template(mut tx: realm.works.Tx, kind: str) -> Option<(str, bool)>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let key = normalized(kind)
+    for r in (tx.ask("SELECT id,name,stackable FROM item_templates WHERE item_type='resource'", [])?).list {
+        if normalized(realm.parts.world.string(r, 1)?) == key {
+            return .Some((realm.parts.world.string(r, 0)?, realm.rows.common.flag(r, 2)? ?? fail .BadRow))
+        }
+    }
+    .None
+}
+
+fn gems(
+    mut tx: realm.works.Tx, player: str, node: realm.parts.world.gathering.Node, level: i32, premium: bool,
+    actions: u32, mut ids: realm.shared.bag.Granted,
+) -> Option<(realm.json.Json, realm.json.Json)>
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let .Some(name) = realm.parts.world.cache.gem(node.skill, node.level) else { return .None }
+    let rows = tx.ask(
+        "SELECT id FROM item_templates WHERE item_type='resource' AND name=$1::text LIMIT 1",
+        [.Some(name.clone())],
+    )?
+    let .Some(r) = rows.get(0) else { return .None }
+    let id = realm.parts.world.string(r, 0)?
+    let luck = (realm.shared.gear.stats(mut tx, player)?).luck
+    let p = realm.rolls.gem(
+        std.num.max(level, 0).to_u32(), std.num.max(node.level, 0).to_u32(), luck.to_u32(),
+        if premium { 1 } else { 0 },
+    )
+    let chance = std.f64.from_bits(p.to_bits())
+    let n: u64 = 0
+    for x in 0..actions { if tx.rng.unit() < chance { n += 1 } }
+    if n == 0 { return .None }
+    let stack = (realm.shared.bag.add_stackable(mut tx, player, id, realm.carry.u64_to_i32(n) ?? fail .BadRow, false)?).ok() ?? fail .BadRow
+    let log: realm.json.Json = .Object([("itemTemplateId", .Text(move id)), ("gemName", .Text(name.clone())), ("gemsFound", .Number(n.to_f64()))])
+    let data = log.clone()
+    realm.shared.foes.put(mut data, "itemId", .Text(stack.item_id.clone()))
+    realm.shared.foes.put(mut data, "critChance", .Number(chance))
+    if stack.created {
+        ids.new_item_ids.push(move stack.item_id)
+    } else {
+        ids.updated_item_ids.push(move stack.item_id)
+    }
+    .Some((move log, move data))
+}
+
+fn realm.parts.world.World.inventory(
+    me: realm.parts.world.World, mut tx: realm.works.Tx, move ids: realm.shared.bag.Granted,
+) -> realm.json.Json needs { realm.sql.Database } fails { realm.works.Fault } {
+    let data = realm.shared.bag.updates(
+        mut tx, me.player, [.Skills, .CharacterProgression, .Resources, .InventoryUsedSlots, .MaterialTotals],
+    )?
+    let items2: Vec<(str, Vec<str>)> = [("inventoryAdded", move ids.new_item_ids), ("inventoryUpdated", move ids.updated_item_ids)]
+    for (key, list) in move items2 {
+        if list.is_empty() { continue }
+        let items = realm.shared.bag.items(mut tx, list, .None)?
+        if !items.is_empty() { realm.shared.foes.put(mut data, key, .List(move items)) }
+    }
+    // Gathering puts item changes first and progression before resources.
+    if data is .Object(_) {
+        let .Object(fields) = std.mem.replace(mut data, .Null) else { assert false }
+        fields.sort_by({ a, b => (match a.0 {
+            "inventoryAdded" | "inventoryUpdated" => 0i32
+            "skills" => 1
+            "characterProgression" => 2
+            _ => 3
+        }).cmp(match b.0 {
+            "inventoryAdded" | "inventoryUpdated" => 0
+            "skills" => 1
+            "characterProgression" => 2
+            _ => 3
+        }) })
+        data = .Object(move fields)
+    }
+    data
+}
+
+fn realm.parts.world.World.mine(
+    me: realm.parts.world.World, mut tx: realm.works.Tx, id: str, offer: u32,
+    mut dues: realm.shared.settle.Dues,
+) -> realm.works.Done
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let player = me.player
+    let .Some(hp) = realm.shared.pools.hp(mut tx, player)? else { return me.error(404, "NOT_FOUND", "Player not found") }
+    if hp.recovering { return me.error(400, "IS_RECOVERING", "Cannot perform action while recovering") }
+    let .Some(node) = me.node(mut tx, id)? else { return me.error(404, "NOT_FOUND", "Resource node not found") }
+    let (left, target) = node.capacity(tx.now)
+    if left <= 0 {
+        node.save(mut tx, player, 0, target)?
+        let done = me.error(400, "NODE_DEPLETED", "Node is depleted")
+        done.save_refusal = true
+        return done
+    }
+    let level = realm.shared.growth.skill_level(mut tx, player, node.skill)?
+    if level < node.level {
+        return me.error(400, "INSUFFICIENT_LEVEL", "Insufficient level to gather this resource")
+    }
+    if offer < 30 { return me.error(400, "INVALID_TURNS", "Minimum is 30 turns") }
+    let .Some((resource, stackable)) = template(mut tx, node.kind)? else {
+        let message = "No resource item template found for resourceType=${node.kind}"
+        return me.error(400, "MISSING_TEMPLATE", message)
+    }
+    let existing = !(tx.ask(
+        "SELECT id FROM items WHERE owner_id=$1::text AND template_id=$2::text AND NOT in_stash LIMIT 1",
+        [.Some(player.clone()), .Some(resource.clone())],
+    )?).is_empty()
+    if !existing {
+        if realm.shared.bag.assert_not_over_encumbered(mut tx, player)? is .Err(e) {
+            return realm.parts.refused(e, me.request)
+        }
+        if (realm.shared.bag.state(mut tx, player)?).available_slots == 0 {
+            return me.error(400, "BACKPACK_FULL", "Backpack is full. Make space before gathering.")
+        }
+    }
+    let here = realm.shared.events.active(mut tx, .Some(node.zone.clone()))?
+    let world = realm.shared.events.active(mut tx, .None)?
+    let multiplier = (realm.shared.events.effects(here, world, .None, .Some(node.kind.clone()))?).multipliers.resource_yield
+    let guild = realm.shared.tax.modifiers(mut tx, player)?
+    let buff: f64 = match realm.shared.growth.buff(mut tx, player, "gathering_yield")? {
+        .Some(b) => b.bonus
+        .None => 0.0
+    }
+    let premium = realm.shared.growth.premium(mut tx, player)?
+    let champion: f64 = if premium { 1.1 } else { 1.0 }
+    let base = std.num.max(node.base, 1).to_f64()
+    let scale = 1.0 + 0.1 * level.saturating_sub(node.level).to_f64()
+    let bonus = 1.0 + (guild.gathering_yield + buff)
+    let total = scale * bonus * champion
+    let per = (base * scale).floor()
+    if (tx.ask(
+        "SELECT id FROM players WHERE id=$1::text AND current_zone_id=$2::text",
+        [.Some(player.clone()), .Some(node.zone.clone())],
+    )?).is_empty() {
+        return me.error(400, "WRONG_ZONE", "You must travel to this zone to gather this resource")
+    }
+    let rate = realm.shared.tax.rate(mut tx, player)?
+    let turns = realm.shared.tax.effective_turns(offer, rate.percent)?
+    let plan = realm.events.gather(turns, left.to_u32(), base * total, multiplier)
+    let actions = plan.actions
+    if actions == 0 { return me.error(400, "INSUFFICIENT_TURNS", "Not enough turns after guild tax") }
+    let actual = realm.shared.tax.inflated_cost(realm.carry.u64_to_u32(plan.spent) ?? fail .BadRow, rate.percent)?
+    if !stackable { return me.error(400, "NOT_STACKABLE", "Template is not stackable") }
+    let spend: realm.json.Json = match me.spend(mut tx, actual)? {
+        .Ok(s) => s
+        .Err(done) => return done
+    }
+    let tax = realm.shared.tax.assess(move rate, actual)
+    node.save(mut tx, player, plan.remaining.to_i32(), target)?
+    let quantity = realm.carry.u32_to_i32(plan.quantity) ?? fail .BadRow
+    let stack = (realm.shared.bag.add_stackable(mut tx, player, resource, quantity, false)?).ok() ?? fail .BadRow
+    if buff > 0.0 { let _ = realm.shared.growth.consume_buff(mut tx, player, "gathering_yield")? }
+    let amount = actions.saturating_mul(5u32.saturating_add(std.num.max(node.level, 0).to_u32() / 4))
+    let grant = realm.shared.growth.grant_skill_xp(mut tx, player, node.skill, amount, .Some(guild.xp_boost))?
+    let quests = realm.shared.progress.track(mut tx, player, "gather_actions", actions, realm.shared.progress.Metadata.default())?
+    let ids: realm.shared.bag.Granted = realm.shared.bag.Granted.default()
+    if existing {
+        ids.updated_item_ids.push(stack.item_id.clone())
+    } else {
+        ids.new_item_ids.push(stack.item_id.clone())
+    }
+    let crit = gems(mut tx, player, node, level, premium, actions, mut ids)?
+    let keys: Vec<str> = ["totalGatheringActions"]
+    if grant.new_level > 0 { keys.push("highestSkillLevel") }
+    if grant.character_level_after.to_i64() > grant.character_level_before.to_i64() {
+        keys.push("highestCharacterLevel")
+    }
+    let live: Vec<realm.works.Live> = []
+    let counters: [(str, u32); 2] = [("totalGatheringActions", actions), ("totalTurnsSpent", actual)]
+    realm.shared.progress.achieve(mut tx, player, counters, .Some(keys.clone()), [], mut live)?
+    let updates = me.inventory(mut tx, move ids)?
+    let xp = realm.shared.growth.grant_json(grant)
+    let depleted = plan.depleted == 1
+    let limited = plan.unclamped > left.to_u32()
+    let record: realm.json.Json = .Object([
+        ("zoneId", .Text(node.zone.clone())), ("zoneName", .Text(node.name.clone())),
+        ("playerNodeId", .Text(id.clone())), ("resourceNodeId", .Text(node.template.clone())),
+        ("resourceType", .Text(node.kind.clone())), ("actions", .Number(actions.to_f64())),
+        ("baseYield", .Number(base)), ("yieldMultiplier", .Number(scale)),
+        ("totalYield", .Number(plan.quantity.to_f64())),
+        ("remainingCapacity", .Number(plan.remaining.to_f64())), ("nodeDepleted", .Flag(depleted)),
+        ("itemTemplateId", .Text(resource.clone())), ("itemId", .Text(stack.item_id.clone())),
+        ("xp", xp.clone()),
+    ])
+    if crit is .Some((log, _)) { realm.shared.foes.put(mut record, "gemCrit", log.clone()) }
+    let log = realm.shared.progress.log(mut tx, player, node.skill, actual, record)?
+    let badges: Vec<realm.json.Json> = []
+    let title: realm.json.Json = .Null
+    let items: Vec<realm.shared.events.Event> = []
+    for x in here { items.push(x.clone()) }
+    for it in world { items.push(it.clone()) }
+    for e in items {
+        if multiplier != 1.0 && title is .Null && e.row.effect_type is "yield_up" | "yield_down" {
+            title = .Text(e.row.title.clone())
+        }
+        badges.push(.Object([
+            ("title", .Text(e.row.title.clone())), ("effectType", .Text(e.row.effect_type.clone())),
+            ("effectValue", .Number(e.row.effect_value)),
+        ]))
+    }
+    if buff > 0.0 { badges.push(realm.parts.world.gathering.scroll(buff)) }
+    let breakdown: realm.json.Json = .Object([
+        ("baseYieldPerAction", .Number(per)), ("totalYieldPerAction", .Number(per)),
+        ("totalMultiplier", .Number(total)), ("championMultiplier", .Number(champion)),
+        ("bonusMultiplier", .Number(bonus)), ("rawTotalYield", .Number(plan.raw.to_f64())),
+        ("unclampedRawYield", .Number(plan.unclamped.to_f64())), ("capacityLimited", .Flag(limited)),
+        ("eventModifier", .Number(multiplier)), ("turnCostPerAction", .Number(plan.unit_cost.to_f64())),
+        ("eventTitle", title),
+    ])
+    let r#view: realm.json.Json = .Object([
+        ("id", .Text(id.clone())), ("templateId", .Text(move node.template)), ("zoneId", .Text(move node.zone)),
+        ("zoneName", .Text(move node.name)), ("resourceType", .Text(move node.kind)),
+        ("levelRequired", .Number(node.level.to_f64())),
+        ("remainingCapacity", .Number(plan.remaining.to_f64())), ("nodeDepleted", .Flag(depleted)),
+    ])
+    let results: realm.json.Json = .Object([
+        ("actions", .Number(actions.to_f64())), ("baseYield", .Number(base)),
+        ("yieldMultiplier", .Number(scale)), ("totalMultiplier", .Number(total)),
+        ("championMultiplier", .Number(champion)), ("totalYield", .Number(plan.quantity.to_f64())),
+        ("capacityLimited", .Flag(limited)), ("itemTemplateId", .Text(move resource)),
+        ("itemId", .Text(move stack.item_id)),
+    ])
+    let body: realm.json.Json = .Object([("logId", .Text(move log.id)), ("turns", spend), ("node", r#view), ("results", results), ("xp", xp)])
+    if crit is .Some((_, data)) { realm.shared.foes.put(mut body, "gemCrit", data.clone()) }
+    if !badges.is_empty() { realm.shared.foes.put(mut body, "activeEvents", .List(move badges)) }
+    realm.shared.foes.put(mut body, "yieldBreakdown", move breakdown)
+    realm.shared.foes.put(mut body, "tax", realm.shared.tax.info(tax)?)
+    if !quests.is_empty() { realm.shared.foes.put(mut body, "questProgress", .List(move quests)) }
+    realm.shared.foes.put(mut body, "stateUpdates", move updates)
+    dues.tax = .Some(move tax)
+    dues.contracts.push(("gather_actions", actions))
+    realm.works.Done { live: move live, ..realm.parts.json(200, body) }
+}

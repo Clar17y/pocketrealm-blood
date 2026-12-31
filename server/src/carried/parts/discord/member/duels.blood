@@ -1,0 +1,186 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.discord.member.duels
+
+fn missing(request: str) -> realm.works.Done {
+    realm.parts.discord.member.error(request, 404, "DISCORD_DUEL_NOT_FOUND", "Discord duel not found")
+}
+
+fn create(
+    mut tx: realm.works.Tx, request: str, guild: str, channel: str, challenger: str, target: str,
+) -> realm.works.Done needs { realm.sql.Database, std.sys.Clock } fails { realm.works.Fault } {
+    if challenger == target {
+        return realm.parts.discord.member.error(
+            request, 400, "DISCORD_DUEL_SELF_CHALLENGE", "Cannot challenge yourself to a Discord duel",
+        )
+    }
+    let a: realm.parts.discord.member.reads.Player = match realm.parts.discord.member.reads.linked(mut tx, request, guild, challenger, .Challenger)? {
+        .Ok(player) => player
+        .Err(done) => return done
+    }
+    let b: realm.parts.discord.member.reads.Player = match realm.parts.discord.member.reads.linked(mut tx, request, guild, target, .Target)? {
+        .Ok(player) => player
+        .Err(done) => return done
+    }
+    let now = tx.now
+    let expires = realm.parts.discord.member.pure.expiry(tx.fresh_time(), true)
+    let rows = tx.ask(
+        "INSERT INTO discord_duels(id,guild_id,channel_id,challenger_discord_user_id,target_discord_user_id,\n        challenger_player_id,target_player_id,created_at,expires_at) VALUES(gen_random_uuid()::text,$1,$2,$3,$4,$5,$6,\n        TIMESTAMP 'epoch'+$7::bigint*INTERVAL '1 ms',TIMESTAMP 'epoch'+$8::bigint*INTERVAL '1 ms') RETURNING id",
+        [
+            .Some(guild.clone()), .Some(channel.clone()), .Some(challenger.clone()), .Some(target.clone()),
+            .Some(a.id.clone()), .Some(b.id.clone()), .Some("$now"), .Some("$expires"),
+        ],
+    )?
+    let id = realm.parts.discord.member.required(rows.get(0) ?? fail .BadRow, 0)?
+    realm.parts.json(
+        201,
+        .Object([("duel", .Object([
+            ("id", .Text(move id)), ("status", .Text("pending")), ("challengerUsername", .Text(move a.name)),
+            ("targetUsername", .Text(move b.name)), ("expiresAt", .Text(realm.online.turns.iso(expires))),
+        ]))]),
+    )
+}
+
+fn message(
+    mut tx: realm.works.Tx, request: str, id: str, message: str,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "UPDATE discord_duels SET message_id=$2 WHERE id=$1 AND (message_id IS NULL OR message_id=$2)\n        RETURNING id",
+        [.Some(id.clone()), .Some(message.clone())],
+    )?
+    if !rows.is_empty() {
+        return realm.parts.json(
+            200,
+            .Object([("duel", .Object([("id", .Text(id.clone())), ("messageId", .Text(message.clone()))]))]),
+        )
+    }
+    if (tx.ask("SELECT id FROM discord_duels WHERE id=$1", [.Some(id.clone())])?).is_empty() {
+        return missing(request)
+    }
+    realm.parts.discord.member.error(
+        request, 409, "DISCORD_DUEL_MESSAGE_CONFLICT", "Discord duel message id has already been recorded",
+    )
+}
+
+fn show(
+    mut tx: realm.works.Tx, request: str, id: str, page: Option<u32>,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT d.status,a.username,b.username,d.summary::text,d.combat_log::text,\n        (extract(epoch FROM d.expires_at)*1000)::bigint,d.is_draw,\n        CASE d.winner_player_id WHEN a.id THEN a.username WHEN b.id THEN b.username END\n        FROM discord_duels d JOIN players a ON a.id=d.challenger_player_id JOIN players b ON b.id=d.target_player_id\n        WHERE d.id=$1",
+        [.Some(id.clone())],
+    )?
+    let .Some(row) = rows.get(0) else { return missing(request) }
+    let status = realm.parts.discord.member.required(row, 0)?
+    let a = realm.parts.discord.member.required(row, 1)?
+    let b = realm.parts.discord.member.required(row, 2)?
+    let summary = realm.parts.discord.member.value(row, 3)?
+    let log = realm.parts.discord.member.value(row, 4)?
+    if page is .Some(page) {
+        let replay = realm.parts.discord.member.pure.replay(id, status, page, move summary, move log, a, b)
+        return realm.parts.json(200, .Object([("replay", replay)]))
+    }
+    let replay = realm.parts.discord.member.pure.replay(id, status, 1, summary.clone(), move log, a, b)
+    realm.parts.json(
+        200,
+        .Object([("duel", .Object([
+            ("id", .Text(id.clone())), ("status", .Text(move status)), ("challengerUsername", .Text(move a)),
+            ("targetUsername", .Text(move b)),
+            ("winnerUsername", match realm.rows.common.text(row, 7)? {
+                .Some(x) => .Text(move x)
+                .None => .Null
+            }),
+            ("isDraw", .Flag(realm.rows.common.flag(row, 6)? ?? fail .BadRow)),
+            ("expiresAt", .Text(realm.parts.discord.member.date(row, 5)?)), ("summary", summary),
+            ("replay", replay),
+        ]))]),
+    )
+}
+
+fn replay(
+    mut tx: realm.works.Tx, request: str, id: str, page: u32,
+) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } { show(mut tx, request, id, .Some(page))? }
+
+fn resolve(
+    mut tx: realm.works.Tx, request: str, id: str, user: str,
+) -> realm.works.Done
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.sql.Database, std.sys.Stdio } fails { realm.works.Fault } {
+    let now = tx.now
+    // A refused completion rolls back the claim too. No action can observe a half-written result.
+    let claim = tx.ask(
+        "UPDATE discord_duels SET status='resolving',accepted_at=TIMESTAMP 'epoch'+$3::bigint*INTERVAL '1 ms'\n        WHERE id=$1 AND status='pending' AND target_discord_user_id=$2 AND expires_at>TIMESTAMP 'epoch'+$3::bigint*INTERVAL '1 ms'\n        RETURNING challenger_player_id,target_player_id",
+        [.Some(id.clone()), .Some(user.clone()), .Some("$now")],
+    )?
+    let .Some(row) = claim.get(0) else {
+        let rows = tx.ask(
+            "SELECT status,expires_at<=TIMESTAMP 'epoch'+$3::bigint*INTERVAL '1 ms',target_discord_user_id=$2\n            FROM discord_duels WHERE id=$1",
+            [.Some(id.clone()), .Some(user.clone()), .Some("$now")],
+        )?
+        let .Some(row) = rows.get(0) else { return missing(request) }
+        let expired = realm.rows.common.flag(row, 1)? ?? fail .BadRow
+        let target = realm.rows.common.flag(row, 2)? ?? fail .BadRow
+        let (status, code, message) = realm.parts.discord.member.pure.refusal(realm.parts.discord.member.required(row, 0)?, expired, target) ?? (409, "DISCORD_DUEL_CLAIM_CONFLICT", "Discord duel could not be claimed")
+        return realm.parts.discord.member.error(request, status, code, message)
+    }
+    let left = realm.parts.discord.member.required(row, 0)?
+    let right = realm.parts.discord.member.required(row, 1)?
+    let names = tx.ask(
+        "SELECT a.username,b.username FROM players a,players b WHERE a.id=$1 AND b.id=$2",
+        [.Some(left.clone()), .Some(right.clone())],
+    )?
+    let row = names.get(0) ?? fail .BadRow
+    let who = realm.parts.discord.member.required(row, 0)?
+    let other = realm.parts.discord.member.required(row, 1)?
+    let a = realm.shared.arena.ghost_fighter(mut tx, left)?
+    let b = realm.shared.arena.ghost_fighter(mut tx, right)?
+    let fight = realm.shared.hand.pvp.fight.fight(a, [a.hp, a.stamina, a.mana], b, tx.rng.x) ?? fail .BadRow
+    tx.rng.x = fight.seed
+    let (outcome, winner, name): (str, Option<str>, Option<str>) = match fight.outcome {
+        realm.shared.hand.pvp.WIN => ("victory", .Some(left.clone()), .Some(who.clone()))
+        realm.shared.hand.pvp.LOSS => ("defeat", .Some(right.clone()), .Some(other.clone()))
+        _ => ("draw", .None, .None)
+    }
+    let hp = fight.hp[0]
+    let remaining = fight.hp[1]
+    let stamina = fight.stamina[0]
+    let energy = fight.stamina[1]
+    let mana = fight.mana[0]
+    let magic = fight.mana[1]
+    let summary: realm.json.Json = .Object([
+        ("outcome", .Text(outcome.clone())), ("totalRounds", .Number(fight.rounds.to_f64())),
+        ("challengerUsername", .Text(who.clone())), ("targetUsername", .Text(other.clone())),
+        ("winnerUsername", match name {
+            .Some(x) => .Text(x.clone())
+            .None => .Null
+        }),
+        ("isDraw", .Flag(winner.is_none())), ("challengerHpRemaining", .Number(hp.to_f64())),
+        ("targetHpRemaining", .Number(remaining.to_f64())), ("challengerMaxHp", .Number(a.hp.to_f64())),
+        ("targetMaxHp", .Number(b.hp.to_f64())), ("challengerMaxStamina", .Number(a.stamina.to_f64())),
+        ("targetMaxStamina", .Number(b.stamina.to_f64())),
+        ("challengerStaminaRemaining", .Number(std.f64.from_bits(stamina.to_bits()))),
+        ("targetStaminaRemaining", .Number(std.f64.from_bits(energy.to_bits()))),
+        ("challengerMaxMana", .Number(a.mana.to_f64())), ("targetMaxMana", .Number(b.mana.to_f64())),
+        ("challengerManaRemaining", .Number(std.f64.from_bits(mana.to_bits()))),
+        ("targetManaRemaining", .Number(std.f64.from_bits(magic.to_bits()))),
+    ])
+    let log = realm.shared.arena.entries(fight, who, other)?
+    let winner: Option<str> = match winner {
+        .Some(it) => .Some(it.clone())
+        .None => .None
+    }
+    let result = tx.ask(
+        "UPDATE discord_duels SET status='completed',completed_at=accepted_at,winner_player_id=$4::text,\n        is_draw=$4::text IS NULL,combat_log=$5::text::jsonb,summary=$6::text::jsonb\n        WHERE id=$1 AND status='resolving' AND target_discord_user_id=$2 AND accepted_at=TIMESTAMP 'epoch'+$3::bigint*INTERVAL '1 ms'\n        RETURNING id",
+        [
+            .Some(id.clone()), .Some(user.clone()), .Some("$now"), winner.clone(),
+            .Some(realm.shared.progress.stored(log)?), .Some(realm.shared.progress.stored(summary)?),
+        ],
+    )?
+    if result.is_empty() {
+        return realm.parts.discord.member.error(
+            request, 409, "DISCORD_DUEL_COMPLETION_CONFLICT", "Discord duel completion could not be applied",
+        )
+    }
+    // The original has saved the completed fight before it reads the reply.
+    let done = tx.aside({ mut tx => try { show(mut tx, request, id, .None)? } })? ?? realm.parts.discord.member.error(request, 500, "INTERNAL_ERROR", "Internal server error")
+    done.save_refusal = done.status >= 300
+    done
+}

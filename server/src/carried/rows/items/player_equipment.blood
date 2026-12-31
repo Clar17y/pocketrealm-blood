@@ -1,0 +1,41 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.items.player_equipment
+
+const PLAYER_ID: str = "player_id"
+const SLOT: str = "slot"
+const ITEM_ID: str = "item_id"
+const COLUMNS: str = "player_id,slot,item_id"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "player_equipment", projection: COLUMNS.clone(), unique: [],
+    columns: [
+        realm.rows.common.Column {
+            name: "player_id", cast: "text", key: 1, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "slot", cast: "text", key: 2, fill: .Required, definition: "character varying(16) NOT NULL -",
+        },
+        realm.rows.common.Column { name: "item_id", cast: "text", key: 0, fill: .Required, definition: "text NULL -" },
+    ],
+}
+
+@derive(Default)
+struct PlayerEquipment { player_id: str, slot: str, item_id: Option<str> }
+
+impl realm.rows.common.Record for PlayerEquipment {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> PlayerEquipment fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        PlayerEquipment {
+            player_id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            slot: realm.rows.common.text(row, 1)? ?? fail .BadRow, item_id: realm.rows.common.text(row, 2)?,
+        }
+    }
+    fn values(me: PlayerEquipment) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.player_id.clone()))
+        values.push(.Some(me.slot.clone()))
+        values.push(me.item_id.clone())
+        values
+    }
+}

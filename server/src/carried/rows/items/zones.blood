@@ -1,0 +1,134 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.items.zones
+
+const ID: str = "id"
+const NAME: str = "name"
+const SEASON_ID: str = "season_id"
+const DESCRIPTION: str = "description"
+const ARRIVAL_TEXT: str = "arrival_text"
+const AMBIENT_TEXTS: str = "ambient_texts"
+const ENVIRONMENTAL_TEXTS: str = "environmental_texts"
+const DIFFICULTY: str = "difficulty"
+const TRAVEL_COST: str = "travel_cost"
+const IS_STARTER: str = "is_starter"
+const ZONE_TYPE: str = "zone_type"
+const ZONE_EXIT_CHANCE: str = "zone_exit_chance"
+const MAX_CRAFTING_LEVEL: str = "max_crafting_level"
+const TURNS_TO_EXPLORE: str = "turns_to_explore"
+const EXPLORATION_TIERS: str = "exploration_tiers"
+const COLUMNS: str = "id,name,season_id,description,arrival_text,ambient_texts::text AS ambient_texts,environmental_texts::text AS environmental_texts,difficulty,travel_cost,is_starter,zone_type,zone_exit_chance,max_crafting_level,turns_to_explore,exploration_tiers::text AS exploration_tiers"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "zones", projection: COLUMNS.clone(), unique: [],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "name", cast: "text", key: 0, fill: .Required, definition: "character varying(64) NOT NULL -",
+        },
+        realm.rows.common.Column { name: "season_id", cast: "text", key: 0, fill: .Required, definition: "text NULL -" },
+        realm.rows.common.Column {
+            name: "description", cast: "text", key: 0, fill: .Required, definition: "text NULL -",
+        },
+        realm.rows.common.Column {
+            name: "arrival_text", cast: "text", key: 0, fill: .Required, definition: "text NULL -",
+        },
+        realm.rows.common.Column {
+            name: "ambient_texts", cast: "jsonb", key: 0, fill: .Required, definition: "jsonb NULL -",
+        },
+        realm.rows.common.Column {
+            name: "environmental_texts", cast: "jsonb", key: 0, fill: .Required, definition: "jsonb NULL -",
+        },
+        realm.rows.common.Column {
+            name: "difficulty", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 1",
+        },
+        realm.rows.common.Column {
+            name: "travel_cost", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "is_starter", cast: "boolean", key: 0, fill: .Database, definition: "boolean NOT NULL false",
+        },
+        realm.rows.common.Column {
+            name: "zone_type", cast: "text", key: 0, fill: .Database,
+            definition: "character varying(16) NOT NULL 'wild'::character varying",
+        },
+        realm.rows.common.Column {
+            name: "zone_exit_chance", cast: "double precision", key: 0, fill: .Required,
+            definition: "double precision NULL -",
+        },
+        realm.rows.common.Column {
+            name: "max_crafting_level", cast: "integer", key: 0, fill: .Database, definition: "integer NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "turns_to_explore", cast: "integer", key: 0, fill: .Required, definition: "integer NULL -",
+        },
+        realm.rows.common.Column {
+            name: "exploration_tiers", cast: "jsonb", key: 0, fill: .Required, definition: "jsonb NULL -",
+        },
+    ],
+}
+
+@derive(Default)
+struct Zone {
+    id: str,
+    name: str,
+    season_id: Option<str>,
+    description: Option<str>,
+    arrival_text: Option<str>,
+    ambient_texts: Option<str>,
+    environmental_texts: Option<str>,
+    difficulty: i32,
+    travel_cost: i32,
+    is_starter: bool,
+    zone_type: str,
+    zone_exit_chance: Option<f64>,
+    max_crafting_level: Option<i32>,
+    turns_to_explore: Option<i32>,
+    exploration_tiers: Option<str>,
+}
+
+impl realm.rows.common.Record for Zone {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> Zone fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        Zone {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            name: realm.rows.common.text(row, 1)? ?? fail .BadRow, season_id: realm.rows.common.text(row, 2)?,
+            description: realm.rows.common.text(row, 3)?, arrival_text: realm.rows.common.text(row, 4)?,
+            ambient_texts: realm.rows.common.text(row, 5)?, environmental_texts: realm.rows.common.text(row, 6)?,
+            difficulty: realm.rows.common.int(row, 7)? ?? fail .BadRow,
+            travel_cost: realm.rows.common.int(row, 8)? ?? fail .BadRow,
+            is_starter: realm.rows.common.flag(row, 9)? ?? fail .BadRow,
+            zone_type: realm.rows.common.text(row, 10)? ?? fail .BadRow,
+            zone_exit_chance: realm.rows.common.real(row, 11)?, max_crafting_level: realm.rows.common.int(row, 12)?,
+            turns_to_explore: realm.rows.common.int(row, 13)?, exploration_tiers: realm.rows.common.text(row, 14)?,
+        }
+    }
+    fn values(me: Zone) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.name.clone()))
+        values.push(me.season_id.clone())
+        values.push(me.description.clone())
+        values.push(me.arrival_text.clone())
+        values.push(me.ambient_texts.clone())
+        values.push(me.environmental_texts.clone())
+        values.push(.Some("${me.difficulty}"))
+        values.push(.Some("${me.travel_cost}"))
+        values.push(.Some(if me.is_starter { "t" } else { "f" }))
+        values.push(.Some(me.zone_type.clone()))
+        values.push(match me.zone_exit_chance {
+            .Some(x) => .Some(realm.sql.real(x))
+            .None => .None
+        })
+        values.push(match me.max_crafting_level {
+            .Some(it) => .Some("$it")
+            .None => .None
+        })
+        values.push(match me.turns_to_explore {
+            .Some(item) => .Some("$item")
+            .None => .None
+        })
+        values.push(me.exploration_tiers.clone())
+        values
+    }
+}

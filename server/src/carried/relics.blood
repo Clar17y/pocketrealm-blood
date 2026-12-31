@@ -1,0 +1,157 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.relics
+
+struct Gem {
+    id: u32,
+    key: str,
+    name: str,
+    icon: str,
+    /// Roster item consumed by this gem's refining recipe.
+    raw: u32,
+}
+
+/// Template values before wear or rarity. Empty skill means a character
+/// level requirement. Percentages are whole points (3 represents 0.03).
+struct Piece {
+    id: u32,
+    key: str,
+    name: str,
+    icon: str,
+    slot: str,
+    skill: str,
+    family: u32,
+    required: u32,
+    durability: u32,
+    price: u32,
+    tier: u32,
+    weight_class: str,
+    attack: u32,
+    armour: u32,
+    health: u32,
+    dodge: u32,
+    magic_defence: u32,
+    ranged_power: u32,
+    magic_power: u32,
+    accuracy: u32,
+    luck: u32,
+    crit_chance_percent: u32,
+    crit_damage_percent: u32,
+}
+
+@derive(Eq)
+struct Cache {
+    /// Zero-based gem IDs in draw order, including repeated picks.
+    gems: Vec<u32>,
+    /// One-based piece ID, or zero. Overflow gear still counts as rolled.
+    gear: u32,
+    /// Zero for no gear, then common through legendary.
+    rarity: u32,
+    seed: u32,
+}
+
+fn family_recipe(family: u32, ordinal: u32) -> Option<u32> {
+    let (count, ids) = realm.relics.data.family_pool(family)
+    if ordinal >= count { return .None }
+    .Some(ids[ordinal.to_u64()])
+}
+
+// Every wilderness has exactly three links. Both discovery and settlement
+// use this same membership test, independent of tier and recipe availability.
+fn sites(zone: u32) -> (realm.roster.Site, realm.roster.Site, realm.roster.Site) fails { realm.carry.Why } {
+    let (start, end) = realm.roster.data.site_range(zone)
+    if end - start != 3 { fail realm.carry.Why { text: "INVALID_ZONE" } }
+    let a: realm.roster.Site = match realm.roster.data.site(start) {
+        .Some(s) => s
+        .None => fail realm.carry.Why { text: "INVALID_STATE" }
+    }
+    let b: realm.roster.Site = match realm.roster.data.site(start + 1) {
+        .Some(s) => s
+        .None => fail realm.carry.Why { text: "INVALID_STATE" }
+    }
+    let c: realm.roster.Site = match realm.roster.data.site(start + 2) {
+        .Some(s) => s
+        .None => fail realm.carry.Why { text: "INVALID_STATE" }
+    }
+    (a, b, c)
+}
+
+fn fp(n: u32) -> f64 { n.to_f64() }
+
+/// Unmodified discovery weights, with the original <= tie comparison.
+fn family(zone: u32, seed: u32) -> (u32, u32) fails { realm.carry.Why } {
+    let (a, b, c) = sites(zone)?
+    let word = realm.wilds.next(seed)
+    let weights: [f64; 3] = [fp(a.weight), fp(b.weight), fp(c.weight)]
+    let id: u32 = match realm.spawns.pick(weights, realm.wilds.draw(word)).index {
+        1 => a.family
+        2 => b.family
+        3 => c.family
+        _ => fail realm.carry.Why { text: "EMPTY_POOL" }
+    }
+    (id, word)
+}
+
+// ceil(base * 1.1) adds exactly one for 2, 3 and 4.
+fn count(champion: bool, word: u32) -> u32 {
+    let base = realm.wilds.roll(2, 4, word)
+    if champion { base + 1 } else { base }
+}
+
+fn soulbound(word: u32) -> u32 { realm.rolls.hit(fp(15) / fp(100), realm.wilds.draw(word)) }
+
+// At zero luck all cumulative weights are integers and sum to 101.
+fn rarity(word: u32) -> u32 {
+    let bucket = realm.wilds.roll(0, 100, word)
+    if bucket < 50 {
+        1
+    } else if bucket < 80 {
+        2
+    } else if bucket < 95 {
+        3
+    } else if bucket < 100 {
+        4
+    } else {
+        5
+    }
+}
+
+// Even a singleton consumes both recipe and rarity draws.
+fn reward(size: u32, seed: u32) -> (u32, u32, u32) {
+    let pick = realm.wilds.next(seed)
+    let end = realm.wilds.next(pick)
+    (realm.wilds.roll(0, size - 1, pick), rarity(end), end)
+}
+
+/// Roll before applying backpack limits. Empty family queries consume
+/// the chance word but neither a recipe nor a rarity draw.
+fn open(zone: u32, family: u32, champion: bool, seed: u32) -> Cache fails { realm.carry.Why } {
+    let (a, b, c) = sites(zone)?
+    if family != a.family && family != b.family && family != c.family {
+        fail realm.carry.Why { text: "INVALID_FAMILY" }
+    }
+    let (size, pool) = realm.relics.data.gem_pool(zone)
+    if size == 0 { fail realm.carry.Why { text: "EMPTY_POOL" } }
+    let word = realm.wilds.next(seed)
+    let draws = count(champion, word)
+    let gems: Vec<u32> = []
+    for x in 0..draws {
+        word = realm.wilds.next(word)
+        gems.push(pool[realm.wilds.roll(0, size - 1, word).to_u64()])
+    }
+    let chance = realm.wilds.next(word)
+    let (recipes, ids) = realm.relics.data.family_pool(family)
+    if soulbound(chance) == 0 || recipes == 0 {
+        return Cache { gems: move gems, gear: 0, rarity: 0, seed: chance }
+    }
+    let (index, rank, end) = reward(recipes, chance)
+    Cache { gems: move gems, gear: ids[index.to_u64()], rarity: rank, seed: end }
+}
+
+/// Pass open's returned seed only if no gem was credited (including
+/// existing stacks) and no gear rolled. Returns piece, rarity and cursor.
+fn fallback(zone: u32, seed: u32) -> (u32, u32, u32) fails { realm.carry.Why } {
+    let (size, ids) = realm.relics.data.fallback_pool(zone)
+    if size == 0 { fail realm.carry.Why { text: "INVALID_ZONE" } }
+    let (index, rank, end) = reward(size, seed)
+    (ids[index.to_u64()], rank, end)
+}

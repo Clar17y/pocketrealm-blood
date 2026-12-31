@@ -1,0 +1,134 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.api.heads.player
+
+const RARITIES: Vec<str> = ["none", "common", "uncommon", "rare", "epic", "legendary"]
+
+fn spend_attribute_points(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let attribute = body.at("attribute").attribute(mut body, realm.api.heads.ATTRIBUTES)
+    let points: f64 = match body.at("points").given() {
+        .Some(it) => it.whole(mut body).positive(mut body).get()
+        .None => 1.0
+    }
+    body.end()?
+    .Spend { attribute: move attribute, points }
+}
+
+fn change_settings(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let combat_log_speed_ms: Option<f64> = match body.at("combatLogSpeedMs").given() {
+        .Some(it) => {
+            .Some(it.whole(mut body).least(mut body, 100).most(mut body, 1000).multiple_of(mut body, 100).get())
+        }
+        .None => .None
+    }
+    let exploration_speed_ms: Option<f64> = match body.at("explorationSpeedMs").given() {
+        .Some(it) => {
+            .Some(it.whole(mut body).least(mut body, 100).most(mut body, 1000).multiple_of(mut body, 100).get())
+        }
+        .None => .None
+    }
+    let auto_skip_known_combat: Option<bool> = match body.at("autoSkipKnownCombat").given() {
+        .Some(it) => .Some(it.flag(mut body))
+        .None => .None
+    }
+    let default_explore_turns: Option<f64> = match body.at("defaultExploreTurns").given() {
+        .Some(it) => {
+            .Some(it.whole(mut body).least(mut body, 100).most(mut body, 2500).multiple_of(mut body, 10).get())
+        }
+        .None => .None
+    }
+    let quick_rest_heal_percent: Option<f64> = match body.at("quickRestHealPercent").given() {
+        .Some(it) => .Some(it.whole(mut body).least(mut body, 25).most(mut body, 100).multiple_of(mut body, 25).get())
+        .None => .None
+    }
+    let default_refining_max: Option<bool> = match body.at("defaultRefiningMax").given() {
+        .Some(it) => .Some(it.flag(mut body))
+        .None => .None
+    }
+    let low_hp_warning: Option<bool> = match body.at("lowHpWarning").given() {
+        .Some(it) => .Some(it.flag(mut body))
+        .None => .None
+    }
+    let confirm_rarity: Option<str> = match body.at("confirmRarity").given() {
+        .Some(it) => .Some(it.one_of(mut body, RARITIES))
+        .None => .None
+    }
+    let loot_reveal_rarity: Option<str> = match body.at("lootRevealRarity").given() {
+        .Some(it) => .Some(it.one_of(mut body, RARITIES))
+        .None => .None
+    }
+    let forge_confirm_rarity: Option<str> = match body.at("forgeConfirmRarity").given() {
+        .Some(it) => .Some(it.one_of(mut body, RARITIES))
+        .None => .None
+    }
+    let home_town_id: Option<str> = match body.at("homeTownId").given() {
+        .Some(it) => .Some(it.text(mut body).uuid(mut body).get())
+        .None => .None
+    }
+    let show_npc_dialogue: Option<bool> = match body.at("showNpcDialogue").given() {
+        .Some(it) => .Some(it.flag(mut body))
+        .None => .None
+    }
+    let show_item_flavour_text: Option<bool> = match body.at("showItemFlavourText").given() {
+        .Some(it) => .Some(it.flag(mut body))
+        .None => .None
+    }
+    let show_bestiary_lore: Option<bool> = match body.at("showBestiaryLore").given() {
+        .Some(it) => .Some(it.flag(mut body))
+        .None => .None
+    }
+    let notify_pvp_attack: Option<bool> = match body.at("notifyPvpAttack").given() {
+        .Some(it) => .Some(it.flag(mut body))
+        .None => .None
+    }
+    let notify_pvp_scout: Option<bool> = match body.at("notifyPvpScout").given() {
+        .Some(it) => .Some(it.flag(mut body))
+        .None => .None
+    }
+    let notify_boss_appeared: Option<bool> = match body.at("notifyBossAppeared").given() {
+        .Some(it) => .Some(it.flag(mut body))
+        .None => .None
+    }
+    let notify_boss_killed: Option<bool> = match body.at("notifyBossKilled").given() {
+        .Some(it) => .Some(it.flag(mut body))
+        .None => .None
+    }
+    let notify_turn_bank_full: Option<bool> = match body.at("notifyTurnBankFull").given() {
+        .Some(it) => .Some(it.flag(mut body))
+        .None => .None
+    }
+    let notify_expedition_started: Option<bool> = match body.at("notifyExpeditionStarted").given() {
+        .Some(it) => .Some(it.flag(mut body))
+        .None => .None
+    }
+    let notify_expedition_finished: Option<bool> = match body.at("notifyExpeditionFinished").given() {
+        .Some(it) => .Some(it.flag(mut body))
+        .None => .None
+    }
+    let empty = body.is_empty()
+    body.refuse_if(empty, "", "At least one setting required")
+    body.end()?
+    .Settings {
+        combat_log_speed_ms, exploration_speed_ms, auto_skip_known_combat, default_explore_turns,
+        quick_rest_heal_percent, default_refining_max, low_hp_warning, confirm_rarity: move confirm_rarity,
+        loot_reveal_rarity: move loot_reveal_rarity, forge_confirm_rarity: move forge_confirm_rarity,
+        home_town_id: move home_town_id, show_npc_dialogue, show_item_flavour_text, show_bestiary_lore,
+        notify_pvp_attack, notify_pvp_scout, notify_boss_appeared, notify_boss_killed, notify_turn_bank_full,
+        notify_expedition_started, notify_expedition_finished,
+    }
+}
+
+fn claim_starter_weapon(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let weapon_type = body.at("weaponType").one_of(mut body, realm.api.heads.SKILLS)
+    body.end()?
+    .Weapon { weapon_type: move weapon_type }
+}
+
+fn advance_tutorial(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let step = body.at("step").whole(mut body).least(mut body, -1).most(mut body, 13).get()
+    body.end()?
+    .Tutorial { step }
+}

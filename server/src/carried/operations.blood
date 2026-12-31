@@ -1,0 +1,265 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.operations
+
+// ---- The gate and the limits of host actions ----
+
+/// 0 allowed, 1 HOST_REQUIRED, 2 STALE_FORM. The host session is checked
+/// first, so a member learns nothing from the other two.
+fn gate(host: bool, token: bool, fresh: bool) -> u32 { if !host || !token { 1 } else if fresh { 0 } else { 2 } }
+
+const TURNS: u32 = 0
+const LEVEL: u32 = 1
+const SKILL: u32 = 2
+const TOKENS: u32 = 3
+const DAYS: u32 = 4
+const QUANTITY: u32 = 5
+const CAPACITY: u32 = 6
+const TREASURY: u32 = 7
+const MINUTES: u32 = 8
+
+/// The inclusive limits of the original schemas. An unknown kind admits
+/// nothing.
+fn limits(kind: u32) -> (u64, u64) {
+    match kind {
+        0 => (1, 1_000_000)
+        1 | 2 => (1, 100)
+        3 => (1, 100_000)
+        4 => (1, 3650)
+        5 => (1, 1000)
+        6 => (1, 10_000)
+        7 => (1, 10_000_000)
+        8 => (6, 10_080)
+        _ => (1, 0)
+    }
+}
+
+fn within(low: u64, high: u64, value: u64) -> bool { low <= value && value <= high }
+
+fn admits(kind: u32, value: u64) -> bool {
+    let (low, high) = limits(kind)
+    within(low, high, value)
+}
+
+/// Attribute points gained with a level set by an administrator. In the
+/// original lowering takes none back, see [`balance`] for this game.
+fn points(current: u32, level: u32) -> u32 { level.saturating_sub(current) }
+
+/// Unspent attribute points after the host set a level. A save holds exactly
+/// the points of its level, so a lower one takes back the points of the lost
+/// levels. Nothing when they are spent, or when the sum has no room.
+fn balance(current: u32, level: u32, unspent: u32) -> Option<u32> {
+    if level < current {
+        let lost = current - level
+        if unspent < lost { .None } else { .Some(unspent - lost) }
+    } else {
+        let gained = level - current
+        if gained > std.u32.MAX - unspent { .None } else { .Some(unspent + gained) }
+    }
+}
+
+/// Experience after a grant, or nothing when the save cannot hold it.
+fn experience(current: u32, amount: u64) -> Option<u32> {
+    if amount == 0 || amount > (std.u32.MAX - current).to_u64() { return .None }
+    .Some(current + amount.to_u32())
+}
+
+// ---- Champion time ----
+const DAY: u64 = 86_400_000
+
+const TIME_END: u64 = 4_102_444_800_000
+
+fn champion(until: u64, now: u64) -> bool { until > now }
+
+/// The new end of Champion time. Remaining time is kept.
+fn extended(until: u64, now: u64, days: u64) -> u64 {
+    let start: u64 = if until > now { until } else { now }
+    start + days * DAY
+}
+
+// ---- Audit and exactly-once ----
+
+/// A log of `count` entries accepts only the next serial number.
+fn accepts(count: u64, serial: u64) -> bool { serial == count + 1 }
+
+/// What to do with a stored decision: 0 apply it, 1 it took effect and only
+/// the log entry is missing, 2 the character is neither state.
+fn resume(before: bool, after: bool) -> u32 { if before { 0 } else if after { 1 } else { 2 } }
+
+// ---- Reports ----
+const STATES: u32 = 8
+
+const PRIVACIES: u32 = 3
+const CATEGORIES: u32 = 7
+const AREAS: u32 = 12
+const FLAGS: u32 = 6
+
+fn closed(state: u32) -> bool { state == 2 || state == 4 || state == 7 }
+
+fn changed(current: u32, wanted: u32) -> bool { current != wanted }
+
+/// The closing time after an update. Zero is none. Without a real change of
+/// state the stored time stays as it is.
+fn closing(current: u32, wanted: u32, kept: u64, now: u64) -> u64 {
+    if current == wanted { kept } else if !closed(wanted) { 0 } else if kept == 0 { now } else { kept }
+}
+
+/// The default list holds new reports and those that wait for the reporter.
+fn listed(state: u32) -> bool { state < 2 }
+
+/// Rows of one page. Zero asks for the default.
+fn page(wanted: u32) -> u32 {
+    let size: u32 = if wanted == 0 { 100 } else { wanted }
+    std.num.min(size, 500)
+}
+
+fn more(found: u32, limit: u32) -> bool { found > limit }
+
+/// Whether the text of a report stays with the host.
+fn withheld(privacy: u32) -> bool { privacy != 0 }
+
+/// Inclusive length limits in UTF-16 units after trimming: 0 title,
+/// 1 description, 2 expected, 3 actual, 4 steps, 5 screen, 6 version, 7 note.
+fn text(field: u32, length: u64) -> bool {
+    match field {
+        0 => within(5, 120, length)
+        1 => within(10, 4000, length)
+        2 | 3 | 7 => length <= 2000
+        4 => length <= 3000
+        5 | 6 => length <= 80
+        _ => false
+    }
+}
+
+// ---- Figures ----
+
+/// 0 success, 1 client error, 2 server error.
+fn class(status: u32) -> u32 { if status < 400 { 0 } else if status < 500 { 1 } else { 2 } }
+
+/// The histogram bucket of a rounded duration in milliseconds.
+fn bucket(duration: u64) -> u32 {
+    if duration <= 25 {
+        0
+    } else if duration <= 50 {
+        1
+    } else if duration <= 100 {
+        2
+    } else if duration <= 200 {
+        3
+    } else if duration <= 400 {
+        4
+    } else if duration <= 800 {
+        5
+    } else if duration <= 1600 {
+        6
+    } else if duration <= 3200 {
+        7
+    } else if duration <= 6400 {
+        8
+    } else if duration <= 12800 {
+        9
+    } else {
+        10
+    }
+}
+
+/// The upper limit of a histogram bucket. The open one has none and answers
+/// with the last limit, as in the original.
+fn limit(bucket: u32) -> u64 {
+    match bucket {
+        0 => 25
+        1 => 50
+        2 => 100
+        3 => 200
+        4 => 400
+        5 => 800
+        6 => 1600
+        7 => 3200
+        8 => 6400
+        _ => 12800
+    }
+}
+
+/// The zero-based place of a one-based rank among `count` sorted values.
+fn slot(rank: u64, count: u64) -> u64 { std.num.min(std.num.max(rank, 1), count) - 1 }
+
+/// The zero-based place of a percentile among `count` sorted values: rank
+/// `ceil(percent × count / 100)`, clamped. The original computes the rank in
+/// binary64, which gives the same for its percentiles 50, 75, 90, 95 and 99.
+fn place(percent: u32, count: u64) -> u64 { slot((percent.to_u64() * count + 99) / 100, count) }
+
+fn total(counts: [u32]) -> u64 {
+    if counts.len() == 0 { 0 } else {
+        let n = counts[0]
+        let rest = counts[1..]
+        n.to_u64() + total(rest)
+    }
+}
+
+// The limit of the bucket that holds a place. The first one counted here has
+// this number. Zero for a place behind all of them.
+fn holder(counts: [u32], first: u32, place: u64) -> u64 {
+    if counts.len() == 0 { 0 } else {
+        let n = counts[0]
+        let rest = counts[1..]
+        let n = n.to_u64()
+        if place < n { limit(first) } else { holder(rest, first + 1, place - n) }
+    }
+}
+
+/// This percentile of a histogram: the limit of the bucket that holds its
+/// place. Zero without any value.
+fn share(counts: [u32; 11], percent: u32) -> u64 {
+    let r#all = total(counts)
+    if r#all == 0 { 0 } else { holder(counts, 0, place(percent, r#all)) }
+}
+
+/// A quotient as a whole number, half of one rounded up.
+fn mean(total: u64, count: u64) -> u64 {
+    let whole = total / count
+    let rest = total % count
+    if rest >= count - rest { whole + 1 } else { whole }
+}
+
+/// A place between two neighbors of a sorted list, in tenths of a level.
+fn between(low: u32, high: u32, tenths: u32) -> u32 { 10 * low + tenths * (high - low) }
+
+const HOUR: u64 = 3_600_000
+
+/// A period of the report and the width of one step in its series: 1 h, 6 h,
+/// 24 h, 7 days and 30 days.
+fn period(kind: u32) -> (u64, u64) {
+    match kind {
+        0 => (HOUR, 60_000)
+        1 => (6 * HOUR, 300_000)
+        2 => (24 * HOUR, 900_000)
+        3 => (168 * HOUR, HOUR)
+        _ => (720 * HOUR, 6 * HOUR)
+    }
+}
+
+/// The width of a kept row at this age. Every period that still shows the row
+/// has steps of a multiple of it.
+fn grain(age: u64) -> u64 {
+    if age < HOUR {
+        60_000
+    } else if age < 6 * HOUR {
+        300_000
+    } else if age < 24 * HOUR {
+        900_000
+    } else if age < 168 * HOUR {
+        HOUR
+    } else {
+        6 * HOUR
+    }
+}
+
+fn floor(time: u64, size: u64) -> u64 { time / size * size }
+
+/// 0 ok, 1 error, 2 shutting down.
+fn ready(stopping: bool, files: bool, sessions: bool) -> u32 { if stopping { 2 } else if files && sessions { 0 } else { 1 } }
+
+// ---- Notices ----
+fn told(wanted: bool, subscribed: bool) -> bool { wanted && subscribed }
+
+/// The turns-capped sweep: 0 nothing, 1 tell once and disarm, 2 arm again.
+fn sweep(capped: bool, armed: bool) -> u32 { if capped { if armed { 1 } else { 0 } } else if armed { 0 } else { 2 } }

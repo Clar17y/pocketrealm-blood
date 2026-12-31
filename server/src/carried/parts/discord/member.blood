@@ -1,0 +1,19 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.discord.member
+
+fn error(request: str, status: u16, code: str, message: str) -> realm.works.Done { realm.parts.refused(realm.api.refusal(status, code, message), request) }
+
+fn unlinked(req: str) -> realm.works.Done {
+    error(req, 404, "DISCORD_LINK_REQUIRED", "Discord account is not linked to a PocketRealm account")
+}
+
+fn required(row: realm.sql.Row, index: u64) -> str fails { realm.works.Fault } { realm.rows.common.text(row, index)? ?? fail .BadRow }
+
+fn date(row: realm.sql.Row, index: u64) -> str fails { realm.works.Fault } { realm.online.turns.iso_ms(realm.rows.common.ms(row, index)? ?? fail .BadRow)? }
+
+fn value(row: realm.sql.Row, index: u64) -> realm.json.Json fails { realm.works.Fault } {
+    match realm.rows.common.text(row, index)? {
+        .Some(json) => realm.json.read(realm.carry.bytes(json)) ?? fail .BadRow
+        .None => .Null
+    }
+}

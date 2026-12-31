@@ -1,0 +1,440 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.api.check
+
+/// The fields of one object.
+struct Fields {
+    value: realm.json.Json,
+    path: str,
+    asked: Vec<str>,
+    problems: Vec<str>,
+    /// Something had the wrong type. The original then skips the rules that look at several fields.
+    is_broken: bool,
+}
+
+fn wrong_type(expected: str, value: Option<realm.json.Json>) -> str {
+    let kind: str = match value {
+        .None => return "Required"
+        .Some(.Null) => "null"
+        .Some(.Flag(_)) => "boolean"
+        .Some(.Number(number)) if number.is_nan() => "nan"
+        .Some(.Number(_)) => "number"
+        .Some(.Text(_)) => "string"
+        .Some(.List(_)) => "array"
+        .Some(.Object(_)) => "object"
+    }
+    "Expected $expected, received $kind"
+}
+
+/// JavaScript enumerates array indices first. Duplicate keys keep the first position but the last value.
+fn members_in_order(members: [(str, realm.json.Json)]) -> Vec<(u64, str, realm.json.Json)> {
+    let entries: Vec<(u64, str, realm.json.Json)> = []
+    for i in 0..members.len() {
+        let k = members[i].0
+        let v = members[i].1
+        entries.push((i, k.clone(), v.clone()))
+    }
+    entries.sort_by({ a, b => a.1.cmp(b.1) })
+    let unique: Vec<(u64, str, realm.json.Json)> = []
+    for (i, key, value) in entries {
+        if unique.len() > 0 {
+            if unique[unique.len() - 1].1 == key {
+                unique[unique.len() - 1].2 = value.clone()
+                continue
+            }
+        }
+        unique.push((i, key.clone(), value.clone()))
+    }
+    unique.sort_by({ a_, b_ => index_of(a_.1).cmp(index_of(b_.1)).then(a_.0.cmp(b_.0)) })
+    unique
+}
+
+fn index_of(key: str) -> u32 {
+    if (key.len() > 1 && key.starts_with("0") || !std.slice.all(realm.carry.bytes(key), { b => std.text.is_ascii_digit(b) })) {
+        return std.u32.MAX
+    }
+    realm.carry.parse_u32(key) ?? std.u32.MAX
+}
+
+fn Fields.new(value: realm.json.Json) -> Fields { Fields.within(value, "") }
+
+fn Fields.within(value: realm.json.Json, move path: str) -> Fields {
+    let is_object = value is .Object(_)
+    let fields = Fields { value: value.clone(), path: move path, asked: [], problems: [], is_broken: !is_object }
+    if !is_object {
+        let problem = wrong_type("object", .Some(value.clone()))
+        fields.note("", problem)
+    }
+    fields
+}
+
+fn Fields.path_of(me: Fields, name: str) -> str {
+    if me.path.is_empty() || name.is_empty() { "${me.path}$name" } else { "${me.path}.$name" }
+}
+
+fn Fields.note(mut me: Fields, name: str, problem: str) {
+    let path = me.path_of(name)
+    me.problems.push("$path: $problem")
+}
+
+fn Fields.at(mut me: Fields, name: str) -> Field {
+    me.asked.push(name.clone())
+    let is_silent = !(me.value is .Object(_))
+    Field { value: me.value.get(name).cloned(), path: me.path_of(name), is_silent }
+}
+
+/// A rule about several fields. An empty name stands for the whole object.
+fn Fields.refuse_if(mut me: Fields, is_wrong: bool, name: str, problem: str) { if realm.api.refinement(me.is_broken, is_wrong) { me.note(name, problem) } }
+
+/// `strict()`: a name that nobody asked for is a problem. Call it behind the last field.
+fn Fields.nothing_else(mut me: Fields) {
+    let .Object(members) = me.value else { return }
+    if (std.slice.all(members, { it => me.asked.contains(it.0) })) { return }
+    let unknown: Vec<str> = []
+    for (_, name, _) in members_in_order(members) { if !me.asked.contains(name) { unknown.push("'$name'") } }
+    let part: str = std.text.join(unknown, ", ")
+    me.note("", "Unrecognized key(s) in object: $part")
+}
+
+/// Whether any field of this object is there.
+fn Fields.is_empty(me: Fields) -> bool { !std.slice.any(me.asked, { name => me.value.get(name).is_some() }) }
+
+fn Fields.end(move me: Fields) fails { realm.api.Refusal } {
+    if me.problems.is_empty() {} else {
+        fail realm.api.refusal(400, "VALIDATION_ERROR", std.text.join(me.problems, "; "))
+    }
+}
+
+/// One field and its place.
+struct Field { value: Option<realm.json.Json>, path: str, is_silent: bool }
+
+/// `optional()`: nothing if the field is missing.
+fn Field.given(move me: Field) -> Option<Field> { if me.value.is_some() { .Some(move me) } else { .None } }
+
+/// `nullable()`: nothing if the field is null.
+fn Field.filled(move me: Field) -> Option<Field> { if me.value is .Some(.Null) { .None } else { .Some(move me) } }
+
+fn Field.note(mut me: Field, mut fields: Fields, problem: str) { if !me.is_silent { fields.problems.push("${me.path}: $problem") } }
+
+fn Field.break_off(mut me: Field, mut fields: Fields, problem: str) {
+    me.note(mut fields, problem)
+    fields.is_broken = true
+}
+
+fn Field.flag(move me: Field, mut fields: Fields) -> bool {
+    let place = move me
+    match place.value {
+        .Some(.Flag(value)) => value
+        other => {
+            place.break_off(mut fields, wrong_type("boolean", other))
+            false
+        }
+    }
+}
+
+fn Field.text(move me: Field, mut fields: Fields) -> Text {
+    let place = move me
+    let value: Option<str> = match place.value {
+        .Some(.Text(text)) => .Some(text.clone())
+        other => {
+            place.break_off(mut fields, wrong_type("string", other))
+            .None
+        }
+    }
+    Text { place: move place, value: move value }
+}
+
+fn Field.number(move me: Field, mut fields: Fields, value: Option<realm.json.Json>) -> Number {
+    let place = move me
+    let value: Option<f64> = match value {
+        .Some(.Number(number)) if !number.is_nan() => .Some(number)
+        other => {
+            place.break_off(mut fields, wrong_type("number", other))
+            .None
+        }
+    }
+    Number { place: move place, value }
+}
+
+fn Field.decimal(move me: Field, mut fields: Fields) -> Number {
+    let value = me.value.clone()
+    me.number(mut fields, value)
+}
+
+fn Field.integer(move me: Field, mut fields: Fields, value: Option<realm.json.Json>) -> Number {
+    let number = me.number(mut fields, value)
+    number.check(
+        mut fields, { value => value.is_finite() && value.trunc() == value },
+        "Expected integer, received float",
+    )
+    number
+}
+
+/// `z.number().int()`
+fn Field.whole(move me: Field, mut fields: Fields) -> Number {
+    let value = me.value.clone()
+    me.integer(mut fields, value)
+}
+
+/// Zod applies JavaScript Number before validating the integer.
+fn Field.coerced(move me: Field, mut fields: Fields) -> Number {
+    let value: f64 = match me.value {
+        .Some(.Null) => 0.0
+        .Some(.Flag(true)) => 1.0
+        .Some(.Flag(false)) => 0.0
+        .Some(.Number(number)) => number
+        .Some(.Text(text)) => number_of(text)
+        .Some(.List(list)) => list_number(list)
+        _ => std.f64.NAN
+    }
+    me.integer(mut fields, .Some(.Number(value)))
+}
+
+/// Keep the accepted spelling, so the caller needs no copy of the enum table.
+fn Field.one_of(move me: Field, mut fields: Fields, names: [str]) -> str {
+    let place = move me
+    let problem: str = match place.value {
+        .Some(.Text(text)) if realm.carry.contains(names, text) => return text.clone()
+        .Some(.Text(text)) => bad_choice(names, text)
+        other => wrong_type(choices(names), other)
+    }
+    place.break_off(mut fields, problem)
+    ""
+}
+
+fn Field.attribute(move me: Field, mut fields: Fields, names: [str]) -> str {
+    let place = move me
+    if place.value is .Some(.Text(text)) {
+        if realm.carry.contains(names, text) { return text.clone() }
+    }
+    place.break_off(mut fields, "Invalid attribute type")
+    ""
+}
+
+/// uuid().or(string().min(1)) keeps the first dirty branch when both fail.
+fn Field.player_id(move me: Field, mut fields: Fields) -> str {
+    let place = move me
+    match place.value {
+        .Some(.Text(text)) if !text.is_empty() => return text.clone()
+        .Some(.Text(_)) => place.note(mut fields, "Invalid uuid")
+        _ => place.break_off(mut fields, "Invalid input")
+    }
+    ""
+}
+
+/// A record checks each key before its value. An empty choice list allows every key.
+fn Field.record<T: std.Clone>(
+    move me: Field, mut fields: Fields, names: [str], read: (mut Fields, move Field) -> T,
+) -> Vec<(str, T)> {
+    let place = move me
+    let values: Vec<(str, T)> = []
+    let .Some(.Object(members)) = place.value else {
+        place.break_off(mut fields, wrong_type("object", place.value))
+        return values
+    }
+    for (_, name, item) in members_in_order(members) {
+        let path = "${place.path}.$name"
+        if !names.is_empty() && !realm.carry.contains(names, name) {
+            fields.problems.push("$path: ${bad_choice(names, name)}")
+            fields.is_broken = true
+        }
+        let value = read(mut fields, Field { value: .Some(item.clone()), path: move path, is_silent: false })
+        if name != "__proto__" { values.push((name.clone(), move value)) }
+    }
+    values
+}
+
+fn Field.list<T: std.Clone>(
+    move me: Field, mut fields: Fields, least: u64, most: u64, read: (mut Fields, move Field) -> T,
+) -> Vec<T> {
+    let place = move me
+    let values: Vec<T> = []
+    let .Some(.List(items)) = place.value else {
+        let problem = wrong_type("array", place.value)
+        place.break_off(mut fields, problem)
+        return values
+    }
+    if items.len() < least { place.note(mut fields, "Array must contain at least $least element(s)") }
+    if items.len() > most { place.note(mut fields, "Array must contain at most $most element(s)") }
+    for i in 0..items.len() {
+        let item = items[i]
+        let path = "${place.path}.$i"
+        let is_silent = place.is_silent
+        values.push(read(mut fields, Field { value: .Some(item.clone()), path: move path, is_silent }))
+    }
+    values
+}
+
+fn Field.objects<T: std.Clone>(
+    move me: Field, mut fields: Fields, least: u64, most: u64, read: (mut Fields) -> T,
+) -> Vec<T> {
+    let values: Vec<T> = []
+    for item in move me.list(mut fields, least, most, { mut fields2, move item => item.object(mut fields2, read) }) { if item is .Some(value) { values.push(value.clone()) } }
+    values
+}
+
+fn Field.object<T: std.Clone>(move me: Field, mut fields: Fields, read: (mut Fields) -> T) -> Option<T> {
+    let place = move me
+    let .Some(value) = place.value else {
+        place.break_off(mut fields, "Required")
+        return .None
+    }
+    let inner = Fields.within(value, place.path.clone())
+    let result = read(mut inner)
+    if inner.is_broken { fields.is_broken = true }
+    realm.carry.append(mut fields.problems, mut inner.problems)
+    .Some(move result)
+}
+
+/// A text of the original counts its length in UTF-16.
+fn units(text: str) -> u64 {
+    let acc: u64 = 0
+    for letter in text.chars() { acc = acc.saturating_add(realm.carry.char_len_utf16(letter)) }
+    acc
+}
+
+struct Text { place: Field, value: Option<str> }
+
+/// `regex(…)` and the like, with its message.
+fn Text.like(move me: Text, mut fields: Fields, is_like: (str) -> bool, problem: str) -> Text {
+    let text = move me
+    if text.value is .Some(value) && !is_like(value) { text.place.note(mut fields, problem) }
+    text
+}
+
+fn Text.least(move me: Text, mut fields: Fields, count: u64) -> Text {
+    me.like(mut fields, { text => units(text) >= count }, "String must contain at least $count character(s)")
+}
+
+fn Text.most(move me: Text, mut fields: Fields, count: u64) -> Text {
+    me.like(mut fields, { text => units(text) <= count }, "String must contain at most $count character(s)")
+}
+
+/// What comes behind sees the trimmed text, what stands before does not.
+fn Text.trim(move me: Text) -> Text {
+    let text = move me
+    text.value = match move text.value {
+        .Some(value) => .Some(realm.api.text.trimmed(value))
+        .None => .None
+    }
+    text
+}
+
+fn Text.lower(move me: Text) -> Text {
+    let text = move me
+    text.value = match move text.value {
+        .Some(value) => .Some(realm.carry.lower(value))
+        .None => .None
+    }
+    text
+}
+
+fn Text.issue(mut me: Text, mut fields: Fields, problem: str) { if me.value.is_some() { me.place.note(mut fields, problem) } }
+
+fn Text.value(me: Text) -> str { me.value.clone() ?? "" }
+
+fn Text.uuid(move me: Text, mut fields: Fields) -> Text { me.like(mut fields, realm.api.text.is_uuid, "Invalid uuid") }
+
+fn Text.email(move me: Text, mut fields: Fields) -> Text { me.like(mut fields, realm.api.text.is_email, "Invalid email") }
+
+fn Text.url(move me: Text, mut fields: Fields) -> Text { me.like(mut fields, realm.api.text.is_url, "Invalid url") }
+
+fn Text.date_time(move me: Text, mut fields: Fields) -> Text { me.like(mut fields, realm.api.text.is_date_time, "Invalid datetime") }
+
+fn Text.get(move me: Text) -> str { move me.value ?? "" }
+
+struct Number { place: Field, value: Option<f64> }
+
+fn Number.check(mut me: Number, mut fields: Fields, is_fine: (f64) -> bool, problem: str) { if me.value is .Some(value) && !is_fine(value) { me.place.note(mut fields, problem) } }
+
+fn Number.minimum(move me: Number, mut fields: Fields, limit: f64) -> Number {
+    let number = move me
+    number.check(
+        mut fields, { value => value >= limit },
+        "Number must be greater than or equal to ${realm.carry.number(limit)}",
+    )
+    number
+}
+
+fn Number.least(move me: Number, mut fields: Fields, limit: i32) -> Number {
+    let number = move me
+    number.check(mut fields, { value => value >= limit.to_f64() }, "Number must be greater than or equal to $limit")
+    number
+}
+
+fn Number.most(move me: Number, mut fields: Fields, limit: i32) -> Number {
+    let number = move me
+    number.check(mut fields, { value => value <= limit.to_f64() }, "Number must be less than or equal to $limit")
+    number
+}
+
+fn Number.positive(move me: Number, mut fields: Fields) -> Number {
+    let number = move me
+    number.check(mut fields, { value => value > 0.0 }, "Number must be greater than 0")
+    number
+}
+
+/// A rule of the original's own, so its text is another one than zod's.
+fn Number.multiple_of(move me: Number, mut fields: Fields, step: i32) -> Number {
+    let number = move me
+    // A zero step or infinite value gives a NaN remainder and fails the check.
+    number.check(
+        mut fields,
+        { value =>
+            let rest = value % step.to_f64()
+            std.f64.from_bits(rest.to_bits()) == 0.0
+        },
+        "Must be a multiple of $step",
+    )
+    number
+}
+
+fn Number.get(move me: Number) -> f64 { me.value ?? 0.0 }
+
+fn choices(names: [str]) -> str {
+    let quoted: Vec<str> = ["'$name'" for name in names]
+    std.text.join(quoted, " | ")
+}
+
+fn bad_choice(names: [str], value: str) -> str { "Invalid enum value. Expected ${choices(names)}, received '$value'" }
+
+/// An array converts via its comma-joined string. Only singletons and empty arrays can produce numbers.
+fn list_number(list: [realm.json.Json]) -> f64 {
+    let items = realm.carry.list(list)
+    loop {
+        if (items.len() == 0 || (items.len() == 1 && items[0] is .Null)) { return 0.0 } else if items.len() == 1 && items[0] is .List(inner) { items = inner.clone() } else if items.len() == 1 && items[0] is .Number(number) { return number } else if items.len() == 1 && items[0] is .Text(text) { return number_of(text) } else { return std.f64.NAN }
+    }
+}
+
+fn number_of(text: str) -> f64 {
+    let text = realm.api.text.trimmed(text)
+    match text {
+        "" => return 0.0
+        "Infinity" | "+Infinity" => return std.f64.INFINITY
+        "-Infinity" => return std.f64.NEG_INFINITY
+        _ => ()
+    }
+    let radix: u32 = match text.get_view(0, 2) {
+        .Some("0x" | "0X") => 16
+        .Some("0o" | "0O") => 8
+        .Some("0b" | "0B") => 2
+        _ => 0
+    }
+    if radix != 0 {
+        let number: f64 = 0.0
+        let any = false
+        let items: Vec<std.text.Char> = [x for x in text.chars()]
+        let some: u64 = 2
+        for letter in realm.carry.rest(items, some) {
+            let .Some(digit) = realm.carry.digit(letter, radix) else { return std.f64.NAN }
+            number = number * radix.to_f64() + digit.to_f64()
+            any = true
+        }
+        return if any { std.f64.from_bits(number.to_bits()) } else { std.f64.NAN }
+    }
+    let found: bool = for byte in realm.carry.bytes(text) {
+        if !((byte >= '0' && byte <= '9' || byte == '.' || byte == '+' || byte == '-' || byte == 'e' || byte == 'E')) { break false }
+    } else { true }
+    if found {
+        realm.carry.parse_f64(text) ?? std.f64.NAN
+    } else { std.f64.NAN }
+}

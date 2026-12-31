@@ -1,0 +1,278 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.online.live.chat
+
+const WORLD: str = "chat:world"
+const ZONE: str = "chat:zone:"
+const GUILD: str = "chat:guild:"
+
+/// Only the database knows who is still in the room of a zone or a guild.
+fn is_scoped(room: str) -> bool { room.starts_with(ZONE) || room.starts_with(GUILD) }
+
+/// The zone, if this is the room of one.
+fn zone_of(room: str) -> Option<str> { (try room.strip_prefix(ZONE)).ok() }
+
+fn text(value: realm.json.Json, name: str) -> Option<str> { if value.get(name) is .Some(.Text(s)) { .Some(s.clone()) } else { .None } }
+
+/// What stands between the first and the second dot.
+fn middle(token: [u8]) -> Option<Vec<u8>> {
+    let r#from = std.slice.find_index(token, { b => b == '.' })?
+    let rest = realm.carry.between(token, r#from.saturating_add(1), token.len())?
+    let end = std.slice.find_index(rest, { b => b == '.' }) ?? rest.len()
+    realm.carry.between(rest, 0, end)
+}
+
+fn authenticate(auth: realm.json.Json, ctx: realm.online.live.Context) -> Option<(realm.jwt.Claims, u64)> {
+    let token = realm.carry.bytes(text(auth, "token")?)
+    if token.len() > 16_384 { return .None }
+    let claims = realm.jwt.check(token, ctx.time.unix / 1000, ctx.key)?
+    // check verifies exp, but Claims omits the deadline. Read the same signed payload for the timer.
+    let part = middle(token)?
+    let payload = realm.json.read(realm.base64.read_base64(part, realm.base64.URL)?)?
+    let .Number(end) = payload.get("exp")? else { return .None }
+    let seconds: u64 = end.to_u64()
+    let until = seconds.saturating_mul(1000)
+    let delay = std.num.min(until.saturating_sub(ctx.time.unix), 2_147_483_647)
+    .Some((move claims, ctx.time.elapsed.saturating_add(delay)))
+}
+
+enum Check { Refresh, Switch(str), Send(str, str, str) }
+
+struct Rooms {
+    actor: Option<realm.jwt.Claims>,
+    expires: u64,
+    out: Vec<realm.packets.Packet>,
+    casino: bool,
+    /// The names of the rooms.
+    zone: Option<str>,
+    guild: Option<str>,
+    checks: std.VecDeque<Check>,
+    serial: u64,
+}
+
+fn Rooms.new() -> Rooms {
+    Rooms {
+        actor: .None, expires: 0, out: [], casino: false, zone: .None, guild: .None, checks: std.VecDeque.new(),
+        serial: 0,
+    }
+}
+
+fn Rooms.r#is(me: Rooms, player: str) -> bool { me.actor is .Some(a) && a.player == player }
+
+/// All rooms of this connection. The first one is its own.
+fn Rooms.names(me: Rooms, socket: str) -> [Option<str>; 7] {
+    let .Some(actor) = me.actor else { return [.None, .None, .None, .None, .None, .None, .None] }
+    [
+        .Some(socket.clone()), .Some(actor.account.clone()), .Some(actor.player.clone()), .Some(WORLD.clone()),
+        if me.casino { .Some("chat:casino") } else { .None }, me.zone.clone(), me.guild.clone(),
+    ]
+}
+
+fn Rooms.zone(me: Rooms) -> Option<str> {
+    match me.zone {
+        .Some(x) => match zone_of(x) {
+            .Some(it) => .Some(it.clone())
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+fn Rooms.within(me: Rooms, socket: str, to: realm.online.live.To) -> bool { me.reached(socket, to, true) }
+
+// The room of a zone or a guild counts only for somebody who was checked. An exception needs no check.
+fn Rooms.reached(me: Rooms, socket: str, to: realm.online.live.To, checked: bool) -> bool {
+    let names = me.names(socket)
+    me.actor.is_some() && (to.rooms.items.is_empty() || ({
+        let items: Vec<str> = [it.clone() for x in names if x is .Some(it)]
+        let found: bool = for name in items { if to.rooms.has(name) && (checked || !is_scoped(name)) { break true } } else { false }
+        found
+    })) && ({
+        let list: Vec<str> = [x2.clone() for item in names if item is .Some(x2)]
+        let fits: bool = for name in list { if to.except.has(name) { break true } } else { false }
+        !fits
+    })
+}
+
+fn Rooms.receives(
+    mut me: Rooms, socket: str, to: realm.online.live.To, members: realm.carry.TreeMap<str, bool>,
+) -> bool {
+    let member: Option<bool> = match me.actor {
+        .Some(actor) => match members.get(actor.player).cloned() {
+            .Some(x) => .Some(x)
+            .None => .None
+        }
+        .None => .None
+    }
+    if member == .Some(false) { for room in to.rooms.items { if is_scoped(room) { me.leave(room) } } }
+    me.reached(socket, to, member == .Some(true))
+}
+
+/// Nobody can leave his own rooms or that of the world. A connection is in one zone and one guild at most.
+fn Rooms.join(mut me: Rooms, room: str) {
+    if room == "chat:casino" {
+        me.casino = true
+    } else if room.starts_with(ZONE) {
+        me.zone = .Some(room.clone())
+    } else if room.starts_with(GUILD) {
+        me.guild = .Some(room.clone())
+    }
+}
+
+fn Rooms.leave(mut me: Rooms, room: str) {
+    if room == "chat:casino" { me.casino = false }
+    if me.zone == .Some(room.clone()) { me.zone = .None }
+    if me.guild == .Some(room.clone()) { me.guild = .None }
+}
+
+fn Rooms.connect(
+    mut me: Rooms, socket: str, move auth: realm.json.Json, mut ctx: realm.online.live.Context,
+) {
+    let .Some((actor, expires)) = authenticate(auth, ctx) else {
+        let missing: bool = match auth.get("token") {
+            .None | .Some(.Null) | .Some(.Flag(false)) => true
+            .Some(.Text(it)) => it.is_empty()
+            .Some(.Number(it)) => it == 0.0
+            _ => false
+        }
+        let message: str = if missing { "Missing auth token" } else { "Invalid or expired token" }
+        me.out.push(.Refused(.Object([("message", .Text(message.clone()))])))
+        return
+    }
+    ctx.joined = .Some(actor.player.clone())
+    me.actor = .Some(move actor)
+    me.expires = expires
+    me.out.push(.Connect(.Object([("sid", .Text(socket.clone()))])))
+    me.pinned(WORLD, ctx)
+    me.enqueue(socket, .Refresh, mut ctx)
+}
+
+fn Rooms.pinned(mut me: Rooms, room: str, ctx: realm.online.live.Context) {
+    let found: Option<(str, realm.json.Json)> = for (name, other) in ctx.pins { if name == room { break .Some((name.clone(), other.clone())) } } else { .None }
+    if found is .Some((_, pin)) { me.out.push(.Event("chat:pinned", [pin.clone()])) }
+}
+
+fn Rooms.ask(mut me: Rooms, socket: str, mut ctx: realm.online.live.Context) {
+    if me.checks.is_empty() { return }
+    if me.actor is .Some(actor) {
+        me.serial = me.serial.saturating_add(1)
+        ctx.effects.push(.Lookup { socket: socket.clone(), serial: me.serial, player: actor.player.clone() })
+    }
+}
+
+fn Rooms.enqueue(mut me: Rooms, socket: str, move check: Check, mut ctx: realm.online.live.Context) {
+    if me.checks.len() >= 16 { return }
+    me.checks.push_back(move check)
+    if me.checks.len() == 1 { me.ask(socket, mut ctx) }
+}
+
+fn Rooms.chat(
+    me: Rooms, socket: str, move event: str, move value: realm.json.Json,
+    mut ctx: realm.online.live.Context,
+) {
+    if me.actor is .Some(actor) {
+        ctx.effects.push(.Chat { socket: socket.clone(), actor: actor.clone(), event: move event, value: move value })
+    }
+}
+
+fn Rooms.error(mut me: Rooms, code: str, message: str) {
+    let error: realm.json.Json = .Object([("code", .Text(code.clone())), ("message", .Text(message.clone()))])
+    me.out.push(.Event("chat:error", [move error]))
+}
+
+fn Rooms.event(
+    mut me: Rooms, socket: str, move name: str, move args: Vec<realm.json.Json>,
+    mut ctx: realm.online.live.Context,
+) {
+    // Before anything goes to the database, and for all events, so that no new one is forgotten.
+    if !(me.actor is .Some(a) && ctx.admits(a.player)) {
+        me.error("RATE_LIMITED", "Sending too fast, slow down.")
+        return
+    }
+    let value = realm.carry.first(args).cloned() ?? realm.json.Json.Null
+    match name {
+        "chat:join-casino" => { me.casino = true }
+        "chat:leave-casino" => { me.casino = false }
+        "chat:refresh-rooms" => me.enqueue(socket, .Refresh, mut ctx)
+        "chat:switch-zone" => if text(value, "zoneId") is .Some(zone) {
+            if zone.len() <= 256 { me.enqueue(socket, .Switch(zone.clone()), mut ctx) }
+        }
+        "chat:pin" | "chat:unpin" => me.chat(socket, move name, move value, mut ctx)
+        "chat:send" => {
+            let .Some(kind) = text(value, "channelType") else { return }
+            let .Some(id) = text(value, "channelId") else { return }
+            let .Some(body) = text(value, "message") else { return }
+            if !(kind is "world" | "casino" | "zone" | "guild") || id.len() > 256 { return }
+            let items: Vec<std.text.Char> = []
+            for c in realm.api.text.trimmed(body).chars() {
+                if !realm.carry.char_is_control(c) || c is '\t' | '\n' | '\r' { items.push(c) }
+            }
+            let some: u64 = realm.shared.news.pure.MAX_MESSAGE_LENGTH.saturating_add(1)
+            let clean: str = ""
+            for x in realm.carry.part(items, some) { clean.push_char(x) }
+            me.enqueue(socket, .Send(kind.clone(), id.clone(), move clean), mut ctx)
+        }
+        _ => ()
+    }
+}
+
+fn Rooms.member(me: Rooms, kind: str, id: str) -> bool {
+    match kind {
+        "world" => id == "world"
+        "casino" => id == "casino" && me.casino
+        "zone" => me.zone == .Some("chat:$id")
+        "guild" => me.guild == .Some("chat:$id")
+        _ => false
+    }
+}
+
+fn Rooms.answer(
+    mut me: Rooms, socket: str, serial: u64, move result: Option<realm.online.live.Membership>,
+    mut ctx: realm.online.live.Context,
+) {
+    if me.serial != serial || me.actor.is_none() { return }
+    let .Some(check) = me.checks.pop_front() else { return }
+    if result is .Some(rooms) { me.apply(socket, move check, rooms.clone(), mut ctx) }
+    me.ask(socket, mut ctx)
+}
+
+fn Rooms.apply(
+    mut me: Rooms, socket: str, move check: Check, move rooms: realm.online.live.Membership,
+    mut ctx: realm.online.live.Context,
+) {
+    if check is .Switch(id) {
+        if rooms.zone != .Some(id.clone()) { return }
+    } else {
+        me.guild = match move rooms.guild {
+            .Some(id) => if !id.is_empty() { .Some("${GUILD}$id") } else { .None }
+            .None => .None
+        }
+    }
+    me.zone = match move rooms.zone {
+        .Some(id) => if !id.is_empty() { .Some("${ZONE}$id") } else { .None }
+        .None => .None
+    }
+    if check is .Send(kind, id, body) {
+        if !me.member(kind, id) {
+            me.error("NOT_IN_CHANNEL", "You are not in that channel.")
+        } else if !body.is_empty() && realm.shared.news.pure.utf16_len(body) <= realm.shared.news.pure.MAX_MESSAGE_LENGTH {
+            let data: realm.json.Json = .Object([("channelType", .Text(kind.clone())), ("channelId", .Text(id.clone())), ("message", .Text(body.clone()))])
+            me.chat(socket, "chat:send", move data, mut ctx)
+        }
+        return
+    }
+    if me.zone.clone() is .Some(room) { me.pinned(room, ctx) }
+    if check is .Refresh { if me.guild.clone() is .Some(room) { me.pinned(room, ctx) } }
+    ctx.changed()
+}
+
+/// Keeps a note for those who come later. It names its own channel, because another server names connections as its rooms.
+fn realm.online.live.Context.pin(mut me: realm.online.live.Context, value: realm.json.Json) {
+    let .Some(channel) = text(value, "channelId") else { return }
+    let room = "chat:$channel"
+    me.pins.retain({ it => it.0 != room })
+    if value.get("id") is .Some(.Text(_)) && me.pins.len() < 256 {
+        let bytes: Vec<u8> = []
+        realm.json.push_value(mut bytes, value)
+        if bytes.len() <= 16_384 { me.pins.push((move room, value.clone())) }
+    }
+}

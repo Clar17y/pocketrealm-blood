@@ -1,0 +1,34 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.api.heads.chat
+
+const NPCS: Vec<str> = [
+    "millbrook-general-store", "millbrook-blacksmith", "millbrook-tavern", "millbrook-herbalist",
+    "millbrook-quest-board", "millbrook-gathering-guide", "millbrook-casino", "millbrook-guild-recruiter",
+    "thornwall-merchant", "wandering-merchant", "vex-collector", "mysterious-stranger", "town-guard",
+    "kessa-weaponsmithing", "kessa-armorsmithing", "kessa-refining", "rowan-mining", "rowan-woodcutting",
+    "rowan-foraging", "millbrook-artisan-leatherworking", "millbrook-artisan-tailoring",
+    "millbrook-artisan-weaving", "millbrook-artisan-tanning", "millbrook-jeweller", "thornwall-blacksmith",
+    "thornwall-weaponsmithing", "thornwall-armorsmithing", "thornwall-refining",
+    "thornwall-artisan-leatherworking", "thornwall-artisan-tailoring", "thornwall-artisan-weaving",
+    "thornwall-artisan-tanning", "thornwall-jeweller", "thornwall-herbalist", "thornwall-guard",
+]
+
+fn get_activity_npc_reaction(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let query = realm.api.check.Fields.new(call.query)
+    let npc_key = query.at("npcKey").text(mut query).least(mut query, 1).most(mut query, 64).get()
+    query.end() ?? fail realm.api.direct("VALIDATION_ERROR", "Invalid query")
+    if !realm.carry.contains(NPCS, npc_key) { fail realm.api.direct("UNKNOWN_NPC", "Unknown NPC") }
+    .Npc { npc_key: move npc_key }
+}
+
+fn get_chat_history(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let query = realm.api.check.Fields.new(call.query)
+    let channel_type = query.at("channelType").one_of(mut query, ["world", "zone", "guild", "casino"])
+    let channel_id = query.at("channelId").text(mut query).least(mut query, 1).most(mut query, 64).get()
+    let message_type: Option<str> = match query.at("messageType").given() {
+        .Some(it) => .Some(it.one_of(mut query, ["player", "system", "activity", "non_activity"]))
+        .None => .None
+    }
+    query.end() ?? fail realm.api.direct("VALIDATION_ERROR", "Invalid query")
+    .Chat { channel_type: move channel_type, channel_id: move channel_id, message_type: move message_type }
+}

@@ -1,0 +1,26 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.api.heads.shop
+
+fn post_purchase_item_id(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let address = realm.api.check.Fields.new(call.address)
+    let item_id = address.at("itemId").text(mut address).uuid(mut address).get()
+    address.end()?
+    let body = realm.api.check.Fields.new(call.body)
+    let target_zone_id: Option<str> = match body.at("targetZoneId").given() {
+        .Some(it) => .Some(it.text(mut body).uuid(mut body).get())
+        .None => .None
+    }
+    let target_mob_template_id: Option<str> = match body.at("targetMobTemplateId").given() {
+        .Some(it) => .Some(it.text(mut body).uuid(mut body).get())
+        .None => .None
+    }
+    let target_contract_id: Option<str> = match body.at("targetContractId").given() {
+        .Some(it) => .Some(it.text(mut body).uuid(mut body).get())
+        .None => .None
+    }
+    body.end()?
+    .Purchase {
+        item_id: move item_id, target_zone_id: move target_zone_id,
+        target_mob_template_id: move target_mob_template_id, target_contract_id: move target_contract_id,
+    }
+}

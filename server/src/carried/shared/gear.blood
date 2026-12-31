@@ -1,0 +1,252 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.gear
+
+@derive(Copy, Default)
+struct Stats {
+    attack: f64,
+    ranged_power: f64,
+    magic_power: f64,
+    accuracy: f64,
+    armor: f64,
+    magic_defence: f64,
+    health: f64,
+    dodge: f64,
+    luck: f64,
+    crit_chance: f64,
+    crit_damage: f64,
+    inventory_slots: f64,
+}
+
+struct Loss {
+    item_id: str,
+    item_name: str,
+    amount: f64,
+    new_durability: f64,
+    max_durability: f64,
+    is_broken: bool,
+    crossed_warning_threshold: bool,
+}
+
+fn loss(l: Loss) -> realm.json.Json {
+    .Object([
+        ("itemId", .Text(l.item_id.clone())), ("amount", .Number(l.amount)),
+        ("itemName", .Text(l.item_name.clone())), ("newDurability", .Number(l.new_durability)),
+        ("maxDurability", .Number(l.max_durability)), ("isBroken", .Flag(l.is_broken)),
+        ("crossedWarningThreshold", .Flag(l.crossed_warning_threshold)),
+    ])
+}
+
+/// All 12 equipment slots in original creation order (player.types.ts:107).
+const ALL_SLOTS: [str; 12] = [
+    "head", "neck", "chest", "gloves", "belt", "legs", "boots", "main_hand", "off_hand", "ring", "charm",
+    "backpack",
+]
+
+fn round2(n: f64) -> f64 { (n * 100.0).round() / 100.0 }
+
+/// equipmentService.ts:62 Skip broken pieces. Sum numeric base and bonus stats in slot order.
+fn stats(mut tx: realm.works.Tx, player: str) -> Stats
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT t.base_stats::text, i.bonus_stats::text\n        FROM player_equipment e JOIN items i ON i.id=e.item_id JOIN item_templates t ON t.id=i.template_id\n        WHERE e.player_id=$1::text AND COALESCE(i.current_durability,t.max_durability,1)>0 ORDER BY e.ctid",
+        [.Some(player.clone())],
+    )?
+    let stats: Stats = Stats.default()
+    for row in rows.list {
+        for index in 0u64..2 {
+            if realm.rows.common.text(row, index)? is .Some(raw) {
+                stats.add(realm.json.read(realm.carry.bytes(raw)) ?? fail .BadRow)?
+            }
+        }
+    }
+    stats
+}
+
+/// equipmentService.ts:33 Create only missing slots.
+fn ensure_slots(mut tx: realm.works.Tx, player: str)
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask("SELECT slot FROM public.player_equipment WHERE player_id=$1::text", [.Some(player.clone())])?
+    let missing: Vec<str> = [s.clone() for s in ALL_SLOTS]
+    for row in rows.list {
+        let slot = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        missing.retain({ key => key != slot })
+    }
+    // A complete set must stay read-only on a View.
+    if !missing.is_empty() {
+        let saved = tx.ask(
+            "INSERT INTO public.player_equipment(player_id,slot,item_id)\n            SELECT $1::text,slot,NULL FROM unnest($2::text[]) WITH ORDINALITY AS slots(slot,place)\n            ORDER BY place",
+            [.Some(player.clone()), .Some(realm.sql.array_of_text(missing))],
+        )?
+        if saved.rows_affected() != .Some(missing.len()) { fail .BadRow }
+    }
+}
+
+/// durabilityService.ts:48,64 Count non-evaded hits with defined damage. Update each item once.
+fn degrade(
+    mut tx: realm.works.Tx, player: str, landed: u32, received: u32, multiplier: f64,
+) -> Vec<Loss> needs { realm.sql.Database } fails { realm.works.Fault } {
+    if !multiplier.is_finite() || multiplier < 0.0 { fail .BadRow }
+    let weapon_deg = round2(landed.to_f64() * 0.03 * multiplier)
+    let armor_deg = round2(received.to_f64() * 0.03 * multiplier)
+    if !weapon_deg.is_finite() || !armor_deg.is_finite() { fail .BadRow }
+    if weapon_deg <= 0.0 && armor_deg <= 0.0 { return [] }
+    let rows = tx.ask(
+        "SELECT i.id, t.name, t.item_type, i.current_durability, i.max_durability, t.max_durability FROM public.player_equipment e JOIN public.items i ON i.id = e.item_id JOIN public.item_templates t ON t.id = i.template_id WHERE e.player_id = $1::text AND e.item_id IS NOT NULL ORDER BY e.ctid",
+        [.Some(player.clone())],
+    )?
+    let seen: Vec<str> = []
+    let losses: Vec<Loss> = []
+    for row in rows.list {
+        let id = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        if (std.slice.any(seen, { s => s == id })) { continue }
+        seen.push(id.clone())
+        let name = realm.rows.common.text(row, 1)? ?? fail .BadRow
+        let item_type = realm.rows.common.text(row, 2)? ?? fail .BadRow
+        let amount: f64 = match item_type {
+            "weapon" => weapon_deg
+            "armor" => armor_deg
+            _ => continue
+        }
+        if amount <= 0.0 { continue }
+        let cur_opt = realm.rows.common.real(row, 3)?
+        let max_opt = realm.rows.common.int(row, 4)?
+        let tpl_max = realm.rows.common.int(row, 5)? ?? fail .BadRow
+        let max_dur = max_opt ?? tpl_max
+        let cur_dur = cur_opt ?? max_dur.to_f64()
+        let new_cur = round2((cur_dur - amount).max(0.0))
+        let was_broken = cur_dur <= 0.0
+        let now_broken = new_cur <= 0.0
+        let warning_threshold = max_dur.to_f64() * 0.10
+        let crossed_warning = realm.shared.gear.rules.warning(now_broken, cur_dur > warning_threshold, new_cur <= warning_threshold)
+        losses.push(Loss {
+            item_id: id.clone(), item_name: move name, amount: round2(amount), new_durability: new_cur,
+            max_durability: max_dur.to_f64(), is_broken: now_broken && !was_broken,
+            crossed_warning_threshold: crossed_warning,
+        })
+        if max_opt.is_none() || cur_opt.is_none() {
+            let res = tx.ask(
+                "UPDATE public.items SET max_durability=$2::integer, current_durability=$3::double precision WHERE id=$1::text",
+                [.Some(id.clone()), .Some("$max_dur"), .Some(realm.sql.real(new_cur))],
+            )?
+            if res.rows_affected() != .Some(1) { fail .BadRow }
+        } else if new_cur != cur_dur {
+            let res = tx.ask(
+                "UPDATE public.items SET current_durability=$2::double precision WHERE id=$1::text",
+                [.Some(id.clone()), .Some(realm.sql.real(new_cur))],
+            )?
+            if res.rows_affected() != .Some(1) { fail .BadRow }
+        }
+    }
+    losses
+}
+
+fn Stats.add(mut me: Stats, source: realm.json.Json) fails { realm.works.Fault } {
+    {
+        let field = "attack"
+        realm.carry.now<()>({ =>
+            if source.get(field) is .Some(.Number(n)) {
+                me.attack += n
+                if !me.attack.is_finite() { fail .BadRow }
+            }
+        })?
+    }
+    {
+        let field = "rangedPower"
+        realm.carry.now<()>({ =>
+            if source.get(field) is .Some(.Number(n)) {
+                me.ranged_power += n
+                if !me.ranged_power.is_finite() { fail .BadRow }
+            }
+        })?
+    }
+    {
+        let field = "magicPower"
+        realm.carry.now<()>({ =>
+            if source.get(field) is .Some(.Number(n)) {
+                me.magic_power += n
+                if !me.magic_power.is_finite() { fail .BadRow }
+            }
+        })?
+    }
+    {
+        let field = "accuracy"
+        realm.carry.now<()>({ =>
+            if source.get(field) is .Some(.Number(n)) {
+                me.accuracy += n
+                if !me.accuracy.is_finite() { fail .BadRow }
+            }
+        })?
+    }
+    {
+        let field = "armor"
+        realm.carry.now<()>({ =>
+            if source.get(field) is .Some(.Number(n)) {
+                me.armor += n
+                if !me.armor.is_finite() { fail .BadRow }
+            }
+        })?
+    }
+    {
+        let field = "magicDefence"
+        realm.carry.now<()>({ =>
+            if source.get(field) is .Some(.Number(n)) {
+                me.magic_defence += n
+                if !me.magic_defence.is_finite() { fail .BadRow }
+            }
+        })?
+    }
+    {
+        let field = "health"
+        realm.carry.now<()>({ =>
+            if source.get(field) is .Some(.Number(n)) {
+                me.health += n
+                if !me.health.is_finite() { fail .BadRow }
+            }
+        })?
+    }
+    {
+        let field = "dodge"
+        realm.carry.now<()>({ =>
+            if source.get(field) is .Some(.Number(n)) {
+                me.dodge += n
+                if !me.dodge.is_finite() { fail .BadRow }
+            }
+        })?
+    }
+    {
+        let field = "luck"
+        realm.carry.now<()>({ =>
+            if source.get(field) is .Some(.Number(n)) {
+                me.luck += n
+                if !me.luck.is_finite() { fail .BadRow }
+            }
+        })?
+    }
+    {
+        let field = "critChance"
+        realm.carry.now<()>({ =>
+            if source.get(field) is .Some(.Number(n)) {
+                me.crit_chance += n
+                if !me.crit_chance.is_finite() { fail .BadRow }
+            }
+        })?
+    }
+    {
+        let field = "critDamage"
+        realm.carry.now<()>({ =>
+            if source.get(field) is .Some(.Number(n)) {
+                me.crit_damage += n
+                if !me.crit_damage.is_finite() { fail .BadRow }
+            }
+        })?
+    }
+    {
+        let field = "inventorySlots"
+        realm.carry.now<()>({ =>
+            if source.get(field) is .Some(.Number(n)) {
+                me.inventory_slots += n
+                if !me.inventory_slots.is_finite() { fail .BadRow }
+            }
+        })?
+    }
+}

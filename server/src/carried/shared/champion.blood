@@ -1,0 +1,210 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.champion
+
+const SUPPORT_TITLE_ACHIEVEMENT_ID: str = "support_pocketrealm_title"
+
+fn internal() -> realm.api.Refusal { realm.api.refusal(500, "INTERNAL_ERROR", "Internal server error") }
+
+fn mismatch() -> realm.api.Refusal {
+    realm.api.refusal(409, "PURCHASE_PLAYER_MISMATCH", "Stripe purchase belongs to another player")
+}
+
+fn missing() -> realm.api.Refusal {
+    realm.api.refusal(400, "STRIPE_PLAYER_ID_MISSING", "Stripe checkout session missing playerId metadata")
+}
+
+fn previous(
+    mut tx: realm.works.Tx, input: realm.rows.accounts.premium_purchases.PremiumPurchase,
+) -> Option<realm.rows.accounts.premium_purchases.PremiumPurchase>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    for (suffix, key) in [
+        ("provider_payment_intent_id = $1", input.provider_payment_intent_id.clone()),
+        ("provider_session_id = $1", input.provider_session_id.clone()),
+    ] {
+        let .Some(key) = match key {
+            .Some(s) => if !s.is_empty() { Option<str>.Some(s.clone()) } else { Option<str>.None }
+            .None => Option<str>.None
+        } else { continue }
+        let query = "SELECT ${realm.rows.accounts.premium_purchases.COLUMNS} FROM premium_purchases WHERE $suffix"
+        let rows = tx.ask(query, [.Some(key.clone())])?
+        if rows.get(0) is .Some(row) {
+            return .Some(realm.rows.accounts.premium_purchases.PremiumPurchase.read(row)?)
+        }
+    }
+    .None
+}
+
+fn owned(
+    input: realm.rows.accounts.premium_purchases.PremiumPurchase,
+    move saved: realm.rows.accounts.premium_purchases.PremiumPurchase,
+) -> realm.rows.accounts.premium_purchases.PremiumPurchase fails { realm.api.Refusal } { if saved.player_id == input.player_id { saved } else { fail mismatch() } }
+
+const INSERT: str = "INSERT INTO premium_purchases (id,player_id,provider,provider_session_id,provider_payment_intent_id,product_type,status,amount,currency, champion_days_granted,granted_from,granted_until,metadata,created_at) VALUES (gen_random_uuid()::text,$1,$2,$3,$4,$5,'completed',$6,$7,$8, timestamp 'epoch'+($9::bigint/86400000)*interval '1 day'+($9::bigint%86400000)*interval '1 ms', timestamp 'epoch'+($10::bigint/86400000)*interval '1 day'+($10::bigint%86400000)*interval '1 ms', $11::text::jsonb,timestamp 'epoch'+($12::bigint/86400000)*interval '1 day'+($12::bigint%86400000)*interval '1 ms') ON CONFLICT DO NOTHING RETURNING"
+
+fn grant(
+    mut tx: realm.works.Tx, input: realm.rows.accounts.premium_purchases.PremiumPurchase,
+) -> Result<realm.rows.accounts.premium_purchases.PremiumPurchase, realm.api.Refusal>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let players = tx.ask("SELECT account_id FROM players WHERE id = $1::text", [.Some(input.player_id.clone())])?
+    let .Some(player) = players.get(0) else { return .Err(realm.api.refusal(404, "NOT_FOUND", "Player not found")) }
+    let account_id = ((try player.get_text(0)).ok() ?? .None) ?? fail .BadRow
+    let accounts = tx.ask(
+        "SELECT (extract(epoch FROM premium_expires_at)*1000)::bigint FROM accounts WHERE id = $1::text FOR UPDATE",
+        [.Some(account_id.to_owned())],
+    )?
+    let .Some(account) = accounts.get(0) else { return .Err(realm.api.refusal(404, "NOT_FOUND", "Account not found")) }
+    let expiry = account.get_i64(0) ?? fail .BadRow
+    if previous(mut tx, input)? is .Some(saved) { return try owned(input, saved.clone()) }
+    if input.champion_days_granted <= 0 {
+        return .Err(realm.api.refusal(400, "INVALID_DAYS", "Champion days must be a positive integer"))
+    }
+    let now_ms = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
+    let (r#from, granted_until) = realm.shared.champion.pure.window(tx.now, expiry, input.champion_days_granted) ?? fail .BadRow
+    let rows = tx.ask("${INSERT} ${realm.rows.accounts.premium_purchases.COLUMNS}", [
+        .Some(input.player_id.clone()), .Some(input.provider.clone()), input.provider_session_id.clone(),
+        input.provider_payment_intent_id.clone(), .Some(input.product_type.clone()), .Some("${input.amount}"),
+        .Some(input.currency.clone()), .Some("${input.champion_days_granted}"), .Some("${r#from}"),
+        .Some("$granted_until"), input.metadata.clone(), .Some("$now_ms"),
+    ])?
+    let .Some(row) = rows.get(0) else {
+        // A different account could win between lookup and insert. A new statement sees its commit.
+        let saved = previous(mut tx, input)? ?? fail .BadRow
+        return try owned(input, move saved)
+    }
+    let created = realm.rows.accounts.premium_purchases.PremiumPurchase.read(row)?
+    let _ = tx.ask(
+        "UPDATE accounts SET is_premium = true, premium_expires_at = (TIMESTAMP 'epoch' + ($2::bigint / 86400000) * INTERVAL '1 day' + ($2::bigint % 86400000) * INTERVAL '1 ms') WHERE id = $1::text",
+        [.Some(account_id.to_owned()), .Some("$granted_until")],
+    )?
+    let _ = tx.ask(
+        "INSERT INTO player_achievements (player_id, achievement_id, unlocked_at, reward_claimed) VALUES ($1::text, $2::text, (TIMESTAMP 'epoch' + ($3::bigint / 86400000) * INTERVAL '1 day' + ($3::bigint % 86400000) * INTERVAL '1 ms'), false) ON CONFLICT (player_id, achievement_id) DO NOTHING",
+        [.Some(input.player_id.clone()), .Some(SUPPORT_TITLE_ACHIEVEMENT_ID.clone()), .Some("$now_ms")],
+    )?
+
+    .Ok(move created)
+}
+
+fn received() -> realm.works.Done { realm.parts.json(200, .Object([("received", .Flag(true))])) }
+
+struct Delivery {
+    purchase: realm.rows.accounts.premium_purchases.PremiumPurchase,
+    request: str,
+    seed: u32,
+}
+
+fn Delivery.players(me: Delivery) -> Vec<str> { [me.purchase.player_id.clone()] }
+
+fn Delivery.seed(me: Delivery) -> u32 { me.seed }
+
+fn Delivery.mode(me: Delivery) -> realm.works.Mode { .Write }
+
+fn Delivery.run(me: Delivery, mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    match grant(mut tx, me.purchase)? {
+        .Ok(_) => received()
+        .Err(error) => realm.parts.refused(error, me.request)
+    }
+}
+
+fn delivery(
+    session: realm.json.Json, player: str, event: Option<realm.json.Json>, request: str, seed: u32,
+) -> Delivery {
+    let (source, key, value): (str, str, Option<realm.json.Json>) = match event {
+        .Some(event) => ("stripe_checkout", "eventId", event.get("id").cloned())
+        .None => ("stripe_checkout_confirm", "sessionId", session.get("id").cloned())
+    }
+    let metadata: realm.json.Json = .Object([("source", .Text(source.clone()))])
+    if metadata is .Object(_) && value is .Some(value) {
+        let .Object(items) = std.mem.replace(mut metadata, .Null) else { assert false }
+        items.push((key.clone(), value.clone()))
+        metadata = .Object(move items)
+    }
+    let purchase = realm.rows.accounts.premium_purchases.PremiumPurchase {
+        player_id: player.clone(), provider: "stripe",
+        provider_session_id: match realm.shared.champion.pure.text(session, "id") {
+            .Some(x) => .Some(x.clone())
+            .None => .None
+        },
+        provider_payment_intent_id: match realm.shared.champion.pure.intent(session) {
+            .Some(it) => .Some(it.clone())
+            .None => .None
+        },
+        product_type: "support_pocketrealm", amount: 499, currency: "gbp", champion_days_granted: 30,
+        metadata: .Some(realm.parts.encode(metadata)),
+        ..realm.rows.accounts.premium_purchases.PremiumPurchase.default(),
+    }
+    Delivery { purchase: move purchase, request: request.clone(), seed }
+}
+
+fn confirm(
+    session: realm.json.Json, player: str, request: str, seed: u32,
+) -> Delivery fails { realm.api.Refusal } {
+    let owner = realm.shared.champion.pure.owner(session) ?? fail missing()
+    if owner != player { fail mismatch() }
+    if !(realm.shared.champion.pure.paid(session) ?? fail internal()) {
+        fail realm.api.refusal(
+            409, "STRIPE_SESSION_NOT_FULFILLABLE",
+            "Stripe checkout session is not a paid Support Pocketrealm purchase",
+        )
+    }
+    delivery(session, player, .None, request, seed)
+}
+
+const PREMIUM: str = "SELECT json_build_object('id', p.id, 'isPremium', a.is_premium, 'premiumExpiresAt', to_char(a.premium_expires_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'))::text FROM players p JOIN accounts a ON a.id = p.account_id WHERE p.id = $1"
+
+struct Status { player: str, request: str }
+
+fn Status.players(me: Status) -> Vec<str> { [me.player.clone()] }
+
+fn Status.seed(me: Status) -> u32 { 0 }
+
+fn Status.mode(me: Status) -> realm.works.Mode { .One }
+
+fn Status.run(me: Status, mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } { status(mut tx, me.player, me.request)? }
+
+fn status(
+    mut tx: realm.works.Tx, player: str, request: str,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(PREMIUM, [.Some(player.clone())])?
+    let .Some(row) = rows.get(0) else {
+        return realm.parts.refused(realm.api.refusal(404, "NOT_FOUND", "Player not found"), request)
+    }
+    let value = ((try row.get_text(0)).ok() ?? .None) ?? fail .BadRow
+    let value = realm.json.read(realm.carry.bytes(value)) ?? fail .BadRow
+    realm.parts.json(200, .Object([("premium", value)]))
+}
+
+// By hand, from tools/carry/by_hand.
+
+/// Why a payment is refused, and what the log says about it.
+struct Rejection { refusal: realm.api.Refusal, cause: Option<realm.works.Failure> }
+
+/// Stripe answered with something that nobody expects.
+fn unusable(cause: str) -> Rejection {
+    Rejection { refusal: internal(), cause: .Some(realm.works.Failure.new(.Broken, cause, "")) }
+}
+
+/// A message from Stripe, once its signature is right. None if it is about something else than a payment.
+fn webhook(
+    secret: [u8], raw: [u8], header: str, now: u64, request: str, seed: u32,
+) -> Option<Delivery> fails { Rejection } {
+    let tag = realm.shared.champion.pure.signature(secret, raw, header, now / 1000) ?? fail unusable("signature")
+    let verified = false
+    for part in std.text.split(header, ",") {
+        let .Ok(candidate) = try part.strip_prefix("v1=") else { continue }
+        // Every candidate is compared, whatever the others said.
+        let equal = std.crypto.ct_eq(tag, candidate)
+        verified = verified || equal
+    }
+    if !verified { fail unusable("signature") }
+    let event = realm.json.read(raw) ?? fail unusable("answer")
+    let .Some(data) = event.get("data") else { fail unusable("answer") }
+    if data is .Null { fail unusable("answer") }
+    let .Some(session) = data.get("object") else { return .None }
+    if !realm.shared.champion.pure.eligible(realm.shared.champion.pure.text(event, "type")) { return .None }
+    if realm.shared.champion.pure.text(session, "object") != .Some("checkout.session") { return .None }
+    if !(realm.shared.champion.pure.paid(session) ?? fail unusable("answer")) { return .None }
+    let player = realm.shared.champion.pure.owner(session) ?? fail Rejection { refusal: missing(), cause: .None }
+    .Some(delivery(session, player, .Some(event.clone()), request, seed))
+}

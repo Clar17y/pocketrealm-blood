@@ -1,0 +1,73 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.api.heads.templates
+
+fn read_condition(mut fields: realm.api.check.Fields) -> realm.api.input.Condition {
+    let kind = fields.at("type").one_of(mut fields, [
+        "resource_below", "resource_above", "has_buff", "has_debuff", "no_buff", "no_debuff", "any_debuff",
+        "any_magic_dot",
+    ])
+    let resource: Option<str> = match fields.at("resource").given() {
+        .Some(it) => .Some(it.one_of(mut fields, ["hp", "stamina", "mana"]))
+        .None => .None
+    }
+    let threshold: Option<f64> = match fields.at("threshold").given() {
+        .Some(it) => .Some(it.whole(mut fields).least(mut fields, 0).most(mut fields, 100).get())
+        .None => .None
+    }
+    let effect_name: Option<str> = match fields.at("effectName").given() {
+        .Some(it) => .Some(it.text(mut fields).least(mut fields, 1).get())
+        .None => .None
+    }
+    let needs_resource = kind is "resource_below" | "resource_above"
+    let needs_effect = kind is "has_buff" | "has_debuff" | "no_buff" | "no_debuff"
+    let incomplete = needs_resource && (resource.is_none() || threshold.is_none())
+    fields.refuse_if(incomplete, "", "resource and threshold are required for resource conditions")
+    fields.refuse_if(needs_effect && effect_name.is_none(), "", "effectName is required for buff/debuff conditions")
+    realm.api.input.Condition { kind: move kind, resource: move resource, threshold, effect_name: move effect_name }
+}
+
+fn read_slot(mut slot: realm.api.check.Fields) -> realm.api.input.Slot {
+    let sort_order = slot.at("sortOrder").whole(mut slot).least(mut slot, 0).get()
+    let action_id = slot.at("actionId").text(mut slot).least(mut slot, 1).get()
+    let condition: Option<realm.api.input.Condition> = match slot.at("condition").given() {
+        .Some(it) => match it.object(mut slot, read_condition) {
+            .Some(x) => .Some(move x)
+            .None => .None
+        }
+        .None => .None
+    }
+    let then_action_id: Option<str> = match slot.at("thenActionId").given() {
+        .Some(it) => .Some(it.text(mut slot).least(mut slot, 1).get())
+        .None => .None
+    }
+    let has_action = then_action_id is .Some(it) && !it.is_empty()
+    slot.refuse_if(
+        condition.is_some() != has_action, "", "condition and thenActionId must both be present or both absent",
+    )
+    realm.api.input.Slot {
+        sort_order, action_id: move action_id, condition: move condition, then_action_id: move then_action_id,
+    }
+}
+
+fn create_template(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let name = body.at("name").text(mut body).least(mut body, 1).most(mut body, 64).get()
+    let slots = body.at("slots").objects(mut body, 1, std.u64.MAX, read_slot)
+    body.end()?
+    .CreateTemplate { name: move name, slots: move slots }
+}
+
+fn change_template(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let id = realm.api.heads.address(call, "id")
+    let body = realm.api.check.Fields.new(call.body)
+    let name: Option<str> = match body.at("name").given() {
+        .Some(it) => .Some(it.text(mut body).least(mut body, 1).most(mut body, 64).get())
+        .None => .None
+    }
+    let slots: Option<Vec<realm.api.input.Slot>> = match body.at("slots").given() {
+        .Some(it) => .Some(it.objects(mut body, 1, std.u64.MAX, read_slot))
+        .None => .None
+    }
+    body.end()?
+    .EditTemplate { id: move id, name: move name, slots: move slots }
+}

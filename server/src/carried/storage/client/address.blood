@@ -1,0 +1,88 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.storage.client.address
+
+// The address of a database in the form that hosting services hand out:
+// `postgres://USER:PASSWORD@HOST:PORT/DATABASE?sslmode=require&sslrootcert=FILE`
+
+/// It has no `Debug`, so the password can't get into a log by accident.
+@derive(Eq)
+struct Address {
+    host: str,
+    port: u16,
+    user: str,
+    password: str,
+    database: str,
+    /// The connection has to be encrypted, and the server has to prove its name.
+    secure: bool,
+    /// The file with the certificates of those who may vouch for the server.
+    authorities: str,
+    /// The sign-in has to be tied to the certificate, so that nobody can stand in between.
+    bound: bool,
+}
+
+// Where most systems keep the ones that they trust.
+const SYSTEM: str = "/etc/ssl/certs/ca-certificates.crt"
+
+fn plain(text: str) -> Option<str> {
+    let bytes: Vec<u8> = []
+    let items: Vec<u8> = [x for x in realm.carry.bytes(text)]
+    let rest = realm.carry.walk(move items)
+    while rest.next() is .Some(c) {
+        if c != '%' {
+            bytes.push(c)
+            continue
+        }
+        bytes.push((realm.carry.now<Option<u32>>({ =>
+            realm.carry.digit(realm.carry.char(rest.next()?), 16)
+        })? * 16 + realm.carry.now<Option<u32>>({ =>
+            realm.carry.digit(realm.carry.char(rest.next()?), 16)
+        })?).to_u8())
+    }
+    match (try std.text.from_utf8_slice(bytes)).ok() {
+        .Some(text) => if !text.contains("\0") { .Some(move text) } else { .None }
+        .None => .None
+    }
+}
+
+/// `None` for everything that this program would have to guess.
+fn Address.read(text: str) -> Option<Address> {
+    let rest = (match (try text.strip_prefix("postgres://")).ok() {
+        .Some(x) => Option<str>.Some(x.clone())
+        .None => (try text.strip_prefix("postgresql://")).ok()
+    })?
+    let (rest, options) = realm.carry.split_once(rest, "?") ?? (rest.clone(), "")
+    let (login, place) = realm.carry.rsplit_once(rest, "@")?
+    let (server, database) = realm.carry.split_once(place, "/") ?? (place.clone(), "")
+    let (user, password) = realm.carry.split_once(login, ":") ?? (login.clone(), "")
+    let (host, port) = realm.carry.split_once(server, ":") ?? (server.clone(), "5432")
+    if (host.is_empty() || !std.slice.all(realm.carry.bytes(host), { c => std.text.is_ascii_alnum(c) || c == '.' || c == '-' })) {
+        return .None
+    }
+    let user = (match plain(user) {
+        .Some(user) => if !user.is_empty() { Option<str>.Some(move user) } else { Option<str>.None }
+        .None => Option<str>.None
+    })?
+    let database: str = if database.is_empty() { user.clone() } else { plain(database)? }
+    // A name without a dot belongs to this computer or to a private network.
+    let secure = host.contains(".") && host != "127.0.0.1"
+    let authorities = SYSTEM.clone()
+    let bound = false
+    for option in std.text.split(options, "&") {
+        if !option.is_empty() {
+            match realm.carry.split_once(option, "=")? {
+                ("sslmode", "disable") => { secure = false }
+                ("sslmode", "require" | "verify-ca" | "verify-full") => { secure = true }
+                ("sslrootcert", "system") => ()
+                ("sslrootcert", file) if !file.is_empty() => { authorities = plain(file)? }
+                ("channel_binding", "prefer") => ()
+                ("channel_binding", "require") => { bound = true }
+                _ => return .None
+            }
+        }
+    }
+    if bound && !secure { return .None }
+    .Some(Address {
+        host: host.clone(), port: (try realm.carry.parse_u16(port)).ok()?, user: move user,
+        password: plain(password)?, database: move database, secure, authorities: move authorities, bound,
+    })
+}

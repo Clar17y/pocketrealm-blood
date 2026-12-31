@@ -1,0 +1,18 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.api.heads.resources
+
+fn get_estimate(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let query = realm.api.check.Fields.new(call.query)
+    let kind = query.at("type").one_of(mut query, ["stamina", "mana"])
+    let turns = query.at("turns").coerced(mut query).positive(mut query).get()
+    query.end()?
+    .Rest { kind: move kind, turns }
+}
+
+fn post_resources_rest(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let kind = body.at("type").one_of(mut body, ["stamina", "mana"])
+    let turns = body.at("turns").whole(mut body).positive(mut body).get()
+    body.end()?
+    .Rest { kind: move kind, turns }
+}

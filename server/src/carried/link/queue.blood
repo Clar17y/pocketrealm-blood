@@ -1,0 +1,143 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.link.queue
+
+const PLACES: u64 = 4096
+
+/// 16 MiB.
+const BYTES: u64 = 16_777_216
+
+/// Keys to delete that are kept while Redis is away. Beyond that a key stays until its own end: a cached value for ten
+/// minutes at most, the stats of a raid room for two hours.
+const KEYS: u64 = 65_536
+
+/// Nobody wants to hear a message that is older.
+const FRESH: realm.carry.Span = realm.carry.Span.from_secs(5)
+
+/// What goes out at once.
+const BATCH: u64 = 64
+
+const BATCH_BYTES: u64 = 1_048_576
+const BATCH_KEYS: u64 = 1000
+
+@derive(Default)
+struct Queue {
+    waiting: std.VecDeque<(realm.carry.Instant, Vec<Vec<u8>>)>,
+    bytes: u64,
+    // These go out first.
+    keys: realm.carry.TreeSet<Vec<u8>>,
+    // Redis has refused to delete them. Until then only messages go out.
+    hold: Option<realm.carry.Instant>,
+    lost: u64,
+    stopping: bool,
+    ended: bool,
+}
+
+// A word also costs memory of its own.
+fn size(words: Vec<Vec<u8>>) -> u64 {
+    let acc: u64 = 0
+    for word in words { acc = acc.saturating_add(word.len()).saturating_add(32) }
+    acc
+}
+
+fn deletes(words: Vec<Vec<u8>>) -> bool { realm.carry.first(words) is .Some(word) && realm.carry.same(word[..], b"DEL") }
+
+fn Queue.is_empty(me: Queue) -> bool { me.waiting.is_empty() && me.keys.items.is_empty() }
+
+/// How long the next batch has to wait. None if there is nothing to send.
+fn Queue.pause(me: Queue, now: realm.carry.Instant) -> Option<realm.carry.Span> {
+    if me.is_empty() { return .None }
+    let hold: Option<realm.carry.Instant> = match me.hold {
+        .Some(x) => if me.waiting.is_empty() { .Some(x) } else { .None }
+        .None => .None
+    }
+    .Some(match hold {
+        .Some(until) => until.saturating_duration_since(now)
+        .None => realm.carry.Span { ns: 0 }
+    })
+}
+
+fn Queue.put(mut me: Queue, now: realm.carry.Instant, move words: Vec<Vec<u8>>) {
+    let bytes = me.bytes.saturating_add(size(words))
+    if me.waiting.len() >= PLACES || bytes > BYTES || me.hold.is_some() && deletes(words) {
+        return me.keep(move words)
+    }
+    me.bytes = bytes
+    me.waiting.push_back((now, move words))
+}
+
+fn Queue.keep(mut me: Queue, move words: Vec<Vec<u8>>) {
+    if !deletes(words) {
+        me.lost = me.lost.saturating_add(1)
+        return
+    }
+    let some: u64 = 1
+    for i in 0..words.len().saturating_sub(some) {
+        let key = words[i + some].clone()
+        if me.keys.items.len() < KEYS { let _ = me.keys.insert(move key) }
+    }
+}
+
+fn Queue.take(mut me: Queue) -> Option<(realm.carry.Instant, Vec<Vec<u8>>)> {
+    let (since, words) = me.waiting.pop_front()?
+    me.bytes = me.bytes.saturating_sub(size(words))
+    .Some((since, move words))
+}
+
+/// What goes out next, in one piece.
+fn Queue.batch(mut me: Queue, now: realm.carry.Instant) -> Vec<Vec<Vec<u8>>> {
+    let batch: Vec<Vec<Vec<u8>>> = []
+    // Only a server that stops asks before the hold is over and without a message. It tries the keys once more.
+    let open = me.waiting.is_empty() || (match me.hold {
+        .Some(until) => until <= now
+        .None => true
+    })
+    if open && !me.keys.items.is_empty() {
+        me.hold = .None
+        let words: Vec<Vec<u8>> = [realm.carry.list(b"DEL")]
+        first_keys(mut me.keys, mut words)
+        batch.push(move words)
+        return batch
+    }
+    let bytes: u64 = 0
+    while batch.len() < BATCH && bytes < BATCH_BYTES && me.take() is .Some((since, words)) {
+        if !deletes(words) && now.saturating_duration_since(since) > FRESH {
+            me.keep(words.clone())
+            continue
+        }
+        bytes = bytes.saturating_add(size(words))
+        batch.push(words.clone())
+    }
+    batch
+}
+
+/// Nobody knows what has become of these. A message must not come twice, but a key can be deleted again.
+fn Queue.failed(mut me: Queue, move batch: Vec<Vec<Vec<u8>>>) { for words in move batch { me.keep(move words) } }
+
+/// Redis is there and refuses to delete. All keys wait for so long, and no message waits for them.
+fn Queue.refused(mut me: Queue, now: realm.carry.Instant, time: realm.carry.Span) {
+    me.hold = now.checked_add(time)
+    me.again(now)
+}
+
+fn Queue.holds(me: Queue) -> bool { me.hold.is_some() }
+
+/// Redis was away. Now each key counts once, and before everything else.
+fn Queue.again(mut me: Queue, now: realm.carry.Instant) {
+    for x in 0..me.waiting.len() {
+        let .Some((since, words)) = me.take() else { break }
+        if deletes(words) || now.saturating_duration_since(since) > FRESH {
+            me.keep(move words)
+        } else {
+            me.put(since, move words)
+        }
+    }
+}
+
+// By hand, from tools/carry/by_hand.
+
+/// Takes the first keys out and puts them behind the words.
+fn first_keys(mut keys: realm.carry.TreeSet<Vec<u8>>, mut words: Vec<Vec<u8>>) {
+    let n = std.num.min(keys.items.len(), BATCH_KEYS)
+    for i in 0..n { words.push(std.mem.take(mut keys.items[i])) }
+    keys.items.drop_front(n)
+}

@@ -1,0 +1,239 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.online.words
+
+const MOST_HEADERS: u64 = 100
+const HEAD_BYTES: u64 = 16 * 1024
+const BASE64: [u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+@derive(Copy, Eq)
+enum Method { Get, Head, Post, Put, Patch, Delete, Options }
+
+/// No Debug: may contain credentials.
+@derive(Eq)
+struct Request {
+    method: Method,
+    path: str,
+    query: str,
+    token: Option<str>,
+    bot_key: Option<str>,
+    signature: Option<str>,
+    id: Option<str>,
+    json: bool,
+    body: Vec<u8>,
+    upgrade: bool,
+}
+
+struct Head {
+    request: Request,
+    length: u64,
+    chunked: bool,
+    last: bool,
+    expect: bool,
+    origin: Option<str>,
+    allow_headers: Option<str>,
+    /// The lines of X-Forwarded-For.
+    forwarded: Vec<str>,
+    tags: Option<str>,
+    no_cache: bool,
+    key: Option<str>,
+    encoded: bool,
+}
+
+fn append_header(mut target: Option<str>, value: str) {
+    if target is .Some(_) {
+        let .Some(current) = target.take() else { assert false }
+        current.push(", ")
+        current.push(value)
+        target = .Some(move current)
+    } else { target = .Some(value.clone()) }
+}
+
+fn name(text: str) -> bool {
+    !text.is_empty() && std.slice.all(realm.carry.bytes(text), { c => std.text.is_ascii_alnum(c) || realm.carry.contains(b"!#$%&'*+-.^_`|~", c) })
+}
+
+fn field(line: str) -> (str, str) fails { realm.carry.Code } {
+    let (key, value) = realm.carry.split_once(line, ":") ?? fail realm.carry.Code { code: 400 }
+    if (!name(key) || !std.slice.all(realm.carry.bytes(value), { c => c >= 0x20 && c != 0x7f || c == '\t' })) {
+        fail realm.carry.Code { code: 400 }
+    }
+    (key.clone(), realm.carry.trim_matches(value, { c => c == ' ' || c == '\t' }))
+}
+
+fn has(value: str, token: str) -> bool {
+    std.slice.any(std.text.split(value, ","), { word => realm.carry.trim(word).eq_ignore_ascii_case(token) })
+}
+
+fn is_uuid(value: str) -> bool {
+    value.len() == 36 && ({
+        let found: bool = for i in 0..realm.carry.bytes(value).len() {
+            let c = realm.carry.bytes(value)[i]
+            if !((if i is 8 | 13 | 18 | 23 { c == '-' } else { std.text.is_ascii_hexdigit(c) })) { break false }
+        } else { true }
+        found
+    })
+}
+
+fn unique(mut slot: Option<str>, value: str) fails { realm.carry.Code } {
+    if slot.is_some() { fail realm.carry.Code { code: 400 } }
+    slot = .Some(value.clone())
+}
+
+fn valid_key(key: str) -> bool {
+    let .Some(text) = (try key.strip_suffix("==")).ok() else { return false }
+    text.len() == 22 && realm.base64.read_base64(realm.carry.bytes(text), BASE64).is_some()
+}
+
+fn start(line: str) -> (Request, bool) fails { realm.carry.Code } {
+    let items: Vec<str> = [x.clone() for x in std.text.split(line, " ")]
+    let words = realm.carry.walk(move items)
+    let (.Some(method), .Some(target), .Some(version), .None) = (words.next(), words.next(), words.next(), words.next()) else { fail realm.carry.Code { code: 400 } }
+    let method: Method = match method {
+        "GET" => .Get
+        "HEAD" => .Head
+        "POST" => .Post
+        "PUT" => .Put
+        "PATCH" => .Patch
+        "DELETE" => .Delete
+        "OPTIONS" => .Options
+        _ => fail realm.carry.Code { code: 400 }
+    }
+    let old: bool = match version {
+        "HTTP/1.1" => false
+        "HTTP/1.0" => true
+        _ => fail realm.carry.Code { code: 505 }
+    }
+    if !target.starts_with("/") && !(target == "*" && method == .Options) {
+        fail realm.carry.Code { code: 400 }
+    }
+    if (!std.slice.all(realm.carry.bytes(target), { c => realm.carry.is_ascii_graphic(c) && c != '#' })) {
+        fail realm.carry.Code { code: 400 }
+    }
+    let (path, query) = realm.carry.split_once(target, "?") ?? (target.clone(), "")
+    (Request {
+        method, path: path.clone(), query: query.clone(), token: .None, id: .None, bot_key: .None,
+        signature: .None, json: false, body: [], upgrade: false,
+    }, old)
+}
+
+/// The final CRLF CRLF has already been removed.
+fn head(bytes: [u8]) -> Head fails { realm.carry.Code } {
+    if bytes.len() > HEAD_BYTES.saturating_sub(4) { fail realm.carry.Code { code: 431 } }
+    let items: Vec<str> = []
+    for x in std.text.split(std.text.from_utf8_slice(bytes) ?? fail realm.carry.Code { code: 400 }, "\r\n") { items.push(x.clone()) }
+    let lines = realm.carry.walk(move items)
+    let (request, old) = start(lines.next() ?? fail realm.carry.Code { code: 400 })?
+    let h = Head {
+        request: move request, length: 0, chunked: false, last: false, expect: false, origin: .None,
+        allow_headers: .None, forwarded: [], tags: .None, no_cache: false, key: .None, encoded: false,
+    }
+    let host = false
+    let length = false
+    let keep = false
+    let kind = false
+    let auth = false
+    let change = false
+    let websocket = false
+    let version = false
+    let list: Vec<str> = []
+    while lines.next() is .Some(it) { list.push(it.clone()) }
+    for i in 0..list.len() {
+        let line = list[i]
+        if i >= MOST_HEADERS { fail realm.carry.Code { code: 431 } }
+        let (key, value) = field(line)?
+        match std.text.ascii_lower_str(key) {
+            "host" => {
+                if (host || value.is_empty() || value.contains(",") || std.slice.any(realm.carry.bytes(value), { c => realm.carry.is_ascii_space(c) })) {
+                    fail realm.carry.Code { code: 400 }
+                }
+                host = true
+            }
+            "content-length" => {
+                if (length || value.is_empty() || !std.slice.all(realm.carry.bytes(value), { c => std.text.is_ascii_digit(c) })) {
+                    fail realm.carry.Code { code: 400 }
+                }
+                h.length = realm.carry.parse_u64(value) ?? fail realm.carry.Code { code: 413 }
+                length = true
+            }
+            "transfer-encoding" => {
+                if old || h.chunked || !value.eq_ignore_ascii_case("chunked") {
+                    fail realm.carry.Code { code: 400 }
+                }
+                h.chunked = true
+            }
+            "connection" => {
+                if has(value, "close") { h.last = true }
+                if has(value, "keep-alive") { keep = true }
+                if has(value, "upgrade") { change = true }
+            }
+            "expect" => {
+                if old || !value.eq_ignore_ascii_case("100-continue") { fail realm.carry.Code { code: 417 } }
+                h.expect = true
+            }
+            "content-type" => {
+                if kind { fail realm.carry.Code { code: 400 } }
+                kind = true
+                let items2: Vec<str> = [item.clone() for item in std.text.split(value, ";")]
+                let parts = realm.carry.walk(move items2)
+                h.request.json = parts.next() is .Some(part) && realm.carry.trim(part).eq_ignore_ascii_case("application/json")
+                while parts.next() is .Some(part) {
+                    if realm.carry.split_once(part, "=") is .Some((key, charset)) {
+                        if realm.carry.trim(key).eq_ignore_ascii_case("charset") && !realm.carry.trim_text(realm.carry.trim(charset), "\"").eq_ignore_ascii_case("utf-8") { h.encoded = true }
+                    }
+                }
+            }
+            "content-encoding" => if !value.eq_ignore_ascii_case("identity") { h.encoded = true }
+            "x-pocketrealm-bot-key" => append_header(mut h.request.bot_key, value)
+            "stripe-signature" => append_header(mut h.request.signature, value)
+            "authorization" => {
+                if auth { fail realm.carry.Code { code: 400 } }
+                auth = true
+                h.request.token = match (try value.strip_prefix("Bearer ")).ok() {
+                    .Some(x2) => .Some(x2.clone())
+                    .None => .None
+                }
+            }
+            "x-request-id" => if is_uuid(value) { unique(mut h.request.id, value)? }
+            "origin" => if !value.is_empty() { unique(mut h.origin, value)? }
+            "access-control-request-headers" => unique(mut h.allow_headers, value)?
+            "x-forwarded-for" => h.forwarded.push(value.clone())
+            "if-none-match" => unique(mut h.tags, value)?
+            "cache-control" => if has(value, "no-cache") { h.no_cache = true }
+            "upgrade" => {
+                if websocket || !value.eq_ignore_ascii_case("websocket") { fail realm.carry.Code { code: 400 } }
+                websocket = true
+            }
+            "sec-websocket-key" => unique(mut h.key, value)?
+            "sec-websocket-version" => {
+                if version || value != "13" { fail realm.carry.Code { code: 400 } }
+                version = true
+            }
+            _ => ()
+        }
+    }
+    if !host && !old || length && h.chunked { fail realm.carry.Code { code: 400 } }
+    if old && !keep { h.last = true }
+    // Some proxies send Connection: upgrade with every request. Without an offer it means nothing.
+    if websocket || version || h.key.is_some() {
+        if !websocket || !change || !version || old || h.last || h.request.method != .Get || h.length != 0 || h.chunked || h.expect || !(h.key is .Some(x3) && valid_key(x3)) {
+            fail realm.carry.Code { code: 400 }
+        }
+        h.request.upgrade = true
+    }
+    h
+}
+
+/// Resume at the first possible unfinished delimiter. Return the byte count including the blank line.
+fn scan(bytes: [u8], mut r#from: u64) -> Option<(Head, u64)> fails { realm.carry.Code } {
+    match try realm.connections.head_end(bytes, r#from) {
+        .Ok(end) if end <= HEAD_BYTES => {
+            let text = realm.carry.between(bytes, 0, end.saturating_sub(4)) ?? fail realm.carry.Code { code: 400 }
+            .Some((head(text)?, end))
+        }
+        .Err(next) if bytes.len() < HEAD_BYTES => {
+            r#from = next.place
+            .None
+        }
+        _ => fail realm.carry.Code { code: 431 }
+    }
+}

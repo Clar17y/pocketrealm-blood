@@ -1,0 +1,179 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.rounds.shop
+
+struct Piece { index: u32, name: str, slot: str, stats: realm.json.Json }
+
+fn piece(id: str) -> Option<Piece> {
+    let (index, name, slot, stats): (u32, str, str, realm.json.Json) = match id {
+        "vanguard_head" => {
+            (0, "Vanguard Helm", "head", .Object([("defence", .Number(12.0)), ("maxHp", .Number(30.0))]))
+        }
+        "vanguard_chest" => {
+            (1, "Vanguard Cuirass", "chest", .Object([("defence", .Number(18.0)), ("maxHp", .Number(50.0))]))
+        }
+        "vanguard_gloves" => {
+            (2, "Vanguard Gauntlets", "gloves", .Object([("defence", .Number(8.0)), ("maxHp", .Number(20.0))]))
+        }
+        "vanguard_legs" => {
+            (3, "Vanguard Greaves", "legs", .Object([("defence", .Number(14.0)), ("maxHp", .Number(40.0))]))
+        }
+        "vanguard_boots" => {
+            (4, "Vanguard Sabatons", "boots", .Object([("defence", .Number(8.0)), ("maxHp", .Number(20.0))]))
+        }
+        "sharpshooter_head" => {
+            (5, "Sharpshooter Hood", "head", .Object([("accuracy", .Number(8.0)), ("critChance", .Number(3.0)), ("critDamage", .Number(5.0))]))
+        }
+        "sharpshooter_chest" => {
+            (6, "Sharpshooter Vest", "chest", .Object([("accuracy", .Number(12.0)), ("critChance", .Number(5.0)), ("critDamage", .Number(8.0))]))
+        }
+        "sharpshooter_gloves" => {
+            (7, "Sharpshooter Bracers", "gloves", .Object([("accuracy", .Number(5.0)), ("critChance", .Number(2.0)), ("critDamage", .Number(3.0))]))
+        }
+        "sharpshooter_legs" => {
+            (8, "Sharpshooter Leggings", "legs", .Object([("accuracy", .Number(10.0)), ("critChance", .Number(4.0)), ("critDamage", .Number(6.0))]))
+        }
+        "sharpshooter_boots" => {
+            (9, "Sharpshooter Treads", "boots", .Object([("accuracy", .Number(5.0)), ("critChance", .Number(2.0)), ("critDamage", .Number(3.0))]))
+        }
+        "arcanist_head" => {
+            (10, "Arcanist Circlet", "head", .Object([("magicDefence", .Number(10.0)), ("attack", .Number(6.0))]))
+        }
+        "arcanist_chest" => {
+            (11, "Arcanist Robes", "chest", .Object([("magicDefence", .Number(16.0)), ("attack", .Number(10.0))]))
+        }
+        "arcanist_gloves" => {
+            (12, "Arcanist Wraps", "gloves", .Object([("magicDefence", .Number(6.0)), ("attack", .Number(4.0))]))
+        }
+        "arcanist_legs" => {
+            (13, "Arcanist Trousers", "legs", .Object([("magicDefence", .Number(12.0)), ("attack", .Number(8.0))]))
+        }
+        "arcanist_boots" => {
+            (14, "Arcanist Slippers", "boots", .Object([("magicDefence", .Number(6.0)), ("attack", .Number(4.0))]))
+        }
+        _ => return .None
+    }
+    .Some(Piece { index, name: name.clone(), slot: slot.clone(), stats: move stats })
+}
+
+fn catalogue() -> realm.json.Json fails { realm.works.Fault } {
+    let items: Vec<realm.json.Json> = []
+    for (set, two, four) in [
+        ("vanguard", "+10% max HP", "Counter triggers AoE taunt"),
+        ("sharpshooter", "+10% crit chance", "15% double-hit"),
+        ("arcanist", "+15% mana regen", "Heal splash 30% to lowest HP"),
+    ] {
+        for slot in ["head", "chest", "gloves", "legs", "boots"] {
+            let id = "${set}_$slot"
+            let item = piece(id) ?? fail .BadRow
+            items.push(.Object([
+                ("id", .Text(move id)), ("setId", .Text(set.clone())), ("name", .Text(item.name.clone())),
+                ("slot", .Text(slot.clone())), ("tokenCost", .Number(realm.raids.price(item.index % 5).to_f64())),
+                ("stats", item.stats), ("setBonus2pc", .Text(two.clone())), ("setBonus4pc", .Text(four.clone())),
+            ]))
+        }
+    }
+    .List(move items)
+}
+
+fn visit(
+    mut tx: realm.works.Tx, player: str, buy: Option<str>, request: str,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT p.expedition_tokens, z.zone_type FROM players p LEFT JOIN zones z ON z.id=p.current_zone_id\n        WHERE p.id=$1::text",
+        [.Some(player.clone())],
+    )?
+    let .Some(row) = rows.get(0) else {
+        return {
+            let status: u16 = 404
+            let code = "NOT_FOUND"
+            let message = "Player not found"
+            realm.parts.refused(realm.api.refusal(status, code, message), request)
+        }
+    }
+    let balance = realm.rows.common.int(row, 0)? ?? fail .BadRow
+    let .Some(id) = buy else {
+        return realm.parts.json(200, .Object([("items", catalogue()?), ("tokens", .Number(balance.to_f64()))]))
+    }
+    let .Some(item) = piece(id) else {
+        return {
+            let status: u16 = 400
+            let code = "INVALID_ITEM"
+            let message = "Invalid shop item"
+            realm.parts.refused(realm.api.refusal(status, code, message), request)
+        }
+    }
+    let price = realm.raids.price(item.index % 5)
+    if balance < price.to_i32() {
+        return {
+            let status: u16 = 400
+            let code = "INSUFFICIENT_TOKENS"
+            let message = "Insufficient expedition tokens"
+            realm.parts.refused(realm.api.refusal(status, code, message), request)
+        }
+    }
+    if realm.rows.common.text(row, 1)? != .Some("town") {
+        return {
+            let status: u16 = 400
+            let code = "NOT_IN_TOWN"
+            let message = "Must be in a town to use the expedition shop"
+            realm.parts.refused(realm.api.refusal(status, code, message), request)
+        }
+    }
+    let bag = realm.shared.bag.state(mut tx, player)?
+    if bag.used_slots >= bag.capacity {
+        return {
+            let status: u16 = 400
+            let code = "INVENTORY_FULL"
+            let message = "Inventory is full"
+            realm.parts.refused(realm.api.refusal(status, code, message), request)
+        }
+    }
+    let templates = tx.ask("SELECT id, max_durability FROM item_templates WHERE name=$1::text LIMIT 1", [.Some(item.name.clone())])?
+    let .Some(template) = templates.get(0) else {
+        return {
+            let status: u16 = 500
+            let code = "TEMPLATE_NOT_FOUND"
+            let message = "Item template not found — expedition shop items must be seeded"
+            realm.parts.refused(realm.api.refusal(status, code, message), request)
+        }
+    }
+    let durability: i32 = match realm.rows.common.int(template, 1)? {
+        .Some(n) => match (try n.checked_mul(2)).ok() {
+            .Some(x) => x
+            .None => fail .BadRow
+        }
+        .None => fail .BadRow
+    }
+    let changed = tx.ask(
+        "UPDATE players SET expedition_tokens=expedition_tokens-$2::integer\n        WHERE id=$1::text AND expedition_tokens >= $2::integer RETURNING expedition_tokens",
+        [.Some(player.clone()), .Some("$price")],
+    )?
+    let .Some(after) = changed.get(0) else {
+        return {
+            let status: u16 = 400
+            let code = "INSUFFICIENT_TOKENS"
+            let message = "Insufficient expedition tokens"
+            realm.parts.refused(realm.api.refusal(status, code, message), request)
+        }
+    }
+    let created = realm.rows.common.create(
+        realm.rows.items.items.Item {
+            owner_id: player.clone(), template_id: realm.rows.common.text(template, 0)? ?? fail .BadRow,
+            rarity: "epic", current_durability: .Some(durability.to_f64()), max_durability: .Some(durability),
+            bonus_stats: .Some(realm.parts.encode(item.stats)), is_soulbound: true,
+            ..realm.rows.items.items.Item.default(),
+        },
+        mut tx, ["rarity", "is_soulbound"],
+    )?
+    realm.parts.json(
+        200,
+        .Object([
+            ("item", .Object([
+                ("id", .Text(move created.id)), ("name", .Text(item.name.clone())), ("slot", .Text(item.slot.clone())),
+                ("rarity", .Text("epic")), ("isSoulbound", .Flag(true)),
+            ])),
+            ("tokensRemaining", .Number((realm.rows.common.int(after, 0)? ?? fail .BadRow).to_f64())),
+        ]),
+    )
+}

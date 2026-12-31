@@ -1,0 +1,61 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.guilds.guild_project_contributions
+
+const ID: str = "id"
+const PROJECT_ID: str = "project_id"
+const PLAYER_ID: str = "player_id"
+const TURNS_CONTRIBUTED: str = "turns_contributed"
+const MATERIALS_CONTRIBUTED: str = "materials_contributed"
+const COLUMNS: str = "id,project_id,player_id,turns_contributed,materials_contributed::text AS materials_contributed"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "guild_project_contributions", projection: COLUMNS.clone(), unique: ["project_id+player_id"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "project_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "player_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "turns_contributed", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "materials_contributed", cast: "jsonb", key: 0, fill: .Database,
+            definition: "jsonb NOT NULL '{}'::jsonb",
+        },
+    ],
+}
+
+@derive(Default)
+struct GuildProjectContribution {
+    id: str,
+    project_id: str,
+    player_id: str,
+    turns_contributed: i32,
+    materials_contributed: str,
+}
+
+impl realm.rows.common.Record for GuildProjectContribution {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> GuildProjectContribution fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        GuildProjectContribution {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            project_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            player_id: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            turns_contributed: realm.rows.common.int(row, 3)? ?? fail .BadRow,
+            materials_contributed: realm.rows.common.text(row, 4)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: GuildProjectContribution) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.project_id.clone()))
+        values.push(.Some(me.player_id.clone()))
+        values.push(.Some("${me.turns_contributed}"))
+        values.push(.Some(me.materials_contributed.clone()))
+        values
+    }
+}

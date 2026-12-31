@@ -1,0 +1,237 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.door.wire
+
+const HELMET: str = "content-security-policy: default-src 'self';base-uri 'self';font-src 'self' https: data:;form-action 'self';frame-ancestors 'self';img-src 'self' data:;object-src 'none';script-src 'self';script-src-attr 'none';style-src 'self' https: 'unsafe-inline';upgrade-insecure-requests\r\ncross-origin-opener-policy: same-origin\r\ncross-origin-resource-policy: same-origin\r\norigin-agent-cluster: ?1\r\nreferrer-policy: no-referrer\r\nstrict-transport-security: max-age=15552000; includeSubDomains\r\nx-content-type-options: nosniff\r\nx-dns-prefetch-control: off\r\nx-download-options: noopen\r\nx-frame-options: SAMEORIGIN\r\nx-permitted-cross-domain-policies: none\r\nx-xss-protection: 0\r\n"
+
+fn reason(status: u16) -> str {
+    match status {
+        200 => "OK"
+        201 => "Created"
+        202 => "Accepted"
+        204 => "No Content"
+        304 => "Not Modified"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        408 => "Request Timeout"
+        409 => "Conflict"
+        410 => "Gone"
+        411 => "Length Required"
+        413 => "Payload Too Large"
+        415 => "Unsupported Media Type"
+        417 => "Expectation Failed"
+        422 => "Unprocessable Entity"
+        423 => "Locked"
+        426 => "Upgrade Required"
+        429 => "Too Many Requests"
+        431 => "Request Header Fields Too Large"
+        500 => "Internal Server Error"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        504 => "Gateway Timeout"
+        505 => "HTTP Version Not Supported"
+        _ => "Unknown"
+    }
+}
+
+fn date(seconds: u64) -> str {
+    let days = seconds / 86400
+    let day = realm.carry.at(["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"], days % 7).cloned() ?? ""
+    let left = days
+    let year: u32 = 1970
+    loop {
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+        let feb: u64 = if leap { 29 } else { 28 }
+        if left < 337 + feb {
+            for (month, length) in [
+                ("Jan", 31u64), ("Feb", feb), ("Mar", 31), ("Apr", 30), ("May", 31), ("Jun", 30), ("Jul", 31),
+                ("Aug", 31), ("Sep", 30), ("Oct", 31), ("Nov", 30), ("Dec", 31),
+            ] {
+                if left < length {
+                    return "$day, ${realm.carry.padded(left.saturating_add(1), 2)} $month $year ${realm.carry.padded(seconds / 3600 % 24, 2)}:${realm.carry.padded(seconds / 60 % 60, 2)}:${realm.carry.padded(seconds % 60, 2)} GMT"
+                }
+                left = left.saturating_sub(length)
+            }
+        }
+        if year == 9999 { return "" }
+        left = left.saturating_sub(337 + feb)
+        year = year.saturating_add(1)
+    }
+}
+
+fn digest(bytes: [u8]) -> str {
+    let encoded: Vec<u8> = []
+    realm.base64.push_base64(mut encoded, realm.crypto.sha1(bytes), realm.online.words.BASE64)
+    std.text.from_utf8_slice(encoded) ?? ""
+}
+
+fn switching(key: str, origin: Option<str>) -> Option<Vec<u8>> {
+    let accept = (try std.text.from_utf8_slice(realm.sha.accept(realm.carry.bytes(key))?)).ok()?
+    let out = "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: $accept\r\n"
+    cors(mut out, origin)
+    out.push("vary: Origin\r\n\r\n")
+    .Some(std.bytes.of_str(out))
+}
+
+fn cors(mut out: str, origin: Option<str>) {
+    if origin is .Some(text) { out.push("access-control-allow-origin: $text\r\n") }
+    out.push("access-control-allow-credentials: true\r\n")
+}
+
+fn cache(path: str) -> Option<str> {
+    match path {
+        "/api/v1/leaderboard/public-summary" => .Some("public, max-age=900")
+        "/api/v1/leaderboard/categories" | "/api/v1/seasons/archives" => .Some("public, max-age=3600")
+        "/api/v1/bestiary" => .Some("private, max-age=300")
+        "/api/v1/zones" => .Some("private, max-age=60")
+        _ if path.starts_with("/api/v1/leaderboard/") => .Some("private, max-age=60")
+        _ if path.starts_with("/api/v1/seasons/") && path.ends_with("/hall-of-fame") => .Some("public, max-age=3600")
+        _ => .None
+    }
+}
+
+/// Only the door knows these.
+fn reserved(name: str) -> bool {
+    name is "connection" | "content-length" | "date" | "keep-alive" | "transfer-encoding" | "x-request-id"
+}
+
+// The names and values of an answer come from a part of the game. A broken one could begin a
+// second header or a second answer, so it is left out.
+fn given(answer: realm.door.Answer) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (name, value) in answer.headers {
+        let name = std.text.ascii_lower_str(name)
+        let token = !name.is_empty() && std.slice.all(realm.carry.bytes(name), { b => std.text.is_ascii_alnum(b) || b is '-' | '_' })
+        let printable = std.slice.all(realm.carry.bytes(value), { b => b >= ' ' && b <= '~' })
+        if token && printable && !reserved(name) { out.push((move name, value.clone())) }
+    }
+    out
+}
+
+fn replaced(fields: str, given: [(str, str)], status: u16) -> str {
+    let out: str = ""
+    for line in std.text.split(fields, "\r\n") {
+        if !line.is_empty() {
+            let name = realm.carry.first(std.text.split(line, ":")).cloned() ?? ""
+            if (!std.slice.any(given, { it => it.0 == name })) { out.push("$line\r\n") }
+        }
+    }
+    for (name, value) in given {
+        if name == "content-type" && status is 204 | 304 { continue }
+        out.push("$name: $value\r\n")
+    }
+    out
+}
+
+struct Headers {
+    method: realm.online.words.Method,
+    origin: Option<str>,
+    requested: Option<str>,
+    denied: bool,
+    id: str,
+    rate: Option<realm.online.limits.Rate>,
+    ip: realm.carry.Wide,
+    key: Option<str>,
+    tags: Option<str>,
+    cache: Option<str>,
+    polling: bool,
+    export: bool,
+}
+
+fn Headers.new(mut head: realm.online.words.Head, ip: realm.carry.Wide) -> Headers {
+    let request = head.request
+    Headers {
+        method: request.method, origin: head.origin.take(), requested: head.allow_headers.take(), id: "",
+        rate: .None, ip, key: head.key.take(), denied: false,
+        tags: if head.no_cache { .None } else { head.tags.take() }, cache: cache(request.path),
+        polling: request.path.starts_with("/socket.io/"),
+        export: request.path == "/api/v1/support/tickets/export",
+    }
+}
+
+fn Headers.fresh(me: Headers, tag: str) -> bool {
+    me.method is .Get | .Head && (match me.tags {
+        .Some(tags) => {
+            let found: bool = for token in std.text.split(tags, ",") {
+                let token = realm.carry.trim(token)
+                if token == "*" || (token.strip_prefix("W/") ?? token.clone()) == tag { break true }
+            } else { false }
+            found
+        }
+        .None => false
+    })
+}
+
+fn Headers.preflight(me: Headers, mut out: str) {
+    out.push("vary: Origin, Access-Control-Request-Headers\r\naccess-control-allow-methods: GET,HEAD,PUT,PATCH,POST,DELETE\r\ncontent-length: 0\r\n")
+    if me.requested is .Some(names) {
+        if !names.is_empty() { out.push("access-control-allow-headers: $names\r\n") }
+    }
+}
+
+fn Headers.standard(me: Headers, mut out: str, answer: realm.door.Answer, status: u16) {
+    if !me.id.is_empty() { out.push("x-request-id: ${me.id}\r\n") }
+    if me.rate is .Some(rate) {
+        out.push("ratelimit-policy: ${rate.most};w=${rate.seconds}\r\nratelimit-limit: ${rate.most}\r\nratelimit-remaining: ${rate.remaining}\r\nratelimit-reset: ${rate.reset}\r\n")
+    }
+    if answer.later is .Some(seconds) { out.push("retry-after: $seconds\r\n") }
+    if answer.status >= 200 && answer.status < 300 {
+        if me.cache is .Some(value) { out.push("cache-control: $value\r\n") }
+    }
+    if status == 204 || status == 304 { return }
+    let kind: str = if me.polling && status == 200 {
+        if me.method == .Post { "text/html" } else { "text/plain; charset=UTF-8" }
+    } else if me.export && status == 200 { "application/x-ndjson; charset=utf-8" } else { "application/json; charset=utf-8" }
+    out.push("content-type: $kind\r\ncontent-length: ${answer.body.len()}\r\n")
+}
+
+fn Headers.write(me: Headers, answer: realm.door.Answer, last: bool, rest: u64, now: u64) -> Vec<u8> {
+    let status = answer.status
+    let preflight = me.method == .Options && status == 204
+    let express = !me.polling
+    let given = realm.door.wire.given(answer)
+    let found: Option<(str, str)> = for (name, other) in given {
+        if name == "content-type" { break .Some((name.clone(), other.clone())) }
+    } else { .None }
+    let kind: Option<str> = match found {
+        .Some((_, value)) => .Some(value.clone())
+        .None => .None
+    }
+    let fields: str = ""
+    if express { fields.push(HELMET) } else {
+        fields.push("cache-control: no-store\r\n")
+    }
+    if !me.denied { cors(mut fields, me.origin) }
+    if preflight { me.preflight(mut fields) } else {
+        let ndjson: bool = match kind {
+            .Some(kind) => kind.starts_with("application/x-ndjson")
+            .None => me.export && status == 200
+        }
+        // Express tags what it sends as JSON. A page or a stream with a type of its own has no tag.
+        if express && status != 204 && !ndjson && kind.is_none() {
+            let tag = "\"${std.text.fmt_hex_u64(answer.body.len(), 1)}-${digest(realm.carry.bytes(answer.body))}\""
+            if status >= 200 && status < 300 && me.fresh(tag) { status = 304 }
+            fields.push("etag: W/$tag\r\n")
+        }
+        // The compression filter skips NDJSON and responses without an entity type.
+        if me.denied {
+            if express { fields.push("vary: Accept-Encoding\r\n") }
+        } else if !express || ndjson || status is 204 | 304 { fields.push("vary: Origin\r\n") } else {
+            fields.push("vary: Origin, Accept-Encoding\r\n")
+        }
+        me.standard(mut fields, answer, status)
+    }
+    if !given.is_empty() { fields = replaced(fields, given, status) }
+    let out = "HTTP/1.1 $status ${reason(status)}\r\n${fields}date: ${date(now)}\r\n"
+    if last { out.push("connection: close\r\n\r\n") } else {
+        out.push("connection: keep-alive\r\nkeep-alive: timeout=$rest\r\n\r\n")
+    }
+    if me.method != .Head && status != 304 && status != 204 { out.push(answer.body) }
+    std.bytes.of_str(out)
+}
+
+fn broken(status: u16) -> Vec<u8> {
+    std.bytes.of_str("HTTP/1.1 $status ${reason(status)}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n")
+}

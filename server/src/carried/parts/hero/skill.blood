@@ -1,0 +1,128 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.hero.skill
+
+fn skills(mut tx: realm.works.Tx, player: str) -> realm.json.Json
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let query = "${realm.rows.items.player_skills.TABLE.select()} WHERE player_id=$1::text"
+    let skills: Vec<realm.json.Json> = []
+    for row in (tx.ask(query, [.Some(player.clone())])?).list {
+        let s = realm.rows.items.player_skills.PlayerSkill.read(row)?
+        let stale = realm.progression.compute_reset(0, realm.shared.growth.age(tx.now, s.last_xp_reset_at)) != 0
+        let value: realm.json.Json = .Object([
+            ("id", .Text(move s.id)), ("skillType", .Text(move s.skill_type)), ("level", .Number(s.level.to_f64())),
+            ("xp", .Number(s.xp.to_f64())),
+            ("dailyXpGained", .Number(if stale { 0.0 } else { s.daily_xp_gained.to_f64() })),
+            ("lastXpResetAt", .Text(realm.online.turns.iso_ms(s.last_xp_reset_at)?)),
+        ])
+        skills.push(move value)
+    }
+    .List(move skills)
+}
+
+/// Any price but zero means learned. The original changed prices on 6 March and names and prices on
+/// 13 March 2026, but no stored row.
+fn learned(allocations: realm.json.Json, id: str) -> bool { match allocations.get(id) { .Some(.Number(n)) if n != 0.0 => true, _ => false } }
+
+fn book(allocations: realm.json.Json) -> [u32; 4] {
+    let result = realm.talents.EMPTY
+    for index in 0..realm.talents.data.COUNT {
+        if realm.talents.data.node(index) is .Some(node) {
+            if learned(allocations, node.id) {
+                result[(index / 18).to_u64()] = result[(index / 18).to_u64()] | 1u32 << (index % 18)
+            }
+        }
+    }
+    result
+}
+
+// skillPointService.ts:90-119 checks only the requested node. A host edit or XP recomputation
+// can lower a skill after a purchase, and old rows hold other prices, so old gates and the rule's own
+// budget may no longer agree. The caller has checked the stored budget.
+fn purchase(
+    book: [u32; 4], levels: [u32; 15], index: u32, node: realm.talents.data.Node,
+) fails { realm.carry.Why } {
+    match try realm.talents.buy(book, levels, index) {
+        .Ok(_) => return
+        .Err(e) if (e.text == "INVALID_STATE" || e.text == "INSUFFICIENT_POINTS") => ()
+        .Err(code) => fail realm.carry.Why { text: code.text.clone() }
+    }
+    for parent in [node.first, node.second] {
+        if parent != realm.talents.data.COUNT && !realm.talents.has(book, parent) {
+            fail realm.carry.Why { text: "PREREQUISITE_NOT_MET" }
+        }
+    }
+    if (realm.carry.at(levels, node.tree.to_u64()).cloned() ?? 1) < node.gate {
+        fail realm.carry.Why { text: "SKILL_GATE_NOT_MET" }
+    }
+}
+
+fn realm.parts.hero.Hero.points(
+    me: realm.parts.hero.Hero, mut tx: realm.works.Tx,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let choice: Option<(u32, realm.talents.data.Node)> = if me.action is .Buy(id) {
+        let .Some(choice) = realm.shared.growth.talent(id) else { return me.error(404, "NODE_NOT_FOUND", "Talent node '$id' not found") }
+        .Some(choice.clone())
+    } else { .None }
+    let points = realm.shared.growth.skill_points(mut tx, me.player)?
+    let new: Option<str> = if choice is .Some((index, node)) {
+        // Even a talent missing from today's catalogue counts against the saved balance.
+        let check: Result<(), realm.carry.Why> = if learned(points.allocations, node.id) {
+            .Err(realm.carry.Why { text: "ALREADY_ALLOCATED" })
+        } else if points.available < node.cost.to_i64() {
+            .Err(realm.carry.Why { text: "INSUFFICIENT_POINTS" })
+        } else {
+            try purchase(book(points.allocations), points.levels, index, node)
+        }
+        if check.clone() is .Err(code) {
+            let id = node.id
+            let reason: str = match code.text {
+                "ALREADY_ALLOCATED" => "Node '$id' is already unlocked"
+                "INSUFFICIENT_POINTS" => "Not enough skill points (need ${node.cost}, have ${points.available})"
+                "PREREQUISITE_NOT_MET" => {
+                    let found: Option<str> = for key in realm.shared.growth.trees.parents(node) { if !learned(points.allocations, key) { break .Some(key.clone()) } } else { .None }
+                    let .Some(parent) = found else { fail .BadRow }
+                    "Prerequisite '$parent' not unlocked"
+                }
+                "SKILL_GATE_NOT_MET" => {
+                    let level = realm.carry.at(points.levels, node.tree.to_u64()) ?? fail .BadRow
+                    "Requires ${realm.shared.growth.trees.tree(node.tree)} level ${node.gate} (current: $level)"
+                }
+                _ => fail .BadRow
+            }
+            return me.error(400, code.text, reason)
+        }
+        realm.parts.hero.append(mut points.allocations, node.id, .Number(node.cost.to_f64()))
+        .Some(realm.parts.encode(points.allocations))
+    } else if me.action is .Respec {
+        if points.spent == 0 {
+            let answer = me.error(400, "NOTHING_TO_RESPEC", "No points to respec")
+            answer.save_refusal = true
+            return answer
+        }
+        if realm.shared.pools.debit(mut tx, me.player, realm.talents.RESET_COST.to_u32())? is .Err(error) {
+            return realm.parts.refused(error, me.request)
+        }
+        .Some("{}")
+    } else { .None }
+    if new is .Some(value) {
+        let now = tx.now
+        // The database sorts the keys, and the unlocked actions follow that order.
+        let saved = tx.ask(
+            "UPDATE skill_point_allocations SET allocations=$2::jsonb,\n                updated_at=TIMESTAMP 'epoch'+$3::bigint*INTERVAL '1 ms'\n                WHERE player_id=$1::text RETURNING allocations::text",
+            [.Some(me.player.clone()), .Some(value.clone()), .Some("$now")],
+        )?
+        let text = realm.rows.common.text(saved.get(0) ?? fail .BadRow, 0)? ?? fail .BadRow
+        points = realm.shared.growth.points(points.levels, text)?
+    }
+    realm.parts.json(
+        200,
+        .Object([
+            ("playerId", .Text(me.player.clone())), ("totalPointsEarned", .Number(points.earned.to_f64())),
+            ("totalPointsSpent", .Number(points.spent.to_f64())),
+            ("availablePoints", .Number(points.available.to_f64())), ("allocations", points.allocations),
+            ("unlockedActions", .List(realm.json.Json.list_of_text(points.unlocked_actions))),
+            ("trees", realm.shared.growth.trees.trees()?),
+        ]),
+    )
+}

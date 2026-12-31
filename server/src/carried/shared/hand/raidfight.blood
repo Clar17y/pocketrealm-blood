@@ -1,0 +1,975 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.hand.raidfight
+
+const ROSTER: u64 = 64
+
+/// The position of nobody, for a member without a chosen enemy or ally.
+const NOBODY: u32 = std.u32.MAX
+
+/// Identities below this one were in the room from the start.
+const SUMMONED: u32 = 64
+
+/// Two minutes a round, no room reaches this one before the clock ends in 2100.
+const ROUNDS: u32 = 67_108_864
+
+/// Stands in the log for the action of an enemy that cannot move.
+const PINNED: u32 = 28
+
+const BOSS: u32 = 7
+
+/// An instant room gives up after this many rounds.
+const PATIENCE: u32 = 100
+
+// Template action indices.
+const DEFEND: u32 = 3
+
+const COUNTER: u32 = 4
+const WARD: u32 = 5
+const HEALTH_POTION: u32 = 6
+const STAMINA_POTION: u32 = 7
+const MANA_POTION: u32 = 8
+const CLEANSING_POTION: u32 = 9
+const RESIST_POTION: u32 = 10
+const ELIXIR: u32 = 11
+const HEAL_ALLY: u32 = 42
+const REGENERATION: u32 = 45
+const TAUNT: u32 = 47
+const RALLY: u32 = 49
+
+// Origins of effects that no action has.
+const POWER: u32 = 100
+
+const RESISTANCE: u32 = 101
+const WARDING: u32 = 102
+const SICKNESS: u32 = 103
+
+/// How long somebody cannot drink again.
+const SICK_ROUNDS: u32 = 4
+
+/// Kinds of deeds, as the generated table counts them.
+const ASSAULT: u32 = 0
+
+const SUMMON: u32 = 1
+const RALLYING: u32 = 3
+const MENDING: u32 = 4
+
+/// Kinds of lines in a round's log.
+const TIRED: u32 = 1
+
+const ATTACK: u32 = 2
+const STANCE: u32 = 3
+const HELP: u32 = 4
+const POTION: u32 = 5
+const CURED: u32 = 6
+const MOVE: u32 = 7
+const STRUCK: u32 = 8
+const ENEMY_WOUND: u32 = 9
+const WOUND: u32 = 10
+const WARNING: u32 = 11
+const OUTCOME: u32 = 12
+
+/// Marks of a member who was struck at.
+const BLOCKED: u32 = 1
+
+const DODGED: u32 = 2
+const FELLED: u32 = 3
+
+/// Marks of an enemy's move, which add up.
+const EVERYONE: u32 = 1
+
+const ANNOUNCED: u32 = 2
+
+// Every list has one entry for each member, so this is never returned.
+const LOST: str = "INVALID_STATE"
+
+// An edited template can still name an action whose talent was reset.
+const UNLOCKED: [u32; 4] = [std.u32.MAX; 4]
+
+const TAUNT_THREAT: i64 = 1000
+const TAUNT_ROUNDS: u32 = 2
+
+// Threat is signed. threat::priority takes a natural number below 2^34.
+const LEVEL_GROUND: i64 = 8_589_934_592
+
+const THREAT_LIMIT: i64 = 4_294_967_296
+
+/// An enemy of a theme before it is hurt.
+struct Enemy {
+    name: str,
+    cap: u32,
+    accuracy: u32,
+    defence: u32,
+    magic_defence: u32,
+    dodge: u32,
+    low: u32,
+    high: u32,
+}
+
+/// What an enemy can do. Power and heal are percentages. A sure attack draws
+/// nothing for its hit.
+struct Deed { name: str, kind: u32, power: u32, magic: bool, sure: bool, heal: u32 }
+
+/// The snapshot of a character that a whole room uses.
+struct Fighter { stats: realm.damage.Player, stamina: u32, mana: u32, energy: f64, magic: f64 }
+
+/// One copy of an effect. Its origin is a player's action below 50, an enemy's
+/// deed from 50 on, or a potion from 100 on.
+@derive(Copy)
+struct Active { origin: u32, left: u32, bite: u32 }
+
+/// Threat counts half points and can be negative. Health can exceed a maximum
+/// that changed gear has lowered. The last two fields add up over the rounds.
+struct Member {
+    fighter: Fighter,
+    slots: Vec<realm.rotations.Slot>,
+    stock: [u32; 17],
+    target: u32,
+    ally: u32,
+    hp: u32,
+    stamina: f64,
+    mana: f64,
+    threat: i64,
+    taunt: u32,
+    turn: u32,
+    active: Vec<Active>,
+    dealt: u64,
+    healed: i64,
+}
+
+/// The last octal digit of an identity is the room generator's code, the next
+/// one tells equal enemies apart, and the rest is the round that summoned it.
+struct Foe {
+    id: u32,
+    hp: u32,
+    phase: u32,
+    active: Vec<Active>,
+    // The original compares templates by identity, which only an instant room keeps.
+    linked: bool,
+}
+
+/// An event room hurts everyone at the end of each round.
+@derive(Copy)
+struct Room { theme: u32, hazard: bool }
+
+/// `who` acts or suffers, as a place in the party or an enemy's identity. `what`
+/// is an action, deed, potion or origin. `rolled` is damage before armour, or
+/// the health that a wound leaves. Fields without a use are zero.
+@derive(Copy)
+struct Line {
+    kind: u32,
+    who: u32,
+    what: u32,
+    whom: u32,
+    amount: u32,
+    rolled: u32,
+    word: u32,
+    score: u32,
+    avoid: u32,
+    mark: u32,
+}
+
+struct Report { rounds: u32, seed: u32, log: Vec<Line> }
+
+@derive(Copy)
+struct Step { deed: u32, everyone: bool, announced: bool }
+
+// A stance lasts the whole round, even after a refused potion.
+struct Turn {
+    standing: bool,
+    stance: u32,
+    action: u32,
+    other: u32,
+    paid: bool,
+    sick: bool,
+    fresh: Vec<Active>,
+    boons: Vec<Active>,
+    tonics: Vec<Active>,
+    cured: Vec<(u32, u32)>,
+}
+
+fn fp(n: u32) -> f64 { n.to_f64() }
+
+fn flag(value: bool) -> u32 { if value { 1 } else { 0 } }
+
+/// The chance of any hit in an expedition.
+fn chance(accuracy: u32, avoid: u32) -> f64 {
+    realm.curves.chance(2, realm.power.key_bits(fp(accuracy)), realm.power.key_bits(fp(avoid))).value
+}
+
+fn land(a: (u32, u32, u32, u32, u32, u32, f64, f64), word: u32) -> (u32, u32, u32, u32) {
+    let blow = realm.wilds.next(word)
+    let last = realm.wilds.next(blow)
+    let sample = realm.wilds.draw(last)
+    let raw = realm.wilds.roll(a.2, a.3, blow)
+    let hit = realm.damage.mitigate_scaled_with_bonuses(
+        realm.shared.hand.tactics.scale(raw, a.4, fp(1)), a.5, sample, a.6, a.7,
+    )
+    (raw, hit, realm.damage.compute_critical(a.6, sample), last)
+}
+
+fn strike(a: (u32, u32, u32, u32, u32, u32, f64, f64), seed: u32) -> (u32, u32, u32, u32) {
+    let word = realm.wilds.next(seed)
+    if realm.wilds.draw(word) < chance(a.0, a.1) { land(a, word) } else { (0, 0, 0, word) }
+}
+
+fn soften(raw: u32, armour: u32) -> u32 { realm.damage.mitigate_scaled(raw, armour, fp(1)) }
+
+fn blow(b: (u32, u32, u32, bool, u32, bool, bool), word: u32) -> (u32, u32) {
+    let raw = realm.wilds.roll(b.0, b.1, word)
+    let base = realm.shared.hand.tactics.scale(raw, b.2, fp(1))
+    let hit = soften(if b.3 { base.saturating_mul(3) } else { base }, b.4)
+    let bare: u32 = if b.5 {
+        realm.shared.hand.tactics.scale(hit, 150, fp(1))
+    } else { hit }
+    (raw, if b.6 { realm.wilds.guarded(bare) } else { bare })
+}
+
+fn vigour(copies: u32) -> f64 { if copies == 0 { fp(0) } else { vigour(copies - 1) - fp(35) / fp(100) } }
+
+fn reach(low: u32, high: u32, gain: u32, copies: u32) -> (u32, u32) {
+    let bottom = std.num.max(low.saturating_add(gain), 1)
+    let top = std.num.max(high.saturating_add(gain), bottom)
+    if copies == 0 { return (bottom, top) }
+    let kept = fp(1) + vigour(copies)
+    let first: u32 = (fp(bottom) * kept).to_u32()
+    let last: u32 = (fp(top) * kept).to_u32()
+    let first = std.num.max(first, 1)
+    (first, std.num.max(last, first))
+}
+
+fn shifted(base: u32, gain: u32, loss: u32) -> u32 { base.saturating_add(gain).saturating_sub(loss) }
+
+fn share(percent: u32, whole: u32) -> u32 { (fp(percent) / fp(100) * fp(whole)).to_u32() }
+
+fn lasting(flat: u32, percent: u32, damage: u32) -> u32 { flat.saturating_add(share(percent, damage)) }
+
+fn refill(pool: f64, cost: u32, regen: f64, cap: u32) -> f64 { (pool - fp(cost) + regen).min(fp(cap)) }
+
+fn drunk(pool: f64, amount: u32, cap: u32) -> f64 { pool + fp(amount).min(fp(cap) - pool) }
+
+fn settled(pool: f64) -> f64 { fp(0).max(pool) }
+
+fn stored(pool: f64) -> f64 {
+    let whole: u32 = pool.to_u32()
+    fp(whole)
+}
+
+fn arrivals(present: u32) -> u32 { std.num.min(8u32.saturating_sub(present), 2) }
+
+fn boosted(value: u32, by: f64) -> u32 {
+    if fp(0) < by {
+        (fp(value) * (fp(1) + by)).round().to_u32()
+    } else { value }
+}
+
+fn position(round: u32, count: u32) -> u32 { round.saturating_sub(1) % count }
+
+// Taunt outranks any threat, and the first of equals wins.
+fn rank(threat: i64, taunting: bool, alive: bool) -> u64 {
+    let level = threat.saturating_add(LEVEL_GROUND)
+    let half: u64 = if level <= 0 { 0 } else if level >= 17_179_869_183 { 17_179_869_183 } else { level.to_u64() }
+    realm.threat.priority(half, flag(taunting), flag(alive))
+}
+
+/// Rooms take stamina and mana as if Evasion were still at one.
+fn fighter(
+    s: realm.attributes.Stats, melee: u32, mask: u32, worn: [u32; 12], form: realm.styles.Form, might: f64,
+    guard: f64,
+) -> Fighter fails { realm.carry.Why } {
+    let cap = realm.outfit.rewarded_maximum(s, mask, worn)
+    let stats = realm.styles.rewarded(s, cap, melee, mask, worn, form, true)?
+    if melee > 100 || form.ranged > 100 || form.magic > 100 {
+        fail realm.carry.Why { text: "invalid combat stats" }
+    }
+    stats.low = boosted(stats.low, might)
+    stats.high = boosted(stats.high, might)
+    stats.defence = boosted(stats.defence, guard)
+    stats.magic_defence = boosted(stats.magic_defence, guard)
+    let energy = realm.resources.read_pool(1, melee, form.ranged, 1, 0, 0, 0, 0)
+    let magic = realm.resources.read_pool(2, form.magic, 0, 0, 0, 0, 0, 0)
+    Fighter {
+        stats: move stats, stamina: energy.maximum, mana: magic.maximum, energy: energy.combat,
+        magic: magic.combat,
+    }
+}
+
+/// What an effect of this origin does. The strength of a wound is its own.
+fn nature(origin: u32) -> Option<realm.shared.hand.tactics.Effect> {
+    if origin < realm.rotations.data.COUNT { return realm.shared.hand.tactics.data.effect(origin) }
+    if origin < POWER {
+        return realm.shared.hand.raidfight.data.mark(origin - realm.rotations.data.COUNT)
+    }
+    let (_, power, longer) = realm.shared.hand.tactics.data.potion(5)
+    let (_, shield, rounds) = realm.shared.hand.tactics.data.potion(4)
+    let (name, stat, modifier, duration): (str, str, u32, u32) = if origin == POWER {
+        ("Elixir of Power", "attackPercent", power, longer)
+    } else if origin == RESISTANCE {
+        ("Resist Potion", "defence", shield, rounds)
+    } else if origin == WARDING {
+        ("Resist Potion (Magic)", "magicDefence", shield, rounds)
+    } else if origin == SICKNESS {
+        ("Potion Sickness", "potionSickness", 0, SICK_ROUNDS)
+    } else { return .None }
+    .Some(realm.shared.hand.tactics.Effect {
+        name: name.clone(), stat: stat.clone(), modifier: std.num.min(modifier, 2_147_483_647).to_i32(),
+        duration, debuff: origin == SICKNESS, always: false, flat: 0, percent: 0, physical: false, heal: 0,
+    })
+}
+
+fn enemy(theme: u32, id: u32) -> Option<Enemy> { realm.shared.hand.raidfight.data.enemy(theme.saturating_mul(8).saturating_add(id % 8)) }
+
+fn known(theme: u32, id: u32) -> Enemy fails { realm.carry.Why } { enemy(theme, id) ?? fail realm.carry.Why { text: "unknown enemy" } }
+
+/// An unhurt enemy in its first pattern.
+fn foe(theme: u32, id: u32) -> Foe fails { realm.carry.Why } { Foe { id, hp: (known(theme, id)?).cap, phase: 1, active: [], linked: false } }
+
+fn pattern_of(theme: u32, foe: Foe, round: u32) -> Step fails { realm.carry.Why } {
+    let code = foe.id % 8
+    let line: u32 = if code == BOSS { foe.phase.saturating_add(6) } else { code }
+    let (count, steps) = realm.shared.hand.raidfight.data.pattern(theme.saturating_mul(10).saturating_add(line))
+    if count == 0 { fail realm.carry.Why { text: "unknown enemy" } }
+    let packed = realm.carry.at(steps, position(round, count).to_u64()) ?? fail realm.carry.Why { text: LOST.clone() }
+    Step { deed: packed % 32, everyone: packed / 32 % 2 == 1, announced: packed / 64 == 1 }
+}
+
+// Places in the party, enemies and kinds of potions. Few of anything.
+fn small(n: u64) -> u32 { std.num.min(n, 1_000_000).to_u32() }
+
+fn line(kind: u32, who: u32, what: u32) -> Line {
+    Line { kind, who, what, whom: 0, amount: 0, rolled: 0, word: 0, score: 0, avoid: 0, mark: 0 }
+}
+
+fn has(active: [Active], stat: str) -> bool {
+    for a in active { if nature(a.origin) is .Some(e) { if e.stat == stat { return true } } }
+    false
+}
+
+fn shift(base: u32, lists: [Vec<Active>], stat: str) -> u32 {
+    let gain: u32 = 0
+    let loss: u32 = 0
+    for list in lists {
+        for a in list {
+            if nature(a.origin) is .Some(e) {
+                if e.stat != stat { continue }
+                if e.modifier < 0 {
+                    loss = loss.saturating_add(e.modifier.unsigned_abs())
+                } else {
+                    gain = gain.saturating_add(e.modifier.unsigned_abs())
+                }
+            }
+        }
+    }
+    shifted(base, gain, loss)
+}
+
+fn weakens(a: Active) -> bool {
+    match nature(a.origin) {
+        .Some(e) => e.stat != "potionSickness" && e.modifier < 0 && a.bite == 0
+        .None => false
+    }
+}
+
+fn poisons(a: Active) -> bool {
+    match nature(a.origin) {
+        .Some(e) => a.bite > 0 && !e.physical
+        .None => false
+    }
+}
+
+fn met(slot: realm.rotations.Slot, m: Member) -> u32 {
+    if slot.condition == 1 || slot.condition == 2 {
+        let (current, cap): (f64, u32) = match slot.resource {
+            0 => (fp(m.hp), m.fighter.stats.cap)
+            1 => (m.stamina, m.fighter.stamina)
+            _ => (m.mana, m.fighter.mana)
+        }
+        return realm.shared.hand.tactics.threshold(slot.condition, current, cap, slot.threshold)
+    }
+    let named = false
+    let buff = false
+    let debuff = false
+    let dot = false
+    for a in m.active {
+        if nature(a.origin) is .Some(e) {
+            if e.name == slot.effect {
+                named = true
+                if e.modifier > 0 { buff = true }
+            }
+        }
+        if weakens(a) { debuff = true }
+        if poisons(a) { dot = true }
+    }
+    realm.actions.condition(slot.condition, 0, 0, 0, flag(named), flag(buff), flag(debuff), flag(dot))
+}
+
+fn choose(m: Member) -> realm.shared.hand.tactics.Pick {
+    let plain = realm.rotations.plain(0)
+    let slot = plain.clone()
+    if m.slots.len() != 0 {
+        let at = m.turn.saturating_sub(1).to_u64() % m.slots.len()
+        if m.slots.get_view(at) is .Some(s) { slot = s.to_owned() }
+    }
+    realm.shared.hand.tactics.pick(slot, UNLOCKED, met(slot, m), false, m.stamina, m.mana)
+}
+
+fn category(action: u32) -> str {
+    match realm.rotations.data.action(action) {
+        .Some(a) => a.category.clone()
+        .None => ""
+    }
+}
+
+// Everyone standing decides before anyone moves. Taunts count at once.
+fn open(who: u32, mut m: Member, mut log: Vec<Line>) -> Turn {
+    let turn = Turn {
+        standing: m.hp > 0, stance: DEFEND, action: DEFEND, other: realm.rotations.data.COUNT, paid: false,
+        sick: false, fresh: [], boons: [], tonics: [], cured: [],
+    }
+    if m.hp == 0 { return turn }
+    let tired = false
+    if !has(m.active, "rooted") {
+        let pick = choose(m)
+        turn.action = pick.action
+        turn.other = pick.alternate
+        if pick.reason != 0 {
+            tired = true
+            log.push(Line { amount: pick.reason, ..line(TIRED, who, pick.intended) })
+        }
+    }
+    turn.stance = turn.action
+    if !tired && category(turn.action) == "defensive" { log.push(line(STANCE, who, turn.action)) }
+    if turn.action == TAUNT {
+        m.threat = m.threat.saturating_add(TAUNT_THREAT)
+        m.taunt = TAUNT_ROUNDS
+    }
+    turn
+}
+
+// Cleave, Whirlwind, Scatter Shot, Volley, Frost Nova, Blizzard and Meteor Strike.
+fn sweeping(action: u32) -> bool {
+    action == 14 || action == 18 || action == 25 || action == 28 || action == 37 || action == 40 || action == 46
+}
+
+// One-based. The chosen enemy while it stands, or else the one with the least health.
+fn aim(foes: [Foe], target: u32) -> u64 {
+    let hps: Vec<u32> = []
+    for i in 0..foes.len() {
+        let foe = foes[i]
+        if foe.id == target && foe.hp > 0 { return i.saturating_add(1) }
+        hps.push(foe.hp)
+    }
+    realm.support.lowest(0, hps)
+}
+
+fn assault(
+    theme: u32, who: u32, action: u32, mut m: Member, mut foes: [Foe], mut report: Report,
+) fails { realm.carry.Why } {
+    let hero = m.fighter.stats
+    let swing = realm.shared.hand.tactics.data.rule(action)
+    let score = std.num.max(shift(hero.accuracy, [m.active.clone()], "accuracy").saturating_add(swing.accuracy), 1)
+    let magic = swing.magic || hero.magical == 1
+    let everyone = sweeping(action)
+    let aimed: u64 = if everyone { 0 } else { aim(foes, m.target) }
+    let total: u32 = 0
+    for i in 0..foes.len() {
+        if foes[i].hp == 0 || !everyone && aimed != i.saturating_add(1) { continue }
+        let enemy = known(theme, foes[i].id)?
+        let armour: u32 = if magic {
+            shift(enemy.magic_defence, [foes[i].active.clone()], "magicDefence")
+        } else {
+            shift(enemy.defence, [foes[i].active.clone()], "defence")
+        }
+        let word = realm.wilds.next(report.seed)
+        let (rolled, hit, mark, last) = strike(
+            (score, enemy.dodge, hero.low, hero.high, swing.power, armour, hero.crit_chance, hero.crit_damage),
+            report.seed,
+        )
+        report.seed = last
+        foes[i].hp = foes[i].hp.saturating_sub(hit)
+        total = total.saturating_add(hit)
+        report.log.push(Line {
+            whom: foes[i].id, amount: hit, rolled, word, score, avoid: enemy.dodge, mark,
+            ..line(ATTACK, who, action),
+        })
+        let effect: realm.shared.hand.tactics.Effect = match realm.shared.hand.tactics.data.effect(action) {
+            .Some(e) if e.debuff && foes[i].hp > 0 && (hit > 0 || e.always) => e.clone()
+            _ => continue
+        }
+        let bite: u32 = if hit > 0 {
+            lasting(effect.flat, effect.percent, hit)
+        } else { 0 }
+        foes[i].active.push(Active { origin: action, left: effect.duration, bite })
+    }
+    m.dealt = m.dealt.saturating_add(total.to_u64())
+    m.threat = m.threat.saturating_add(2 * total.to_i64())
+}
+
+fn turn_boss(theme: u32, mut foe: Foe) fails { realm.carry.Why } {
+    if foe.hp == 0 || foe.id % 8 != BOSS { return }
+    let cap = (known(theme, foe.id)?).cap
+    if foe.hp > 1_000_000 || cap > 1_000_000 || foe.phase < 1 || foe.phase > 3 {
+        fail realm.carry.Why { text: LOST.clone() }
+    }
+    foe.phase = realm.expedition.phase(foe.hp, cap, foe.phase, flag(foe.linked))
+    if 2 * foe.hp <= cap { foe.linked = true }
+}
+
+// Each heal sees the ones before it, and the caster's maximum sets its amount.
+// In place of a refused potion it only ever reaches the caster.
+fn mend(
+    who: u64, action: u32, alone: bool, mut party: [Member], mut log: Vec<Line>,
+) fails { realm.carry.Why } {
+    let caster = realm.carry.at(party, who) ?? fail realm.carry.Why { text: LOST.clone() }
+    let whole = caster.fighter.stats.cap
+    let target = who
+    if action == HEAL_ALLY && !alone {
+        let chosen = caster.ally.to_u64()
+        let hps: Vec<u32> = []
+        for m in party { hps.push(m.hp) }
+        let reachable: bool = match hps.get_view(chosen) {
+            .Some(hp) => hp > 0
+            .None => false
+        }
+        let lowest = realm.support.lowest(who.saturating_add(1), hps)
+        if reachable { target = chosen } else if lowest != 0 { target = lowest - 1 }
+    }
+    if !(target < party.len()) { fail realm.carry.Why { text: LOST.clone() } }
+    let amount = fp(realm.shared.hand.tactics.data.rule(action).heal) / fp(100)
+    let healed = realm.support.heal(whole, 0, amount, party[target].hp, party[target].fighter.stats.cap, 0, 0)
+    party[target].hp = healed.after
+    let change = healed.gain.to_i64() - healed.debit.to_i64()
+    if !(who < party.len()) { fail realm.carry.Why { text: LOST.clone() } }
+    party[who].healed = party[who].healed.saturating_add(change)
+    party[who].threat = party[who].threat.saturating_add(change)
+    if healed.gain > 0 {
+        log.push(Line { whom: small(target), amount: healed.gain, ..line(HELP, small(who), action) })
+    }
+}
+
+// Buffs begin with the enemies' moves. Rally reaches everyone who stands.
+fn rouse(who: u64, action: u32, mut turns: [Turn], mut log: Vec<Line>) {
+    let effect: realm.shared.hand.tactics.Effect = match realm.shared.hand.tactics.data.effect(action) {
+        .Some(e) if !e.debuff && action != REGENERATION => e.clone()
+        _ => return
+    }
+    for i in 0..turns.len() {
+        if turns[i].standing && (action == RALLY || i == who) {
+            turns[i].boons.push(Active { origin: action, left: effect.duration, bite: 0 })
+        }
+    }
+    log.push(Line { whom: small(who), ..line(HELP, small(who), action) })
+}
+
+// The strongest that is left.
+fn flask(action: u32, stock: [u32; 17]) -> Option<u32> {
+    let best: Option<u32> = .None
+    let most: u32 = 0
+    for i in 0..stock.len() {
+        let left = stock[i]
+        let (kind, amount, _) = realm.shared.hand.tactics.data.potion(small(i))
+        if kind == action && left > 0 && amount > most {
+            best = .Some(small(i))
+            most = amount
+        }
+    }
+    best
+}
+
+fn count(mut copies: Vec<(u32, u32)>, origin: u32) {
+    for entry in mut copies {
+        if entry.0 == origin {
+            entry.1 = entry.1.saturating_add(1)
+            return
+        }
+    }
+    copies.push((origin, 1))
+}
+
+// Every weakness, and the magic wound with the most copies. All of them bite equally.
+fn ailments(active: [Active]) -> Vec<(u32, u32)> {
+    let found: Vec<(u32, u32)> = []
+    let wounds: Vec<(u32, u32)> = []
+    for a in active {
+        if weakens(a) { count(mut found, a.origin) }
+        if poisons(a) { count(mut wounds, a.origin) }
+    }
+    let worst: (u32, u32) = (0, 0)
+    for wound in wounds { if wound.1 > worst.1 { worst = wound } }
+    if worst.1 > 0 { found.push(worst) }
+    found
+}
+
+// False when there is nothing to drink or nothing to cure, or after another potion.
+fn drink(who: u32, mut m: Member, mut t: Turn, mut log: Vec<Line>) -> bool {
+    if has(m.active, "potionSickness") { return false }
+    let potion: u32 = match flask(t.action, m.stock) {
+        .Some(potion) => potion
+        .None => return false
+    }
+    if t.action == CLEANSING_POTION {
+        t.cured = ailments(m.active)
+        if t.cured.len() == 0 { return false }
+    }
+    let (_, amount, rounds) = realm.shared.hand.tactics.data.potion(potion)
+    let entry = line(POTION, who, potion)
+    if t.action == HEALTH_POTION {
+        let healed = realm.support.heal(0, amount, fp(0), m.hp, m.fighter.stats.cap, 0, 0)
+        m.hp = healed.after
+        m.healed = m.healed.saturating_add(healed.gain.to_i64() - healed.debit.to_i64())
+        entry.amount = healed.gain
+    } else if t.action == STAMINA_POTION {
+        // Its cost may be more than what is left, and it is due before the drink.
+        let (_, cost, _) = realm.rotations.costs(t.action, UNLOCKED)
+        m.stamina = drunk(m.stamina - fp(cost), amount, m.fighter.stamina)
+        t.paid = true
+    } else if t.action == MANA_POTION {
+        m.mana = drunk(m.mana, amount, m.fighter.mana)
+    } else if t.action == RESIST_POTION {
+        t.tonics.push(Active { origin: RESISTANCE, left: rounds, bite: 0 })
+        t.tonics.push(Active { origin: WARDING, left: rounds, bite: 0 })
+    } else if t.action == ELIXIR {
+        t.tonics.push(Active { origin: POWER, left: rounds, bite: 0 })
+    }
+    if entry.amount > 0 || t.action > MANA_POTION { log.push(entry) }
+    for (origin, copies) in t.cured { log.push(Line { amount: copies, ..line(CURED, who, origin) }) }
+    let at: u64 = potion.to_u64()
+    if at < m.stock.len() { m.stock[at] = m.stock[at].saturating_sub(1) }
+    t.sick = true
+    true
+}
+
+// Pays and recovers here, and once more with everyone else at the end of the round.
+fn replace(
+    theme: u32, who: u64, mut foes: [Foe], mut party: [Member], mut turns: [Turn], mut report: Report,
+) fails { realm.carry.Why } {
+    if !(who < party.len()) { fail realm.carry.Why { text: LOST.clone() } }
+    if !(who < turns.len()) { fail realm.carry.Why { text: LOST.clone() } }
+    let action = turns[who].other
+    turns[who].action = action
+    let (_, stamina, mana) = realm.rotations.costs(action, UNLOCKED)
+    party[who].stamina = refill(party[who].stamina, stamina, party[who].fighter.energy, party[who].fighter.stamina)
+    party[who].mana = refill(party[who].mana, mana, party[who].fighter.magic, party[who].fighter.mana)
+    let kind = category(action)
+    if kind == "offensive" {
+        return assault(theme, small(who), action, mut party[who], mut foes, mut report)?
+    }
+    if kind == "defensive" { report.log.push(line(STANCE, small(who), action)) }
+    if realm.shared.hand.tactics.data.rule(action).heal > 0 || action == REGENERATION {
+        return mend(who, action, true, mut party, mut report.log)?
+    }
+}
+
+fn blows(
+    theme: u32, foe: Foe, what: u32, deed: Deed, everyone: bool, mut party: [Member], mut turns: [Turn],
+    mut report: Report,
+) fails { realm.carry.Why } {
+    let enemy = known(theme, foe.id)?
+    let gain: u32 = 0
+    let copies: u32 = 0
+    for a in foe.active {
+        if nature(a.origin) is .Some(e) {
+            if e.stat == "attack" { gain = gain.saturating_add(e.modifier.unsigned_abs()) }
+            if e.stat == "attackPercent" { copies = copies.saturating_add(1) }
+        }
+    }
+    let (low, high) = reach(enemy.low, enemy.high, gain, copies)
+    let scores: Vec<u64> = []
+    for m in party { scores.push(rank(m.threat, m.taunt > 0, m.hp > 0)) }
+    let holder = realm.threat.winner(scores)
+    for i in 0..std.num.min(party.len(), turns.len()) {
+        if party[i].hp == 0 || !everyone && holder != i.saturating_add(1) { continue }
+        let stats = party[i].fighter.stats
+        let avoid = stats.dodge.saturating_add(stats.evasion)
+        let entry = Line { whom: small(i), score: enemy.accuracy, avoid, ..line(STRUCK, foe.id, what) }
+        if (turns[i].stance == (if deed.magic { WARD } else { COUNTER })) {
+            entry.mark = BLOCKED
+            report.log.push(entry)
+            continue
+        }
+        if !deed.sure {
+            report.seed = realm.wilds.next(report.seed)
+            entry.word = report.seed
+            if !(realm.wilds.draw(report.seed) < chance(enemy.accuracy, avoid)) {
+                entry.mark = DODGED
+                report.log.push(entry)
+                continue
+            }
+        }
+        let lists: [Vec<Active>; 3] = [party[i].active.clone(), turns[i].fresh.clone(), turns[i].boons.clone()]
+        let armour: u32 = if deed.magic {
+            shift(stats.magic_defence, lists, "magicDefence")
+        } else { shift(stats.defence, lists, "defence") }
+        let curse: str = if deed.magic { "nature_cursed" } else { "marked_for_death" }
+        let cursed = (deed.magic || what == realm.shared.hand.raidfight.data.EXECUTION) && (has(party[i].active, curse) || has(turns[i].fresh, curse))
+        let channels: bool = match realm.rotations.data.action(turns[i].stance) {
+            .Some(a) => a.channeling
+            .None => false
+        }
+        report.seed = realm.wilds.next(report.seed)
+        let (rolled, hit) = blow((low, high, deed.power, cursed, armour, channels, turns[i].stance == DEFEND), report.seed)
+        party[i].hp = party[i].hp.saturating_sub(hit)
+        entry.rolled = rolled
+        entry.amount = hit
+        if party[i].hp == 0 { entry.mark = FELLED }
+        report.log.push(entry)
+        if party[i].hp == 0 { continue }
+        if realm.shared.hand.raidfight.data.mark(what) is .Some(e) {
+            turns[i].fresh.push(Active { origin: realm.rotations.data.COUNT.saturating_add(what), left: e.duration, bite: e.flat })
+        }
+    }
+}
+
+// The first draw would decide on a third enemy, but each of the two kinds comes once.
+fn summon(
+    theme: u32, round: u32, present: u32, mut called: Vec<Foe>, seed: u32,
+) -> u32 fails { realm.carry.Why } {
+    let coming = arrivals(present)
+    if coming == 0 { return seed }
+    let word = realm.wilds.next(realm.wilds.next(seed))
+    let caster = realm.wilds.roll(0, 1, word)
+    for place in 0..coming {
+        let code: u32 = if place == 0 { 5u32.saturating_add(caster) } else { 6u32.saturating_sub(caster) }
+        if place > 0 { word = realm.wilds.next(word) }
+        let id = round.saturating_mul(SUMMONED).saturating_add(place.saturating_mul(8)).saturating_add(code)
+        called.push(foe(theme, id)?)
+    }
+    word
+}
+
+// Enemies move one after another. Those that are called wait for the next round.
+fn enemies(
+    theme: u32, round: u32, mut foes: Vec<Foe>, mut party: [Member], mut turns: [Turn], mut report: Report,
+) fails { realm.carry.Why } {
+    let present: u32 = 0
+    for f in foes { if f.id >= SUMMONED { present = present.saturating_add(1) } }
+    let called: Vec<Foe> = []
+    for at in 0..foes.len() {
+        if !(at < foes.len()) { fail realm.carry.Why { text: LOST.clone() } }
+        if foes[at].hp == 0 { continue }
+        if has(foes[at].active, "pinned") {
+            report.log.push(line(MOVE, foes[at].id, PINNED))
+            continue
+        }
+        let step = pattern_of(theme, foes[at], round)?
+        let what = step.deed
+        let deed = realm.shared.hand.raidfight.data.deed(what) ?? fail realm.carry.Why { text: LOST.clone() }
+        let everyone = step.everyone || deed.kind == SUMMON
+        let mark = flag(everyone) * EVERYONE + flag(step.announced) * ANNOUNCED
+        report.log.push(Line { mark, ..line(MOVE, foes[at].id, what) })
+        if deed.kind == SUMMON {
+            let there = present.saturating_add(small(called.len()))
+            report.seed = summon(theme, round, there, mut called, report.seed)?
+            continue
+        }
+        if !standing(party) { continue }
+        if deed.kind == ASSAULT {
+            blows(theme, foes[at], what, deed, everyone, mut party, mut turns, mut report)?
+        } else if deed.kind == MENDING {
+            let cap = (known(theme, foes[at].id)?).cap
+            foes[at].hp = realm.support.heal(cap, 0, fp(deed.heal) / fp(100), foes[at].hp, cap, 0, 0).after
+        } else if realm.shared.hand.raidfight.data.mark(what) is .Some(e) {
+            let own = foes[at].id
+            for f in mut foes {
+                if f.hp > 0 && (deed.kind == RALLYING || f.id == own) {
+                    f.active.push(Active { origin: realm.rotations.data.COUNT.saturating_add(what), left: e.duration, bite: 0 })
+                }
+            }
+        }
+    }
+    for foe in move called { foes.push(move foe) }
+}
+
+fn standing(party: [Member]) -> bool {
+    for m in party { if m.hp > 0 { return true } }
+    false
+}
+
+// Wounds bite while their bearer stands. Every effect grows a round older.
+fn age(
+    kind: u32, who: u32, mut hp: u32, active: [Active], armour: u32, ward: u32, mut log: Vec<Line>,
+) -> Vec<Active> {
+    let kept: Vec<Active> = []
+    for a in active {
+        if a.bite > 0 && hp > 0 {
+            let hit = soften(a.bite, if poisons(a) { ward } else { armour })
+            hp = hp.saturating_sub(hit)
+            log.push(Line { amount: hit, rolled: hp, ..line(kind, who, a.origin) })
+        }
+        if a.left > 1 { kept.push(Active { left: a.left - 1, ..a }) }
+    }
+    kept
+}
+
+// A cure takes what was there before the round and what the enemies just added.
+fn close(who: u32, mut m: Member, t: Turn, mut log: Vec<Line>) {
+    let r#all: Vec<Active> = []
+    for list in [m.active.clone(), t.fresh.clone(), t.boons.clone()] {
+        for a in list {
+            let cured = false
+            for (origin, _) in t.cured { if origin == a.origin { cured = true } }
+            if !cured { r#all.push(a) }
+        }
+    }
+    for a in t.tonics { r#all.push(a) }
+    if t.sick { r#all.push(Active { origin: SICKNESS, left: SICK_ROUNDS, bite: 0 }) }
+    let stats = m.fighter.stats
+    let hp = m.hp
+    m.active = age(WOUND, who, mut hp, r#all, stats.defence, stats.magic_defence, mut log)
+    m.hp = hp
+}
+
+// Taunts run out for those who fell in this room too. Only the end of one lifts a negative threat to zero.
+fn calm(mut m: Member) {
+    if m.taunt == 0 { return }
+    let half: u32 = if m.threat <= 0 { 0 } else if m.threat >= 4_294_967_295 { std.u32.MAX } else { m.threat.to_u32() }
+    let tick = realm.threat.transition(half, m.taunt, 0, 0, 0)
+    if m.taunt == 1 { m.threat = std.num.min(tick.ticked, 4_294_967_295).to_i64() }
+    m.taunt = tick.left
+}
+
+fn resolve(
+    room: Room, round: u32, mut foes: Vec<Foe>, mut party: [Member], mut report: Report,
+) fails { realm.carry.Why } {
+    let theme = room.theme
+    let opposed = small(foes.len())
+    let turns: Vec<Turn> = []
+    let entered: u32 = 0
+    for who in 0..party.len() {
+        if party[who].hp > 0 { entered = entered.saturating_add(1) }
+        turns.push(open(small(who), mut party[who], mut report.log))
+    }
+    for who in 0..std.num.min(party.len(), turns.len()) {
+        let t = turns[who]
+        if t.standing && category(t.action) == "offensive" {
+            assault(theme, small(who), t.action, mut party[who], mut foes, mut report)?
+        }
+    }
+    for foe in mut foes { turn_boss(theme, mut foe)? }
+
+    let chosen: Vec<u32> = []
+    for t in turns { chosen.push(if t.standing { t.action } else { DEFEND }) }
+    for who in 0..chosen.len() {
+        let action = chosen[who]
+        if realm.shared.hand.tactics.data.rule(action).heal > 0 || action == REGENERATION {
+            mend(who, action, false, mut party, mut report.log)?
+        }
+    }
+    for who in 0..chosen.len() {
+        let action = chosen[who]
+        rouse(who, action, mut turns, mut report.log)
+    }
+    let refused: Vec<u64> = []
+    for who in 0..std.num.min(party.len(), turns.len()) {
+        if turns[who].action < HEALTH_POTION || turns[who].action > ELIXIR { continue }
+        if !drink(small(who), mut party[who], mut turns[who], mut report.log) && turns[who].other < realm.rotations.data.COUNT {
+            refused.push(who)
+        }
+    }
+    for who in refused { replace(theme, who, mut foes, mut party, mut turns, mut report)? }
+
+    enemies(theme, round, mut foes, mut party, mut turns, mut report)?
+
+    for i in 0..std.num.min(party.len(), turns.len()) {
+        let t = turns[i]
+        if !t.standing { continue }
+        let f = party[i].fighter
+        if room.hazard { party[i].hp = party[i].hp.saturating_sub(share(3, f.stats.cap)) }
+        let (_, stamina, mana): (u32, u32, u32) = if t.paid { (0, 0, 0) } else {
+            realm.rotations.costs(t.action, UNLOCKED)
+        }
+        party[i].stamina = settled(refill(party[i].stamina, stamina, f.energy, f.stamina))
+        party[i].mana = settled(refill(party[i].mana, mana, f.magic, f.mana))
+        party[i].turn = party[i].turn.saturating_add(1)
+    }
+    for foe in mut foes {
+        if foe.hp == 0 { continue }
+        let enemy = known(theme, foe.id)?
+        let hp = foe.hp
+        foe.active = age(ENEMY_WOUND, foe.id, mut hp, foe.active, enemy.defence, enemy.magic_defence, mut report.log)
+        foe.hp = hp
+    }
+    let left: u32 = 0
+    for who in 0..std.num.min(party.len(), turns.len()) {
+        let t = turns[who]
+        calm(mut party[who])
+        if !t.standing { continue }
+        close(small(who), mut party[who], t, mut report.log)
+        if party[who].hp > 0 { left = left.saturating_add(1) }
+    }
+
+    foes.retain({ f => f.hp > 0 })
+    let original: u32 = 0
+    for foe in foes {
+        if foe.id < SUMMONED { original = original.saturating_add(1) }
+        let step = pattern_of(theme, foe, round.saturating_add(1))?
+        if step.announced { report.log.push(line(WARNING, foe.id, step.deed)) }
+    }
+    // The original counts summoned enemies as fallen while they still stand.
+    report.log.push(Line {
+        whom: left, amount: entered.saturating_sub(left),
+        ..line(OUTCOME, small(foes.len()), opposed.saturating_sub(original)),
+    })
+}
+
+fn within(pool: f64) -> bool { fp(0) <= pool && pool <= fp(1000) }
+
+/// Positions that a round accepts. A pool can start above a lowered maximum,
+/// but nobody has more health than 160 Vitality and the healthiest equipment give.
+fn admitted(m: Member) -> bool {
+    m.hp <= 900 + realm.outfit.MAX_HEALTH && within(m.stamina) && within(m.mana) && m.turn > 0 && m.turn < std.u32.MAX && m.taunt <= TAUNT_ROUNDS && -THREAT_LIMIT <= m.threat && m.threat <= THREAT_LIMIT
+}
+
+fn admit(room: Room, round: u32, foes: [Foe], mut party: [Member]) fails { realm.carry.Why } {
+    if party.len() == 0 || party.len() > ROSTER || !standing(party) {
+        fail realm.carry.Why { text: "invalid party" }
+    }
+    if foes.len() == 0 || foes.len() > 13 || round == 0 || round >= ROUNDS {
+        fail realm.carry.Why { text: "invalid room" }
+    }
+    for m in party { if !admitted(m) { fail realm.carry.Why { text: "invalid round position" } } }
+    for foe in foes {
+        let cap = (known(room.theme, foe.id)?).cap
+        if foe.hp == 0 || foe.hp > cap || foe.phase < 1 || foe.phase > 3 {
+            fail realm.carry.Why { text: "invalid enemy" }
+        }
+    }
+    // Whoever is down before the first round has no threat that could change.
+    for m in mut party { if m.hp == 0 { m.taunt = 0 } }
+}
+
+// The original stores whole pools and forgets the timer of a taunt.
+fn store(mut foes: [Foe], mut party: [Member]) {
+    for foe in mut foes { foe.linked = false }
+    for m in mut party {
+        m.stamina = stored(m.stamina)
+        m.mana = stored(m.mana)
+        m.taunt = 0
+    }
+}
+
+/// Resolve one scheduled round in sign-up order, from the word before its first
+/// draw. Fallen enemies leave the list.
+fn advance(
+    room: Room, round: u32, mut foes: Vec<Foe>, mut party: [Member], seed: u32,
+) -> Report fails { realm.carry.Why } {
+    admit(room, round, foes, mut party)?
+    let report = Report { rounds: 1, seed, log: [] }
+    resolve(room, round, mut foes, mut party, mut report)?
+    store(mut foes, mut party)
+    report
+}
+
+/// Resolve a room from its first round until one side is down, at most a
+/// hundred rounds. Fractions of pools and taunts last between these rounds.
+fn sweep(
+    room: Room, mut foes: Vec<Foe>, mut party: [Member], seed: u32,
+) -> Report fails { realm.carry.Why } {
+    admit(room, 1, foes, mut party)?
+    let report = Report { rounds: 0, seed, log: [] }
+    while report.rounds < PATIENCE && foes.len() > 0 && standing(party) {
+        report.rounds += 1
+        resolve(room, report.rounds, mut foes, mut party, mut report)?
+    }
+    store(mut foes, mut party)
+    report
+}

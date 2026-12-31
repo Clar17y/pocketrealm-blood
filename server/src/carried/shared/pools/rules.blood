@@ -1,0 +1,36 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.pools.rules
+
+fn projected(stored: u32, cap: u32) -> u32 { if stored > cap { cap } else { stored } }
+
+fn hp(vitality: u32, gear: u32, stored: u32, age: u64, down: bool) -> Option<realm.resources.Pool> {
+    if vitality > 160 || gear > 65535 { return .None }
+    let cap = 100 + 5 * vitality + gear
+    let value = projected(stored, cap)
+    .Some(realm.resources.read_at_level(
+        0, vitality, gear, value, realm.shared.growth.rules.elapsed(age), if down { 1 } else { 0 },
+    ))
+}
+
+fn energy(
+    melee: u32, ranged: u32, evasion: u32, magic: u32, stamina: u32, mana: u32, s_age: u64, m_age: u64,
+) -> Option<(realm.resources.Pool, realm.resources.Pool)> {
+    if melee == 0 || melee > 100 || ranged == 0 || ranged > 100 || evasion == 0 || evasion > 100 || magic == 0 || magic > 100 {
+        return .None
+    }
+    let level = (melee + ranged + evasion) / 3
+    let s_cap = 100 + 3 * level
+    let m_cap = 50 + 3 * magic
+    let s = projected(stamina, s_cap)
+    let m = projected(mana, m_cap)
+    .Some(
+        (realm.resources.read_at_level(1, level, 0, s, realm.shared.growth.rules.elapsed(s_age), 0), realm.resources.read_at_level(2, magic, 0, m, realm.shared.growth.rules.elapsed(m_age), 0)),
+    )
+}
+
+fn heal(kind: u32, level: u32, max: u32, current: u32, turns: u32) -> Option<realm.resources.Rest> {
+    if kind > 2 || level > 160 || kind > 0 && level > 100 || max == 0 || max > 1_000_000 || current > max || turns > 95_042 {
+        return .None
+    }
+    .Some(realm.resources.rest_at_level(kind, level, max, current, turns))
+}

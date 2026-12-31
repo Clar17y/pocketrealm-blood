@@ -1,0 +1,114 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.world
+
+enum Action {
+    Zones,
+    Bestiary(realm.parts.world.bestiary.Book),
+    Admin(realm.parts.world.admin.Command),
+    Explore(realm.parts.world.explore.Request),
+    /// An exploration with wrong fields. The original looks for a lockout before it reads them.
+    Wrong(realm.api.Refusal),
+    Nodes(realm.parts.world.gathering.Query),
+    Mine(str, u32),
+    Travel(str),
+    Estimate(f64, Option<str>),
+}
+
+struct World { player: str, username: str, request: str, seed: u32, action: Action }
+
+fn handles(route: realm.api.routes.Route) -> bool {
+    match route.method {
+        .Get => {
+            route.path is "/api/v1/zones" | "/api/v1/exploration/estimate" | "/api/v1/gathering/nodes" | "/api/v1/bestiary" | "/api/v1/bestiary/bosses" | "/api/v1/bestiary/expeditions" | "/api/v1/admin/mobs" | "/api/v1/admin/zones" | "/api/v1/admin/mob-families" | "/api/v1/admin/resource-nodes"
+        }
+        .Post => {
+            route.path is "/api/v1/zones/travel" | "/api/v1/exploration/start" | "/api/v1/gathering/mine" | "/api/v1/admin/zones/discover-all" | "/api/v1/admin/zones/teleport" | "/api/v1/admin/resource-nodes/spawn" | "/api/v1/admin/encounter/spawn"
+        }
+        _ => false
+    }
+}
+
+fn route(
+    route: realm.api.routes.Route, input: realm.api.input.Input, claims: Option<realm.jwt.Claims>, id: str,
+    seed: u32,
+) -> Option<realm.acts.Act> fails { realm.api.Refusal } {
+    let action: Action = match (route.method, route.path.clone(), input.clone()) {
+        (.Post, "/api/v1/zones/travel", .Zone { zone_id }) => .Travel(zone_id.clone())
+        (.Get, "/api/v1/zones", .Empty) => .Zones
+        (.Get, "/api/v1/exploration/estimate", .Estimate { turns, zone_id }) => .Estimate(turns, zone_id.clone())
+        (.Get, "/api/v1/gathering/nodes", .Nodes { zone_id, resource_type, skill_required, page, page_size }) => .Nodes(realm.parts.world.gathering.Query {
+            zone: zone_id.clone(), resource: resource_type.clone(), skill: skill_required.clone(),
+            page: page.to_u64(), size: page_size.to_u64(),
+        })
+        (.Post, "/api/v1/gathering/mine", .Mine { player_node_id, turns }) => { .Mine(player_node_id.clone(), turns.to_u32()) }
+        (.Post, "/api/v1/exploration/start", .Explore { zone_id, turns, tier, tracking_family_id, prospecting_resource_node_id }) => .Explore(realm.parts.world.explore.Request {
+            zone: zone_id.clone(), turns, tier, tracking: tracking_family_id.clone(),
+            prospect: prospecting_resource_node_id.clone(),
+        })
+        (.Post, "/api/v1/exploration/start", .Refused(error)) => .Wrong(error.clone())
+        (.Get, "/api/v1/bestiary", .Empty) => .Bestiary(.Monsters)
+        (.Get, "/api/v1/bestiary/bosses", .Empty) => .Bestiary(.Bosses)
+        (.Get, "/api/v1/bestiary/expeditions", .Empty) => .Bestiary(.Expeditions)
+        _ => match realm.parts.world.admin.Command.read(route.method, route.path, input) {
+            .Some(command) => .Admin(move command)
+            .None => return .None
+        }
+    }
+    let .Some(sender) = claims else { return .None }
+    .Some(.World(World {
+        player: sender.player.clone(), username: sender.username.clone(), request: id.clone(), seed,
+        action: move action,
+    }))
+}
+
+fn World.players(me: World) -> Vec<str> { [me.player.clone()] }
+
+fn World.mode(me: World) -> realm.works.Mode {
+    match me.action {
+        .Estimate(_, _) | .Bestiary(_) => .Snapshot
+        .Admin(cmd) if cmd.snapshot() => .Snapshot
+        .Zones | .Nodes(_) | .Wrong(_) => .View
+        _ => .Write
+    }
+}
+
+fn World.seed(me: World) -> u32 { me.seed }
+
+fn World.run(me: World, mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let dues: realm.shared.settle.Dues = realm.shared.settle.Dues.default()
+    let done: realm.works.Done = match me.action {
+        .Zones => me.zones(mut tx)?
+        .Bestiary(book) => book.run(mut tx, me.player)?
+        .Admin(cmd) => cmd.run(mut tx, me.player)?
+        .Explore(req) => me.explore(mut tx, req, mut dues)?
+        .Wrong(error) => me.available(mut tx, { _ => .Ok(realm.parts.refused(error, me.request)) })?
+        .Nodes(q) => me.nodes(mut tx, q)?
+        .Mine(id, turns) => me.available(mut tx, { mut tx => try { me.mine(mut tx, id, turns, mut dues)? } })?
+        .Travel(dest) => me.travel(mut tx, dest, mut dues)?
+        .Estimate(turns, id) => me.estimate(mut tx, turns, id)?
+    }
+    if done.status < 300 { realm.shared.settle.settle(mut tx, me.player, dues, mut done.live)? }
+    done
+}
+
+fn World.error(me: World, status: u16, code: str, message: str) -> realm.works.Done { realm.parts.refused(realm.api.refusal(status, code, message), me.request) }
+
+fn World.discovered(me: World, mut tx: realm.works.Tx, id: str) -> bool
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    !(tx.ask(
+        "SELECT id FROM player_zone_discoveries WHERE player_id=$1::text AND zone_id=$2::text",
+        [.Some(me.player.clone()), .Some(id.clone())],
+    )?).is_empty()
+}
+
+fn string(row: realm.sql.Row, i: u64) -> str fails { realm.works.Fault } { realm.rows.common.text(row, i)? ?? fail .BadRow }
+
+fn integer(row: realm.sql.Row, i: u64) -> i32 fails { realm.works.Fault } { realm.rows.common.int(row, i)? ?? fail .BadRow }
+
+fn raw(value: Option<str>) -> realm.json.Json fails { realm.works.Fault } {
+    match value {
+        .None => .Null
+        .Some(text) => realm.json.read(realm.carry.bytes(text)) ?? fail .BadRow
+    }
+}

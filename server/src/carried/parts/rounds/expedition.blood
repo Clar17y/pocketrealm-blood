@@ -1,0 +1,615 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.rounds.expedition
+
+enum Command { Signup, Start, Recover, Abandon, Target(Option<str>), Heal(Option<str>) }
+
+fn date(ms: Option<i64>) -> realm.json.Json fails { realm.works.Fault } {
+    match ms {
+        .None => .Null
+        .Some(t) => .Text(realm.online.turns.iso(realm.carry.i64_to_u64(t) ?? fail .BadRow))
+    }
+}
+
+fn array(raw: Option<str>) -> Vec<realm.json.Json> {
+    match (match raw {
+        .Some(s) => match realm.json.read(realm.carry.bytes(s)) {
+            .Some(x) => Option<realm.json.Json>.Some(move x)
+            .None => Option<realm.json.Json>.None
+        }
+        .None => Option<realm.json.Json>.None
+    }) {
+        .Some(.List(items)) => items
+        _ => []
+    }
+}
+
+fn mobs(room: realm.json.Json) -> Vec<realm.json.Json> {
+    match room.get("mobs") {
+        .Some(.List(list)) => list.clone()
+        _ => []
+    }
+}
+
+fn alive(mob: realm.json.Json) -> bool { match mob.get("hp") { .Some(.Number(n)) if n > 0.0 => true, _ => false } }
+
+fn status(e: realm.rows.guilds.guild_expeditions.GuildExpedition) -> str {
+    match e.status {
+        "recruiting" | "in_progress" | "completed" => e.status.clone()
+        _ => "failed"
+    }
+}
+
+fn r#view(
+    e: realm.rows.guilds.guild_expeditions.GuildExpedition, count: u32,
+) -> realm.json.Json fails { realm.works.Fault } {
+    let rooms = array(.Some(e.room_definitions.clone()))
+    let room = rooms.get_view(e.current_room.to_u64())
+    let enemies: Vec<realm.json.Json> = []
+    if room is .Some(r) {
+        for m in mobs(r) {
+            if alive(m) {
+                let fields: Vec<(str, realm.json.Json)> = []
+                for key in ["id", "name", "prefix", "hp", "maxHp", "activeEffects"] {
+                    if m.get(key) is .Some(v) {
+                        fields.push((key.clone(), v.to_owned()))
+                    } else if key == "activeEffects" {
+                        fields.push((key.clone(), .List([])))
+                    }
+                }
+                enemies.push(.Object(move fields))
+            }
+        }
+    }
+    .Object([
+        ("id", .Text(e.id.clone())), ("guildId", .Text(e.guild_id.clone())), ("tier", .Number(e.tier.to_f64())),
+        ("status", .Text(status(e))), ("currentRoom", .Number(e.current_room.to_f64())),
+        ("totalRooms", .Number(e.total_rooms.to_f64())),
+        ("currentRoomType", match room {
+            .Some(r) => match r.get("roomType") {
+                .Some(x) => x.to_owned()
+                .None => .Null
+            }
+            .None => .Null
+        }),
+        ("roundNumber", .Number(e.round_number.to_f64())), ("nextRoundAt", date(e.next_round_at)?),
+        ("startedAt", date(.Some(e.started_at))?), ("completedAt", date(e.completed_at)?),
+        ("launchedBy", .Text(e.launched_by.clone())), ("wipeCount", .Number(e.wipe_count.to_f64())),
+        ("attemptNumber", .Number(e.wipe_count.saturating_add(1).to_f64())),
+        ("participantCount", .Number(count.to_f64())),
+        ("mobsRemaining", .Number(enemies.len().to_u32().to_f64())), ("currentRoomMobs", .List(move enemies)),
+        ("roundLogs", .List(array(e.round_summaries))),
+        ("attemptLogs", .List(array(e.expedition_attempt_logs))),
+        ("themeId", match e.theme_id {
+            .Some(it) => .Text(it.clone())
+            .None => .Null
+        }),
+        ("themeName", match realm.parts.rounds.layout.name(e.theme_id) {
+            .Some(item) => .Text(item.clone())
+            .None => .Null
+        }),
+    ])
+}
+
+fn member(
+    m: realm.rows.guilds.guild_expedition_members.GuildExpeditionMember, name: str,
+) -> realm.json.Json fails { realm.works.Fault } {
+    .Object([
+        ("playerId", .Text(m.player_id.clone())), ("username", .Text(name.clone())),
+        ("currentHp", .Number(m.current_hp.to_f64())), ("currentStamina", .Number(m.current_stamina.to_f64())),
+        ("currentMana", .Number(m.current_mana.to_f64())), ("maxHp", .Number(m.max_hp.to_f64())),
+        ("maxStamina", .Number(m.max_stamina.to_f64())), ("maxMana", .Number(m.max_mana.to_f64())),
+        ("isKnockedOut", .Flag(m.is_knocked_out)), ("totalDamage", .Number(m.total_damage.to_f64())),
+        ("totalHealing", .Number(m.total_healing.to_f64())), ("roomDamage", .Number(m.room_damage.to_f64())),
+        ("roomHealing", .Number(m.room_healing.to_f64())),
+        ("targetMobId", match m.target_mob_id {
+            .Some(x) => .Text(x.clone())
+            .None => .Null
+        }),
+        ("activeEffects", .List(array(.Some(m.active_effects.clone())))),
+        ("healTargetPlayerId", match m.heal_target_player_id {
+            .Some(it) => .Text(it.clone())
+            .None => .Null
+        }),
+        ("threatValue", .Number(m.threat_value)), ("tokensEarned", .Number(m.tokens_earned.to_f64())),
+        ("signedUpAt", date(.Some(m.signed_up_at))?),
+    ])
+}
+
+fn updated(
+    mut tx: realm.works.Tx, m: realm.rows.guilds.guild_expedition_members.GuildExpeditionMember, name: str,
+    fields: [realm.shared.bag.Field],
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let updates = realm.shared.bag.updates(mut tx, m.player_id, fields)?
+    realm.parts.json(200, .Object([("member", member(m, name)?), ("stateUpdates", updates)]))
+}
+
+/// In a shared world, with the run locked, this can wait half a second and finish opening the next room.
+fn find(
+    mut tx: realm.works.Tx, id: str,
+) -> Option<realm.rows.guilds.guild_expeditions.GuildExpedition>
+    needs { realm.sql.Database, std.sys.Clock } fails { realm.works.Fault } {
+    let sql = "${realm.rows.guilds.guild_expeditions.TABLE.select()} WHERE id=$1::text"
+    let run: Option<realm.rows.guilds.guild_expeditions.GuildExpedition> = match (tx.ask(sql, [.Some(id.clone())])?).get(0) {
+        .Some(x) => .Some(realm.rows.guilds.guild_expeditions.GuildExpedition.read(x)?)
+        .None => .None
+    }
+    if run is .Some(_) {
+        let .Some(e) = run.take() else { assert false }
+        realm.parts.rounds.rest.resume(mut tx, mut e)?
+        run = .Some(move e)
+    }
+    run
+}
+
+fn members(
+    mut tx: realm.works.Tx, id: str,
+) -> Vec<realm.rows.guilds.guild_expedition_members.GuildExpeditionMember>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let sql = "${realm.rows.guilds.guild_expedition_members.TABLE.select()} WHERE expedition_id=$1::text ORDER BY guild_expedition_members.signed_up_at,player_id COLLATE \"C\""
+    let out: Vec<realm.rows.guilds.guild_expedition_members.GuildExpeditionMember> = []
+    for x in (tx.ask(sql, [.Some(id.clone())])?).list {
+        out.push(realm.rows.guilds.guild_expedition_members.GuildExpeditionMember.read(x)?)
+    }
+    out
+}
+
+/// The page shows the number that was asked for, however large it is.
+fn pagination(page: f64, size: u32, total: u32) -> realm.json.Json {
+    let pages = (total.saturating_sub(1).checked_div(size) ?? 0).saturating_add(1)
+    .Object([
+        ("page", .Number(page)), ("pageSize", .Number(size.to_f64())), ("total", .Number(total.to_f64())),
+        ("totalPages", .Number(pages.to_f64())), ("hasNext", .Flag(page < pages.to_f64())),
+        ("hasPrevious", .Flag(page > 1.0)),
+    ])
+}
+
+struct Limits { active: bool, weekly: realm.carry.TreeMap<i32, u64>, last: u64 }
+
+fn limits(mut tx: realm.works.Tx, player: str, guild: str) -> Limits
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let result = tx.ask(
+        "SELECT bool_or(status IN ('recruiting','in_progress')),\n        (extract(epoch FROM max(completed_at) FILTER (WHERE status IN ('completed','failed')))*1000)::bigint\n        FROM guild_expeditions WHERE guild_id=$1::text",
+        [.Some(guild.clone())],
+    )?
+    let row = result.get(0) ?? fail .BadRow
+    let last = std.num.max(realm.rows.common.ms(row, 1)? ?? 0, 0).to_u64()
+    let weekly: realm.carry.TreeMap<i32, u64> = realm.carry.TreeMap.new()
+    for r in (tx.ask(
+        "SELECT tier,(extract(epoch FROM expires_at)*1000)::bigint FROM expedition_cooldowns\n        WHERE player_id=$1::text",
+        [.Some(player.clone())],
+    )?).list {
+        let expires = std.num.max(realm.rows.common.ms(r, 1)? ?? fail .BadRow, 0).to_u64()
+        if expires > tx.now { let _ = weekly.insert(realm.rows.common.int(r, 0)? ?? fail .BadRow, expires) }
+    }
+    Limits { active: realm.rows.common.flag(row, 0)? ?? false, weekly: move weekly, last }
+}
+
+fn realm.parts.rounds.Rounds.r#fail(
+    me: realm.parts.rounds.Rounds, status: u16, code: str, message: str,
+) -> realm.works.Done { realm.parts.refused(realm.api.refusal(status, code, message), me.request) }
+
+fn realm.parts.rounds.Rounds.absent(me: realm.parts.rounds.Rounds) -> realm.works.Done { me.r#fail(404, "NOT_FOUND", "Expedition not found") }
+
+fn realm.parts.rounds.Rounds.cooldowns(
+    me: realm.parts.rounds.Rounds, mut tx: realm.works.Tx,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let weekly: Vec<(str, realm.json.Json)> = []
+    let between: realm.json.Json = .Null
+    let active = false
+    if realm.shared.tax.guild_id(mut tx, me.player)? is .Some(guild) {
+        let state = limits(mut tx, me.player, guild)?
+        active = state.active
+        for tier in 1i32..=3 {
+            let value: realm.json.Json = match state.weekly.get(tier) {
+                .Some(t) => .Text(realm.online.turns.iso(t))
+                .None => .Null
+            }
+            weekly.push(("$tier", move value))
+        }
+        let until = state.last.saturating_add(realm.raids.PAUSE)
+        if state.last > 0 && until > tx.now { between = .Text(realm.online.turns.iso(until)) }
+    }
+    realm.parts.json(
+        200,
+        .Object([
+            ("weeklyCooldowns", .Object(move weekly)), ("betweenCooldown", between),
+            ("hasActiveExpedition", .Flag(active)),
+        ]),
+    )
+}
+
+fn realm.parts.rounds.Rounds.history(
+    me: realm.parts.rounds.Rounds, mut tx: realm.works.Tx, page: f64, size: u32,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some(guild) = realm.shared.tax.guild_id(mut tx, me.player)? else {
+        return realm.parts.json(200, .Object([("expeditions", .List([])), ("pagination", pagination(1.0, 10, 0))]))
+    }
+    let count = tx.ask(
+        "SELECT count(*)::integer FROM guild_expeditions WHERE guild_id=$1::text\n            AND status IN ('completed','failed')",
+        [.Some(guild.clone())],
+    )?
+    let total = realm.rows.common.int(count.get(0) ?? fail .BadRow, 0)? ?? fail .BadRow
+    let skip = ((page - 1.0) * size.to_f64()).to_i64()
+    let runs = tx.ask(
+        "SELECT e.id,e.tier,e.status,e.total_rooms,e.current_room,\n            (extract(epoch FROM e.started_at)*1000)::bigint,(extract(epoch FROM e.completed_at)*1000)::bigint,\n            e.launched_by,p.username,(SELECT count(*)::integer FROM guild_expedition_members WHERE expedition_id=e.id),\n            e.wipe_count,e.theme_id FROM guild_expeditions e LEFT JOIN players p ON p.id=e.launched_by\n            WHERE e.guild_id=$1::text AND e.status IN ('completed','failed')\n            ORDER BY e.completed_at DESC LIMIT $2::integer OFFSET $3::bigint",
+        [.Some(guild.clone()), .Some("$size"), .Some("$skip")],
+    )?
+    let list: Vec<realm.json.Json> = []
+    for row in runs.list {
+        let theme = realm.rows.common.text(row, 11)?
+        list.push(.Object([
+            ("id", .Text(realm.rows.common.text(row, 0)? ?? fail .BadRow)),
+            ("tier", .Number({
+                let at: u64 = 1
+                match realm.rows.common.int(row, at)? {
+                    .Some(x) => x.to_f64()
+                    .None => fail .BadRow
+                }
+            })),
+            ("status", .Text(realm.rows.common.text(row, 2)? ?? fail .BadRow)),
+            ("totalRooms", .Number({
+                let at: u64 = 3
+                match realm.rows.common.int(row, at)? {
+                    .Some(it) => it.to_f64()
+                    .None => fail .BadRow
+                }
+            })),
+            ("currentRoom", .Number({
+                let at: u64 = 4
+                match realm.rows.common.int(row, at)? {
+                    .Some(item) => item.to_f64()
+                    .None => fail .BadRow
+                }
+            })),
+            ("startedAt", date(realm.rows.common.ms(row, 5)?)?),
+            ("completedAt", date(realm.rows.common.ms(row, 6)?)?),
+            ("launchedBy", .Text(realm.rows.common.text(row, 7)? ?? fail .BadRow)),
+            ("launchedByUsername", match realm.rows.common.text(row, 8)? {
+                .Some(x2) => .Text(x2.clone())
+                .None => .Null
+            }),
+            ("participantCount", .Number({
+                let at: u64 = 9
+                match realm.rows.common.int(row, at)? {
+                    .Some(x3) => x3.to_f64()
+                    .None => fail .BadRow
+                }
+            })),
+            ("wipeCount", .Number({
+                let at: u64 = 10
+                match realm.rows.common.int(row, at)? {
+                    .Some(x4) => x4.to_f64()
+                    .None => fail .BadRow
+                }
+            })),
+            ("themeId", match theme {
+                .Some(x5) => .Text(x5.clone())
+                .None => .Null
+            }),
+            ("themeName", match realm.parts.rounds.layout.name(theme) {
+                .Some(x6) => .Text(x6.clone())
+                .None => .Null
+            }),
+        ]))
+    }
+    realm.parts.json(
+        200,
+        .Object([("expeditions", .List(move list)), ("pagination", pagination(page, size, total.to_u32()))]),
+    )
+}
+
+fn realm.parts.rounds.Rounds.launch(
+    me: realm.parts.rounds.Rounds, mut tx: realm.works.Tx, tier: u32,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT m.guild_id,m.role,g.treasury_turns FROM guild_members m JOIN guilds g ON g.id=m.guild_id\n            WHERE m.player_id=$1::text",
+        [.Some(me.player.clone())],
+    )?
+    let .Some(row) = rows.get(0) else { return me.r#fail(400, "NOT_IN_GUILD", "Not in a guild") }
+    let guild = realm.rows.common.text(row, 0)? ?? fail .BadRow
+    if !tx.guilds.contains(guild) { fail .Replan }
+    let officer = realm.rows.common.text(row, 1)? is .Some("leader" | "officer")
+    let balance = std.num.max(realm.rows.common.int(row, 2)? ?? fail .BadRow, 0).to_u64()
+    let state = limits(mut tx, me.player, guild)?
+    let weekly = state.weekly.get(tier.to_i32()).cloned() ?? 0
+    let code = realm.raids.launch(tier, true, officer, state.active, weekly, state.last, tx.now, balance)
+    if code != 0 {
+        let (status, msg): (u16, str) = match code {
+            1 => (400, "Tier must be 1, 2, or 3")
+            3 => (403, "Only officers and leaders can launch expeditions")
+            4 => (400, "Guild already has an active expedition")
+            5 => (400, "Weekly cooldown for this tier has not expired")
+            6 => (400, "Cooldown between expeditions has not expired")
+            7 => (400, "Insufficient guild treasury")
+            _ => (500, "No themes available for this tier")
+        }
+        return me.r#fail(status, realm.raids.reason(code), msg)
+    }
+    let theme = realm.parts.rounds.layout.choose(mut tx)?
+    let rooms = realm.parts.rounds.layout.generate(
+        mut tx, realm.parts.rounds.layout.theme(.Some(theme.clone())) ?? fail .BadRow, tier,
+    )?
+    let paid = tx.ask(
+        "UPDATE guilds SET treasury_turns=treasury_turns-$2::integer\n            WHERE id=$1::text AND treasury_turns >= $2::integer RETURNING id",
+        [.Some(guild.clone()), .Some("${realm.raids.cost(tier)}")],
+    )?
+    if paid.is_empty() { fail .Replan }
+    let e = realm.rows.common.create(
+        realm.rows.guilds.guild_expeditions.GuildExpedition {
+            tier: tier.to_i32(), guild_id: guild.clone(), theme_id: .Some(theme.clone()),
+            total_rooms: rooms.len().to_i32(), room_definitions: realm.parts.encode(.List(move rooms)),
+            launched_by: me.player.clone(),
+            next_round_at: .Some(realm.carry.u64_to_i64(tx.now.saturating_add(600_000)) ?? fail .BadRow),
+            ..realm.rows.guilds.guild_expeditions.GuildExpedition.default(),
+        },
+        mut tx, [],
+    )?
+    realm.shared.tax.add_log(
+        mut tx, guild, "expedition_launched", "Tier $tier expedition launched",
+        .Some(.Object([("expeditionId", .Text(e.id.clone())), ("tier", .Number(tier.to_f64()))])),
+    )?
+    realm.push.send(mut tx, .Started(e.tier, e.id.clone()), { => .Guild(guild.clone()) })
+    realm.shared.news.notices.recruiting(mut tx, guild, tier)?
+    realm.parts.json(201, .Object([("expedition", r#view(e, 0)?)]))
+}
+
+fn pools(mut tx: realm.works.Tx, player: str) -> (i32, i32)
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let found: realm.carry.TreeMap<str, realm.parts.rounds.combat.Profile> = realm.parts.rounds.combat.profiles(mut tx, [player.clone()])?
+    let p = found.remove(player) ?? fail .BadRow
+    let (stamina, mana) = realm.parts.rounds.rules.pools(p.melee, p.ranged, p.magic, p.attributes.evasion)
+    (stamina.to_i32(), mana.to_i32())
+}
+
+fn cooldown(
+    mut tx: realm.works.Tx, e: realm.rows.guilds.guild_expeditions.GuildExpedition,
+    party: [realm.rows.guilds.guild_expedition_members.GuildExpeditionMember],
+) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let ids: Vec<str> = [m.player_id.clone() for m in party]
+    if ids.is_empty() { return }
+    let expires = tx.now.saturating_add(realm.raids.LOCKOUT)
+    if !realm.rows.common.pure.in_range(expires) { fail .BadRow }
+    let _ = tx.ask(
+        "DELETE FROM expedition_cooldowns WHERE player_id=ANY($1::text[]) AND tier=$2::integer",
+        [.Some(realm.sql.array_of_text(ids)), .Some("${e.tier}")],
+    )?
+    let added = tx.ask(
+        "INSERT INTO expedition_cooldowns(id,player_id,tier,expires_at)\n        SELECT gen_random_uuid()::text,player,$2::integer,\n            TIMESTAMP 'epoch'+($3::bigint/86400000)*INTERVAL '1 day'+($3::bigint%86400000)*INTERVAL '1 ms'\n        FROM unnest($1::text[]) WITH ORDINALITY AS party(player,pos) ORDER BY pos\n        ON CONFLICT(id) DO NOTHING",
+        [.Some(realm.sql.array_of_text(ids)), .Some("${e.tier}"), .Some("$expires")],
+    )?
+    // A UUID collision must retry the whole party before any bots are removed.
+    if added.rows_affected() != .Some(ids.len()) { fail .Replan }
+    let _ = tx.ask("DELETE FROM players WHERE id=ANY($1::text[]) AND is_bot", [.Some(realm.sql.array_of_text(ids))])?
+}
+
+fn snapshot(
+    e: realm.rows.guilds.guild_expeditions.GuildExpedition,
+    party: [realm.rows.guilds.guild_expedition_members.GuildExpeditionMember],
+) -> realm.json.Json {
+    let rooms = array(.Some(e.room_definitions.clone()))
+    let enemies: Vec<realm.json.Json> = match rooms.get_view(e.current_room.to_u64()) {
+        .Some(x) => mobs(x)
+        .None => []
+    }
+    let team: Vec<realm.json.Json> = []
+    for m in party {
+        team.push(.Object([
+            ("playerId", .Text(m.player_id.clone())), ("currentHp", .Number(m.current_hp.to_f64())),
+            ("currentStamina", .Number(m.current_stamina.to_f64())),
+            ("currentMana", .Number(m.current_mana.to_f64())),
+        ]))
+    }
+    .Object([("mobs", .List(realm.carry.list(enemies))), ("members", .List(move team))])
+}
+
+fn interval(e: realm.rows.guilds.guild_expeditions.GuildExpedition) -> u64 {
+    let rooms = array(.Some(e.room_definitions.clone()))
+    let kind: Option<realm.json.Json> = match rooms.get_view(e.current_room.to_u64()) {
+        .Some(r) => match r.get("roomType") {
+            .Some(x) => .Some(x.to_owned())
+            .None => .None
+        }
+        .None => .None
+    }
+    if (match kind { .Some(.Text(s)) if s == "final_boss" || s == "mini_boss" => true, _ => false }) {
+        realm.raids.interval(4)
+    } else {
+        realm.raids.interval(0)
+    }
+}
+
+fn start(
+    mut tx: realm.works.Tx, e: realm.rows.guilds.guild_expeditions.GuildExpedition,
+    party: [realm.rows.guilds.guild_expedition_members.GuildExpeditionMember], forced: bool,
+)
+    needs { realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let next = tx.now.saturating_add(interval(e))
+    let _ = tx.ask(
+        "UPDATE guild_expeditions SET status='in_progress',room_start_snapshot=$2::jsonb,\n        next_round_at=TIMESTAMP 'epoch'+$3::bigint*INTERVAL '1 ms' WHERE id=$1::text",
+        [.Some(e.id.clone()), .Some(realm.parts.encode(snapshot(e, party))), .Some("$next")],
+    )?
+    let verb: str = if forced { "force-started" } else { "started" }
+    realm.shared.tax.add_log(
+        mut tx, e.guild_id, "expedition_started", "Tier ${e.tier} expedition $verb with ${party.len()} members",
+        .Some(.Object([("expeditionId", .Text(e.id.clone()))])),
+    )?
+    realm.parts.rounds.orders.step(mut tx, realm.parts.rounds.orders.run(e.id), e.round_number)?
+}
+
+fn abandon(
+    mut tx: realm.works.Tx, e: realm.rows.guilds.guild_expeditions.GuildExpedition,
+    party: [realm.rows.guilds.guild_expedition_members.GuildExpeditionMember],
+) -> realm.works.Done
+    needs { realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    realm.parts.rounds.raid_stats.clear(mut tx, e)?
+    let logs = array(e.expedition_attempt_logs)
+    let participants: Vec<realm.json.Json> = []
+    for m in party {
+        participants.push(.Object([
+            ("playerId", .Text(m.player_id.clone())), ("totalDamage", .Number(m.total_damage.to_f64())),
+            ("totalHealing", .Number(m.total_healing.to_f64())),
+        ]))
+    }
+    logs.push(.Object([
+        ("attempt", .Number(e.wipe_count.saturating_add(1).to_f64())),
+        ("roomReached", .Number(e.current_room.to_f64())), ("roundLogs", .List(array(e.round_summaries))),
+        ("participants", .List(move participants)), ("abandoned", .Flag(true)),
+    ]))
+    let now = tx.now
+    let _ = tx.ask(
+        "UPDATE guild_expeditions SET status='failed',expedition_attempt_logs=$2::jsonb,next_round_at=NULL,\n        completed_at=TIMESTAMP 'epoch'+$3::bigint*INTERVAL '1 ms' WHERE id=$1::text",
+        [.Some(e.id.clone()), .Some(realm.parts.encode(.List(move logs))), .Some("$now")],
+    )?
+    realm.shared.tax.add_log(
+        mut tx, e.guild_id, "expedition_failed", "Expedition abandoned by officer",
+        .Some(.Object([("expeditionId", .Text(e.id.clone()))])),
+    )?
+    cooldown(mut tx, e, party)?
+    realm.parts.rounds.orders.step(mut tx, realm.parts.rounds.orders.run(e.id), e.round_number)?
+    realm.parts.json(200, .Object([("data", .Object([("success", .Flag(true))]))]))
+}
+
+fn realm.parts.rounds.Rounds.authority(
+    me: realm.parts.rounds.Rounds, mut tx: realm.works.Tx,
+    e: realm.rows.guilds.guild_expeditions.GuildExpedition,
+) -> Option<realm.works.Done> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT role FROM guild_members WHERE player_id=$1::text AND guild_id=$2::text",
+        [.Some(me.player.clone()), .Some(e.guild_id.clone())],
+    )?
+    let .Some(row) = rows.get(0) else { return .Some(me.r#fail(403, "NOT_IN_GUILD", "Not in this guild")) }
+    if realm.rows.common.text(row, 0)? == .Some("member") {
+        return .Some(me.r#fail(403, "INSUFFICIENT_ROLE", "Officer or leader role required"))
+    }
+    .None
+}
+
+fn realm.parts.rounds.Rounds.command(
+    me: realm.parts.rounds.Rounds, mut tx: realm.works.Tx, id: str, cmd: Command,
+) -> realm.works.Done
+    needs { realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Clock, std.sys.Random } fails { realm.works.Fault } {
+    let found = find(mut tx, id)?
+    if (cmd is .Start && (match found {
+        .Some(e) => e.status != "recruiting"
+        .None => true
+    })) { return me.r#fail(400, "NOT_RECRUITING", "Expedition is not in recruiting phase") }
+    let .Some(e) = move found else { return me.absent() }
+    let party = members(mut tx, id)?
+    if (std.slice.any(party, { m => !tx.players.contains(m.player_id) })) { fail .Replan }
+    if cmd is .Start | .Abandon {
+        if me.authority(mut tx, e)? is .Some(error) { return error.clone() }
+        if cmd is .Abandon {
+            if !(e.status is "recruiting" | "in_progress") {
+                return me.r#fail(400, "NOT_ACTIVE", "Expedition is not active")
+            }
+            return abandon(mut tx, e, party)?
+        }
+        if party.is_empty() { return me.r#fail(400, "NO_PARTICIPANTS", "No participants signed up") }
+        start(mut tx, e, party, true)?
+        return realm.parts.json(200, .Object([("success", .Flag(true)), ("message", .Text("Expedition started"))]))
+    }
+    if cmd is .Signup { return me.join(mut tx, e, party)? }
+    if e.status != "in_progress" {
+        return me.r#fail(400, "NOT_IN_PROGRESS", "Expedition is not in progress")
+    }
+    if cmd is .Recover && e.round_number > 0 {
+        return me.r#fail(400, "ROOM_IN_PROGRESS", "Can only recover between rooms")
+    }
+    let .Some(at) = party.find_index({ m => m.player_id == me.player }) else { return me.r#fail(400, "NOT_A_MEMBER", "Not a member of this expedition") }
+    if cmd is .Recover { return me.revive(mut tx, mut party[at])? }
+    if party[at].is_knocked_out {
+        return me.r#fail(400, "KNOCKED_OUT", "Cannot perform action while knocked out")
+    }
+    if cmd is .Heal(target) {
+        if target is .Some(pid) {
+            let hit: Option<view realm.rows.guilds.guild_expedition_members.GuildExpeditionMember> = for m in party { if m.player_id == pid { break .Some(m) } } else { .None }
+            let .Some(patient) = hit else {
+                return me.r#fail(400, "INVALID_HEAL_TARGET", "Target player is not a member of this expedition")
+            }
+            if patient.is_knocked_out || patient.current_hp <= 0 {
+                return me.r#fail(400, "TARGET_KNOCKED_OUT", "Cannot target a knocked out player")
+            }
+        }
+        let _ = tx.ask(
+            "UPDATE guild_expedition_members SET heal_target_player_id=$3::text WHERE expedition_id=$1::text AND player_id=$2::text",
+            [.Some(id.clone()), .Some(me.player.clone()), target.clone()],
+        )?
+        return realm.parts.json(200, .Object([("data", .Object([("success", .Flag(true))]))]))
+    }
+    let .Target(target) = cmd else { fail .BadRow }
+    if target is .Some(enemy) {
+        let rooms = array(.Some(e.room_definitions.clone()))
+        let .Some(room) = rooms.get_view(e.current_room.to_u64()) else { return me.r#fail(400, "NO_ROOM", "No current room") }
+        if (!std.slice.any(mobs(room), { m => (match m.get("id") { .Some(.Text(s)) if s == enemy => true, _ => false }) && alive(m) })) {
+            return me.r#fail(400, "INVALID_TARGET", "Target mob not found or dead")
+        }
+    }
+    let _ = tx.ask(
+        "UPDATE guild_expedition_members SET target_mob_id=$3::text WHERE expedition_id=$1::text AND player_id=$2::text",
+        [.Some(id.clone()), .Some(me.player.clone()), target.clone()],
+    )?
+    realm.parts.json(200, .Object([("success", .Flag(true))]))
+}
+
+fn realm.parts.rounds.Rounds.join(
+    me: realm.parts.rounds.Rounds, mut tx: realm.works.Tx,
+    e: realm.rows.guilds.guild_expeditions.GuildExpedition,
+    party: [realm.rows.guilds.guild_expedition_members.GuildExpeditionMember],
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    if e.status != "recruiting" {
+        return me.r#fail(400, "NOT_RECRUITING", "Expedition is not recruiting")
+    }
+    if realm.shared.tax.guild_id(mut tx, me.player)? != .Some(e.guild_id.clone()) {
+        return me.r#fail(400, "WRONG_GUILD", "You are not in this guild")
+    }
+    let players = tx.ask("SELECT username,character_level FROM players WHERE id=$1::text", [.Some(me.player.clone())])?
+    let .Some(row) = players.get(0) else { return me.r#fail(404, "NOT_FOUND", "Player not found") }
+    let name = realm.rows.common.text(row, 0)? ?? fail .BadRow
+    let minimum = realm.raids.least_level(e.tier.to_u32())
+    if (realm.rows.common.int(row, 1)? ?? fail .BadRow) < minimum.to_i32() {
+        return me.r#fail(400, "LEVEL_TOO_LOW", "Character level $minimum required for tier ${e.tier}")
+    }
+    if (std.slice.any(party, { m => m.player_id == me.player })) {
+        return me.r#fail(400, "ALREADY_SIGNED_UP", "Already signed up for this expedition")
+    }
+    let hp = realm.shared.pools.hp(mut tx, me.player)? ?? fail .BadRow
+    if hp.recovering { return me.r#fail(400, "IS_RECOVERING", "Cannot sign up while recovering") }
+    if party.len() >= realm.shared.hand.raidfight.ROSTER {
+        return me.r#fail(409, "ROUND_FULL", "Expedition is full")
+    }
+    let (stamina, mana) = pools(mut tx, me.player)?
+    if realm.shared.pools.debit(mut tx, me.player, realm.raids.TURNS)? is .Err(error) {
+        return realm.parts.refused(error, me.request)
+    }
+    let m = realm.rows.common.create(
+        realm.rows.guilds.guild_expedition_members.GuildExpeditionMember {
+            expedition_id: e.id.clone(), player_id: me.player.clone(), current_hp: hp.max.to_i32(),
+            max_hp: hp.max.to_i32(), current_stamina: stamina, max_stamina: stamina, current_mana: mana,
+            max_mana: mana, ..realm.rows.guilds.guild_expedition_members.GuildExpeditionMember.default(),
+        },
+        mut tx, [],
+    )?
+    updated(mut tx, m, name, [.Resources])?
+}
+
+fn realm.parts.rounds.Rounds.revive(
+    me: realm.parts.rounds.Rounds, mut tx: realm.works.Tx,
+    mut m: realm.rows.guilds.guild_expedition_members.GuildExpeditionMember,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    if !m.is_knocked_out { return me.r#fail(400, "NOT_KNOCKED_OUT", "Not knocked out") }
+    let hp = realm.shared.pools.hp(mut tx, me.player)? ?? fail .BadRow
+    let names = tx.ask("SELECT username FROM players WHERE id=$1::text", [.Some(me.player.clone())])?
+    let name = realm.rows.common.text(names.get(0) ?? fail .BadRow, 0)? ?? fail .BadRow
+    if realm.shared.pools.debit(mut tx, me.player, 500)? is .Err(error) {
+        return realm.parts.refused(error, me.request)
+    }
+    m.is_knocked_out = false
+    m.current_hp = (hp.max.to_f64() * 0.3).floor().to_i32()
+    let _ = tx.ask(
+        "UPDATE guild_expedition_members SET is_knocked_out=false,current_hp=$2::integer WHERE id=$1::text",
+        [.Some(m.id.clone()), .Some("${m.current_hp}")],
+    )?
+    updated(mut tx, m, name, [.Hp, .Resources])?
+}

@@ -1,0 +1,229 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.api.text
+
+// The forms of texts that zod 3.25.76 knows, as far as the original asks for them.
+
+/// `[0-9a-f]` in groups of 8, 4, 4, 4 and 12. Any version counts.
+fn is_uuid(text: str) -> bool {
+    text.len() == 36 && ({
+        let found: bool = for i in 0..realm.carry.bytes(text).len() {
+            let byte = realm.carry.bytes(text)[i]
+            if !((match i {
+                8 | 13 | 18 | 23 => byte == '-'
+                _ => std.text.is_ascii_hexdigit(byte)
+            })) { break false }
+        } else { true }
+        found
+    })
+}
+
+/// `^(?!\.)(?!.*\.\.)([A-Z0-9_'+\-\.]*)[A-Z0-9_+-]@([A-Z0-9][A-Z0-9\-]*\.)+[A-Z]{2,}$` in either case
+fn is_email(text: str) -> bool {
+    let .Some((name, host)) = realm.carry.split_once(text, "@") else { return false }
+    let is_name = std.slice.all(realm.carry.bytes(name), { byte => std.text.is_ascii_alnum(byte) || realm.carry.contains(b"_'+-.", byte) }) && !name.is_empty() && !name.starts_with(".") && !name.ends_with(".") && !name.ends_with("'") && !name.contains("..")
+    let .Some((labels, last)) = realm.carry.rsplit_once(host, ".") else { return false }
+    is_name && ({
+        let found: bool = for label in std.text.split(labels, ".") {
+            if !((std.slice.all(realm.carry.bytes(label), { byte => std.text.is_ascii_alnum(byte) || byte == '-' }) && !label.is_empty() && !label.starts_with("-"))) { break false }
+        } else { true }
+        found
+    }) && last.len() >= 2 && std.slice.all(realm.carry.bytes(last), { byte => std.text.is_ascii_alpha(byte) })
+}
+
+/// A name of a player: `^[a-zA-Z0-9_]+$`
+fn is_name(text: str) -> bool {
+    !text.is_empty() && std.slice.all(realm.carry.bytes(text), { byte => std.text.is_ascii_alnum(byte) || byte == '_' })
+}
+
+/// The public name of a support ticket: `^SUP-[A-Z0-9]{1,16}$`
+fn is_ticket(text: str) -> bool {
+    match (try text.strip_prefix("SUP-")).ok() {
+        .Some(rest) => {
+            let x: u64 = rest.len()
+            x >= 1 && x <= 16 && std.slice.all(realm.carry.bytes(rest), { byte => std.text.is_ascii_upper(byte) || std.text.is_ascii_digit(byte) })
+        }
+        .None => false
+    }
+}
+
+/// Support metadata uses an absolute URL. It is stored as supplied and never fetched.
+/// Non-special schemes such as mailto and data can have opaque paths with no authority.
+fn is_url(text: str) -> bool {
+    let clean: str = ""
+    for c in realm.carry.trim_matches(text, { c => c <= ' ' }).chars() { if !(c is '\t' | '\n' | '\r') { clean.push_char(c) } }
+    let .Some((scheme, rest)) = realm.carry.split_once(clean, ":") else { return false }
+    if (!(realm.carry.first(realm.carry.bytes(scheme)) is .Some(b) && std.text.is_ascii_alpha(b)) || !std.slice.all(realm.carry.bytes(scheme), { b => std.text.is_ascii_alnum(b) || realm.carry.contains(b"+-.", b) })) {
+        return false
+    }
+    let scheme = std.text.ascii_lower_str(scheme)
+    let special = scheme is "http" | "https" | "ws" | "wss" | "ftp"
+    let after: str = if special {
+        realm.carry.trim_start_matches(rest, { c => c == '/' || c == '\\' && (special || scheme == "file") })
+    } else if (try rest.strip_prefix("//")).ok() is .Some(after) { after.clone() } else { return true }
+    let authority = realm.carry.first(realm.carry.split_where(after, { c => c == '/' || c == '\\' && (special || scheme == "file") || c == '?' || c == '#' })).cloned() ?? ""
+    if authority.is_empty() { return !special }
+    let host_port: str = match realm.carry.rsplit_once(authority, "@") {
+        .Some((_, tail)) => tail.clone()
+        .None => authority.clone()
+    }
+    if scheme == "file" && (authority.contains("@") || host_port.ends_with(":")) { return false }
+    if (try host_port.strip_prefix("[")).ok() is .Some(raw) {
+        let .Some((host, suffix)) = realm.carry.split_once(raw, "]") else { return false }
+        return ipv6(host) && (suffix.is_empty() || (try suffix.strip_prefix(":")).ok() is .Some(x) && port(x))
+    }
+    let host: str = match realm.carry.rsplit_once(host_port, ":") {
+        .Some((host, value)) if scheme != "file" && port(value) => host.clone()
+        .Some(_) => return false
+        .None => host_port.clone()
+    }
+    if (host.is_empty() || std.slice.any(realm.carry.bytes(host), { b => realm.carry.contains(b"\x00 <>[\\]^|:", b) })) {
+        return false
+    }
+    if special || scheme == "file" { return domain(host) }
+    true
+}
+
+fn port(s: str) -> bool { s.is_empty() || number(s) is .Some(n) && n <= 65535 }
+
+fn domain(host: str) -> bool {
+    let decoded: Vec<u8> = []
+    let items: Vec<u8> = [x for x in realm.carry.bytes(host)]
+    let bytes = realm.carry.walk(move items)
+    while bytes.next() is .Some(b) {
+        let byte: u8 = if b == '%' {
+            let (.Some(hi), .Some(lo)) = (bytes.next(), bytes.next()) else { return false }
+            let .Ok(digits) = try std.text.from_utf8_slice([hi, lo]) else { return false }
+            let .Ok(value) = try realm.carry.parse_u8_radix(digits, 16) else { return false }
+            value
+        } else { b }
+        if byte <= 32 || byte == 127 || realm.carry.contains(b"#%/:<>?@[\\]^|", byte) { return false }
+        decoded.push(byte)
+    }
+    let .Ok(text) = try std.text.from_utf8_slice(decoded) else { return false }
+    let host = text.strip_suffix(".") ?? text.clone()
+    let last = realm.carry.first(realm.carry.rsplit(host, ".")).cloned() ?? ""
+    if (last.is_empty() || !std.slice.all(realm.carry.bytes(last), { b => std.text.is_ascii_digit(b) }) && hexadecimal(last).is_none()) {
+        return true
+    }
+    // Numeric hosts may use one to four components, with the last one filling the remaining octets.
+    let list: Vec<str> = [it.clone() for it in realm.carry.rsplit(host, ".")]
+    let parts = realm.carry.walk(move list)
+    let .Some(value) = match parts.next() {
+        .Some(item) => match ip_part(item) {
+            .Some(x2) => Option<u32>.Some(x2)
+            .None => Option<u32>.None
+        }
+        .None => Option<u32>.None
+    } else { return false }
+    let limit = std.u32.MAX
+    while parts.next() is .Some(part) {
+        if limit <= 255 || !(ip_part(part) is .Some(v) && v <= 255) { return false }
+        limit /= 256
+    }
+    value <= limit
+}
+
+fn hexadecimal(text: str) -> Option<str> {
+    let digits = (match (try text.strip_prefix("0x")).ok() {
+        .Some(x) => Option<str>.Some(x.clone())
+        .None => (try text.strip_prefix("0X")).ok()
+    })?
+    if (std.slice.all(realm.carry.bytes(digits), { b => std.text.is_ascii_hexdigit(b) })) {
+        .Some(digits.clone())
+    } else {
+        .None
+    }
+}
+
+fn ip_part(text: str) -> Option<u32> {
+    if hexadecimal(text) is .Some(hex) {
+        if hex.is_empty() { .Some(0) } else {
+            (try realm.carry.parse_u32_radix(hex, 16)).ok()
+        }
+    } else if text.len() > 1 && text.starts_with("0") {
+        (try realm.carry.parse_u32_radix(text, 8)).ok()
+    } else { number(text) }
+}
+
+fn number(text: str) -> Option<u32> {
+    if (std.slice.all(realm.carry.bytes(text), { byte => std.text.is_ascii_digit(byte) })) {
+        (try realm.carry.parse_u32(text)).ok()
+    } else {
+        .None
+    }
+}
+
+/// A day that exists, `T`, hours and minutes, perhaps seconds and their fraction, and `Z`.
+fn is_date_time(text: str) -> bool {
+    realm.carry.now<Option<bool>>({ =>
+        let (day, time) = realm.carry.split_once((try text.strip_suffix("Z")).ok()?, "T")?
+        let list = (try {
+            let out = std.text.split(day, "-")
+            realm.carry.exactly(move out, 3)?
+        }).ok()?
+        let year = list[0]
+        let month = list[1]
+        let day = list[2]
+        if (year.len(), month.len(), day.len()) != (4, 2, 2) { return .None }
+        let year = number(year)?
+        let month = number(month)?
+        let day = number(day)?
+        let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+        let days: u32 = match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
+            4 | 6 | 9 | 11 => 30
+            2 if is_leap => 29
+            2 => 28
+            _ => return .None
+        }
+        let (clock, fraction): (str, Option<str>) = match realm.carry.split_once(time, ".") {
+            .Some((clock, fraction)) => (clock.clone(), .Some(fraction.clone()))
+            .None => (time.clone(), .None)
+        }
+        let parts = std.text.split(clock, ":")
+        let is_clock = (parts.len() == 3 || parts.len() == 2 && fraction.is_none()) && std.slice.all(parts, { part => part.len() == 2 }) && number(realm.carry.first(parts)?.to_owned())? < 24 && number(parts.get_view(1)?.to_owned())? < 60 && (parts.len() == 2 || number(parts.get_view(2)?.to_owned())? < 60)
+        let is_fraction = match fraction {
+            .Some(digits) => {
+                !digits.is_empty() && std.slice.all(realm.carry.bytes(digits), { byte => std.text.is_ascii_digit(byte) })
+            }
+            .None => true
+        }
+        .Some(day >= 1 && day <= days && is_clock && is_fraction)
+    }) ?? false
+}
+
+/// What JavaScript's `trim` takes away: also U+FEFF, but not U+0085.
+fn trimmed(text: str) -> str {
+    realm.carry.trim_matches(text, { letter =>
+        match letter {
+            '' => false
+            '﻿' => true
+            _ => std.text.is_whitespace(letter)
+        }
+    })
+}
+
+// By hand, from tools/carry/by_hand.
+
+/// Groups of up to four hexadecimal digits. The last two may be an address of four numbers, and `::` stands once for
+/// the groups that are missing.
+fn ipv6(host: str) -> bool {
+    let count: u64 = 0
+    for part in std.text.split(host, ":") {
+        if part.is_empty() { continue }
+        if part.contains(".") {
+            let octets = std.text.split(part, ".")
+            if (!host.ends_with(part) || octets.len() != 4 || !octets.all({ o => octet(o) })) { return false }
+            count += 2
+        } else if (part.len() <= 4 && std.slice.all(realm.carry.bytes(part), { b => std.text.is_ascii_hexdigit(b) })) {
+            count += 1
+        } else { return false }
+    }
+    if host.starts_with(":") && !host.starts_with("::") || host.ends_with(":") && !host.ends_with("::") { return false }
+    match realm.carry.split_once(host, "::") {
+        .Some((_, tail)) => count < 8 && !tail.contains("::") && !tail.starts_with(":")
+        .None => count == 8
+    }
+}
+
+fn octet(text: str) -> bool { number(text) is .Some(n) && n <= 255 && (text == "0" || !text.starts_with("0")) }

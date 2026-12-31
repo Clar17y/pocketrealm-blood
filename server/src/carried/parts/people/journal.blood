@@ -1,0 +1,88 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.people.journal
+
+/// What the attacker's actions dealt or cost, by skill. A wound that goes on counts for the skill that dealt it last.
+fn totals(f: realm.shared.hand.pvp.fight.Fight, weapon_skill: str, cost: bool) -> realm.json.Json {
+    let sums: [u32; 3] = [0; 3]
+    let wounds: Vec<(str, u64)> = []
+    for e in f.log {
+        if e.defender || e.kind == .Fall { continue }
+        let wound: Option<str> = match e.applied {
+            .Some(a) => if a.defender { .Some(a.effect.name.clone()) } else { .None }
+            .None => .None
+        }
+        let (index, n): (u64, u32) = if e.kind == .Harm {
+            let found: Option<(str, u64)> = for i in 0..wounds.len() {
+                let name = wounds[wounds.len() - 1 - i].0
+                if Option<str>.Some(name.clone()) == wound { break .Some(wounds[wounds.len() - 1 - i].clone()) }
+            } else { .None }
+            let .Some((_, index)) = found else { continue }
+            (index, if cost { 0 } else { e.damage })
+        } else {
+            let .Some(action) = realm.rotations.data.action(e.action) else { continue }
+            let skill: str = if action.scaling == "weapon" { weapon_skill.clone() } else { action.scaling.clone() }
+            let index: u64 = match skill {
+                "melee" => 0
+                "ranged" => 1
+                "magic" => 2
+                _ => continue
+            }
+            if wound is .Some(name) { wounds.push((name.clone(), index)) }
+            (index, if cost {
+                action.stamina.saturating_add(action.mana)
+            } else { e.damage })
+        }
+        if index < sums.len() { sums[index] = sums[index].saturating_add(n) }
+    }
+    let melee = sums[0]
+    let ranged = sums[1]
+    let magic = sums[2]
+    .Object([("melee", .Number(melee.to_f64())), ("ranged", .Number(ranged.to_f64())), ("magic", .Number(magic.to_f64()))])
+}
+
+fn render(
+    f: realm.shared.hand.pvp.fight.Fight, a: realm.shared.hand.pvp.fight.Fighter,
+    b: realm.shared.hand.pvp.fight.Fighter, who: str, target: str, weapon_skill: str,
+    spar: Option<[u32; 3]>,
+) -> realm.json.Json fails { realm.works.Fault } {
+    let log = realm.shared.arena.entries(f, who, target)?
+    let outcome: str = match f.outcome {
+        realm.shared.hand.pvp.WIN => "victory"
+        realm.shared.hand.pvp.LOSS => "defeat"
+        _ => "draw"
+    }
+    if spar is .Some(items) {
+        let hp = items[0]
+        let stamina = items[1]
+        let mana = items[2]
+        return .Object([
+            ("outcome", .Text(outcome.clone())), ("combatantAMaxHp", .Number(a.hp.to_f64())),
+            ("combatantBMaxHp", .Number(b.hp.to_f64())), ("combatantAMaxStamina", .Number(a.stamina.to_f64())),
+            ("combatantBMaxStamina", .Number(b.stamina.to_f64())), ("combatantAMaxMana", .Number(a.mana.to_f64())),
+            ("combatantBMaxMana", .Number(b.mana.to_f64())), ("attackerStartHp", .Number(hp.to_f64())),
+            ("attackerStartStamina", .Number(stamina.to_f64())), ("attackerStartMana", .Number(mana.to_f64())),
+            ("log", log),
+        ])
+    }
+    let left = f.hp[0]
+    let right = f.hp[1]
+    let stamina = f.stamina[0]
+    let energy = f.stamina[1]
+    let mana = f.mana[0]
+    let magic = f.mana[1]
+    .Object([
+        ("outcome", .Text(outcome.clone())), ("log", log), ("combatantAMaxHp", .Number(a.hp.to_f64())),
+        ("combatantBMaxHp", .Number(b.hp.to_f64())), ("combatantAHpRemaining", .Number(left.to_f64())),
+        ("combatantBHpRemaining", .Number(right.to_f64())),
+        ("combatantAMaxStamina", .Number(a.stamina.to_f64())),
+        ("combatantBMaxStamina", .Number(b.stamina.to_f64())),
+        ("combatantAStaminaRemaining", .Number(std.f64.from_bits(stamina.to_bits()))),
+        ("combatantBStaminaRemaining", .Number(std.f64.from_bits(energy.to_bits()))),
+        ("combatantAMaxMana", .Number(a.mana.to_f64())), ("combatantBMaxMana", .Number(b.mana.to_f64())),
+        ("combatantAManaRemaining", .Number(std.f64.from_bits(mana.to_bits()))),
+        ("combatantBManaRemaining", .Number(std.f64.from_bits(magic.to_bits()))),
+        ("potionsConsumed", .List([])), ("totalRounds", .Number(f.rounds.to_f64())),
+        ("damageByScalingStat", totals(f, weapon_skill, false)),
+        ("resourceCostByScalingStat", totals(f, weapon_skill, true)),
+    ])
+}

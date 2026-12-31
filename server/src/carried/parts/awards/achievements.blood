@@ -1,0 +1,244 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.awards.achievements
+
+fn find_badge(id: str) -> Option<realm.badges.Definition> {
+    for index in 0..realm.badges.data.COUNT {
+        if realm.badges.data.definition(index) is .Some(def) {
+            if def.id == id { return .Some(def.clone()) }
+        }
+    }
+    .None
+}
+
+fn family_reward_item(def: realm.badges.Definition) -> Option<str> {
+    if def.item == 0 { return .None }
+    match realm.shared.progress.stats.metric_family_key(def.metric)? {
+        "vermin" => .Some("achievement_vermin_gloves")
+        "spiders" => .Some("achievement_spiders_boots")
+        "boars" => .Some("achievement_boars_chest")
+        "wolves" => .Some("achievement_wolves_chest")
+        "bandits" => .Some("achievement_bandits_weapon")
+        "treants" => .Some("achievement_treants_shield")
+        "spirits" => .Some("achievement_spirits_charm")
+        "fae" => .Some("achievement_fae_ring")
+        "bats" => .Some("achievement_bats_helm")
+        "goblins" => .Some("achievement_goblins_helm")
+        "golems" => .Some("achievement_golems_charm")
+        "crawlers" => .Some("achievement_crawlers_legs")
+        "harpies" => .Some("achievement_harpies_boots")
+        "undead" => .Some("achievement_undead_gloves")
+        "swampBeasts" => .Some("achievement_swampBeasts_belt")
+        "witches" => .Some("achievement_witches_helm")
+        "elementals" => .Some("achievement_elementals_neck")
+        "serpents" => .Some("achievement_serpents_ring")
+        "abominations" => .Some("achievement_abominations_chest")
+        _ => .None
+    }
+}
+
+fn rewards_json(def: realm.badges.Definition) -> Vec<realm.json.Json> {
+    let out: Vec<realm.json.Json> = []
+    if def.points > 0 {
+        out.push(.Object([("type", .Text("attribute_points")), ("amount", .Number(def.points.to_f64()))]))
+    }
+    if def.turns > 0 {
+        out.push(.Object([("type", .Text("turns")), ("amount", .Number(def.turns.to_f64()))]))
+    }
+    if family_reward_item(def) is .Some(template_id) {
+        out.push(.Object([("type", .Text("item")), ("amount", .Number(1.0)), ("itemTemplateId", .Text(template_id.clone()))]))
+    }
+    out
+}
+
+fn realm.parts.awards.Awards.achievements_list(
+    me: realm.parts.awards.Awards, mut tx: realm.works.Tx,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let player = me.player()?
+    let values = realm.shared.progress.stats.resolve_all_values(mut tx, player)?
+    let rows = tx.ask(
+        "SELECT achievement_id,(extract(epoch FROM unlocked_at)*1000)::bigint,reward_claimed FROM player_achievements WHERE player_id=$1::text",
+        [.Some(player.clone())],
+    )?
+    let unlocked_map: realm.carry.TreeMap<str, (i64, bool)> = realm.carry.TreeMap.new()
+    for row in rows.list {
+        let aid = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        let at = realm.rows.common.ms(row, 1)? ?? fail .BadRow
+        let claimed = realm.rows.common.flag(row, 2)? ?? fail .BadRow
+        let _ = unlocked_map.insert(move aid, (at, claimed))
+    }
+
+    let list: Vec<realm.json.Json> = []
+    let unclaimed_count: u32 = 0
+
+    for index in 0..realm.badges.data.COUNT {
+        let .Some(def) = realm.badges.data.definition(index) else { continue }
+        let entry = unlocked_map.get(def.id).cloned()
+        let is_unlocked = entry.is_some()
+        if entry is .Some((_, claimed)) {
+            if !claimed && realm.badges.has_reward(def) { unclaimed_count = unclaimed_count.saturating_add(1) }
+        }
+
+        let shown = realm.badges.visible(def, is_unlocked)
+        let progress = realm.badges.progress(def, values)
+
+        let item: realm.json.Json = .Object([
+            ("id", .Text(def.id.clone())), ("category", .Text(def.category.clone())),
+            ("title", .Text(shown.title.clone())), ("description", .Text(shown.description.clone())),
+        ])
+        if !shown.flavor.is_empty() {
+            realm.parts.awards.append(mut item, "flavorText", .Text(shown.flavor.clone()))
+        }
+        if !shown.honor.is_empty() {
+            realm.parts.awards.append(mut item, "titleReward", .Text(shown.honor.clone()))
+        }
+        if !shown.style.is_empty() {
+            realm.parts.awards.append(mut item, "titleStyle", .Text(shown.style.clone()))
+        }
+        realm.parts.awards.append(mut item, "threshold", .Number(def.threshold.to_f64()))
+        if def.secret { realm.parts.awards.append(mut item, "secret", .Flag(true)) }
+        if def.tier > 0 { realm.parts.awards.append(mut item, "tier", .Number(def.tier.to_f64())) }
+        if realm.shared.progress.stats.metric_stat_key(def.metric) is .Some(sk) {
+            realm.parts.awards.append(mut item, "statKey", .Text(sk.clone()))
+        }
+        if realm.shared.progress.stats.metric_family_key(def.metric) is .Some(fk) {
+            realm.parts.awards.append(mut item, "familyKey", .Text(fk.clone()))
+        }
+        realm.parts.awards.append(mut item, "progress", .Number(progress.to_f64()))
+        realm.parts.awards.append(mut item, "unlocked", .Flag(is_unlocked))
+        if entry is .Some((at, claimed)) {
+            realm.parts.awards.append(mut item, "unlockedAt", .Text(realm.online.turns.iso_ms(at)?))
+            realm.parts.awards.append(mut item, "rewardClaimed", .Flag(claimed))
+        }
+        if realm.badges.has_reward(def) {
+            realm.parts.awards.append(mut item, "rewards", .List(rewards_json(def)))
+        }
+        list.push(move item)
+    }
+
+    realm.parts.json(
+        200,
+        .Object([("achievements", .List(move list)), ("unclaimedCount", .Number(unclaimed_count.to_f64()))]),
+    )
+}
+
+fn realm.parts.awards.Awards.achievements_unclaimed(
+    me: realm.parts.awards.Awards, mut tx: realm.works.Tx,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let player = me.player()?
+    let rows = tx.ask(
+        "SELECT achievement_id FROM player_achievements WHERE player_id=$1::text AND reward_claimed=false",
+        [.Some(player.clone())],
+    )?
+    let count: u32 = 0
+    for row in rows.list {
+        let aid = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        if find_badge(aid) is .Some(def) && realm.badges.has_reward(def) { count = count.saturating_add(1) }
+    }
+    realm.parts.json(200, .Object([("unclaimedCount", .Number(count.to_f64()))]))
+}
+
+fn realm.parts.awards.Awards.achievement_claim(
+    me: realm.parts.awards.Awards, mut tx: realm.works.Tx, achievement_id: str,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let player = me.player()?
+    let .Some(def) = find_badge(achievement_id) else { return me.error(404, "NOT_FOUND", "Unknown achievement") }
+    let found = tx.ask(
+        "SELECT reward_claimed FROM player_achievements WHERE player_id=$1::text AND achievement_id=$2::text",
+        [.Some(player.clone()), .Some(achievement_id.clone())],
+    )?
+    let .Some(row) = found.get(0) else { return me.error(400, "NOT_UNLOCKED", "Achievement not unlocked") }
+    if realm.rows.common.flag(row, 0)? == .Some(true) {
+        return me.error(400, "ALREADY_CLAIMED", "Reward already claimed")
+    }
+
+    let updated = tx.ask(
+        "UPDATE player_achievements SET reward_claimed=true WHERE player_id=$1::text AND achievement_id=$2::text AND reward_claimed=false",
+        [.Some(player.clone()), .Some(achievement_id.clone())],
+    )?
+    if updated.rows_affected() != .Some(1) {
+        return me.error(400, "ALREADY_CLAIMED", "Reward already claimed")
+    }
+
+    if def.points > 0 {
+        let pts = realm.carry.u32_to_i32(def.points) ?? fail .BadRow
+        let _ = tx.ask(
+            "UPDATE players SET attribute_points=attribute_points+$2::integer WHERE id=$1::text",
+            [.Some(player.clone()), .Some("$pts")],
+        )?
+    }
+    if def.turns > 0 {
+        match realm.online.turns.change(mut tx, player, def.turns, true)? {
+            .Saved(_) => ()
+            .Missing => return me.error(404, "NOT_FOUND", "Turn bank not found")
+            .Invalid | .Insufficient => fail .BadRow
+        }
+    }
+    if def.item > 0 {
+        let .Some(template_id) = family_reward_item(def) else {
+            return me.error(500, "INVALID_REWARD", "Achievement reward has no item template")
+        }
+        let tpl = tx.ask("SELECT id FROM item_templates WHERE id=$1::text", [.Some(template_id.clone())])?
+        if tpl.get(0).is_none() {
+            let msg = "Item template $template_id not found"
+            return me.error(500, "INVALID_REWARD", msg)
+        }
+        let _ = realm.rows.common.create(
+            realm.rows.items.items.Item {
+                owner_id: player.clone(), template_id: template_id.clone(), rarity: "legendary", quantity: 1,
+                ..realm.rows.items.items.Item.default(),
+            },
+            mut tx, [realm.rows.items.items.RARITY.clone(), realm.rows.items.items.QUANTITY.clone()],
+        )?
+    }
+
+    realm.parts.json(200, .Object([("success", .Flag(true)), ("rewards", .List(rewards_json(def)))]))
+}
+
+fn realm.parts.awards.Awards.title_get(
+    me: realm.parts.awards.Awards, mut tx: realm.works.Tx,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let player = me.player()?
+    let rows = tx.ask("SELECT active_title FROM players WHERE id=$1::text", [.Some(player.clone())])?
+    let active: Option<str> = match rows.get(0) {
+        .Some(row) => realm.rows.common.text(row, 0)?
+        .None => .None
+    }
+    realm.parts.json(
+        200,
+        .Object([("activeTitle", match move active {
+            .Some(x) => .Text(move x)
+            .None => .Null
+        })]),
+    )
+}
+
+fn realm.parts.awards.Awards.title_set(
+    me: realm.parts.awards.Awards, mut tx: realm.works.Tx, achievement_id: Option<str>,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let player = me.player()?
+    if (match achievement_id {
+        .Some(s) => if !s.is_empty() { Option<str>.Some(s.clone()) } else { Option<str>.None }
+        .None => Option<str>.None
+    }) is .Some(aid) {
+        let has_title = find_badge(aid) is .Some(d) && !d.honor.is_empty()
+        if !has_title { return me.error(400, "NO_TITLE_REWARD", "Achievement has no title reward") }
+        let unlocked = tx.ask(
+            "SELECT 1 FROM player_achievements WHERE player_id=$1::text AND achievement_id=$2::text",
+            [.Some(player.clone()), .Some(aid.clone())],
+        )?
+        if unlocked.get(0).is_none() { return me.error(400, "NOT_UNLOCKED", "Achievement not unlocked") }
+    }
+    let changed = tx.ask(
+        "UPDATE players SET active_title=$2::text WHERE id=$1::text",
+        [.Some(player.clone()), achievement_id.clone()],
+    )?
+    if changed.rows_affected() != .Some(1) { fail .BadRow }
+    realm.parts.json(
+        200,
+        .Object([("activeTitle", match achievement_id {
+            .Some(x) => .Text(x.clone())
+            .None => .Null
+        })]),
+    )
+}

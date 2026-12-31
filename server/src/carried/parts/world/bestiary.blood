@@ -1,0 +1,320 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.world.bestiary
+
+enum Book { Monsters, Bosses, Expeditions }
+
+fn rotation(name: str, limit: u32) -> Option<(u32, Vec<realm.json.Json>)> {
+    let entries: Vec<realm.json.Json> = []
+    if name == "Stone Colossus" {
+        let items = [
+            "Attack", "Attack", "Weaken", "Attack", "Earthquake", "Attack", "Heal", "Magic Attack", "Enrage",
+            "Attack", "Arcane Storm", "Rest",
+        ]
+        for index in 0..items.len() {
+            let action = items[index]
+            let round = index.to_u32().saturating_add(1)
+            {
+                let area = round is 3 | 5 | 11
+                let telegraphed = round is 5 | 11
+                {
+                    if round <= limit {
+                        let mode: str = if area { "aoe" } else { "single_target" }
+                        entries.push(.Object([
+                            ("round", .Number(round.to_f64())), ("actionName", .Text(action.clone())),
+                            ("targetMode", .Text(mode.clone())), ("isTelegraphed", .Flag(telegraphed)),
+                        ]))
+                    }
+                }
+                ()
+            }
+        }
+        return .Some((12, move entries))
+    }
+    let boss: u32 = match name {
+        "Alpha Wolf" => 0
+        "Ancient Spirit" => 1
+        _ => return .None
+    }
+    for round in 1..=realm.vex.bosses.ROUNDS {
+        let a = realm.vex.bosses.action(boss, round)?
+        {
+            let area = a.area
+            let telegraphed = a.telegraphed
+            {
+                if round <= limit {
+                    let mode: str = if area { "aoe" } else { "single_target" }
+                    entries.push(.Object([
+                        ("round", .Number(round.to_f64())), ("actionName", .Text(a.name.clone())),
+                        ("targetMode", .Text(mode.clone())), ("isTelegraphed", .Flag(telegraphed)),
+                    ]))
+                }
+            }
+            ()
+        }
+    }
+    .Some((realm.vex.bosses.ROUNDS, move entries))
+}
+
+fn bosses(mut tx: realm.works.Tx, player: str) -> realm.json.Json
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let wins: realm.carry.TreeMap<str, (realm.carry.TreeSet<str>, i32)> = realm.carry.TreeMap.new()
+    for r in (tx.ask(
+        "SELECT b.mob_template_id,b.id,b.base_hp FROM boss_participants p\n        JOIN boss_encounters b ON b.id=p.encounter_id WHERE p.player_id=$1::text AND b.status='defeated'",
+        [.Some(player.clone())],
+    )?).list {
+        let at = wins.slot(realm.parts.world.string(r, 0)?, (realm.carry.TreeSet.new(), realm.parts.world.integer(r, 2)?))
+        let _ = wins.vals[at].0.insert(realm.parts.world.string(r, 1)?)
+    }
+    let bosses: Vec<realm.json.Json> = []
+    for row in (tx.ask("${realm.rows.world.mob_templates.TABLE.select()} WHERE is_boss", [])?).list {
+        let mob = realm.rows.world.mob_templates.MobTemplate.read(row)?
+        let won = wins.get(mob.id).cloned()
+        let count: u32 = match won {
+            .Some(p) => p.0.items.len().to_u32()
+            .None => 0
+        }
+        let page = realm.vex.page(count)
+        let stats: Option<realm.json.Json> = if page.stats {
+            .Some(.Object([("accuracy", .Number(mob.accuracy.to_f64())), ("defence", .Number(mob.defence.to_f64()))]))
+        } else { .None }
+        let hp: i32 = match won {
+            .Some(p) => p.1
+            .None => mob.boss_base_hp ?? mob.hp
+        }
+        let actions: Option<realm.json.Json> = if page.rotation {
+            match rotation(mob.name, std.u32.MAX) {
+                .Some(p) => .Some(.List(move p.1))
+                .None => .None
+            }
+        } else { .None }
+        bosses.push(.Object([
+            ("bossTemplateId", .Text(move mob.id)), ("name", .Text(move mob.name)),
+            ("defeatCount", .Number(count.to_f64())),
+            ("hpPerParticipant", match (if page.health { Option<f64>.Some(hp.to_f64()) } else { Option<f64>.None }) {
+                .Some(x) => .Number(x)
+                .None => .Null
+            }),
+            ("stats", move stats ?? .Null), ("rotation", move actions ?? .Null),
+        ]))
+    }
+    .Object([("bosses", .List(move bosses))])
+}
+
+fn expeditions(mut tx: realm.works.Tx, player: str) -> realm.json.Json
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let kills: realm.carry.TreeMap<str, i32> = realm.carry.TreeMap.new()
+    let attempted: realm.carry.TreeSet<str> = realm.carry.TreeSet.new()
+    for row in (tx.ask(
+        "SELECT mob_template_id,theme,kill_count FROM player_expedition_bestiary WHERE player_id=$1::text",
+        [.Some(player.clone())],
+    )?).list {
+        let _ = kills.insert(realm.parts.world.string(row, 0)?, realm.parts.world.integer(row, 2)?)
+        let _ = attempted.insert(realm.parts.world.string(row, 1)?)
+    }
+    let themes: Vec<realm.json.Json> = []
+    for index in 0..realm.parts.world.themes.THEMES.len() {
+        let id = realm.parts.world.themes.THEMES[index]
+        let theme = index.to_u32()
+        let mobs: Vec<realm.json.Json> = []
+        for (member, role) in [
+            (0u32, "trash"), (1, "trash"), (2, "elite"), (3, "elite"), (6, "caster"), (5, "add"), (4, "mini_boss"),
+            (7, "final_boss"),
+        ] {
+            let enemy = realm.shared.hand.raidfight.enemy(theme, member) ?? fail .BadRow
+            let (key, actions) = realm.parts.world.themes.entry(theme, member) ?? fail .BadRow
+            let count = kills.get(key).cloned() ?? 0
+            let stats: Option<realm.json.Json> = if count >= 3 {
+                .Some(.Object([
+                    ("hp", .Number(enemy.cap.to_f64())), ("attack", .Number(enemy.accuracy.to_f64())),
+                    ("defence", .Number(enemy.defence.to_f64())),
+                ]))
+            } else { .None }
+            let reveal: Option<realm.json.Json> = if count >= 5 {
+                let out: Vec<realm.json.Json> = []
+                for i in 0..actions.len() {
+                    let name = actions[i].0
+                    let area = actions[i].1
+                    let mode: str = if area { "aoe" } else { "single_target" }
+                    out.push(.Object([
+                        ("round", .Number(i.to_u32().saturating_add(1).to_f64())), ("actionName", .Text(name.clone())),
+                        ("targetMode", .Text(mode.clone())),
+                    ]))
+                }
+                .Some(.List(move out))
+            } else { .None }
+            mobs.push(.Object([
+                ("mobTemplateId", .Text(key.clone())), ("name", .Text(enemy.name.clone())),
+                ("role", .Text(role.clone())), ("killCount", .Number(count.to_f64())), ("stats", move stats ?? .Null),
+                ("rotation", move reveal ?? .Null),
+            ]))
+        }
+        themes.push(.Object([
+            ("theme", .Text(id.clone())), ("themeName", .Text(realm.shared.hand.raidfight.data.theme(theme))),
+            ("attempted", .Flag(attempted.has(id))), ("mobs", .List(move mobs)),
+        ]))
+    }
+    .Object([("themes", .List(move themes))])
+}
+
+fn drops(
+    mut tx: realm.works.Tx,
+) -> realm.carry.TreeMap<str, Vec<realm.json.Json>> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let result: realm.carry.TreeMap<str, Vec<realm.json.Json>> = realm.carry.TreeMap.new()
+    for r in (tx.ask(
+        "SELECT d.mob_template_id,i.id,i.name,i.item_type,i.tier,d.drop_chance::double precision,d.min_quantity,d.max_quantity\n        FROM drop_tables d JOIN item_templates i ON i.id=d.item_template_id",
+        [],
+    )?).list {
+        let tier = realm.parts.world.integer(r, 4)?
+        let rarity: str = match tier {
+            2 => "uncommon"
+            3 => "rare"
+            4 => "epic"
+            n if n >= 5 => "legendary"
+            _ => "common"
+        }
+        let rate = realm.rows.common.real(r, 5)? ?? fail .BadRow
+        let item: realm.json.Json = .Object([
+            ("id", .Text(realm.parts.world.string(r, 1)?)), ("name", .Text(realm.parts.world.string(r, 2)?)),
+            ("itemType", .Text(realm.parts.world.string(r, 3)?)), ("tier", .Number(tier.to_f64())),
+        ])
+        let at = result.slot(realm.parts.world.string(r, 0)?, [])
+        result.vals[at].push(.Object([
+            ("item", item), ("rarity", .Text(rarity.clone())),
+            ("dropRate", .Number((rate * 10000.0).round() / 100.0)),
+            ("minQuantity", .Number((realm.parts.world.integer(r, 6)?).to_f64())),
+            ("maxQuantity", .Number((realm.parts.world.integer(r, 7)?).to_f64())),
+        ]))
+    }
+    result
+}
+
+fn monsters(mut tx: realm.works.Tx, player: str) -> realm.json.Json
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let zones: realm.carry.TreeMap<str, (str, i32, f64, realm.json.Json)> = realm.carry.TreeMap.new()
+    let explored: realm.carry.TreeMap<str, i32> = realm.carry.TreeMap.new()
+    for r in (tx.ask(
+        "SELECT zone_id,turns_explored FROM player_zone_explorations WHERE player_id=$1::text",
+        [.Some(player.clone())],
+    )?).list {
+        let _ = explored.insert(realm.parts.world.string(r, 0)?, realm.parts.world.integer(r, 1)?)
+    }
+    for r in (tx.ask(realm.rows.items.zones.TABLE.select(), [])?).list {
+        let zone = realm.rows.items.zones.Zone.read(r)?
+        let turns = explored.get(zone.id).cloned() ?? 0
+        let percent = realm.shared.ground.percent(turns, zone.turns_to_explore)
+        let thresholds = realm.parts.world.raw(zone.exploration_tiers)?
+        let _ = zones.insert(move zone.id, (move zone.name, zone.difficulty, percent, move thresholds))
+    }
+    let kills: realm.carry.TreeMap<str, i32> = realm.carry.TreeMap.new()
+    for r in (tx.ask("SELECT mob_template_id,kills FROM player_bestiary WHERE player_id=$1::text", [.Some(player.clone())])?).list {
+        let _ = kills.insert(realm.parts.world.string(r, 0)?, realm.parts.world.integer(r, 1)?)
+    }
+    let seen: realm.carry.TreeMap<str, Vec<str>> = realm.carry.TreeMap.new()
+    let totals: realm.carry.TreeMap<str, i64> = realm.carry.TreeMap.new()
+    for r in (tx.ask(
+        "SELECT mob_template_id,prefix,kills FROM player_bestiary_prefixes WHERE player_id=$1::text",
+        [.Some(player.clone())],
+    )?).list {
+        let prefix = realm.parts.world.string(r, 1)?
+        let at = seen.slot(realm.parts.world.string(r, 0)?, [])
+        seen.vals[at].push(prefix.clone())
+        let place = totals.slot(move prefix, 0)
+        totals.vals[place] = totals.vals[place].saturating_add((realm.parts.world.integer(r, 2)?).to_i64())
+    }
+    let rounds: realm.carry.TreeMap<str, u32> = realm.carry.TreeMap.new()
+    for r in (tx.ask(
+        "SELECT mob_template_id,rounds_revealed FROM player_boss_rotations WHERE player_id=$1::text",
+        [.Some(player.clone())],
+    )?).list {
+        let _ = rounds.insert(realm.parts.world.string(r, 0)?, std.num.max(realm.parts.world.integer(r, 1)?, 0).to_u32())
+    }
+    let loot = drops(mut tx)?
+    let mobs: Vec<realm.json.Json> = []
+    let sql = "${realm.rows.world.mob_templates.TABLE.select()} ORDER BY zone_id,name LIMIT 200"
+    for r in (tx.ask(sql, [])?).list {
+        let m = realm.rows.world.mob_templates.MobTemplate.read(r)?
+        let pair = zones.get(m.zone_id) ?? fail .BadRow
+        let locked = match pair.3.get("${m.exploration_tier}") { .Some(.Number(n)) if pair.2 < n => true, _ => false }
+        let count = kills.get(m.id).cloned() ?? 0
+        let hidden = locked && count == 0
+        let stats: Option<realm.json.Json> = if !hidden {
+            .Some(.Object([
+                ("hp", .Number(m.hp.to_f64())), ("accuracy", .Number(m.accuracy.to_f64())),
+                ("defence", .Number(m.defence.to_f64())),
+            ]))
+        } else { .None }
+        let appearance: Option<str> = match move m.flavor_appearance {
+            .Some(x) => if count >= 1 { .Some(move x) } else { .None }
+            .None => .None
+        }
+        let description: Option<str> = if !hidden {
+            .Some(match appearance.clone() {
+                .Some(s) => if !s.is_empty() { s } else { "A creature found in ${pair.0}." }
+                .None => "A creature found in ${pair.0}."
+            })
+        } else { .None }
+        let items: Vec<realm.json.Json> = if hidden { [] } else { loot.remove(m.id) ?? [] }
+        let prefixes: Vec<str> = if hidden { [] } else { seen.remove(m.id) ?? [] }
+        let name: str = if hidden { "???" } else { m.name.clone() }
+        let data: realm.json.Json = .Object([
+            ("id", .Text(m.id.clone())), ("name", .Text(name.clone())),
+            ("level", .Number((pair.1.to_f64() * 5.0).max(1.0))), ("isDiscovered", .Flag(count > 0)),
+            ("killCount", .Number(count.to_f64())), ("explorationTier", .Number(m.exploration_tier.to_f64())),
+            ("tierLocked", .Flag(locked)), ("stats", move stats ?? .Null),
+            ("zones", .List(realm.json.Json.list_of_text([pair.0.clone()]))),
+            ("description", match move description {
+                .Some(it) => .Text(move it)
+                .None => .Null
+            }),
+            ("flavorAppearance", match move appearance {
+                .Some(item) => .Text(move item)
+                .None => .Null
+            }),
+            ("flavorBehavior", match move m.flavor_behavior {
+                .Some(x2) => if count >= 10 { .Text(move x2) } else { .Null }
+                .None => .Null
+            }),
+            ("flavorLore", match move m.flavor_lore {
+                .Some(x3) => if count >= 25 { .Text(move x3) } else { .Null }
+                .None => .Null
+            }),
+            ("drops", .List(move items)), ("prefixesEncountered", .List(realm.json.Json.list_of_text(prefixes))),
+        ])
+        if m.is_boss && !hidden {
+            let revealed = rounds.get(m.id).cloned() ?? 0
+            if rotation(m.name, revealed) is .Some((total, actions)) {
+                realm.shared.foes.put(
+                    mut data, "bossRotation",
+                    .Object([
+                        ("totalRounds", .Number(total.to_f64())), ("revealedRounds", .Number(revealed.to_f64())),
+                        ("actions", .List(actions.clone())),
+                    ]),
+                )
+            }
+        }
+        mobs.push(move data)
+    }
+    let some: u64 = 1
+    let summary: Vec<realm.json.Json> = []
+    for key in realm.carry.rest(realm.shared.foes.PREFIXES, some) {
+        let total = totals.get(key).cloned() ?? 0
+        summary.push(.Object([
+            ("prefix", .Text(key.clone())),
+            ("displayName", .Text(realm.carry.trim_end(realm.shared.foes.display("", .Some(key.clone()))))),
+            ("totalKills", .Number(total.to_f64())), ("discovered", .Flag(total > 0)),
+        ]))
+    }
+    .Object([("mobs", .List(move mobs)), ("prefixSummary", .List(move summary))])
+}
+
+fn Book.run(me: Book, mut tx: realm.works.Tx, player: str) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let body: realm.json.Json = match me {
+        .Monsters => monsters(mut tx, player)?
+        .Bosses => bosses(mut tx, player)?
+        .Expeditions => expeditions(mut tx, player)?
+    }
+    let done = realm.parts.json(200, body)
+    if me is .Monsters { done.headers.push(("Cache-Control", "private, max-age=300")) }
+    done
+}

@@ -1,0 +1,152 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.artisan
+
+const MAX_QUANTITY: u32 = 99_999
+const MAX_STOCK: u32 = 1_000_000
+
+@derive(Copy, Eq)
+struct Stack {
+    carried: u32,
+    stored: u32,
+    /// Carried units preceding the stash row in creation order, zero without a stash.
+    older: u32,
+}
+
+@derive(Copy, Eq)
+struct Plan { left: [Stack; 3], cost: u32, reward: u32, produced: u32 }
+
+fn station(zone: u32) -> u32 { if zone == 0 { 20 } else if zone == 7 { 100 } else { 0 } }
+
+fn skill(index: u32) -> str {
+    match index {
+        0 => "refining"
+        1 => "alchemy"
+        2 => "tanning"
+        3 => "weaving"
+        4 => "weaponsmithing"
+        5 => "armorsmithing"
+        6 => "leatherworking"
+        7 => "tailoring"
+        8 => "jewelcrafting"
+        _ => ""
+    }
+}
+
+fn preflight(quantity: u32, recovering: bool, overfull: bool, zone: u32) -> u32 {
+    if quantity == 0 || quantity > MAX_QUANTITY {
+        1
+    } else if recovering {
+        2
+    } else if overfull {
+        3
+    } else if station(zone) == 0 {
+        4
+    } else {
+        0
+    }
+}
+
+fn access(level: u32, forge: u32, required: u32, advanced: bool, learned: bool) -> u32 {
+    if level < required {
+        1
+    } else if forge < required {
+        2
+    } else if advanced && !learned {
+        3
+    } else {
+        0
+    }
+}
+
+fn gate(
+    zone: u32, recovering: bool, overfull: bool, id: u32, skill_level: u32, learned: bool, quantity: u32,
+) -> realm.artisan.data.Recipe fails { realm.carry.Why } {
+    match preflight(quantity, recovering, overfull, zone) {
+        0 => ()
+        1 => fail realm.carry.Why { text: "INVALID_QUANTITY" }
+        2 => fail realm.carry.Why { text: "IS_RECOVERING" }
+        3 => fail realm.carry.Why { text: "OVER_ENCUMBERED" }
+        _ => fail realm.carry.Why { text: "NO_CRAFTING_FACILITY" }
+    }
+    let r = realm.artisan.data.recipe(id) ?? fail realm.carry.Why { text: "NOT_FOUND" }
+    match access(skill_level, station(zone), r.required, r.advanced, learned) {
+        0 => r
+        1 => fail realm.carry.Why { text: "INSUFFICIENT_LEVEL" }
+        2 => fail realm.carry.Why { text: "FORGE_LEVEL_TOO_LOW" }
+        _ => fail realm.carry.Why { text: "RECIPE_NOT_UNLOCKED" }
+    }
+}
+
+fn fifo(row: Stack, quantity: u32) -> Stack {
+    if quantity <= row.older {
+        return Stack { carried: row.carried - quantity, stored: row.stored, older: row.older - quantity }
+    }
+    let rest = quantity - row.older
+    if rest < row.stored {
+        return Stack { carried: row.carried - row.older, stored: row.stored - rest, older: 0 }
+    }
+    Stack { carried: row.carried - (quantity - row.stored), stored: 0, older: 0 }
+}
+
+/// Material demand can exceed the limit on the number of crafts.
+fn consume(row: Stack, quantity: u32) -> Stack fails { realm.carry.Why } {
+    if quantity == 0 { fail realm.carry.Why { text: "INVALID_QUANTITY" } }
+    if row.carried > MAX_STOCK || row.stored > MAX_STOCK || row.older > row.carried || row.stored == 0 && row.older != 0 {
+        fail realm.carry.Why { text: "INVALID_STATE" }
+    }
+    if quantity > row.carried + row.stored { fail realm.carry.Why { text: "INSUFFICIENT_ITEMS" } }
+    fifo(row, quantity)
+}
+
+fn demand(units: u32, quantity: u32) -> u32 { units * quantity }
+
+fn totals(turns: u32, xp: u32, quantity: u32) -> (u32, u32) { (turns * quantity, xp * quantity) }
+
+fn slots(gear: bool, output: u32, quantity: u32) -> u32 { if gear { quantity } else if output == 0 { 1 } else { 0 } }
+
+fn payment(free: u32, needed: u32, turns: u64, cost: u32, output: u32, quantity: u32) -> u32 {
+    if free < needed {
+        1
+    } else if turns < cost.to_u64() {
+        2
+    } else if output + quantity > MAX_STOCK {
+        3
+    } else {
+        0
+    }
+}
+
+/// Rows follow the recipe's input order, with empty rows for padding.
+/// Supply only carried output and free slots before consuming anything.
+fn plan(
+    id: u32, quantity: u32, rows: [Stack; 3], output: u32, free: u32, turns: u64,
+) -> Plan fails { realm.carry.Why } {
+    if quantity == 0 || quantity > MAX_QUANTITY { fail realm.carry.Why { text: "INVALID_QUANTITY" } }
+    let r = realm.artisan.data.recipe(id) ?? fail realm.carry.Why { text: "NOT_FOUND" }
+    let gear = r.equipment != 0
+    if r.turns > 110 || r.xp > 140 || output > MAX_STOCK || gear && output != 0 {
+        fail realm.carry.Why { text: "INVALID_STATE" }
+    }
+    let left = rows
+    for i in 0u64..3 {
+        let key = r.inputs[i].0
+        let units = r.inputs[i].1
+        let row = rows[i]
+        if key == 0 {
+            if units != 0 || row.carried != 0 || row.stored != 0 || row.older != 0 {
+                fail realm.carry.Why { text: "INVALID_STATE" }
+            }
+        } else {
+            if units == 0 || units > 10 { fail realm.carry.Why { text: "INVALID_STATE" } }
+            left[i] = consume(row, demand(units, quantity))?
+        }
+    }
+    let (cost, reward) = totals(r.turns, r.xp, quantity)
+    let needed = slots(gear, output, quantity)
+    match payment(free, needed, turns, cost, output, quantity) {
+        0 => Plan { left, cost, reward, produced: quantity }
+        1 => fail realm.carry.Why { text: "BACKPACK_FULL" }
+        2 => fail realm.carry.Why { text: "INSUFFICIENT_TURNS" }
+        _ => fail realm.carry.Why { text: "STOCK_LIMIT" }
+    }
+}

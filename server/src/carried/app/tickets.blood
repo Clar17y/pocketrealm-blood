@@ -1,0 +1,160 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.app.tickets
+
+const FAILED: str = "Cannot export tickets. Check DATABASE_URL and read permissions."
+
+// The staff route expects UTC. Convert an ISO offset before passing it through the same validator.
+fn utc(raw: str) -> Option<str> {
+    let .Some((day, time)) = realm.carry.split_once(raw, "T") else {
+        let stamp = "${raw}T00:00:00Z"
+        return if realm.api.text.is_date_time(stamp) { .Some(move stamp) } else { .None }
+    }
+    let .Some(at) = realm.carry.find_char(time, { c => c == '+' || c == '-' }) else {
+        let part: str = time.strip_suffix("Z") ?? time.clone()
+        let stamp = "${day}T${part}Z"
+        return if realm.api.text.is_date_time(stamp) { .Some(move stamp) } else { .None }
+    }
+    let clock = time.get_view(0, at)?
+    if !realm.api.text.is_date_time("${day}T${clock}Z") { return .None }
+    let zone = time.get_view(at.saturating_add(1), time.len())?
+    let digits: str = if zone.len() == 5 && zone.get_view(2, 3).cloned() == .Some(":") {
+        zone.to_owned().replace(":", "")
+    } else {
+        zone.to_owned()
+    }
+    if (digits.len() != 4 || !std.slice.all(realm.carry.bytes(digits), { b => std.text.is_ascii_digit(b) })) {
+        return .None
+    }
+    let hours = (try realm.carry.parse_i32(digits.get_view(0, 2)?)).ok()?
+    let minutes = (try realm.carry.parse_i32(digits.get_view(2, digits.len())?)).ok()?
+    if hours >= 24 || minutes >= 60 { return .None }
+    let offset = (try (try hours.checked_mul(60)).ok()?.checked_add(minutes)).ok()?
+    let local = (try (try (try realm.carry.parse_i32(clock.get_view(0, 2)?)).ok()?.checked_mul(60)).ok()?.checked_add((try realm.carry.parse_i32(clock.get_view(3, 5)?)).ok()?)).ok()?
+    let total: i32 = if time.get_view(at, time.len())?.starts_with("+") {
+        (try local.checked_sub(offset)).ok()?
+    } else {
+        (try local.checked_add(offset)).ok()?
+    }
+    let year = (try realm.carry.parse_i32(day.get_view(0, 4)?)).ok()?
+    let month = (try realm.carry.parse_i32(day.get_view(5, 7)?)).ok()?
+    let date = (try (try realm.carry.parse_i32(day.get_view(8, day.len())?)).ok()?.checked_add(realm.carry.div_euclid_i32(total, 1440))).ok()?
+    if date == 0 {
+        if month == 1 {
+            month = 12
+            year = (try year.checked_sub(1)).ok()?
+        } else { month = (try month.checked_sub(1)).ok()? }
+        let found: Option<i32> = for i in 0..4u64 {
+            let d = 28 + (4u64 - 1 - i).to_i32()
+            if ({
+                let y = year
+                let m = month
+                realm.api.text.is_date_time(
+                    "${realm.carry.padded(y.to_u64(), 4)}-${realm.carry.padded(m.to_u64(), 2)}-${realm.carry.padded(d.to_u64(), 2)}T00:00Z",
+                )
+            }) { break .Some(28 + (4u64 - 1 - i).to_i32()) }
+        } else { .None }
+        date = found?
+    } else if (!({
+        let y = year
+        let m = month
+        let d = date
+        realm.api.text.is_date_time(
+            "${realm.carry.padded(y.to_u64(), 4)}-${realm.carry.padded(m.to_u64(), 2)}-${realm.carry.padded(d.to_u64(), 2)}T00:00Z",
+        )
+    })) {
+        date = 1
+        if month == 12 {
+            month = 1
+            year = (try year.checked_add(1)).ok()?
+        } else { month = (try month.checked_add(1)).ok()? }
+    }
+    let minute = realm.carry.rem_euclid_i32(total, 1440)
+    let stamp = "${realm.carry.padded(year.to_u64(), 4)}-${realm.carry.padded(month.to_u64(), 2)}-${realm.carry.padded(date.to_u64(), 2)}T${realm.carry.padded((minute / 60).to_u64(), 2)}:${realm.carry.padded((minute % 60).to_u64(), 2)}${clock.get_view(5, clock.len())?}Z"
+    if realm.api.text.is_date_time(stamp) { .Some(move stamp) } else { .None }
+}
+
+fn options(args: [str]) -> (realm.api.routes.Route, realm.api.input.Input) fails { realm.carry.Why } {
+    if (({
+        let prefix = "--format="
+        let found: Option<str> = for i in 0..args.len() {
+            let arg = args[args.len() - 1 - i]
+            if (try arg.strip_prefix(prefix)).ok() is .Some(hit) { break .Some(move hit) }
+        } else { .None }
+        found.clone()
+    }) ?? "jsonl") != "jsonl" { fail realm.carry.Why { text: "Only --format=jsonl is supported" } }
+    let (route, address) = realm.api.routes.find(.Get, "/api/v1/support/tickets/export") ?? fail realm.carry.Why { text: FAILED.clone() }
+    let query: realm.json.Json = match ({
+        let prefix = "--status="
+        let found2: Option<str> = for k in 0..args.len() {
+            let arg = args[args.len() - 1 - k]
+            if (try arg.strip_prefix(prefix)).ok() is .Some(got) { break .Some(move got) }
+        } else { .None }
+        found2.clone()
+    }) {
+        .Some(value) => .Object([("status", .Text(value.clone()))])
+        .None => .Object([])
+    }
+    let call = realm.api.Call { sender: .Admin, query: move query, address: move address, body: .Null }
+    let input = realm.api.routes.check(route, call) ?? fail realm.carry.Why { text: "Expected --status to list support ticket statuses" }
+    if !(input is .Tickets { .. }) { fail realm.carry.Why { text: FAILED.clone() } }
+    let .Tickets { status: kept, limit, created_after } = std.mem.replace(mut input, .Empty) else { assert false }
+    if (match ({
+        let prefix = "--limit="
+        let found3: Option<str> = for at in 0..args.len() {
+            let arg = args[args.len() - 1 - at]
+            if (try arg.strip_prefix(prefix)).ok() is .Some(hit2) { break .Some(move hit2) }
+        } else { .None }
+        found3.clone()
+    }) {
+        .Some(s) => if !s.is_empty() { Option<str>.Some(s.clone()) } else { Option<str>.None }
+        .None => Option<str>.None
+    }) is .Some(raw) {
+        let bad = "Expected --limit to be a positive integer"
+        if (!std.slice.all(realm.carry.bytes(raw), { b => std.text.is_ascii_digit(b) })) {
+            fail realm.carry.Why { text: bad.clone() }
+        }
+        let n = realm.carry.parse_f64(raw) ?? fail realm.carry.Why { text: bad.clone() }
+        if !n.is_finite() || n < 1.0 { fail realm.carry.Why { text: bad.clone() } }
+        limit = .Some(n.min(500.0))
+    }
+    if (match ({
+        let prefix = "--createdAfter="
+        let found4: Option<str> = for j in 0..args.len() {
+            let arg = args[args.len() - 1 - j]
+            if (try arg.strip_prefix(prefix)).ok() is .Some(hit3) { break .Some(move hit3) }
+        } else { .None }
+        found4.clone()
+    }) {
+        .Some(s) => if !s.is_empty() { Option<str>.Some(s.clone()) } else { Option<str>.None }
+        .None => Option<str>.None
+    }) is .Some(raw) {
+        created_after = .Some(utc(raw) ?? fail realm.carry.Why { text: "Expected --createdAfter to be a valid ISO date" })
+    }
+    input = .Tickets { status: move kept, limit: limit, created_after: move created_after }
+    (route.clone(), move input)
+}
+
+// By hand, from tools/carry/by_hand.
+
+/// Only a complete result goes to standard output.
+fn export(args: [str]) needs { realm.app.Program, realm.https.Calendar, std.sys.Host, crypto.Crypto, tls.Tls } fails { realm.carry.Why } {
+    let failed = realm.carry.Why { text: FAILED.clone() }
+    let (route, input) = options(args)?
+    let act = (realm.parts.office.route(route, input, .None, "tickets", 0) ?? fail failed) ?? fail failed
+    if act.mode() != .Snapshot { fail failed }
+    let done = realm.app.manual(move act, FAILED)?
+    if done.status != 200 { fail failed }
+    realm.app.command.print(done.body) ?? fail realm.carry.Why { text: "Cannot write tickets to stdout." }
+}
+
+fn run(args: [str]) -> u8 needs { realm.app.Program, realm.https.Calendar, std.sys.Host, crypto.Crypto, tls.Tls } {
+    try {
+        export(args)?
+        0
+    } catch {
+        why => {
+            realm.app.log.say(why.text)
+            1
+        }
+    }
+}

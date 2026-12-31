@@ -1,0 +1,20 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.discord.reads
+
+fn action(
+    route: realm.api.routes.Route, input: realm.api.input.Input,
+) -> Option<realm.parts.discord.links.Action> {
+    .Some(match (route.path.clone(), input.clone()) {
+        (path, .DiscordUser { guild_id, discord_user_id }) if path.starts_with("/api/v1/discord/users/") => .Character(
+            guild_id.clone(), discord_user_id.clone(),
+            match path {
+                "/api/v1/discord/users/:discordUserId/profile" => .Profile
+                "/api/v1/discord/users/:discordUserId/turns" => .Turns
+                "/api/v1/discord/users/:discordUserId/skills" => .Skills
+                _ => return .None
+            },
+        )
+        (_, .DiscordRank { guild_id, discord_user_id, category }) => { .Rank(guild_id.clone(), discord_user_id.clone(), category.clone()) }
+        _ => return .None
+    })
+}

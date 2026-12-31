@@ -1,0 +1,77 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.push.pure
+
+@derive(Copy)
+enum Kind { Scout, Attack, Appeared, Killed, Full, Started, Finished }
+
+fn Kind.name(me: Kind) -> str {
+    match me {
+        .Scout => "pvpScout"
+        .Attack => "pvpAttack"
+        .Appeared => "bossAppeared"
+        .Killed => "bossKilled"
+        .Full => "turnBankFull"
+        .Started => "expeditionStarted"
+        .Finished => "expeditionFinished"
+    }
+}
+
+/// One-based position in the SQL preference array.
+fn Kind.preference(me: Kind) -> i32 {
+    match me {
+        .Attack => 1
+        .Scout => 2
+        .Appeared => 3
+        .Killed => 4
+        .Full => 5
+        .Started => 6
+        .Finished => 7
+    }
+}
+
+enum Message {
+    Scout(str),
+    Attack(str, str),
+    Appeared(str, str),
+    Killed(str, str),
+    Started(i32, str),
+    Failed(i32, str, i32),
+    Victory(i32, str),
+}
+
+fn Message.payload(me: Message) -> (Kind, Vec<u8>) {
+    let (kind, title, body, tag, data): (Kind, str, str, str, realm.json.Json) = match me {
+        .Scout(who) => {
+            (.Scout, "PvP Scout", "$who is sizing you up in the arena!", "pvp-scout", .Object([("type", .Text("pvp"))]))
+        }
+        .Attack(who, id) => {
+            (.Attack, "PvP Attack!", "$who challenged you in the arena!", "pvp-attack", .Object([("type", .Text("pvp")), ("matchId", .Text(id.clone()))]))
+        }
+        .Appeared(name, zone) => {
+            (.Appeared, "Boss Appeared!", "$name has appeared in $zone!", "boss-appeared", .Object([("type", .Text("boss"))]))
+        }
+        .Killed(name, id) => {
+            (.Killed, "Boss Defeated!", "$name has been slain!", "boss-killed", .Object([("type", .Text("boss")), ("encounterId", .Text(id.clone()))]))
+        }
+        .Started(tier, id) => {
+            (.Started, "Expedition Launched!", "A Tier $tier guild expedition is recruiting — sign up now!", "expedition-recruiting", .Object([("type", .Text("expedition")), ("expeditionId", .Text(id.clone()))]))
+        }
+        .Failed(tier, id, attempts) => {
+            (.Finished, "Expedition Failed", "Your Tier $tier expedition failed after $attempts attempts.", "expedition-finished", .Object([("type", .Text("expedition")), ("expeditionId", .Text(id.clone()))]))
+        }
+        .Victory(tier, id) => {
+            (.Finished, "Expedition Complete!", "Your Tier $tier expedition was victorious!", "expedition-finished", .Object([("type", .Text("expedition")), ("expeditionId", .Text(id.clone()))]))
+        }
+    }
+    let bytes: Vec<u8> = []
+    realm.json.push_value(
+        mut bytes,
+        .Object([
+            ("title", .Text(title.clone())), ("body", .Text(move body)), ("icon", .Text("/icons/icon-192.png")),
+            ("tag", .Text(tag.clone())), ("data", data),
+        ]),
+    )
+    (kind, move bytes)
+}
+
+fn expired(status: u16) -> bool { status == 404 || status == 410 }

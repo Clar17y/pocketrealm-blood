@@ -1,0 +1,82 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.outside.discord_link_codes
+
+const ID: str = "id"
+const DISCORD_USER_ID: str = "discord_user_id"
+const DISCORD_GUILD_ID: str = "discord_guild_id"
+const CODE_HASH: str = "code_hash"
+const EXPIRES_AT: str = "expires_at"
+const USED_AT: str = "used_at"
+const CREATED_AT: str = "created_at"
+const COLUMNS: str = "id,discord_user_id,discord_guild_id,code_hash,(extract(epoch from expires_at)*1000)::bigint AS rattle_expires_at,(extract(epoch from used_at)*1000)::bigint AS rattle_used_at,(extract(epoch from created_at)*1000)::bigint AS rattle_created_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "discord_link_codes", projection: COLUMNS.clone(), unique: ["code_hash"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "discord_user_id", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "discord_guild_id", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "code_hash", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(64) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "expires_at", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "used_at", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NULL -",
+        },
+        realm.rows.common.Column {
+            name: "created_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+    ],
+}
+
+@derive(Default)
+struct DiscordLinkCode {
+    id: str,
+    discord_user_id: str,
+    discord_guild_id: str,
+    code_hash: str,
+    expires_at: i64,
+    used_at: Option<i64>,
+    created_at: i64,
+}
+
+impl realm.rows.common.Record for DiscordLinkCode {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> DiscordLinkCode fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        DiscordLinkCode {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            discord_user_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            discord_guild_id: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            code_hash: realm.rows.common.text(row, 3)? ?? fail .BadRow,
+            expires_at: realm.rows.common.ms(row, 4)? ?? fail .BadRow, used_at: realm.rows.common.ms(row, 5)?,
+            created_at: realm.rows.common.ms(row, 6)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: DiscordLinkCode) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.discord_user_id.clone()))
+        values.push(.Some(me.discord_guild_id.clone()))
+        values.push(.Some(me.code_hash.clone()))
+        values.push(.Some("${me.expires_at}"))
+        values.push(match me.used_at {
+            .Some(x) => .Some("$x")
+            .None => .None
+        })
+        values.push(.Some("${me.created_at}"))
+        values
+    }
+}

@@ -1,0 +1,94 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.rounds.rest
+
+/// An original needs less between its look at a room and its own update.
+const MOMENT: realm.carry.Span = realm.carry.Span.from_millis(500)
+
+// An original claims an automatic fight by round number and a forced one by number AND deadline.
+// Keep the deadline in the new snapshot so another worker can finish opening this very room.
+const SHUT: str = "UPDATE guild_expeditions SET round_number=$2::integer,next_round_at=NULL,\n    room_start_snapshot=room_start_snapshot || jsonb_build_object('rattleDeadline',(extract(epoch FROM next_round_at)*1000)::bigint)\n    WHERE id=$1::text AND status='in_progress' AND round_number=0 AND next_round_at IS NOT NULL\n    RETURNING current_room,(room_start_snapshot->>'rattleDeadline')::bigint"
+
+const OPEN: str = "UPDATE guild_expeditions SET round_number=0,room_start_snapshot=room_start_snapshot-'rattleDeadline',\n    next_round_at=TIMESTAMP 'epoch'+$4::bigint*INTERVAL '1 ms'\n    WHERE id=$1::text AND status='in_progress' AND round_number=$2::integer AND current_room=$3::integer\n    AND next_round_at IS NULL AND (room_start_snapshot->>'rattleDeadline')::bigint=$4::bigint"
+
+/// Only our marker can reopen a room. An original also removes deadlines while paying a room.
+fn resume(
+    mut tx: realm.works.Tx, mut e: realm.rows.guilds.guild_expeditions.GuildExpedition,
+) needs { realm.sql.Database, std.sys.Clock } fails { realm.works.Fault } {
+    if !tx.shared() || e.status != "in_progress" || e.next_round_at.is_some() { return }
+    // A page that timed out shows the saved snapshot without writing.
+    if !tx.roots.contains(.Run(e.id.clone())) { return }
+    let .Some(snapshot) = match e.room_start_snapshot {
+        .Some(s) => match realm.json.read(realm.carry.bytes(s)) {
+            .Some(x) => Option<realm.json.Json>.Some(move x)
+            .None => Option<realm.json.Json>.None
+        }
+        .None => Option<realm.json.Json>.None
+    } else { return }
+    let .Some(.Number(at)) = snapshot.get("rattleDeadline") else { return }
+    let deadline = at.to_i64()
+    // A concurrent page can see the commit even before its owner starts waiting.
+    realm.carry.sleep(MOMENT)
+    let opened = tx.ask(OPEN, [.Some(e.id.clone()), .Some("${e.round_number}"), .Some("${e.current_room}"), .Some("$deadline")])?
+    if opened.rows_affected() != .Some(1) { fail .Replan }
+    e.round_number = 0
+    e.next_round_at = .Some(deadline)
+}
+
+struct Room { run: str, round: i32, number: i32, deadline: i64 }
+
+/// The round number that keeps others out after a room that fell in the round after `last`. Nobody ever saved it for that room.
+fn unseen(last: i32) -> i32 { last.saturating_add(1) }
+
+/// Every try begins anew.
+fn Rest.reset(mut me: Rest) {
+    me.fallen = .None
+    me.next = .None
+}
+
+/// A room of this run fell. Others may have seen it at the round number `last`.
+fn Rest.begin(mut me: Rest, run: str, last: i32) { me.fallen = .Some((run.clone(), last)) }
+
+/// Comes last in the transaction, because the answer shows the next room as it will be.
+fn Rest.shut(mut me: Rest, mut tx: realm.works.Tx) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some((run, last)) = me.fallen.take() else { return }
+    let round = unseen(last)
+    let rows = tx.ask(SHUT, [.Some(run.clone()), .Some("$round")])?
+    // A room that nobody can begin needs no rest.
+    let .Some(row) = rows.get(0) else { return }
+    let number = realm.rows.common.int(row, 0)? ?? fail .BadRow
+    let deadline = realm.rows.common.big(row, 1)? ?? fail .BadRow
+    me.next = .Some(Room { run: move run, round, number, deadline })
+}
+
+// By hand, from tools/carry/by_hand.
+
+@derive(Default)
+struct Rest {
+    /// Whether the world is shared, so that a room rests before it opens.
+    shared: bool,
+    fallen: Option<(str, i32)>,
+    next: Option<Room>,
+}
+
+/// Only in a shared world.
+fn Rest.enter(mut me: Rest) { me.shared = true }
+
+/// Try before the answer. If no connection is free, the next reader can do it on its own connection.
+fn Rest.open(mut me: Rest) needs { realm.sql.Database, std.sys.Clock } {
+    let room = match me.next.take() {
+        .Some(room) => room
+        .None => return
+    }
+    if !me.shared { return }
+    realm.carry.sleep(MOMENT)
+    let base = realm.works.Tx.new()
+    base.end = std.sys.Clock.now() + MOMENT.ns
+    base.outside = false
+    if (try base.connect()).is_ok() {
+        let _ = try base.ask(
+            OPEN,
+            [.Some(room.run.clone()), .Some("${room.round}"), .Some("${room.number}"), .Some("${room.deadline}")],
+        )
+    }
+    base.close()
+}

@@ -1,0 +1,246 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.ground
+
+enum ZoneKey { Id(str), Name { name: str, season: Option<str> } }
+
+struct Exploration { turns_explored: i32, percent: f64, turns_to_explore: Option<i32> }
+
+@derive(Copy, Eq)
+enum Status { Alive, Defeated, Decayed }
+
+struct Mob {
+    slot: i32,
+    template_id: str,
+    role: str,
+    prefix: Option<str>,
+    status: Status,
+    room: i32,
+}
+
+struct Counts { total: u64, alive: u64, defeated: u64, decayed: u64 }
+
+struct Site { mobs: Vec<Mob>, counts: Counts, next: Option<Mob> }
+
+struct Chest {
+    family_id: str,
+    total_rooms: u32,
+    auto_resolved_bonus_rooms: u32,
+    zone_id: Option<str>,
+    available_slots: Option<u32>,
+    elites: u32,
+    mini_bosses: u32,
+}
+
+struct Rewards {
+    chest_rarity: str,
+    material_rolls: u32,
+    loot: Vec<realm.json.Json>,
+    recipe_unlocked: Option<realm.json.Json>,
+    overflow: Vec<realm.shared.bag.Pending>,
+    slots_consumed: u32,
+    granted: realm.shared.bag.Granted,
+}
+
+/// zoneDiscoveryService.ts:26,37,237. NULL identifies the permanent realm.
+fn zone(
+    mut tx: realm.works.Tx, move key: ZoneKey,
+) -> Option<realm.rows.items.zones.Zone> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let select = realm.rows.items.zones.TABLE.select()
+    let found: realm.sql.Rows = match key {
+        .Id(id) => tx.ask("$select WHERE id=$1::text", [.Some(id.clone())])?
+        .Name { name, season } => tx.ask(
+            "$select WHERE name=$1::text AND season_id IS NOT DISTINCT FROM $2::text LIMIT 1",
+            [.Some(name.clone()), season.clone()],
+        )?
+    }
+    match found.get(0) {
+        .Some(x) => .Some(realm.rows.items.zones.Zone.read(x)?)
+        .None => .None
+    }
+}
+
+/// zoneExplorationService.ts:3,8
+fn exploration(mut tx: realm.works.Tx, player: str, zone: str) -> Exploration
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let found = tx.ask(
+        "SELECT\n        (SELECT turns_explored FROM player_zone_explorations WHERE player_id=$1::text AND zone_id=$2::text),\n        (SELECT turns_to_explore FROM zones WHERE id=$2::text)",
+        [.Some(player.clone()), .Some(zone.clone())],
+    )?
+    let row = found.get(0) ?? fail .BadRow
+    let turns_explored = realm.rows.common.int(row, 0)? ?? 0
+    let turns_to_explore = realm.rows.common.int(row, 1)?
+    let percent = realm.shared.ground.percent(turns_explored, turns_to_explore)
+    Exploration { turns_explored, percent, turns_to_explore }
+}
+
+fn percent(turns_explored: i32, turns_to_explore: Option<i32>) -> f64 {
+    match turns_to_explore {
+        .Some(n) if n > 0 => (turns_explored.to_f64() / n.to_f64() * 100.0).min(100.0)
+        _ => 100.0
+    }
+}
+
+fn parse_mob(item: realm.json.Json) -> Option<Mob> {
+    let template_id = ({
+        let key = "mobTemplateId"
+        match item.get(key) {
+            .Some(.Text(s)) => Option<str>.Some(s.clone())
+            _ => Option<str>.None
+        }
+    })?
+    if template_id.is_empty() { return .None }
+    let role: str = match ({
+        let key = "role"
+        match item.get(key) {
+            .Some(.Text(s)) => Option<str>.Some(s.clone())
+            _ => Option<str>.None
+        }
+    })? {
+        "trash" => "trash"
+        "elite" => "elite"
+        "boss" | "mini_boss" => "mini_boss"
+        _ => return .None
+    }
+    let status: Status = match ({
+        let key = "status"
+        match item.get(key) {
+            .Some(.Text(s)) => Option<str>.Some(s.clone())
+            _ => Option<str>.None
+        }
+    })? {
+        "alive" => .Alive
+        "defeated" => .Defeated
+        "decayed" => .Decayed
+        _ => return .None
+    }
+    .Some(Mob {
+        slot: ({
+            let key = "slot"
+            match item.get(key) {
+                .Some(.Number(n)) => Option<i32>.Some(n.floor().to_i32())
+                _ => Option<i32>.None
+            }
+        })?,
+        template_id: move template_id, role: role.clone(),
+        prefix: match ({
+            let key = "prefix"
+            match item.get(key) {
+                .Some(.Text(s)) => Option<str>.Some(s.clone())
+                _ => Option<str>.None
+            }
+        }) {
+            .Some(x) => .Some(x.clone())
+            .None => .None
+        },
+        status,
+        room: ({
+            let key = "room"
+            match item.get(key) {
+                .Some(.Number(n)) => Option<i32>.Some(n.floor().to_i32())
+                _ => Option<i32>.None
+            }
+        }) ?? 1,
+    })
+}
+
+/// combat/helpers.ts:39. Keep the original order within a slot.
+fn parse_mobs(raw: realm.json.Json) -> Vec<Mob> fails { realm.works.Fault } {
+    let .Some(.List(items)) = raw.get("mobs") else { return [] }
+    let mobs: Vec<Mob> = []
+    for x in items[..] { if parse_mob(x) is .Some(it) { mobs.push(move it) } }
+    mobs.sort_by({ a, b => a.slot.cmp(b.slot) })
+    mobs
+}
+
+fn serialize(mobs: [Mob]) -> realm.json.Json {
+    let items: Vec<realm.json.Json> = []
+    for m in mobs {
+        let status: str = match m.status {
+            .Alive => "alive"
+            .Defeated => "defeated"
+            .Decayed => "decayed"
+        }
+        items.push(.Object([
+            ("role", .Text(m.role.clone())), ("room", .Number(m.room.to_f64())), ("slot", .Number(m.slot.to_f64())),
+            ("prefix", match m.prefix {
+                .Some(x) => .Text(x.clone())
+                .None => .Null
+            }),
+            ("status", .Text(status.clone())), ("mobTemplateId", .Text(m.template_id.clone())),
+        ]))
+    }
+    .Object([("mobs", .List(move items))])
+}
+
+/// combat/helpers.ts:73
+fn count(mobs: [Mob]) -> Counts fails { realm.works.Fault } {
+    Counts {
+        total: mobs.len(),
+        alive: {
+            let status: Status = .Alive
+            let count: u64 = 0
+            for m in mobs { if m.status == status { count += 1 } }
+            count
+        },
+        defeated: {
+            let status: Status = .Defeated
+            let total: u64 = 0
+            for m in mobs { if m.status == status { total += 1 } }
+            total
+        },
+        decayed: {
+            let status: Status = .Decayed
+            let n: u64 = 0
+            for m in mobs { if m.status == status { n += 1 } }
+            n
+        },
+    }
+}
+
+/// combat/helpers.ts:144. Only previously decayed slots count against the target.
+fn decay(mut mobs: [Mob], discovered_at: i64, now: u64) -> bool fails { realm.works.Fault } {
+    let age: u64 = if discovered_at < 0 {
+        now.saturating_add(discovered_at.unsigned_abs())
+    } else {
+        now.saturating_sub(discovered_at.to_u64())
+    }
+    let loss = realm.shared.ground.rules.target(age).saturating_sub((count(mobs)?).decayed)
+    let changed = false
+    let left = realm.carry.u64_to_u64(loss) ?? std.u64.MAX
+    for m in mut mobs {
+        if m.status == .Alive {
+            if left == 0 { break }
+            left -= 1
+            m.status = .Decayed
+            changed = true
+        }
+    }
+    changed
+}
+
+/// combat/helpers.ts:167
+fn persist_decay(
+    mut tx: realm.works.Tx, site: realm.rows.world.encounter_sites.EncounterSite,
+) -> Option<Site> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let raw = realm.json.read(realm.carry.bytes(site.mobs)) ?? fail .BadRow
+    let mobs = parse_mobs(raw)?
+    let changed = decay(mut mobs, site.discovered_at, tx.now)?
+    let counts = count(mobs)?
+    if counts.alive == 0 {
+        let _ = tx.ask(
+            "DELETE FROM encounter_sites WHERE id=$1::text AND player_id=$2::text",
+            [.Some(site.id.clone()), .Some(site.player_id.clone())],
+        )?
+        return .None
+    }
+    if changed {
+        let body = realm.parts.encode(serialize(mobs))
+        let _ = tx.ask(
+            "UPDATE encounter_sites SET mobs=$3::jsonb WHERE id=$1::text AND player_id=$2::text",
+            [.Some(site.id.clone()), .Some(site.player_id.clone()), .Some(body.clone())],
+        )?
+    }
+    let items: Vec<Mob> = [m.clone() for m in mobs if m.status == .Alive]
+    let next = realm.carry.min_by_key(items, { m => (realm.shared.ground.rules.priority(m.role), m.slot) }).cloned()
+    .Some(Site { mobs: move mobs, counts: move counts, next: move next })
+}

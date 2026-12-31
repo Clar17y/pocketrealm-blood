@@ -1,0 +1,63 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.accounts.email_verification_tokens
+
+const ID: str = "id"
+const ACCOUNT_ID: str = "account_id"
+const TOKEN_HASH: str = "token_hash"
+const EXPIRES_AT: str = "expires_at"
+const CREATED_AT: str = "created_at"
+const COLUMNS: str = "id,account_id,token_hash,(extract(epoch from expires_at)*1000)::bigint AS rattle_expires_at,(extract(epoch from created_at)*1000)::bigint AS rattle_created_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "email_verification_tokens", projection: COLUMNS.clone(), unique: ["token_hash"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "account_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "token_hash", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(64) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "expires_at", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "created_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+    ],
+}
+
+@derive(Default)
+struct EmailVerificationToken {
+    id: str,
+    account_id: str,
+    token_hash: str,
+    expires_at: i64,
+    created_at: i64,
+}
+
+impl realm.rows.common.Record for EmailVerificationToken {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> EmailVerificationToken fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        EmailVerificationToken {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            account_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            token_hash: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            expires_at: realm.rows.common.ms(row, 3)? ?? fail .BadRow,
+            created_at: realm.rows.common.ms(row, 4)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: EmailVerificationToken) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.account_id.clone()))
+        values.push(.Some(me.token_hash.clone()))
+        values.push(.Some("${me.expires_at}"))
+        values.push(.Some("${me.created_at}"))
+        values
+    }
+}

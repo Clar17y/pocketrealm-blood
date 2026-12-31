@@ -1,0 +1,68 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.news.notices
+
+fn notify_player(
+    mut tx: realm.works.Tx, player: str, item: realm.shared.news.pure.Notice,
+)
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.shared.news.notices.Discord, realm.sql.Database, std.sys.Stdio } fails { realm.works.Fault } {
+    if !discord_enabled() { return }
+    let (kind, payload) = realm.shared.news.pure.notice(item)
+    let _ = tx.aside({ mut tx =>
+        try {
+            let now = tx.now
+            let _ = tx.ask(
+                "INSERT INTO discord_notification_events(id,discord_guild_id,discord_user_id,type,payload,created_at)\n            SELECT gen_random_uuid()::text,l.discord_guild_id,l.discord_user_id,$2::text,$3::jsonb,\n                TIMESTAMP 'epoch'+$4::bigint*INTERVAL '1 ms'\n            FROM players p JOIN discord_account_links l ON l.account_id=p.account_id\n            JOIN discord_notification_preferences n USING(discord_guild_id,discord_user_id)\n            WHERE p.id=$1::text AND l.unlinked_at IS NULL AND n.type=$2 AND n.enabled",
+                [.Some(player.clone()), .Some(kind.clone()), .Some(realm.parts.encode(payload)), .Some("$now")],
+            )?
+        }
+    })?
+}
+
+fn recruiting(mut tx: realm.works.Tx, guild: str, tier: u32)
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.shared.news.notices.Discord, realm.sql.Database, std.sys.Stdio } fails { realm.works.Fault } {
+    if !discord_enabled() { return }
+    let .Some(members) = tx.aside({ mut tx =>
+        try {
+            tx.ask("SELECT player_id FROM guild_members WHERE guild_id=$1::text", [.Some(guild.clone())])?
+        }
+    })? else { return }
+    for member in members.list {
+        if realm.rows.common.text(member, 0)? is .Some(id) { notify_player(mut tx, id, .Recruiting(tier))? }
+    }
+}
+
+/// A preference survives unlinking. Match both IDs of the active link even for a broadcast.
+fn boss_appeared(mut tx: realm.works.Tx, boss: str, zone: str)
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.shared.news.notices.Discord, realm.sql.Database, std.sys.Stdio } fails { realm.works.Fault } {
+    if !discord_enabled() { return }
+    let _ = tx.aside({ mut tx =>
+        try {
+            let now = tx.now
+            let _ = tx.ask(
+                "INSERT INTO discord_notification_events(id,discord_guild_id,discord_user_id,type,payload,created_at)\n            SELECT gen_random_uuid()::text,discord_guild_id,discord_user_id,n.type,$1::jsonb,\n                TIMESTAMP 'epoch'+$2::bigint*INTERVAL '1 ms'\n            FROM discord_notification_preferences n JOIN discord_account_links l USING(discord_guild_id,discord_user_id)\n            WHERE l.unlinked_at IS NULL AND n.type='boss_appeared' AND n.enabled",
+                [.Some(realm.parts.encode(realm.shared.news.pure.appearance(boss, zone))), .Some("$now")],
+            )?
+        }
+    })?
+}
+
+// By hand, from tools/carry/by_hand.
+
+// In place of Rattle's ENABLED.
+
+/// Whether a bot asks for notices.
+shareable service Discord {
+    fn turn_on();
+    fn is_on() -> bool;
+}
+
+layer Discord.Live: Discord {
+    let on: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn turn_on() { on.store(true, .SeqCst) }
+    fn is_on() -> bool { on.load(.SeqCst) }
+}
+
+fn enable_discord() needs { Discord } { Discord.turn_on() }
+
+fn discord_enabled() -> bool needs { Discord } { Discord.is_on() }

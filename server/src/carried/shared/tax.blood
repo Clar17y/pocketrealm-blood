@@ -1,0 +1,274 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.tax
+
+@derive(Eq)
+struct Rate { percent: u32, guild_id: Option<str> }
+
+@derive(Eq)
+struct Tax { pre_tax_amount: u32, tax_amount: u32, post_tax_amount: u32, rate: Rate }
+
+struct Spend { previous: u64, spent: u32, current: u64, last: u64, wait: Option<u64>, tax: Tax }
+
+@derive(Copy, Default)
+struct Modifiers {
+    xp_boost: f64,
+    gathering_yield: f64,
+    crafting_crit: f64,
+    combat_damage: f64,
+    defense_boost: f64,
+    travel_cost_reduction: f64,
+    repair_cost_reduction: f64,
+}
+
+const CONTRACT_KEYS: [str; 8] = [
+    "kill_count", "kill_family", "boss_rounds", "craft_items", "craft_rare", "gather_actions",
+    "exploration_turns", "pvp_wins",
+]
+
+enum Role { Leader, Officer }
+
+struct Membership {
+    member: realm.rows.guilds.guild_members.GuildMember,
+    guild: realm.rows.guilds.guilds.Guild,
+}
+
+fn no_tax(turns: u32) -> Tax {
+    Tax { pre_tax_amount: turns, tax_amount: 0, post_tax_amount: turns, rate: Rate { percent: 0, guild_id: .None } }
+}
+
+/// Whether `last_active_at` (epoch ms) lies strictly within the 48-hour eligibility window.
+fn is_active(last_active_ms: i64, now: u64) -> bool {
+    if last_active_ms < 0 {
+        now.saturating_add(last_active_ms.unsigned_abs()) < 172_800_000
+    } else {
+        realm.guildworks.active(last_active_ms.to_u64(), now)
+    }
+}
+
+fn role_rank(role: str) -> u32 {
+    match role {
+        "leader" => realm.guilds.LEADER
+        "officer" => realm.guilds.OFFICER
+        "member" => realm.guilds.MEMBER
+        _ => 0
+    }
+}
+
+fn upgrade_index(key: str) -> Option<u32> {
+    match key {
+        "xp_boost" => .Some(0)
+        "gathering_yield" => .Some(1)
+        "crafting_fortune" => .Some(2)
+        "warriors_might" => .Some(3)
+        "iron_skin" => .Some(4)
+        _ => .None
+    }
+}
+
+fn project_index(key: str) -> Option<u32> {
+    match key {
+        "guild_forge" => .Some(0)
+        "war_room" => .Some(1)
+        "scout_network" => .Some(2)
+        "advanced_forge" => .Some(3)
+        "barracks" => .Some(4)
+        "cartographers_lodge" => .Some(5)
+        "apothecary" => .Some(6)
+        "master_workshop" => .Some(7)
+        "raid_hall" => .Some(8)
+        "explorers_guild" => .Some(9)
+        _ => .None
+    }
+}
+
+fn path_index(path: Option<str>) -> u32 {
+    match path {
+        .Some("warfare") => 1
+        .Some("industry") => 2
+        .Some("discovery") => 3
+        _ => 0
+    }
+}
+
+fn add_effect(mut mods: Modifiers, effect: u32, value: f64) {
+    match effect {
+        0 => { mods.xp_boost += value }
+        1 => { mods.gathering_yield += value }
+        2 => { mods.crafting_crit += value }
+        3 => { mods.combat_damage += value }
+        4 => { mods.defense_boost += value }
+        5 => { mods.travel_cost_reduction += value }
+        6 => { mods.repair_cost_reduction += value }
+        _ => ()
+    }
+}
+
+/// guildTaxService.ts:21,33 Zero tax has no guild ID.
+fn rate(mut tx: realm.works.Tx, player: str) -> Rate
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT g.id, g.tax_rate FROM guild_members m JOIN guilds g ON g.id = m.guild_id WHERE m.player_id = $1::text",
+        [.Some(player.clone())],
+    )?
+    let .Some(row) = rows.get(0) else { return Rate { percent: 0, guild_id: .None } }
+    let id = realm.rows.common.text(row, 0)? ?? fail .BadRow
+    let tax_rate = realm.rows.common.int(row, 1)? ?? fail .BadRow
+    if tax_rate == 0 { return Rate { percent: 0, guild_id: .None } }
+    if !(tax_rate >= 1 && tax_rate < 100) { fail .BadRow }
+    Rate { percent: tax_rate.to_u32(), guild_id: .Some(move id) }
+}
+
+/// guildTaxService.ts:37
+fn inflated_cost(base: u32, percent: u32) -> u32 fails { realm.works.Fault } {
+    if percent == 0 { return base }
+    if percent >= 100 { fail .BadRow }
+    let raw = (base.to_f64() / (1.0 - percent.to_f64() / 100.0)).ceil()
+    if !raw.is_finite() || raw < 0.0 || raw > std.u32.MAX.to_f64() { fail .BadRow }
+    realm.guildworks.raised(base, percent)
+}
+
+/// guildTaxService.ts:42
+fn effective_turns(turns: u32, percent: u32) -> u32 fails { realm.works.Fault } {
+    if percent == 0 { return turns }
+    if percent > 100 { fail .BadRow }
+    if percent == 100 { return 0 }
+    realm.guildworks.lowered(turns, percent)
+}
+
+/// guildTaxService.ts:47 Null if the assessed tax is zero.
+fn info(tax: Tax) -> realm.json.Json fails { realm.works.Fault } {
+    let .Some(guild_id) = tax.rate.guild_id else { return .Null }
+    if tax.tax_amount == 0 { return .Null }
+    .Object([
+        ("rate", .Number(tax.rate.percent.to_f64())), ("amount", .Number(tax.tax_amount.to_f64())),
+        ("guildId", .Text(guild_id.clone())),
+    ])
+}
+
+/// guildTaxService.ts:116. The tax on the gross debit, also if the treasury has no room for it.
+fn assess(move rate: Rate, turns: u32) -> Tax {
+    if rate.percent == 0 || rate.guild_id.is_none() { return no_tax(turns) }
+    let tax_amount = realm.guildworks.tax(turns, rate.percent)
+    Tax { pre_tax_amount: turns, tax_amount, post_tax_amount: turns.saturating_sub(tax_amount), rate: move rate }
+}
+
+/// guildTaxService.ts:61. Inflate and debit. The caller has to settle the tax. Zero cost only reads the bank.
+fn spend(
+    mut tx: realm.works.Tx, player: str, base: u32,
+) -> Result<Spend, realm.api.Refusal> needs { realm.sql.Database } fails { realm.works.Fault } {
+    if base == 0 {
+        let .Some(bank) = realm.online.turns.state(mut tx, player)? else { return .Err(realm.api.refusal(404, "NOT_FOUND", "Turn bank not found")) }
+        return .Ok(Spend { previous: bank.turns, spent: 0, current: bank.turns, last: bank.last, wait: bank.wait, tax: no_tax(0) })
+    }
+    let tax_rate = rate(mut tx, player)?
+    let actual_cost = inflated_cost(base, tax_rate.percent)?
+    let step: realm.bank.Step = match realm.online.turns.checked_change(mut tx, player, actual_cost, false)? {
+        .Ok(step) => step
+        .Err(error) => return .Err(move error)
+    }
+    .Ok(Spend {
+        previous: step.previous, spent: actual_cost, current: step.balance, last: tx.now, wait: step.wait,
+        tax: assess(move tax_rate, actual_cost),
+    })
+}
+
+/// guildUpgradeService.ts:228
+fn modifiers(mut tx: realm.works.Tx, player: str) -> Modifiers
+    needs { realm.sql.Database } fails { realm.works.Fault } { bonuses(mut tx, player, 0)? }
+
+/// The same after a tax of this action. If the treasury takes a part of it, the member is active again. The original
+/// writes that at once, `onlinesettle` only at the end.
+fn modifiers_after(mut tx: realm.works.Tx, player: str, tax: Tax) -> Modifiers
+    needs { realm.sql.Database } fails { realm.works.Fault } { bonuses(mut tx, player, tax.tax_amount)? }
+
+fn bonuses(mut tx: realm.works.Tx, player: str, paid: u32) -> Modifiers
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT m.guild_id,(extract(epoch FROM m.last_active_at)*1000)::bigint,g.specialization,g.level,g.treasury_turns\n        FROM guild_members m JOIN guilds g ON g.id=m.guild_id WHERE m.player_id=$1::text",
+        [.Some(player.clone())],
+    )?
+    let .Some(row) = rows.get(0) else { return Modifiers.default() }
+    let level = std.num.max(realm.rows.common.int(row, 3)? ?? fail .BadRow, 0).to_u32()
+    let treasury = std.num.max(realm.rows.common.int(row, 4)? ?? fail .BadRow, 0).to_u64()
+    let active = is_active(realm.rows.common.ms(row, 1)? ?? fail .BadRow, tx.now)
+    let returned = !active && realm.guildworks.received(paid, level, treasury) > 0
+    if !active && !returned { return Modifiers.default() }
+    let guild = realm.rows.common.text(row, 0)? ?? fail .BadRow
+    let path = path_index(realm.rows.common.text(row, 2)?)
+    let rung = realm.guildworks.rung(level)
+    let now = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
+
+    // Keep the member count an uncorrelated subquery, evaluated once and only for live upgrades.
+    let effects = tx.ask(
+        "SELECT upgrade_type,tier,\n            (SELECT count(*) FROM guild_members WHERE guild_id=$1::text\n             AND (extract(epoch FROM last_active_at)*1000)::bigint > $2::bigint-172800000)\n        FROM guild_upgrades WHERE guild_id=$1::text AND expires_at >\n            TIMESTAMP 'epoch'+($2::bigint/86400000)*INTERVAL '1 day'+($2::bigint%86400000)*INTERVAL '1 ms'\n        UNION ALL SELECT project_key,NULL,NULL FROM guild_projects WHERE guild_id=$1::text AND status='completed'",
+        [.Some(guild.clone()), .Some("$now")],
+    )?
+    let mods: Modifiers = Modifiers.default()
+    let built: Vec<u32> = []
+    for row in effects.list {
+        let key = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        if realm.rows.common.big(row, 2)? is .Some(count) {
+            let .Some(kind) = upgrade_index(key) else { continue }
+            let tier = realm.rows.common.int(row, 1)? ?? fail .BadRow
+            let pct = realm.guildworks.strength(kind, std.num.max(tier, 0).to_u32())
+            let count = count.saturating_add(if returned { 1 } else { 0 })
+            let scaled = realm.guildworks.bonus(pct, std.num.clamp(count, 0, 10).to_u32(), 0, 0)
+            add_effect(mut mods, kind, std.f64.from_bits(scaled.to_bits()))
+        } else if project_index(key) is .Some(index) { built.push(index) }
+    }
+    // Preserve the order of floating-point additions, even for repeated upgrade rows.
+    for effect in 0u32..7 {
+        let project = realm.guildworks.best(built, effect)
+        let gift = realm.guildworks.gift(path, rung, effect)
+        add_effect(mut mods, effect, std.f64.from_bits(realm.guildworks.bonus(0, 0, project, 0).to_bits()))
+        add_effect(mut mods, effect, std.f64.from_bits(realm.guildworks.bonus(0, 0, 0, gift).to_bits()))
+    }
+    mods
+}
+
+/// guildService.ts:233
+fn guild_id(mut tx: realm.works.Tx, player: str) -> Option<str>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask("SELECT guild_id FROM guild_members WHERE player_id = $1::text", [.Some(player.clone())])?
+    let .Some(row) = rows.get(0) else { return .None }
+    .Some(realm.rows.common.text(row, 0)? ?? fail .BadRow)
+}
+
+/// guildService.ts:107
+fn add_log(
+    mut tx: realm.works.Tx, guild: str, event: str, message: str, metadata: Option<realm.json.Json>,
+) needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let row = realm.rows.guilds.guild_logs.GuildLog {
+        guild_id: guild.clone(), event_type: event.clone(), message: message.clone(),
+        metadata: match metadata {
+            .Some(x) => .Some(realm.parts.encode(x))
+            .None => .None
+        },
+        ..realm.rows.guilds.guild_logs.GuildLog.default(),
+    }
+    let _ = realm.rows.common.create(row, mut tx, [])?
+}
+
+/// guildService.ts:290
+fn require_role(
+    mut tx: realm.works.Tx, player: str, move minimum: Role,
+) -> Result<Membership, realm.api.Refusal> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let m_sql = "${realm.rows.guilds.guild_members.TABLE.select()} WHERE player_id = $1::text"
+    let m_rows = tx.ask(m_sql, [.Some(player.clone())])?
+    let .Some(m_row) = m_rows.get(0) else { return .Err(realm.api.refusal(400, "NOT_IN_GUILD", "Not in a guild")) }
+    let member = realm.rows.guilds.guild_members.GuildMember.read(m_row)?
+    let rank = role_rank(member.role)
+    match minimum {
+        .Leader => if realm.guilds.leader(rank) != 0 {
+            return .Err(realm.api.refusal(403, "NOT_LEADER", "Only the leader can do this"))
+        }
+        .Officer => if realm.guilds.officer(rank) != 0 {
+            return .Err(realm.api.refusal(403, "INSUFFICIENT_ROLE", "Only officers and leaders can do this"))
+        }
+    }
+    let g_sql = "${realm.rows.guilds.guilds.TABLE.select()} WHERE id = $1::text"
+    let g_rows = tx.ask(g_sql, [.Some(member.guild_id.clone())])?
+    let guild = realm.rows.guilds.guilds.Guild.read(g_rows.get(0) ?? fail .BadRow)?
+
+    .Ok(Membership { member: move member, guild: move guild })
+}

@@ -1,0 +1,128 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.settle.book
+
+struct Contract {
+    id: str,
+    key: str,
+    target: i32,
+    current: i32,
+    xp: i32,
+    treasury: i32,
+    renown: i32,
+    completed: bool,
+}
+
+struct Line { event: str, text: str, metadata: Option<realm.json.Json> }
+
+/// The numbers of the guild's own row.
+@derive(Eq)
+struct Sums { level: u32, xp: u64, treasury: i64, renown: i64 }
+
+struct Book {
+    id: str,
+    sums: Sums,
+    contracts: Vec<Contract>,
+    /// Places of the changed contracts, the last change at the end.
+    changed: Vec<u64>,
+    log: Vec<Line>,
+    risen: bool,
+    finished: bool,
+}
+
+/// GUILD_CONTRACT_DEFINITIONS. Other kinds of progress never reach the guild.
+fn title(kind: str) -> Option<str> {
+    .Some(match kind {
+        "kill_count" => "Mob Slayer"
+        "kill_family" => "Family Hunter"
+        "boss_rounds" => "Boss Challenger"
+        "craft_items" => "Master Crafter"
+        "craft_rare" => "Rare Artisan"
+        "gather_actions" => "Resource Gatherer"
+        "exploration_turns" => "Pathfinder"
+        "pvp_wins" => "Arena Champion"
+        _ => return .None
+    })
+}
+
+// guildworks proves all levels below TOP. From there on the loop follows the original's formula.
+fn rise(level: u32, xp: u64, amount: u32) -> (u32, u64) fails { realm.works.Fault } {
+    if level < realm.guildworks.TOP {
+        let (next, left) = realm.guildworks.gain(level, xp, amount)
+        if next < realm.guildworks.TOP { return (next, left) }
+    }
+    let level = level
+    let xp = xp.checked_add(amount.to_u64()) ?? fail .BadRow
+    loop {
+        let need = (100.0 * level.to_f64().pow(1.8)).floor()
+        if !(need >= 1.0 && need < 1e18) { fail .BadRow }
+        let need = need.to_u64()
+        if xp < need { return (level, xp) }
+        xp = xp.saturating_sub(need)
+        level = level.checked_add(1) ?? fail .BadRow
+    }
+}
+
+fn Book.new(move id: str, move sums: Sums) -> Book {
+    Book { id: move id, sums: move sums, contracts: [], changed: [], log: [], risen: false, finished: false }
+}
+
+/// guildTaxService.ts:131. The part of a paid tax that the treasury takes. The rest is lost.
+/// A treasury below zero has room for every tax that a bank of turns can pay.
+fn Book.collect(mut me: Book, tax: u32) -> u32 {
+    let credit = realm.guildworks.received(tax, me.sums.level, std.num.max(me.sums.treasury, 0).to_u64())
+    me.sums.treasury = me.sums.treasury.saturating_add(credit.to_i64())
+    credit
+}
+
+/// guildService.ts:411. One award writes one line, however many levels it passes.
+fn Book.award(mut me: Book, amount: u32) fails { realm.works.Fault } {
+    let (level, xp) = rise(me.sums.level, me.sums.xp, amount)?
+    if level > me.sums.level {
+        me.risen = true
+        me.log.push(Line { event: "guild_level_up", text: "Guild reached level $level", metadata: .None })
+    }
+    me.sums.level = level
+    me.sums.xp = xp
+}
+
+/// guildContractService.ts:122. A finished contract no longer counts. Its reward ignores the treasury's limit.
+fn Book.count(mut me: Book, kind: str, amount: u32) fails { realm.works.Fault } {
+    let title = realm.shared.settle.book.title(kind) ?? fail .BadRow
+    let .Some(place) = std.slice.find_index(me.contracts, { c => c.key == kind && !c.completed }) else { return }
+    if !(place < me.contracts.len()) { fail .BadRow }
+    me.contracts[place].current = match (try realm.carry.u32_to_i32(amount)).ok() {
+        .Some(n) => match (try me.contracts[place].current.checked_add(n)).ok() {
+            .Some(x) => x
+            .None => fail .BadRow
+        }
+        .None => fail .BadRow
+    }
+    me.changed.retain({ other => other != place })
+    me.changed.push(place)
+    if me.contracts[place].current < me.contracts[place].target { return }
+    me.contracts[place].completed = true
+    me.finished = true
+    let xp = me.contracts[place].xp
+    let treasury = me.contracts[place].treasury
+    let renown = me.contracts[place].renown
+    me.sums.treasury = me.sums.treasury.saturating_add(treasury.to_i64())
+    me.sums.renown = me.sums.renown.saturating_add(renown.to_i64())
+    me.log.push(Line {
+        event: "contract_completed",
+        text: "Contract \"$title\" completed! +$xp Guild XP, +$treasury treasury turns, +$renown renown",
+        metadata: .Some(.Object([
+            ("contractKey", .Text(kind.clone())), ("rewardXp", .Number(xp.to_f64())),
+            ("rewardTreasury", .Number(treasury.to_f64())), ("rewardRenown", .Number(renown.to_f64())),
+        ])),
+    })
+    me.award(realm.carry.i32_to_u32(xp) ?? fail .BadRow)?
+}
+
+/// The statistics that this action can have moved for every member, in the original's order.
+fn Book.stats(me: Book, joined: bool) -> Vec<str> {
+    let keys: Vec<str> = []
+    if me.risen { realm.carry.extend(mut keys, ["guildLevel", "guildTurnsContributed"]) }
+    if me.finished { keys.push("guildContractsCompleted") }
+    if joined { keys.push("guildMemberCount") }
+    keys
+}

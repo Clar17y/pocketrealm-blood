@@ -1,0 +1,279 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.news
+
+struct Message { id: str, created_at: i64 }
+
+struct Activity {
+    event_type: str,
+    global: bool,
+    zone_id: Option<str>,
+    actor_player_id: Option<str>,
+    actor_username: Option<str>,
+    subject_name: Option<str>,
+    subject_rarity: Option<str>,
+    metadata: realm.json.Json,
+}
+
+/// Two-number advisory locks of this class belong to rows of rattle.cooldowns.
+const SILENCE: i32 = 71_002
+
+// Keep the line private until its message, optional activity and cooldown all survive.
+fn announce(
+    mut tx: realm.works.Tx, mut live: Vec<realm.works.Live>,
+    save: (mut realm.works.Tx, mut Vec<realm.works.Live>) -> Result<(), realm.works.Fault>,
+)
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.sql.Database, std.sys.Stdio } fails { realm.works.Fault } {
+    let saved = tx.aside({ mut tx =>
+        let pending: Vec<realm.works.Live> = []
+        save(mut tx, mut pending)?
+        .Ok(pending)
+    })?
+    if saved is .Some(lines) { realm.carry.extend(mut live, lines) }
+}
+
+fn system(
+    mut tx: realm.works.Tx, channel_type: str, channel_id: str, message: str, activity: bool,
+    mut live: Vec<realm.works.Live>,
+)
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    announce(mut tx, mut live, { mut tx, mut pending =>
+        try { let _ = save_system(mut tx, channel_type, channel_id, message, activity, mut pending)? }
+    })?
+}
+
+/// systemMessageService.ts:9. A longer text is cut for the table and the room alike.
+fn save_system(
+    mut tx: realm.works.Tx, channel_type: str, channel_id: str, message: str, activity: bool,
+    mut live: Vec<realm.works.Live>,
+) -> Message
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let row = realm.rows.common.create(
+        realm.rows.events.chat_messages.ChatMessage {
+            channel_type: channel_type.clone(), channel_id: channel_id.clone(),
+            player_id: realm.shared.news.pure.SYSTEM_PLAYER_ID.clone(),
+            username: realm.shared.news.pure.SYSTEM_USERNAME.clone(),
+            message: realm.shared.news.pure.truncate_utf16(message, realm.shared.news.pure.MAX_MESSAGE_LENGTH),
+            message_type: if activity { "activity" } else { "system" },
+            ..realm.rows.events.chat_messages.ChatMessage.default(),
+        },
+        mut tx, [realm.rows.events.chat_messages.MESSAGE_TYPE.clone()],
+    )?
+    emit_room(
+        mut live, "chat:$channel_id", "chat:message",
+        .Object([
+            ("id", .Text(row.id.clone())), ("channelType", .Text(channel_type.clone())),
+            ("channelId", .Text(channel_id.clone())),
+            ("playerId", .Text(realm.shared.news.pure.SYSTEM_PLAYER_ID.clone())),
+            ("username", .Text(realm.shared.news.pure.SYSTEM_USERNAME.clone())),
+            ("message", .Text(row.message.clone())), ("messageType", .Text(row.message_type.clone())),
+            ("createdAt", .Text(realm.online.turns.iso_ms(row.created_at)?)),
+        ]),
+    )
+    Message { id: move row.id, created_at: row.created_at }
+}
+
+/// blockService.ts:14. Blocks belong to accounts and have a direction. A missing player blocks nobody.
+fn is_blocked(mut tx: realm.works.Tx, blocker: str, blocked: str) -> bool
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let found = tx.ask(
+        "SELECT 1 FROM player_blocks b JOIN players a ON a.account_id=b.blocker_id JOIN players o ON o.account_id=b.blocked_id WHERE a.id=$1::text AND o.id=$2::text LIMIT 1",
+        [.Some(blocker.clone()), .Some(blocked.clone())],
+    )?
+    !found.is_empty()
+}
+
+// chatActivityService.ts:151. The lock is only tried. An action that holds the guild and speaks for another member
+// must not wait for that member's own action, which may be waiting for the guild. Whoever has the lock speaks in this
+// minute, so everybody else stays silent.
+fn allowed(mut tx: realm.works.Tx, actor: str, event: str) -> bool
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let now = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
+    let until = realm.carry.u64_to_i64(tx.now.saturating_add(realm.shared.news.pure.ACTIVITY_COOLDOWN_MS)) ?? fail .BadRow
+    let subject = "chat_activity:$actor:$event"
+    let mine = tx.ask(
+        "INSERT INTO rattle.cooldowns AS c (subject,until_ms) SELECT $1::text,$3::bigint WHERE pg_try_advisory_xact_lock($4::integer,hashtext($1::text)) ON CONFLICT (subject) DO UPDATE SET until_ms=EXCLUDED.until_ms WHERE c.until_ms<$2::bigint RETURNING 1",
+        [.Some(subject.clone()), .Some("$now"), .Some("$until"), .Some("${SILENCE}")],
+    )?
+    !mine.is_empty()
+}
+
+struct Place { kind: str, channel: str, r#scope: str }
+
+fn place(item: Activity) -> Place fails { realm.works.Fault } {
+    if item.global { return Place { kind: "world", channel: "world", r#scope: "global" } }
+    let zone: str = match item.zone_id {
+        .Some(id) => if !id.is_empty() { id.clone() } else { fail .BadRow }
+        .None => fail .BadRow
+    }
+    Place { kind: "zone", channel: "zone:$zone", r#scope: "zone" }
+}
+
+fn sentence(item: Activity) -> str {
+    let zone: Option<str> = match item.metadata.get("zoneName") {
+        .Some(.Text(name)) => .Some(name.clone())
+        _ => .None
+    }
+    let text = realm.shared.news.pure.format_activity_message(
+        item.event_type, item.actor_username, item.subject_name, item.subject_rarity, zone,
+    )
+    realm.shared.news.pure.truncate_utf16(text, realm.shared.news.pure.MAX_MESSAGE_LENGTH)
+}
+
+/// chatActivityService.ts:167. One line per player and kind in 60 seconds. Without a player there is no limit.
+fn activity(
+    mut tx: realm.works.Tx, item: Activity, mut live: Vec<realm.works.Live>,
+)
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    if !realm.shared.news.pure.is_activity_event_type(item.event_type) { fail .BadRow }
+    let place = realm.shared.news.place(item)?
+    announce(
+        mut tx, mut live,
+        { mut tx, mut pending => try { save_activity(mut tx, item, place.clone(), mut pending)? } },
+    )?
+}
+
+fn save_activity(
+    mut tx: realm.works.Tx, item: Activity, move place: Place, mut live: Vec<realm.works.Live>,
+) needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    if (match item.actor_player_id {
+        .Some(id) => if !id.is_empty() { Option<str>.Some(id.clone()) } else { Option<str>.None }
+        .None => Option<str>.None
+    }) is .Some(actor) { if !allowed(mut tx, actor, item.event_type)? { return } }
+    let message = sentence(item)
+    let saved = save_system(mut tx, place.kind, place.channel, message, true, mut live)?
+    let expires = realm.carry.u64_to_i64(tx.now.saturating_add(realm.shared.news.pure.NPC_REACTION_LOOKBACK_MS)) ?? fail .BadRow
+    let _ = realm.rows.common.create(
+        realm.rows.events.chat_activities.ChatActivity {
+            chat_message_id: .Some(move saved.id), event_type: item.event_type.clone(),
+            r#scope: place.r#scope.clone(), zone_id: item.zone_id.clone(),
+            actor_player_id: item.actor_player_id.clone(), actor_username: item.actor_username.clone(),
+            subject_name: item.subject_name.clone(), subject_rarity: item.subject_rarity.clone(),
+            message: move message,
+            metadata: if item.metadata is .Object(_) { realm.parts.encode(item.metadata) } else { "{}" },
+            expires_at: .Some(expires), ..realm.rows.events.chat_activities.ChatActivity.default(),
+        },
+        mut tx, [realm.rows.events.chat_activities.METADATA.clone()],
+    )?
+}
+
+fn fresh_uuid() -> str needs { std.sys.Random } fails { realm.works.Fault } {
+    try { realm.rows.common.pure.uuid(realm.crypto.array_16()?) } catch { _ => fail .BadRow }
+}
+
+/// Queue a live event to a named Socket.IO room (`io.to(room).emit(...)`).
+fn emit_room(mut live: Vec<realm.works.Live>, room: str, event: str, payload: realm.json.Json) {
+    live.push(realm.works.Live { to: .Room(room.clone()), event: event.clone(), json: realm.parts.encode(payload) })
+}
+
+/// Queue a live event to one connected socket (`socket.emit(...)`).
+fn emit_socket(mut live: Vec<realm.works.Live>, socket: str, event: str, payload: realm.json.Json) {
+    live.push(realm.works.Live { to: .Socket(socket.clone()), event: event.clone(), json: realm.parts.encode(payload) })
+}
+
+/// Append `{title, titleTier?, titleStyle?}` for an active achievement title ID.
+fn push_title_fields(mut fields: Vec<(str, realm.json.Json)>, active_title_id: Option<str>) {
+    let .Some(id) = active_title_id else { return }
+    let .Some(info) = realm.shared.news.pure.resolve_title_display(id) else { return }
+    fields.push(("title", .Text(info.title.clone())))
+    if info.title_tier is .Some(tier) { fields.push(("titleTier", .Number(tier.to_f64()))) }
+    if info.title_style is .Some(style) { fields.push(("titleStyle", .Text(style.clone()))) }
+}
+
+const FIND_ACCOUNT_ID: str = "SELECT account_id FROM players WHERE id = $1::text"
+const CHECK_BLOCK_ACCOUNTS: str = "SELECT 1 FROM player_blocks WHERE blocker_id = $1::text AND blocked_id = $2::text LIMIT 1"
+
+/// Resolve a player's `account_id`, or `None` if the player row does not exist.
+fn player_account(mut tx: realm.works.Tx, player_id: str) -> Option<str>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(FIND_ACCOUNT_ID, [.Some(player_id.clone())])?
+    let .Some(row) = rows.get(0) else { return .None }
+    match row.get_text(0) ?? fail .BadRow {
+        .Some(x) => .Some(x.to_owned())
+        .None => .None
+    }
+}
+
+/// `apps/api/src/services/blockService.ts:15`
+fn is_blocked_accounts(
+    mut tx: realm.works.Tx, blocker_account_id: str, blocked_account_id: str,
+) -> bool needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(CHECK_BLOCK_ACCOUNTS, [.Some(blocker_account_id.clone()), .Some(blocked_account_id.clone())])?
+    !rows.is_empty()
+}
+
+/// chatService.ts:21. The caller authorizes the channel before saving.
+fn save_message(
+    mut tx: realm.works.Tx, channel_type: str, channel_id: str, player_id: str, username: str, message: str,
+) -> Message
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let row = realm.rows.common.create(
+        realm.rows.events.chat_messages.ChatMessage {
+            channel_type: channel_type.clone(), channel_id: channel_id.clone(), player_id: player_id.clone(),
+            username: username.clone(),
+            message: realm.shared.news.pure.truncate_utf16(message, realm.shared.news.pure.MAX_MESSAGE_LENGTH),
+            ..realm.rows.events.chat_messages.ChatMessage.default(),
+        },
+        mut tx, [],
+    )?
+    Message { id: move row.id, created_at: row.created_at }
+}
+
+/// The first item wins a tie at the highest rare tier.
+fn rare_loot(
+    mut tx: realm.works.Tx, player: str, username: str, zone: str, loot: [realm.json.Json],
+    mut live: Vec<realm.works.Live>,
+)
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let best: Option<(realm.json.Json, str, str)> = .None
+    let rank: u32 = 1
+    for drop in loot {
+        let .Some(.Text(name)) = drop.get("itemName") else { continue }
+        if name.is_empty() { continue }
+        let .Some(.Text(rarity)) = drop.get("rarity") else { fail .BadRow }
+        let value = realm.shared.news.pure.rarity_rank(rarity) ?? 0
+        if value > rank {
+            rank = value
+            best = .Some((drop.clone(), name.clone(), rarity.clone()))
+        }
+    }
+    if best is .Some((drop, name, rarity)) {
+        let .Some(.Text(id)) = drop.get("itemTemplateId") else { fail .BadRow }
+        activity(
+            mut tx,
+            Activity {
+                event_type: "rare_loot", global: false, zone_id: .Some(zone.clone()),
+                actor_player_id: .Some(player.clone()), actor_username: .Some(username.clone()),
+                subject_name: .Some(name.clone()), subject_rarity: .Some(rarity.clone()),
+                metadata: .Object([("itemTemplateId", .Text(id.clone())), ("quantity", (drop.get("quantity") ?? fail .BadRow).to_owned())]),
+            },
+            mut live,
+        )?
+    }
+}
+
+// By hand, from tools/carry/by_hand.
+
+// In place of Rattle's PRESENCE, presence.
+
+/// Who is connected right now, on any server.
+shareable service Presence {
+    fn set(players: [str]);
+    fn has(player: str) -> bool;
+}
+
+layer Presence.Live: Presence {
+    let online: std.sync.Shared<std.sync.Mutex<std.Set<str>>> = std.sync.Shared.new_mutex(std.Set.new())
+
+    fn set(players: [str]) {
+        online.with_mutex({ mut set =>
+            set.clear()
+            for id in players { if !id.is_empty() { let _ = set.insert(id.clone()) } }
+        })
+    }
+    fn has(player: str) -> bool { online.with_mutex({ mut set => set.contains_str(player) }) }
+}
+
+/// Replaces the players that count as online.
+fn set_online_players(players: [str]) needs { Presence } { Presence.set(players) }
+
+fn is_online(player_id: str) -> bool needs { Presence } { Presence.has(player_id) }

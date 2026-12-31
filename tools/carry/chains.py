@@ -299,10 +299,18 @@ class Chains:
         except (Stuck, AttributeError):
             return "Option"
 
-    def m_opt(self, n, name, o):
+    def m_opt(self, n, name):
         """The methods of Option."""
         t = n.ty
         none = lambda: [self.none(t)]
+        # These go through the value themselves. Whoever asks for it here would write it twice.
+        if name in ("map", "filter", "and_then"):
+            return self.opt_text(self.opt_case(n, self.some, none), t)
+        if name in ("unwrap_or", "unwrap_or_default", "map_or", "unwrap_or_else", "map_or_else"):
+            return self.opt_default(n, name)
+        if name in ("ok_or", "ok_or_else", "transpose"):
+            return self.stored(n)
+        o = self.option(n.e)
         if name in ("as_ref", "as_deref", "as_deref_mut", "as_mut", "copied", "cloned"):
             if name in ("copied", "cloned") and o.how in ("view", "views"):
                 return V(self.owned(o), "temp", t)
@@ -312,20 +320,8 @@ class Chains:
             if o.how == "fail":
                 return V(f"(try {full(o.t)}).{'is_ok' if name == 'is_some' else 'is_err'}()", "temp", t)
             return V(f"{self.paren(o, 20)}.{name}()", "temp", t)
-        if name in ("map", "filter", "and_then"):
-            if name == "map":
-                end = self.some
-            elif name == "filter":
-                end = self.some
-            else:
-                end = self.some
-            return self.opt_text(self.opt_case(n, end, none), t)
-        if name in ("unwrap_or", "unwrap_or_default", "map_or", "unwrap_or_else", "map_or_else"):
-            return self.opt_default(n, name, o)
         if name in ("is_some_and", "is_none_or"):
             return self.opt_question(n, name, o)
-        if name in ("ok_or", "ok_or_else", "transpose"):
-            return self.stored(n)
         if name == "take":
             return V(f"{self.paren(o, 20)}.take()", "temp", t)
         if name == "replace":
@@ -352,12 +348,13 @@ class Chains:
             return V(o.t, o.how, t, o.p, seen=o.seen)
         raise Stuck(n, f"Option.{name}")
 
-    def opt_default(self, n, name, o):
+    def opt_default(self, n, name):
         t = n.ty
         inner = n.e
         while self.is_library(inner) and inner.name in ("as_ref", "as_deref", "copied", "cloned") and cat(inner.e.ty) == "opt":
             inner = inner.e
         chained = self.is_library(inner) and cat(inner.e.ty) == "opt" and inner.name in ("map", "filter", "and_then")
+        o = None if chained or name in ("map_or", "map_or_else") else self.option(n.e)
         if name == "unwrap_or":
             d = self.ex(n.args[0])
             other = lambda: self.kept(d)
@@ -666,6 +663,9 @@ class Chains:
 
     def spot_of(self, n):
         """A condition and a place, for calls that lend a changeable part of something if it is there."""
+        return self.attempt(self.find_spot, n)
+
+    def find_spot(self, n):
         n = self.bare(n)
         if not self.is_library(n):
             return None
@@ -749,10 +749,10 @@ class Chains:
         if n.k == "try":
             q = self.bare(n.e)
             if self.is_library(q) and cat(q.e.ty) == "opt" and q.name in ("ok_or", "ok_or_else"):
-                v = self.spot_of(q.e)
+                with self.aside():
+                    v = self.spot_of(q.e)
                 if v is not None:
-                    w = self.ex(n)
-                    return self.bind(p, w)
+                    return self.bind(p, self.ex(n))
             return None
         if self.is_library(n) and cat(n.e.ty) == "std Entry":
             v = self.ex(n)

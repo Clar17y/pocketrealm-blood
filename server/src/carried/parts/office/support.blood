@@ -1,0 +1,390 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.office.support
+
+const PRIVATE_SUMMARY: str = "Private report body withheld. Review in staff support tools."
+
+struct CreateTicket {
+    privacy: str,
+    category: str,
+    area: str,
+    title: str,
+    description: str,
+    expected_behavior: Option<str>,
+    actual_behavior: Option<str>,
+    reproduction_steps: Option<str>,
+    screen: Option<str>,
+    app_version: Option<str>,
+    api_version: Option<str>,
+    browser: Option<str>,
+    device: Option<str>,
+    request_id: Option<str>,
+    sentry_event_id: Option<str>,
+    attachments: Option<Vec<SavedAttachment>>,
+}
+
+struct SavedAttachment { name: str, url: str, content_type: Option<str>, size_bytes: Option<f64> }
+
+fn SavedAttachment.from_input(a: realm.api.input.Attachment) -> SavedAttachment {
+    SavedAttachment {
+        name: a.name.clone(), url: a.url.clone(), content_type: a.content_type.clone(),
+        size_bytes: a.size_bytes,
+    }
+}
+
+struct PatchTicket {
+    public_id: str,
+    status: Option<str>,
+    note: Option<str>,
+    github_issue_url: Option<Option<str>>,
+    duplicate_ticket_ids: Option<Vec<str>>,
+    sensitivity_flags: Option<Vec<str>>,
+}
+
+struct ListTickets {
+    statuses: Option<Vec<str>>,
+    limit: Option<f64>,
+    created_after: Option<str>,
+    ndjson: bool,
+}
+
+fn attachments_json(items: [SavedAttachment]) -> str {
+    let list: Vec<realm.json.Json> = []
+    for a in items[..] {
+        let obj: realm.json.Json = .Object([("name", .Text(a.name.clone())), ("url", .Text(a.url.clone()))])
+        if a.content_type is .Some(ct) {
+            realm.parts.office.append(mut obj, "contentType", .Text(ct.clone()))
+        }
+        if a.size_bytes is .Some(sz) { realm.parts.office.append(mut obj, "sizeBytes", .Number(sz)) }
+        list.push(move obj)
+    }
+    realm.parts.encode(.List(move list))
+}
+
+fn string_list(values: Option<Vec<Option<str>>>) -> Vec<str> {
+    let .Some(items) = values else { return [] }
+    let out: Vec<str> = []
+    for v in items[..] { if v.clone() is .Some(x) { out.push(move x) } }
+    out
+}
+
+fn compact_context(ticket: realm.rows.support.support_tickets.SupportTicket) -> realm.json.Json {
+    let ctx: realm.json.Json = .Object([])
+    for (key, value) in [
+        ("screen", ticket.screen.clone()), ("appVersion", ticket.app_version.clone()),
+        ("apiVersion", ticket.api_version.clone()), ("browser", ticket.browser.clone()),
+        ("device", ticket.device.clone()), ("requestId", ticket.request_id.clone()),
+        ("sentryEventId", ticket.sentry_event_id.clone()),
+    ] {
+        if value is .Some(s) {
+            if !s.is_empty() { realm.parts.office.append(mut ctx, key, .Text(s.clone())) }
+        }
+    }
+    ctx
+}
+
+fn build_body(ticket: realm.rows.support.support_tickets.SupportTicket, redact: bool) -> str {
+    let parts: Vec<str> = []
+    let desc: str = if redact {
+        realm.online.triage.pure.redact.redact_support_text(ticket.description)
+    } else { ticket.description.clone() }
+    if !desc.is_empty() { parts.push(move desc) }
+    if realm.carry.now<Option<str>>({ =>
+        let s = ticket.expected_behavior.clone()?
+        if s.is_empty() { return .None }
+        let transformed: str = if redact {
+            realm.online.triage.pure.redact.redact_support_text(s)
+        } else { s.clone() }
+        if transformed.is_empty() { .None } else { .Some(move transformed) }
+    }) is .Some(v) { parts.push("Expected: $v") }
+    if realm.carry.now<Option<str>>({ =>
+        let s = ticket.actual_behavior.clone()?
+        if s.is_empty() { return .None }
+        let transformed: str = if redact {
+            realm.online.triage.pure.redact.redact_support_text(s)
+        } else { s.clone() }
+        if transformed.is_empty() { .None } else { .Some(move transformed) }
+    }) is .Some(v) { parts.push("Actual: $v") }
+    if realm.carry.now<Option<str>>({ =>
+        let s = ticket.reproduction_steps.clone()?
+        if s.is_empty() { return .None }
+        let transformed: str = if redact {
+            realm.online.triage.pure.redact.redact_support_text(s)
+        } else { s.clone() }
+        if transformed.is_empty() { .None } else { .Some(move transformed) }
+    }) is .Some(v) { parts.push("Steps: $v") }
+    std.text.join(parts, "\n\n")
+}
+
+fn admin_record(
+    ticket: realm.rows.support.support_tickets.SupportTicket,
+) -> realm.json.Json fails { realm.works.Fault } {
+    let flags: Vec<realm.json.Json> = []
+    for x in move string_list(ticket.sensitivity_flags) { flags.push(.Text(move x)) }
+    let dups: Vec<realm.json.Json> = []
+    for it in move string_list(ticket.duplicate_ticket_ids) { dups.push(.Text(move it)) }
+    .Object([
+        ("id", .Text(ticket.public_id.clone())), ("status", .Text(ticket.status.clone())),
+        ("privacy", .Text(ticket.privacy.clone())), ("category", .Text(ticket.category.clone())),
+        ("area", .Text(ticket.area.clone())), ("title", .Text(ticket.title.clone())),
+        ("body", .Text(build_body(ticket, false))),
+        ("reporter", .Object([
+            ("displayName", .Text(ticket.reporter_display_name.clone())),
+            ("realm", .Text(ticket.realm_label.clone())),
+            ("seasonId", match ticket.season_id {
+                .Some(item) => .Text(item.clone())
+                .None => .Null
+            }),
+        ])),
+        ("context", compact_context(ticket)), ("sensitivityFlags", .List(move flags)),
+        ("duplicateTicketIds", .List(move dups)),
+        ("githubIssueUrl", match ticket.github_issue_url {
+            .Some(x2) => .Text(x2.clone())
+            .None => .Null
+        }),
+        ("staffNotes", match ticket.staff_notes {
+            .Some(x3) => .Text(x3.clone())
+            .None => .Null
+        }),
+        ("createdAt", .Text(realm.online.turns.iso_ms(ticket.created_at)?)),
+        ("updatedAt", .Text(realm.online.turns.iso_ms(ticket.updated_at)?)),
+    ])
+}
+
+fn jsonl_record(
+    ticket: realm.rows.support.support_tickets.SupportTicket,
+) -> realm.json.Json fails { realm.works.Fault } {
+    let flags: Vec<realm.json.Json> = []
+    for x in move string_list(ticket.sensitivity_flags) { flags.push(.Text(move x)) }
+    let dups: Vec<realm.json.Json> = []
+    for it in move string_list(ticket.duplicate_ticket_ids) { dups.push(.Text(move it)) }
+    let title: str = if ticket.title.is_empty() { "" } else {
+        realm.online.triage.pure.redact.redact_support_text(ticket.title)
+    }
+    let body: str = if realm.online.triage.pure.restricted(ticket.privacy) {
+        PRIVATE_SUMMARY.clone()
+    } else {
+        build_body(ticket, true)
+    }
+    let reporter: realm.json.Json = .Object([("displayName", .Text("Reporter ${ticket.public_id}"))])
+    if ticket.discord_reporter_user_id is .Some(did) {
+        if !did.is_empty() { realm.parts.office.append(mut reporter, "discordId", .Text(did.clone())) }
+    }
+    realm.parts.office.append(mut reporter, "realm", .Text(ticket.realm_label.clone()))
+    realm.parts.office.append(
+        mut reporter, "seasonId",
+        match ticket.season_id {
+            .Some(s) => .Text(s.clone())
+            .None => .Null
+        },
+    )
+    .Object([
+        ("id", .Text(ticket.public_id.clone())), ("status", .Text(ticket.status.clone())),
+        ("privacy", .Text(ticket.privacy.clone())), ("category", .Text(ticket.category.clone())),
+        ("area", .Text(ticket.area.clone())), ("title", .Text(move title)), ("body", .Text(move body)),
+        ("reporter", reporter), ("context", compact_context(ticket)), ("sensitivityFlags", .List(move flags)),
+        ("duplicateTicketIds", .List(move dups)),
+        ("githubIssueUrl", match ticket.github_issue_url {
+            .Some(item) => .Text(item.clone())
+            .None => .Null
+        }),
+        ("createdAt", .Text(realm.online.turns.iso_ms(ticket.created_at)?)),
+        ("updatedAt", .Text(realm.online.turns.iso_ms(ticket.updated_at)?)),
+    ])
+}
+
+fn realm.parts.office.Office.create_ticket(
+    me: realm.parts.office.Office, mut tx: realm.works.Tx, input: CreateTicket,
+) -> realm.works.Done
+    needs { realm.online.triage.Triage, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let .Some(sender) = me.claims else { fail .BadRow }
+    let season_id: Option<str> = match sender.season {
+        .Some(s) => if !s.is_empty() { .Some(s.clone()) } else { .None }
+        .None => .None
+    }
+    let realm_label: str = match season_id {
+        .None => "Preseason"
+        .Some(sid) => {
+            let rows = tx.ask("SELECT name FROM seasons WHERE id = $1::text", [.Some(sid.clone())])?
+            match rows.get(0) {
+                .Some(r) => match (try r.get_text(0)).ok() ?? .None {
+                    .Some(x) => x.to_owned()
+                    .None => "Seasonal Realm"
+                }
+                .None => "Seasonal Realm"
+            }
+        }
+    }
+    let bytes = realm.crypto.array_4() ?? fail .BadRow
+    let public_id = realm.online.triage.pure.public_id(bytes)
+    let attachment_metadata: Option<str> = match input.attachments {
+        .Some(items) => .Some(attachments_json(items))
+        .None => .None
+    }
+    let row = realm.rows.support.support_tickets.SupportTicket {
+        public_id: move public_id, source: "in_game", privacy: input.privacy.clone(),
+        category: input.category.clone(), area: input.area.clone(), title: input.title.clone(),
+        description: input.description.clone(), expected_behavior: input.expected_behavior.clone(),
+        actual_behavior: input.actual_behavior.clone(), reproduction_steps: input.reproduction_steps.clone(),
+        reporter_account_id: sender.account.clone(), reporter_player_id: .Some(sender.player.clone()),
+        season_id: move season_id, reporter_display_name: sender.username.clone(),
+        realm_label: move realm_label, screen: input.screen.clone(), app_version: input.app_version.clone(),
+        api_version: input.api_version.clone(), browser: input.browser.clone(), device: input.device.clone(),
+        request_id: input.request_id.clone(), sentry_event_id: input.sentry_event_id.clone(),
+        attachment_metadata: move attachment_metadata,
+        ..realm.rows.support.support_tickets.SupportTicket.default(),
+    }
+    let created = realm.rows.common.create(row, mut tx, [])?
+    let event = realm.rows.support.support_ticket_events.SupportTicketEvent {
+        ticket_id: created.id.clone(), actor_account_id: .Some(sender.account.clone()), event_type: "created",
+        to_status: .Some("new"), ..realm.rows.support.support_ticket_events.SupportTicketEvent.default(),
+    }
+    let _ = realm.rows.common.create(event, mut tx, [])?
+    realm.online.triage.created(mut tx, created)?
+    realm.parts.json(
+        201,
+        .Object([("ticket", .Object([("publicId", .Text(move created.public_id)), ("status", .Text(move created.status))]))]),
+    )
+}
+
+fn realm.parts.office.Office.patch_ticket(
+    me: realm.parts.office.Office, mut tx: realm.works.Tx, input: PatchTicket,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let .Some(sender) = me.claims else { fail .BadRow }
+    let query = "${realm.rows.support.support_tickets.TABLE.select()} WHERE public_id = $1::text FOR NO KEY UPDATE"
+    let rows = tx.ask(query, [.Some(input.public_id.clone())])?
+    let .Some(existing) = match rows.get(0) {
+        .Some(x) => Option<realm.rows.support.support_tickets.SupportTicket>.Some(realm.rows.support.support_tickets.SupportTicket.read(x)?)
+        .None => Option<realm.rows.support.support_tickets.SupportTicket>.None
+    } else { return me.error(404, "SUPPORT_TICKET_NOT_FOUND", "Support ticket not found") }
+    let next_status: Option<str> = match input.status {
+        .Some(s) => if s != existing.status { .Some(s.clone()) } else { .None }
+        .None => .None
+    }
+    let next = existing.clone()
+    let mask: Vec<str> = []
+    if next_status is .Some(ns) {
+        next.status = ns.clone()
+        mask.push(realm.rows.support.support_tickets.STATUS.clone())
+        next.closed_at = if realm.parts.office.pure.is_closed_status(ns) {
+            match existing.closed_at {
+                .Some(it) => .Some(it)
+                .None => .Some(tx.now.to_i64())
+            }
+        } else { .None }
+        mask.push(realm.rows.support.support_tickets.CLOSED_AT.clone())
+    }
+    if input.github_issue_url is .Some(url) {
+        next.github_issue_url = url.clone()
+        mask.push(realm.rows.support.support_tickets.GITHUB_ISSUE_URL.clone())
+    }
+    if input.duplicate_ticket_ids is .Some(dups) {
+        let out: Vec<Option<str>> = [.Some(item.clone()) for item in dups]
+        next.duplicate_ticket_ids = .Some(move out)
+        mask.push(realm.rows.support.support_tickets.DUPLICATE_TICKET_IDS.clone())
+    }
+    if input.sensitivity_flags is .Some(flags) {
+        let all_of: Vec<Option<str>> = [.Some(x2.clone()) for x2 in flags]
+        next.sensitivity_flags = .Some(move all_of)
+        mask.push(realm.rows.support.support_tickets.SENSITIVITY_FLAGS.clone())
+    }
+    if input.note is .Some(note) {
+        next.staff_notes = .Some(note.clone())
+        mask.push(realm.rows.support.support_tickets.STAFF_NOTES.clone())
+    }
+    if mask.is_empty() {
+        next.updated_at = tx.now.to_i64()
+        mask.push(realm.rows.support.support_tickets.UPDATED_AT.clone())
+    }
+    realm.rows.common.patch(existing, mut tx, next, mask, true)?
+
+    let meta: realm.json.Json = .Object([])
+    let has_meta = false
+    if input.github_issue_url is .Some(url) {
+        realm.parts.office.append(
+            mut meta, "githubIssueUrl",
+            match url {
+                .Some(u) => .Text(u.clone())
+                .None => .Null
+            },
+        )
+        has_meta = true
+    }
+    if input.duplicate_ticket_ids is .Some(dups) {
+        let list: Vec<realm.json.Json> = [.Text(s.clone()) for s in dups]
+        realm.parts.office.append(mut meta, "duplicateTicketIds", .List(move list))
+        has_meta = true
+    }
+    if input.sensitivity_flags is .Some(flags) {
+        let list: Vec<realm.json.Json> = [.Text(s.clone()) for s in flags]
+        realm.parts.office.append(mut meta, "sensitivityFlags", .List(move list))
+        has_meta = true
+    }
+    let event = realm.rows.support.support_ticket_events.SupportTicketEvent {
+        ticket_id: existing.id.clone(), actor_account_id: .Some(sender.account.clone()),
+        event_type: if next_status.is_some() { "status_changed" } else { "updated" },
+        from_status: if next_status.is_some() { .Some(existing.status.clone()) } else { .None },
+        to_status: move next_status, note: input.note.clone(),
+        metadata: if has_meta { .Some(realm.parts.encode(meta)) } else { .None },
+        ..realm.rows.support.support_ticket_events.SupportTicketEvent.default(),
+    }
+    let _ = realm.rows.common.create(event, mut tx, [])?
+    realm.parts.json(
+        200,
+        .Object([("ticket", .Object([("publicId", .Text(move next.public_id)), ("status", .Text(move next.status))]))]),
+    )
+}
+
+fn realm.parts.office.Office.list_tickets(
+    me: realm.parts.office.Office, mut tx: realm.works.Tx, input: ListTickets,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let statuses: Vec<str> = match input.statuses {
+        .Some(list) if !list.is_empty() => list.clone()
+        _ => ["new", "needs_info"]
+    }
+    let limit: u64 = match input.limit {
+        .Some(v) => std.num.min(v.to_u64(), 500)
+        .None => 100
+    }
+    let created_after_ms: Option<i64> = match input.created_after {
+        .Some(s) => .Some(realm.parts.office.pure.parse_iso_ms(s) ?? fail .BadRow)
+        .None => .None
+    }
+    // Neither view uses attachments. Keep the column position for SupportTicket::read.
+    let part: str = realm.rows.support.support_tickets.TABLE.select().replace("attachment_metadata::text", "NULL::text")
+    let query = "DECLARE staff_tickets NO SCROLL CURSOR FOR $part WHERE status = ANY($1::text[]) AND ($2::bigint IS NULL OR created_at >= (TIMESTAMP 'epoch' + ($2::bigint / 86400000) * INTERVAL '1 day' + ($2::bigint % 86400000) * INTERVAL '1 ms')) ORDER BY support_tickets.created_at ASC LIMIT $3::integer"
+    // Run the original sort once so time ties cannot move between batches.
+    let take = realm.carry.u64_to_i32(limit.saturating_add(1)) ?? fail .BadRow
+    let _ = tx.ask(query, [
+        .Some(realm.sql.array_of_text(statuses)),
+        match created_after_ms {
+            .Some(x) => .Some("$x")
+            .None => .None
+        },
+        .Some("$take"),
+    ])?
+    let tickets: Vec<realm.rows.support.support_tickets.SupportTicket> = []
+    while tickets.len() <= limit {
+        let rows = tx.ask("FETCH FORWARD 128 FROM staff_tickets", [])?
+        for row in rows.list { tickets.push(realm.rows.support.support_tickets.SupportTicket.read(row)?) }
+        if rows.len() < 128 { break }
+    }
+    let _ = tx.ask("CLOSE staff_tickets", [])?
+    let has_more = tickets.len() > limit
+    tickets.truncate(limit)
+    if input.ndjson {
+        let body: str = ""
+        for ticket in tickets {
+            let record = jsonl_record(ticket)?
+            body.push(realm.parts.encode(record))
+            body.push("\n")
+        }
+        let headers: Vec<(str, str)> = [("content-type", "application/x-ndjson; charset=utf-8")]
+        if has_more { headers.push(("x-truncated", "true")) }
+        realm.works.Done { status: 200, body: move body, headers: move headers, live: [], save_refusal: false }
+    } else {
+        let list: Vec<realm.json.Json> = []
+        for ticket in tickets { list.push(admin_record(ticket)?) }
+        realm.parts.json(200, .Object([("tickets", .List(move list)), ("hasMore", .Flag(has_more))]))
+    }
+}

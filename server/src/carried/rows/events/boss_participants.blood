@@ -1,0 +1,152 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.events.boss_participants
+
+const ID: str = "id"
+const ENCOUNTER_ID: str = "encounter_id"
+const PLAYER_ID: str = "player_id"
+const ROUND_NUMBER: str = "round_number"
+const TURNS_COMMITTED: str = "turns_committed"
+const TOTAL_DAMAGE: str = "total_damage"
+const TOTAL_HEALING: str = "total_healing"
+const ATTACKS: str = "attacks"
+const HITS: str = "hits"
+const CRITS: str = "crits"
+const AUTO_SIGN_UP: str = "auto_sign_up"
+const CURRENT_HP: str = "current_hp"
+const CURRENT_STAMINA: str = "current_stamina"
+const CURRENT_MANA: str = "current_mana"
+const THREAT: str = "threat"
+const DAMAGE_ABSORBED: str = "damage_absorbed"
+const TEMPLATE_ROUND: str = "template_round"
+const STATUS: str = "status"
+const COLUMNS: str = "id,encounter_id,player_id,round_number,turns_committed,total_damage,total_healing,attacks,hits,crits,auto_sign_up,current_hp,current_stamina,current_mana,threat,damage_absorbed,template_round,status"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "boss_participants", projection: COLUMNS.clone(), unique: ["encounter_id+player_id+round_number"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "encounter_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "player_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "round_number", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "turns_committed", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "total_damage", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "total_healing", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "attacks", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "hits", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "crits", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "auto_sign_up", cast: "boolean", key: 0, fill: .Database, definition: "boolean NOT NULL false",
+        },
+        realm.rows.common.Column {
+            name: "current_hp", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "current_stamina", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 100",
+        },
+        realm.rows.common.Column {
+            name: "current_mana", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 50",
+        },
+        realm.rows.common.Column {
+            name: "threat", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "damage_absorbed", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "template_round", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 1",
+        },
+        realm.rows.common.Column {
+            name: "status", cast: "text", key: 0, fill: .Database,
+            definition: "character varying(16) NOT NULL 'alive'::character varying",
+        },
+    ],
+}
+
+@derive(Default)
+struct BossParticipant {
+    id: str,
+    encounter_id: str,
+    player_id: str,
+    round_number: i32,
+    turns_committed: i32,
+    total_damage: i32,
+    total_healing: i32,
+    attacks: i32,
+    hits: i32,
+    crits: i32,
+    auto_sign_up: bool,
+    current_hp: i32,
+    current_stamina: i32,
+    current_mana: i32,
+    threat: i32,
+    damage_absorbed: i32,
+    template_round: i32,
+    status: str,
+}
+
+impl realm.rows.common.Record for BossParticipant {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> BossParticipant fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        BossParticipant {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            encounter_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            player_id: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            round_number: realm.rows.common.int(row, 3)? ?? fail .BadRow,
+            turns_committed: realm.rows.common.int(row, 4)? ?? fail .BadRow,
+            total_damage: realm.rows.common.int(row, 5)? ?? fail .BadRow,
+            total_healing: realm.rows.common.int(row, 6)? ?? fail .BadRow,
+            attacks: realm.rows.common.int(row, 7)? ?? fail .BadRow,
+            hits: realm.rows.common.int(row, 8)? ?? fail .BadRow,
+            crits: realm.rows.common.int(row, 9)? ?? fail .BadRow,
+            auto_sign_up: realm.rows.common.flag(row, 10)? ?? fail .BadRow,
+            current_hp: realm.rows.common.int(row, 11)? ?? fail .BadRow,
+            current_stamina: realm.rows.common.int(row, 12)? ?? fail .BadRow,
+            current_mana: realm.rows.common.int(row, 13)? ?? fail .BadRow,
+            threat: realm.rows.common.int(row, 14)? ?? fail .BadRow,
+            damage_absorbed: realm.rows.common.int(row, 15)? ?? fail .BadRow,
+            template_round: realm.rows.common.int(row, 16)? ?? fail .BadRow,
+            status: realm.rows.common.text(row, 17)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: BossParticipant) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.encounter_id.clone()))
+        values.push(.Some(me.player_id.clone()))
+        values.push(.Some("${me.round_number}"))
+        values.push(.Some("${me.turns_committed}"))
+        values.push(.Some("${me.total_damage}"))
+        values.push(.Some("${me.total_healing}"))
+        values.push(.Some("${me.attacks}"))
+        values.push(.Some("${me.hits}"))
+        values.push(.Some("${me.crits}"))
+        values.push(.Some(if me.auto_sign_up { "t" } else { "f" }))
+        values.push(.Some("${me.current_hp}"))
+        values.push(.Some("${me.current_stamina}"))
+        values.push(.Some("${me.current_mana}"))
+        values.push(.Some("${me.threat}"))
+        values.push(.Some("${me.damage_absorbed}"))
+        values.push(.Some("${me.template_round}"))
+        values.push(.Some(me.status.clone()))
+        values
+    }
+}

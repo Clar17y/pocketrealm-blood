@@ -1,0 +1,77 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.events.player_crowns
+
+const ID: str = "id"
+const PLAYER_ID: str = "player_id"
+const CATEGORY: str = "category"
+const REALM_ID: str = "realm_id"
+const RANK: str = "rank"
+const WEEK_START: str = "week_start"
+const AWARDED_AT: str = "awarded_at"
+const COLUMNS: str = "id,player_id,category,realm_id,rank,(extract(epoch from week_start)*1000)::bigint AS rattle_week_start,(extract(epoch from awarded_at)*1000)::bigint AS rattle_awarded_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "player_crowns", projection: COLUMNS.clone(), unique: ["player_id+category+week_start+realm_id"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "player_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "category", cast: "text", key: 0, fill: .Required, definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "realm_id", cast: "text", key: 0, fill: .Database,
+            definition: "character varying(128) NOT NULL 'permanent'::character varying",
+        },
+        realm.rows.common.Column {
+            name: "rank", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "week_start", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "awarded_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+    ],
+}
+
+@derive(Default)
+struct PlayerCrown {
+    id: str,
+    player_id: str,
+    category: str,
+    realm_id: str,
+    rank: i32,
+    week_start: i64,
+    awarded_at: i64,
+}
+
+impl realm.rows.common.Record for PlayerCrown {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> PlayerCrown fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        PlayerCrown {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            player_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            category: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            realm_id: realm.rows.common.text(row, 3)? ?? fail .BadRow,
+            rank: realm.rows.common.int(row, 4)? ?? fail .BadRow,
+            week_start: realm.rows.common.ms(row, 5)? ?? fail .BadRow,
+            awarded_at: realm.rows.common.ms(row, 6)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: PlayerCrown) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.player_id.clone()))
+        values.push(.Some(me.category.clone()))
+        values.push(.Some(me.realm_id.clone()))
+        values.push(.Some("${me.rank}"))
+        values.push(.Some("${me.week_start}"))
+        values.push(.Some("${me.awarded_at}"))
+        values
+    }
+}

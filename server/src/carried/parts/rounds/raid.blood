@@ -1,0 +1,348 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.rounds.raid
+
+@derive(Copy)
+enum Seen { Missing, Inactive, Running { wipes: i32, room: i32, round: i32 } }
+
+@derive(Copy, Eq)
+enum Play { Due, Force, Auto }
+
+// The rule of realm/online/SHARED.md. Automatic play may find no deadline, because an original that begins the same
+// room takes the deadline away first. It gives up when it finds that this one was faster.
+const PLAYED: str = "UPDATE guild_expeditions SET room_definitions=$2::jsonb,round_number=$3::integer,round_summaries=$4::jsonb,\n    next_round_at=TIMESTAMP 'epoch'+$5::bigint*INTERVAL '1 ms'\n    WHERE id=$1::text AND status='in_progress' AND round_number=$6::integer AND ($7::boolean OR next_round_at IS NOT NULL)"
+
+/// An original ends a room in several steps. It takes the deadline away, then it pays, then it opens the next room.
+/// A forced round in between would pay for the same room again.
+fn ending(play: Play, deadline: Option<i64>, shared: bool) -> bool { shared && play == .Force && deadline.is_none() }
+
+// Retain the observation through transaction retries so a retry cannot claim the next room.
+// The order knows what happened before the observation, while it waited on the board.
+struct Attempt {
+    id: str,
+    auto: bool,
+    order: realm.parts.rounds.orders.Order,
+    observed: Option<Seen>,
+}
+
+fn Attempt.new(id: str, auto: bool) -> Attempt needs { realm.parts.rounds.orders.Book } {
+    Attempt {
+        id: id.clone(), auto, order: realm.parts.rounds.orders.Order.admit(realm.parts.rounds.orders.run(id)),
+        observed: .None,
+    }
+}
+
+fn Attempt.observe(mut me: Attempt, mut db: realm.works.Tx)
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    if me.observed.is_some() { return }
+    let query: str = if realm.link.shared().is_some() {
+        "SELECT status,wipe_count,current_room,CASE WHEN next_round_at IS NULL AND room_start_snapshot ? 'rattleDeadline'\n                THEN 0 ELSE round_number END FROM guild_expeditions WHERE id=$1::text"
+    } else {
+        "SELECT status,wipe_count,current_room,round_number FROM guild_expeditions\n            WHERE id=$1::text"
+    }
+    let rows = db.ask(query, [.Some(me.id.clone())])?
+    let seen: Seen = match rows.get(0) {
+        .None => .Missing
+        .Some(row) => if realm.rows.common.text(row, 0)? != .Some("in_progress") { .Inactive } else {
+            .Running {
+                wipes: {
+                    let at: u64 = 1
+                    realm.rows.common.int(row, at)? ?? fail .BadRow
+                },
+                room: {
+                    let at: u64 = 2
+                    realm.rows.common.int(row, at)? ?? fail .BadRow
+                },
+                round: {
+                    let at: u64 = 3
+                    realm.rows.common.int(row, at)? ?? fail .BadRow
+                },
+            }
+        }
+    }
+    me.observed = .Some(seen)
+}
+
+fn progress(e: realm.rows.guilds.guild_expeditions.GuildExpedition) -> realm.works.Done {
+    realm.parts.json(
+        200,
+        .Object([
+            ("success", .Flag(true)), ("status", .Text(realm.parts.rounds.expedition.status(e))),
+            ("currentRoom", .Number(e.current_room.to_f64())), ("roundNumber", .Number(e.round_number.to_f64())),
+        ]),
+    )
+}
+
+fn due(shared: bool) -> str {
+    if shared {
+        "SELECT id FROM guild_expeditions WHERE status IN ('recruiting','in_progress')\n            AND (next_round_at<=TIMESTAMP 'epoch'+$1::bigint*INTERVAL '1 ms'\n                OR (status='in_progress' AND next_round_at IS NULL AND room_start_snapshot ? 'rattleDeadline'))"
+    } else {
+        "SELECT id FROM guild_expeditions WHERE status IN ('recruiting','in_progress')\n    AND next_round_at<=TIMESTAMP 'epoch'+$1::bigint*INTERVAL '1 ms'"
+    }
+}
+
+// The active page and the lock plan must choose the same guild and expedition.
+const PAGE: str = "SELECT e.id FROM guild_expeditions e JOIN guild_members m ON m.guild_id=e.guild_id\n    WHERE m.player_id=$1::text AND ($2::text IS NULL OR e.id=$2::text) AND e.status IN ('recruiting','in_progress') LIMIT 1"
+
+fn plan(
+    mut db: realm.works.Tx, player: str, id: Option<str>, mut roots: Vec<realm.works.Root>,
+) needs { realm.sql.Database } fails { realm.works.Fault } {
+    if (db.ask(PAGE, [.Some(player.clone()), id.clone()])?).get(0) is .Some(row) {
+        roots.push(.Run(realm.rows.common.text(row, 0)? ?? fail .BadRow))
+    }
+}
+
+fn active(mut tx: realm.works.Tx, guild: str) -> realm.json.Json
+    needs { realm.sql.Database, std.sys.Clock } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT id FROM guild_expeditions WHERE guild_id=$1::text AND status IN ('recruiting','in_progress')\n        LIMIT 1",
+        [.Some(guild.clone())],
+    )?
+    let .Some(row) = rows.get(0) else { return .Null }
+    let id = realm.rows.common.text(row, 0)? ?? fail .BadRow
+    let e = realm.parts.rounds.expedition.find(mut tx, id)? ?? fail .Replan
+    let count = (realm.parts.rounds.expedition.members(mut tx, id)?).len().to_u32()
+    realm.parts.rounds.expedition.r#view(e, count)?
+}
+
+fn realm.parts.rounds.Rounds.raid_detail(
+    me: realm.parts.rounds.Rounds, mut tx: realm.works.Tx, id: str, guild: Option<str>,
+) -> realm.works.Done needs { realm.sql.Database, std.sys.Clock } fails { realm.works.Fault } {
+    let .Some(e) = realm.parts.rounds.expedition.find(mut tx, id)? else { return me.absent() }
+    if Option<str>.Some(e.guild_id.clone()) != guild { return me.absent() }
+    let members = realm.parts.rounds.expedition.members(mut tx, e.id)?
+    let ids: Vec<str> = [m.player_id.clone() for m in members]
+    ids.push(e.launched_by.clone())
+    let names = realm.parts.rounds.usernames(mut tx, move ids)?
+    let party: Vec<realm.json.Json> = []
+    for m in members {
+        let name = names.get(m.player_id) ?? fail .BadRow
+        party.push(realm.parts.rounds.expedition.member(m, name.to_owned())?)
+    }
+    let r#view = realm.parts.rounds.expedition.r#view(e, party.len().to_u32())?
+    let launcher: realm.json.Json = match names.get(e.launched_by) {
+        .Some(x) => .Text(x.to_owned())
+        .None => .Null
+    }
+    if r#view is .Object(_) {
+        let .Object(fields) = std.mem.replace(mut r#view, .Null) else { assert false }
+        fields.push(("launchedByUsername", move launcher))
+        r#view = .Object(move fields)
+    }
+    realm.parts.json(200, .Object([("expedition", r#view), ("members", .List(move party))]))
+}
+
+fn realm.parts.rounds.Rounds.raids(
+    mut me: realm.parts.rounds.Rounds, mut tx: realm.works.Tx, id: Option<str>, clock: bool,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let guild: Option<str> = if clock { .None } else {
+        realm.shared.tax.guild_id(mut tx, me.player)?
+    }
+    if !clock && id.is_none() && guild.is_none() {
+        return realm.parts.json(200, .Object([("expedition", .Null)]))
+    }
+    let credits: realm.parts.rounds.raid_finish.Credits = realm.parts.rounds.raid_finish.Credits.default()
+    let now = tx.now
+    let target: Option<str> = if clock {
+        match id {
+            .Some(x) => .Some(x.clone())
+            .None => .None
+        }
+    } else if me.saved { .None } else {
+        match (match (tx.ask(PAGE, [.Some(me.player.clone()), id.clone()])?).get(0) {
+            .Some(r) => Option<Option<str>>.Some(realm.rows.common.text(r, 0)?)
+            .None => Option<Option<str>>.None
+        }) {
+            .Some(it) => it
+            .None => .None
+        }
+    }
+    let played = false
+    if target is .Some(key) {
+        let query = "${due(tx.shared())} AND id=$2::text"
+        if !(tx.ask(query, [.Some("$now"), .Some(key.clone())])?).is_empty() {
+            if !tx.roots.contains(.Run(key.clone())) {
+                if tx.roots.is_empty() {
+                    let _ = tx.ask("SELECT id FROM guild_expeditions WHERE id=$1::text FOR NO KEY UPDATE", [.Some(key.clone())])?
+                }
+                fail .Replan
+            }
+            let e = realm.parts.rounds.expedition.find(mut tx, key)? ?? fail .Replan
+            played = true
+            if e.status == "recruiting" {
+                let party = realm.parts.rounds.expedition.members(mut tx, key)?
+                realm.parts.rounds.raid_finish.window(mut tx, e, party)?
+            } else if !tx.shared() || e.next_round_at is .Some(at) && std.num.max(at, 0).to_u64() <= now {
+                let result = me.advance(mut tx, mut e, .Due, mut credits)?
+                if result.status >= 400 { return me.settle(mut tx, move credits, move result)? }
+            }
+        }
+    }
+    let done: realm.works.Done = if clock { realm.parts.rounds.empty() } else if id is .Some(key) { me.raid_detail(mut tx, key, guild)? } else {
+        realm.parts.json(200, .Object([("expedition", active(mut tx, guild.clone() ?? fail .BadRow)?)]))
+    }
+    if done.status >= 400 && played { done.save_refusal = true }
+    me.settle(mut tx, move credits, move done)?
+}
+
+fn realm.parts.rounds.Rounds.settle(
+    mut me: realm.parts.rounds.Rounds, mut tx: realm.works.Tx,
+    move credits: realm.parts.rounds.raid_finish.Credits, move done: realm.works.Done,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let done = credits.settle(mut tx, move done)?
+    me.rest.shut(mut tx)?
+    done
+}
+
+fn realm.parts.rounds.Rounds.forced(
+    mut me: realm.parts.rounds.Rounds, mut tx: realm.works.Tx, attempt: Attempt,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let id = attempt.id
+    let auto = attempt.auto
+    let seen = attempt.observed ?? fail .BadRow
+    if seen is .Missing { return me.absent() }
+    let .Some(e) = realm.parts.rounds.expedition.find(mut tx, id)? else { return me.absent() }
+    let e = move e
+    if me.authority(mut tx, e)? is .Some(refusal) { return refusal.clone() }
+    let late = attempt.order.late().is_some()
+    let current: bool = if late { false } else {
+        match seen {
+            .Running { round, .. } if auto && round != 0 => {
+                return me.r#fail(400, "ROUND_IN_PROGRESS", "Room already has rounds resolved — cannot auto-resolve")
+            }
+            .Running { wipes, room, round } => {
+                e.status == "in_progress" && (wipes, room, round) == (e.wipe_count, e.current_room, e.round_number)
+            }
+            _ => return me.r#fail(400, "NOT_ACTIVE", "Expedition is not active")
+        }
+    }
+    if !current {
+        if !auto { return progress(e) }
+        return me.r#fail(409, "CONCURRENT_MODIFICATION", "Room was modified by another process")
+    }
+    // The locked run already belongs to this order. Only a completed step changes its deadline.
+    let credits: realm.parts.rounds.raid_finish.Credits = realm.parts.rounds.raid_finish.Credits.default()
+    let done = me.advance(mut tx, mut e, if auto { .Auto } else { .Force }, mut credits)?
+    if done.status < 400 && !auto {
+        let latest = realm.parts.rounds.expedition.find(mut tx, id)? ?? fail .BadRow
+        done = progress(latest)
+    }
+    me.settle(mut tx, move credits, move done)?
+}
+
+fn realm.parts.rounds.Rounds.advance(
+    mut me: realm.parts.rounds.Rounds, mut tx: realm.works.Tx,
+    mut e: realm.rows.guilds.guild_expeditions.GuildExpedition, play: Play,
+    mut credits: realm.parts.rounds.raid_finish.Credits,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let auto = play == .Auto
+    let here = e.current_room
+    let last = e.round_number
+    if ending(play, e.next_round_at, tx.shared()) { return realm.parts.rounds.empty() }
+    let party = realm.parts.rounds.expedition.members(mut tx, e.id)?
+    if (std.slice.any(party, { m => !tx.players.contains(m.player_id) })) { fail .Replan }
+    let rooms = realm.parts.rounds.expedition.array(.Some(e.room_definitions.clone()))
+    let at = e.current_room.to_u64()
+    let known = rooms.get_view(at) is .Some(r) && r.get("mobs") is .Some(.List(_))
+    let theme = realm.parts.rounds.layout.theme(e.theme_id)
+    if play == .Due && (!known || theme.is_none()) {
+        realm.parts.rounds.raid_stats.clear(mut tx, e)?
+        realm.parts.rounds.raid_finish.failed(
+            mut tx, e, party, "Expedition failed because its room or theme is missing",
+        )?
+        return realm.parts.rounds.empty()
+    }
+    if !known {
+        return if auto {
+            me.r#fail(400, "NO_ROOM", "No room to resolve")
+        } else { realm.parts.rounds.empty() }
+    }
+    let .Some(theme) = theme else { return me.r#fail(500, "NO_THEMES", "Theme not found for expedition") }
+    party.retain({ m => !m.is_knocked_out && m.current_hp > 0 })
+    let foes = realm.parts.rounds.raid_party.enemies(rooms[at], theme)?
+    let logs: Vec<realm.json.Json> = []
+    let cleared = foes.is_empty() && !party.is_empty()
+    let wiped = party.is_empty()
+    if !wiped && !cleared {
+        if !auto && e.next_round_at.is_none() { return realm.parts.rounds.empty() }
+        let first = (realm.carry.i32_to_u32(e.round_number) ?? fail .BadRow).saturating_add(1)
+        let load = realm.parts.rounds.raid_party.load(mut tx, e, party, foes, first == 1)?
+        let area = realm.shared.hand.raidfight.Room {
+            theme,
+            hazard: match rooms[at].get("environmentalDotPercent") { .Some(.Number(n)) if n > 0.0 => true, _ => false },
+        }
+        let report: realm.shared.hand.raidfight.Report = try {
+            if auto {
+                realm.shared.hand.raidfight.sweep(area, mut foes, mut load.fighters, tx.rng.x)?
+            } else {
+                realm.shared.hand.raidfight.advance(area, first, mut foes, mut load.fighters, tx.rng.x)?
+            }
+        } catch { _ => fail .BadRow }
+        tx.rng.x = report.seed
+        cleared = foes.is_empty()
+        wiped = !cleared && (auto || std.slice.all(load.fighters, { p => p.hp == 0 }))
+        let killed = realm.parts.rounds.raid_party.update_room(mut tx, mut rooms[at], theme, foes)?
+        logs = realm.parts.rounds.raid_log.logs(report, theme, e.current_room.to_u32(), first, load.names, load.bags)?
+        let r#all: Vec<realm.json.Json> = if auto { [] } else {
+            realm.parts.rounds.expedition.array(e.round_summaries)
+        }
+        for log in logs {
+            let log = log.clone()
+            realm.shared.progress.shorten(mut log)?
+            r#all.push(move log)
+        }
+        let next: Option<i64> = if cleared || wiped { .None } else {
+            .Some(tx.now.saturating_add(realm.parts.rounds.expedition.interval(e)).to_i64())
+        }
+        e.room_definitions = realm.parts.encode(.List(move rooms))
+        let summaries = realm.parts.encode(.List(move r#all))
+        let before = e.round_number
+        e.round_number = before.checked_add(report.rounds.to_i32()) ?? fail .BadRow
+        if tx.shared() {
+            let played = tx.ask(PLAYED, [
+                .Some(e.id.clone()), .Some(e.room_definitions.clone()), .Some("${e.round_number}"),
+                .Some(summaries.clone()),
+                match next {
+                    .Some(x) => .Some("$x")
+                    .None => .None
+                },
+                .Some("$before"), .Some(if auto { "t" } else { "f" }),
+            ])?
+            if played.rows_affected() != .Some(1) { fail .Replan }
+        } else {
+            let _ = tx.ask(
+                "UPDATE guild_expeditions SET room_definitions=$2::jsonb,round_number=$3::integer,round_summaries=$4::jsonb,\n                next_round_at=TIMESTAMP 'epoch'+$5::bigint*INTERVAL '1 ms' WHERE id=$1::text",
+                [
+                    .Some(e.id.clone()), .Some(e.room_definitions.clone()), .Some("${e.round_number}"),
+                    .Some(summaries.clone()),
+                    match next {
+                        .Some(it) => .Some("$it")
+                        .None => .None
+                    },
+                ],
+            )?
+        }
+        e.round_summaries = .Some(move summaries)
+        load.save(mut tx, e.id, e.theme_id.clone() ?? fail .BadRow, killed, auto)?
+    }
+    if cleared || wiped { realm.parts.rounds.raid_stats.clear(mut tx, e)? }
+    let team = realm.parts.rounds.expedition.members(mut tx, e.id)?
+    let tokens: u32 = if cleared {
+        realm.parts.rounds.raid_finish.clear(mut tx, mut e, mut team, auto, mut credits)?
+    } else { 0 }
+    // Nobody may take the next room for this one.
+    if cleared && e.current_room != here && tx.shared() { me.rest.begin(e.id, last) }
+    if wiped { realm.parts.rounds.raid_finish.wipe(mut tx, e, team)? }
+    realm.parts.rounds.orders.step(mut tx, realm.parts.rounds.orders.run(e.id), e.round_number)?
+    if !auto { return realm.parts.rounds.empty() }
+    realm.parts.json(
+        200,
+        .Object([
+            ("success", .Flag(true)), ("outcome", .Text(if cleared { "cleared" } else { "wiped" })),
+            ("roundsResolved", .Number(logs.len().to_u32().to_f64())), ("tokensAwarded", .Number(tokens.to_f64())),
+            ("roundLogs", .List(move logs)),
+        ]),
+    )
+}

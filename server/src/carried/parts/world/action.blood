@@ -1,0 +1,74 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.world.action
+
+/// The place of an item among the grants. One that isn't granted comes last.
+fn grant_place(item: realm.json.Json, ids: [str]) -> u64 {
+    let .Ok(id) = try realm.shared.foes.text(item, "id") else { return std.u64.MAX }
+    std.slice.find_index(ids, { s => s == id }) ?? std.u64.MAX
+}
+
+fn realm.parts.world.World.available(
+    me: realm.parts.world.World, mut tx: realm.works.Tx,
+    run: (mut realm.works.Tx) -> Result<realm.works.Done, realm.works.Fault>,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let activity = realm.shared.events.check_activity(mut tx, me.player)?
+    let done: realm.works.Done = match move activity.refusal {
+        .Some(error) => realm.parts.refused(error, me.request)
+        .None => run(mut tx)?
+    }
+    if done.status >= 300 && activity.cleared_stale_site { done.save_refusal = true }
+    done
+}
+
+fn realm.parts.world.World.spend(
+    me: realm.parts.world.World, mut tx: realm.works.Tx, amount: u32,
+) -> Result<realm.json.Json, realm.works.Done> needs { realm.sql.Database } fails { realm.works.Fault } {
+    match realm.online.turns.checked_change(mut tx, me.player, amount, false)? {
+        .Err(r) => .Err(realm.parts.refused(r, me.request))
+        .Ok(s) => .Ok(.Object([
+            ("previousTurns", .Number(s.previous.to_f64())), ("spent", .Number(amount.to_f64())),
+            ("currentTurns", .Number(s.balance.to_f64())), ("lastRegenAt", .Text(realm.online.turns.iso(tx.now))),
+            ("timeToCapMs", match s.wait {
+                .Some(x) => .Number(x.to_f64())
+                .None => .Null
+            }),
+        ]))
+    }
+}
+
+fn realm.parts.world.World.refund(
+    me: realm.parts.world.World, mut tx: realm.works.Tx, amount: u32,
+) -> realm.json.Json needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Saved(s) = realm.online.turns.change(mut tx, me.player, amount, true)? else { fail .BadRow }
+    .Object([
+        ("previousTurns", .Number(s.previous.to_f64())), ("refunded", .Number(amount.to_f64())),
+        ("currentTurns", .Number(s.balance.to_f64())), ("lastRegenAt", .Text(realm.online.turns.iso(tx.now))),
+        ("timeToCapMs", match s.wait {
+            .Some(x) => .Number(x.to_f64())
+            .None => .Null
+        }),
+    ])
+}
+
+fn realm.parts.world.World.combat_updates(
+    me: realm.parts.world.World, mut tx: realm.works.Tx, kills: u32,
+    grants: Option<realm.shared.bag.Granted>,
+) -> realm.json.Json needs { realm.sql.Database } fails { realm.works.Fault } {
+    let fields: Vec<realm.shared.bag.Field> = [.Hp, .Resources]
+    if kills > 0 { realm.carry.extend(mut fields, [.Skills, .CharacterProgression]) }
+    let data = realm.shared.bag.updates(mut tx, me.player, fields)?
+    if grants is .Some(ids) {
+        realm.shared.bag.merge_loot(mut tx, me.player, ids, mut data)?
+        // The item/template join can return a different order from the grants.
+        if data is .Object(_) {
+            let .Object(fields) = std.mem.replace(mut data, .Null) else { assert false }
+            if fields.find_index({ it => it.0 == "inventoryAdded" }) is .Some(at) && fields[at].1 is .List(_) {
+                let .List(added) = std.mem.replace(mut fields[at].1, .Null) else { assert false }
+                added.sort_by({ a, b => grant_place(a, ids.new_item_ids).cmp(grant_place(b, ids.new_item_ids)) })
+                fields[at].1 = .List(move added)
+            }
+            data = .Object(move fields)
+        }
+    }
+    data
+}

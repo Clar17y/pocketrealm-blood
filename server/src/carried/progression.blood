@@ -1,0 +1,131 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.progression
+
+struct Grant {
+    cap: u32,
+    index: u32,
+    reset: u32,
+    efficiency: f64,
+    base_gain: u32,
+    base_level: u32,
+    window_after: u64,
+    at_cap: u32,
+    boosted: u32,
+    skill_after: u64,
+    level: u32,
+    skill_points: u32,
+    character_gain: u32,
+    character_after: u64,
+    character_level: u32,
+    points_after: u64,
+}
+
+fn threshold(level: u32) -> u32 {
+    if level < 2 { 0 } else {
+        let scaled: u32 = 10 * level
+        let factor: u32 = if 100 < scaled { 100 } else { scaled }
+        let sq: u32 = level * level
+        factor * sq
+    }
+}
+
+fn level_from_xp(total: u64) -> u32 {
+    let level: u32 = 1
+    while level < 100 {
+        let next: u64 = threshold(level + 1).to_u64()
+        if total < next { break }
+        level += 1
+    }
+    level
+}
+
+fn gap(total: u64, level: u32) -> u32 {
+    if level < 100 {
+        let next: u64 = threshold(level + 1).to_u64()
+        if total < next { (next - total).to_u32() } else { 0 }
+    } else { 0 }
+}
+
+fn compute_cap(category: u32) -> u32 { if category < 1 { 7000 } else { 10000 } }
+
+fn compute_index(hour: u32) -> u32 { hour / 12 }
+
+fn compute_reset(last: u64, now: u64) -> u32 { if now < last { 0 } else if now - last < 43_200_000 { 0 } else { 1 } }
+
+fn compute_active(window: u32, reset: u32) -> u32 { if 0 < reset { 0 } else { window } }
+
+fn compute_efficiency(window: u32, limit: u32) -> f64 {
+    let zero: f64 = 0.0
+    if window < limit {
+        let win_f: f64 = window.to_f64()
+        let limit_f: f64 = limit.to_f64()
+        let r: f64 = win_f / limit_f
+        let one: f64 = 1.0
+        zero.max(one - r * r)
+    } else { zero }
+}
+
+fn compute_gain(raw: u32, factor: f64) -> u32 {
+    let raw_f: f64 = raw.to_f64()
+    let scaled: f64 = raw_f * factor
+    let rounded: f64 = scaled.round()
+    rounded.to_u32()
+}
+
+fn compute_capped(total: u64, limit: u32) -> u32 { if total < limit.to_u64() { 0 } else { 1 } }
+
+fn compute_boosted(base: u32, guild: u32, shop: u32) -> u32 {
+    if 0 < guild + shop {
+        let hundred: f64 = 100.0
+        let guild_f: f64 = guild.to_f64()
+        let shop_f: f64 = shop.to_f64()
+        let guild_r: f64 = guild_f / hundred
+        let shop_r: f64 = shop_f / hundred
+        let one: f64 = 1.0
+        let two: f64 = 2.0
+        let half: f64 = one / two
+        let bonus: f64 = (guild_r + shop_r).min(half)
+        let base_f: f64 = base.to_f64()
+        (base_f * (one + bonus)).to_u32()
+    } else { base }
+}
+
+fn compute_character(boosted_xp: u32) -> u32 {
+    let boosted_f: f64 = boosted_xp.to_f64()
+    let three: f64 = 3.0
+    let ten: f64 = 10.0
+    let factor: f64 = three / ten
+    (boosted_f * factor).to_u32()
+}
+
+fn level_increase(after: u32, before: u32) -> u32 { if before < after { after - before } else { 0 } }
+
+fn grant(
+    category: u32, skill_xp: u32, skill_level: u32, window: u32, raw: u32, guild: u32, shop: u32,
+    character_xp: u32, character_level: u32, points: u32, last: u64, now: u64, hour: u32,
+) -> Grant {
+    let cap = compute_cap(category)
+    let index = compute_index(hour)
+    let reset = compute_reset(last, now)
+    let active = compute_active(window, reset)
+    let efficiency = compute_efficiency(active, cap)
+    let base_gain = compute_gain(raw, efficiency)
+    let base_total: u64 = skill_xp.to_u64() + base_gain.to_u64()
+    let base_level = level_from_xp(base_total)
+    let window_after: u64 = active.to_u64() + base_gain.to_u64()
+    let at_cap = compute_capped(window_after, cap)
+    let boosted = compute_boosted(base_gain, guild, shop)
+    let skill_after: u64 = skill_xp.to_u64() + boosted.to_u64()
+    let level = level_from_xp(skill_after)
+    let skill_points = level_increase(level, skill_level)
+    let character_gain = compute_character(boosted)
+    let character_after: u64 = character_xp.to_u64() + character_gain.to_u64()
+    let next_character_level = level_from_xp(character_after)
+    let attribute_gain = level_increase(next_character_level, character_level)
+    let points_after: u64 = points.to_u64() + attribute_gain.to_u64()
+
+    Grant {
+        cap, index, reset, efficiency, base_gain, base_level, window_after, at_cap, boosted, skill_after, level,
+        skill_points, character_gain, character_after, character_level: next_character_level, points_after,
+    }
+}

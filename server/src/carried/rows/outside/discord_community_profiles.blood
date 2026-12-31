@@ -1,0 +1,122 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.outside.discord_community_profiles
+
+const ID: str = "id"
+const DISCORD_USER_ID: str = "discord_user_id"
+const DISCORD_GUILD_ID: str = "discord_guild_id"
+const XP: str = "xp"
+const LEVEL: str = "level"
+const DAILY_XP: str = "daily_xp"
+const DAILY_XP_DATE: str = "daily_xp_date"
+const LAST_XP_GRANTED_AT: str = "last_xp_granted_at"
+const LAST_ROLE_SYNC_AT: str = "last_role_sync_at"
+const EXCLUDED_FROM_XP: str = "excluded_from_xp"
+const CREATED_AT: str = "created_at"
+const UPDATED_AT: str = "updated_at"
+const COLUMNS: str = "id,discord_user_id,discord_guild_id,xp,level,daily_xp,daily_xp_date::text AS daily_xp_date,(extract(epoch from last_xp_granted_at)*1000)::bigint AS rattle_last_xp_granted_at,(extract(epoch from last_role_sync_at)*1000)::bigint AS rattle_last_role_sync_at,excluded_from_xp,(extract(epoch from created_at)*1000)::bigint AS rattle_created_at,(extract(epoch from updated_at)*1000)::bigint AS rattle_updated_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "discord_community_profiles", projection: COLUMNS.clone(),
+    unique: ["discord_guild_id+discord_user_id"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "discord_user_id", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "discord_guild_id", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "xp", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "level", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 1",
+        },
+        realm.rows.common.Column {
+            name: "daily_xp", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "daily_xp_date", cast: "date", key: 0, fill: .Required, definition: "date NULL -",
+        },
+        realm.rows.common.Column {
+            name: "last_xp_granted_at", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NULL -",
+        },
+        realm.rows.common.Column {
+            name: "last_role_sync_at", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NULL -",
+        },
+        realm.rows.common.Column {
+            name: "excluded_from_xp", cast: "boolean", key: 0, fill: .Database,
+            definition: "boolean NOT NULL false",
+        },
+        realm.rows.common.Column {
+            name: "created_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+        realm.rows.common.Column {
+            name: "updated_at", cast: "ms", key: 0, fill: .Updated,
+            definition: "timestamp(3) without time zone NOT NULL -",
+        },
+    ],
+}
+
+@derive(Default)
+struct DiscordCommunityProfile {
+    id: str,
+    discord_user_id: str,
+    discord_guild_id: str,
+    xp: i32,
+    level: i32,
+    daily_xp: i32,
+    daily_xp_date: Option<str>,
+    last_xp_granted_at: Option<i64>,
+    last_role_sync_at: Option<i64>,
+    excluded_from_xp: bool,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl realm.rows.common.Record for DiscordCommunityProfile {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> DiscordCommunityProfile fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        DiscordCommunityProfile {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            discord_user_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            discord_guild_id: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            xp: realm.rows.common.int(row, 3)? ?? fail .BadRow,
+            level: realm.rows.common.int(row, 4)? ?? fail .BadRow,
+            daily_xp: realm.rows.common.int(row, 5)? ?? fail .BadRow,
+            daily_xp_date: realm.rows.common.text(row, 6)?, last_xp_granted_at: realm.rows.common.ms(row, 7)?,
+            last_role_sync_at: realm.rows.common.ms(row, 8)?,
+            excluded_from_xp: realm.rows.common.flag(row, 9)? ?? fail .BadRow,
+            created_at: realm.rows.common.ms(row, 10)? ?? fail .BadRow,
+            updated_at: realm.rows.common.ms(row, 11)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: DiscordCommunityProfile) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.discord_user_id.clone()))
+        values.push(.Some(me.discord_guild_id.clone()))
+        values.push(.Some("${me.xp}"))
+        values.push(.Some("${me.level}"))
+        values.push(.Some("${me.daily_xp}"))
+        values.push(me.daily_xp_date.clone())
+        values.push(match me.last_xp_granted_at {
+            .Some(x) => .Some("$x")
+            .None => .None
+        })
+        values.push(match me.last_role_sync_at {
+            .Some(it) => .Some("$it")
+            .None => .None
+        })
+        values.push(.Some(if me.excluded_from_xp { "t" } else { "f" }))
+        values.push(.Some("${me.created_at}"))
+        values.push(.Some("${me.updated_at}"))
+        values
+    }
+}

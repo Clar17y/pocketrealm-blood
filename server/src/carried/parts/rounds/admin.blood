@@ -1,0 +1,473 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.rounds.admin
+
+fn plain_error(status: u16, code: str, message: str) -> realm.works.Done {
+    realm.parts.json(
+        status,
+        .Object([("error", .Object([("message", .Text(message.clone())), ("code", .Text(code.clone()))]))]),
+    )
+}
+
+fn pick_index(mut tx: realm.works.Tx, len: u64) -> u64 fails { realm.works.Fault } {
+    let last = realm.carry.u64_to_u32(len.checked_sub(1) ?? fail .BadRow) ?? fail .BadRow
+    let _ = tx.rng.unit()
+    realm.wilds.roll(0, last, tx.rng.x).to_u64()
+}
+
+/// GET /api/v1/admin/events/templates
+fn event_templates() -> realm.works.Done fails { realm.works.Fault } {
+    let list: Vec<realm.json.Json> = [realm.shared.events.templates.to_json(x) for x in realm.shared.events.templates.r#all()]
+    realm.parts.json(200, .Object([("templates", .List(move list))]))
+}
+
+/// GET /api/v1/admin/events/active
+fn active_events(mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let active = realm.shared.events.manage.all_active(mut tx)?
+    let out: Vec<realm.json.Json> = []
+    for ev in active {
+        let expires: realm.json.Json = match ev.row.expires_at {
+            .Some(ms) => .Text(realm.online.turns.iso(realm.carry.i64_to_u64(ms) ?? fail .BadRow))
+            .None => .Null
+        }
+        out.push(.Object([
+            ("id", .Text(ev.row.id.clone())), ("title", .Text(ev.row.title.clone())),
+            ("type", .Text(ev.row.kind.clone())), ("effectType", .Text(ev.row.effect_type.clone())),
+            ("effectValue", .Number(ev.row.effect_value)), ("zoneName", .Text(ev.zone_name.clone() ?? "World")),
+            ("status", .Text(ev.row.status.clone())), ("expiresAt", expires),
+        ]))
+    }
+    realm.parts.json(200, .Object([("events", .List(move out))]))
+}
+
+/// POST /api/v1/admin/events/spawn
+fn spawn_event(
+    mut tx: realm.works.Tx, admin_id: str, template_index: f64, zone_id: str, duration_hours: f64,
+    target: Option<str>,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let idx: Option<u64> = if template_index >= 0.0 && template_index < realm.shared.events.templates.COUNT.to_f64() {
+        .Some(template_index.to_u64())
+    } else {
+        .None
+    }
+    let .Some(template) = match idx {
+        .Some(x) => match realm.shared.events.templates.get(x) {
+            .Some(it) => Option<realm.shared.events.templates.Template>.Some(it.clone())
+            .None => Option<realm.shared.events.templates.Template>.None
+        }
+        .None => Option<realm.shared.events.templates.Template>.None
+    } else { return plain_error(400, "INVALID_TEMPLATE", "Invalid template index") }
+
+    let target_family: Option<str> = .None
+    let target_family_name: Option<str> = .None
+    let target_resource: Option<str> = .None
+
+    if template.targeting == "family" {
+        let rows_out = tx.ask(
+            "SELECT f.id, f.name FROM zone_mob_families zmf JOIN mob_families f ON f.id=zmf.mob_family_id WHERE zmf.zone_id=$1::text",
+            [.Some(zone_id.clone())],
+        )?
+        let families: Vec<(str, str)> = []
+        for r in rows_out.list {
+            families.push((realm.rows.common.text(r, 0)? ?? fail .BadRow, realm.rows.common.text(r, 1)? ?? fail .BadRow))
+        }
+        let wanted: Option<str> = match target {
+            .Some(item) => .Some(item.clone())
+            .None => template.fixed_target.clone()
+        }
+        let picked: Option<(str, str)> = if wanted is .Some(name) {
+            let found: Option<(str, str)> = for (other, n) in families {
+                if n.eq_ignore_ascii_case(name) { break .Some((other.clone(), n.clone())) }
+            } else { .None }
+            found
+        } else if !families.is_empty() {
+            let i = pick_index(mut tx, families.len())?
+            families.get_view(i).cloned()
+        } else { .None }
+        if picked is .Some((id, name)) {
+            target_family = .Some(id.clone())
+            target_family_name = .Some(name.clone())
+        }
+    } else if template.targeting == "resource" {
+        let rows_out = tx.ask("SELECT resource_type FROM resource_nodes WHERE zone_id=$1::text", [.Some(zone_id.clone())])?
+        let resources: Vec<str> = []
+        for r in rows_out.list {
+            let name = realm.rows.common.text(r, 0)? ?? fail .BadRow
+            if !resources.contains(name) { resources.push(move name) }
+        }
+        let wanted: Option<str> = match target {
+            .Some(x2) => .Some(x2.clone())
+            .None => template.fixed_target.clone()
+        }
+        if wanted is .Some(name) {
+            let hit: Option<view str> = for n in resources { if n.eq_ignore_ascii_case(name) { break .Some(n) } } else { .None }
+            target_resource = hit.cloned()
+        } else if !resources.is_empty() {
+            let i = pick_index(mut tx, resources.len())?
+            target_resource = resources.get_view(i).cloned()
+        }
+    }
+
+    let display = (match target_family_name {
+        .Some(x3) => Option<str>.Some(x3.clone())
+        .None => target_resource.clone()
+    }) ?? "Unknown"
+    let title = realm.carry.replacen(template.title, "{target}", display, 1)
+    let description = realm.carry.replacen(template.description, "{target}", display, 1)
+
+    let spawned = realm.shared.events.manage.spawn(
+        mut tx,
+        realm.shared.events.manage.SpawnParams {
+            kind: template.kind.clone(), zone_id: .Some(zone_id.clone()), title: title.clone(),
+            description: move description, effect_type: template.effect_type.clone(),
+            effect_value: template.effect_value, target_mob_id: .None, target_family: move target_family,
+            target_resource: move target_resource, duration_hours: .Some(duration_hours), created_by: "system",
+        },
+    )?
+
+    let .Some(event) = move spawned else {
+        return plain_error(409, "SLOT_CONFLICT", "Could not spawn event (slot conflict)")
+    }
+
+    realm.shared.progress.admin_audit(
+        mut tx, admin_id, "spawn_event",
+        .Object([
+            ("eventId", .Text(event.row.id.clone())), ("title", .Text(title.clone())),
+            ("zoneId", .Text(zone_id.clone())), ("durationHours", .Number(duration_hours)),
+        ]),
+    )?
+
+    realm.parts.json(
+        200,
+        .Object([("success", .Flag(true)), ("event", realm.shared.events.manage.to_json(event)?)]),
+    )
+}
+
+/// POST /api/v1/admin/events/:id/cancel
+fn cancel_event(
+    mut tx: realm.works.Tx, admin_id: str, event_id: str,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let .Some(event) = realm.shared.events.manage.cancel(mut tx, event_id)? else { return plain_error(404, "NOT_FOUND", "Event not found") }
+    realm.shared.progress.admin_audit(
+        mut tx, admin_id, "cancel_event",
+        .Object([("eventId", .Text(event_id.clone())), ("eventTitle", .Text(event.row.title.clone()))]),
+    )?
+    realm.parts.json(200, .Object([("success", .Flag(true))]))
+}
+
+/// GET /api/v1/admin/scheduler-status
+fn scheduler_status(mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let boss_rows = tx.ask("SELECT count(*) FROM boss_encounters WHERE status='in_progress' AND next_round_at IS NOT NULL", [])?
+    let exp_rows = tx.ask(
+        "SELECT count(*) FROM guild_expeditions WHERE status IN ('recruiting', 'in_progress') AND next_round_at IS NOT NULL",
+        [],
+    )?
+    let pending_boss: i64 = match boss_rows.get(0) {
+        .Some(r) => match (match (try r.get_i64(0)).ok() {
+            .Some(x) => x
+            .None => Option<i64>.None
+        }) {
+            .Some(it) => it
+            .None => fail .BadRow
+        }
+        .None => fail .BadRow
+    }
+    let pending_exp: i64 = match exp_rows.get(0) {
+        .Some(r) => match (match (try r.get_i64(0)).ok() {
+            .Some(item) => item
+            .None => Option<i64>.None
+        }) {
+            .Some(x2) => x2
+            .None => fail .BadRow
+        }
+        .None => fail .BadRow
+    }
+    let enumerated = pending_boss.saturating_add(pending_exp)
+    // The Rattle server scans the database directly each second rather than holding an in-memory timer map.
+    realm.parts.json(
+        200,
+        .Object([
+            ("pendingTimers", .Number(enumerated.to_f64())), ("timerKeys", .List([])),
+            ("pendingBossEncounters", .Number(pending_boss.to_f64())),
+            ("pendingGuildExpeditions", .Number(pending_exp.to_f64())),
+            ("pendingEnumeratedFromDb", .Number(enumerated.to_f64())), ("hasDrift", .Flag(false)),
+        ]),
+    )
+}
+
+const ALL_SKILLS: [str; 15] = [
+    "melee", "ranged", "magic", "mining", "foraging", "woodcutting", "refining", "tanning", "weaving",
+    "weaponsmithing", "armorsmithing", "leatherworking", "tailoring", "alchemy", "jewelcrafting",
+]
+
+/// POST /api/v1/admin/boss/spawn
+fn spawn_boss(
+    mut tx: realm.works.Tx, admin_id: str, mob_template_id: str, zone_id: str,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let mob_rows = tx.ask("SELECT name, hp, boss_base_hp FROM mob_templates WHERE id=$1::text", [.Some(mob_template_id.clone())])?
+    let .Some(mob) = mob_rows.get(0) else { fail .BadRow }
+    let mob_name = realm.rows.common.text(mob, 0)? ?? fail .BadRow
+    if realm.parts.rounds.boss_resolve.template(mob_name).is_none() {
+        return plain_error(400, "INVALID_BOSS", "Mob has no boss combat template")
+    }
+    let hp = realm.rows.common.int(mob, 1)? ?? fail .BadRow
+    let boss_hp = realm.rows.common.int(mob, 2)? ?? hp
+
+    let spawned = realm.shared.events.manage.spawn(
+        mut tx,
+        realm.shared.events.manage.SpawnParams {
+            kind: "boss", zone_id: .Some(zone_id.clone()), title: "$mob_name Sighted",
+            description: "A fearsome $mob_name has appeared!", effect_type: "damage_up", effect_value: 0.0,
+            target_mob_id: .Some(mob_template_id.clone()), target_family: .None, target_resource: .None,
+            duration_hours: .Some(0.0), created_by: "system",
+        },
+    )?
+    let .Some(event) = move spawned else {
+        return plain_error(409, "SLOT_CONFLICT", "Could not spawn boss event (slot conflict)")
+    }
+
+    let _ = tx.ask("UPDATE world_events SET expires_at=NULL WHERE id=$1::text", [.Some(event.row.id.clone())])?
+
+    let encounter = realm.shared.events.schedule.create_boss_encounter(mut tx, event.row.id, mob_template_id, boss_hp)?
+    realm.shared.progress.admin_audit(
+        mut tx, admin_id, "spawn_boss",
+        .Object([
+            ("mobTemplateId", .Text(mob_template_id.clone())), ("mobName", .Text(mob_name.clone())),
+            ("zoneId", .Text(zone_id.clone())), ("eventId", .Text(event.row.id.clone())),
+        ]),
+    )?
+
+    let zone = event.zone_name.clone() ?? "unknown"
+    realm.push.send(mut tx, .Appeared(mob_name.clone(), zone.clone()), { => .All })
+    realm.shared.news.notices.boss_appeared(mut tx, mob_name, zone)?
+    realm.parts.json(
+        200,
+        .Object([
+            ("success", .Flag(true)), ("event", realm.shared.events.manage.to_json(event)?),
+            ("encounter", realm.parts.rounds.boss.encounter_to_json(encounter)?),
+        ]),
+    )
+}
+
+// Match the worker's root order both when planning and under the guild lock.
+const FINISHED: str = "SELECT e.id FROM guild_expeditions e JOIN guild_members m ON m.guild_id=e.guild_id\n    WHERE m.player_id=$1::text AND e.status IN ('completed','failed') ORDER BY e.id COLLATE \"C\""
+
+/// POST /api/v1/admin/expedition/reset-cooldowns
+fn reset_expedition_cooldowns(
+    mut tx: realm.works.Tx, admin_id: str, request_id: str,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let .Some(guild_id) = realm.carry.first(tx.guilds).cloned() else {
+        return realm.parts.refused(realm.api.refusal(400, "NOT_IN_GUILD", "You must be in a guild"), request_id)
+    }
+    let rows = tx.ask(FINISHED, [.Some(admin_id.clone())])?
+    let ids: Vec<str> = []
+    for row in rows.list { ids.push(realm.rows.common.text(row, 0)? ?? fail .BadRow) }
+    let planned: Vec<str> = []
+    for root in tx.roots {
+        if (match root {
+            .Run(id) => Option<str>.Some(id.clone())
+            _ => Option<str>.None
+        }) is .Some(x) { planned.push(move x) }
+    }
+    if !realm.carry.same(planned, ids) { fail .Replan }
+    let res = tx.ask(
+        "UPDATE guild_expeditions SET completed_at = TIMESTAMP '2000-01-01 00:00:00' WHERE id=ANY($1::text[])",
+        [.Some(realm.sql.array_of_text(ids))],
+    )?
+    let count = (res.rows_affected() ?? 0).to_u32()
+    realm.shared.progress.admin_audit(
+        mut tx, admin_id, "reset_expedition_cooldowns",
+        .Object([("guildId", .Text(guild_id.clone())), ("expeditionsReset", .Number(count.to_f64()))]),
+    )?
+    realm.parts.json(200, .Object([("success", .Flag(true)), ("expeditionsReset", .Number(count.to_f64()))]))
+}
+
+/// POST /api/v1/admin/expedition/fill
+fn fill_expedition(
+    mut tx: realm.works.Tx, admin_id: str, request_id: str,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let mem = tx.ask("SELECT guild_id FROM guild_members WHERE player_id=$1::text", [.Some(admin_id.clone())])?
+    let .Some(row) = mem.get(0) else {
+        return realm.parts.refused(realm.api.refusal(400, "NOT_IN_GUILD", "You must be in a guild"), request_id)
+    }
+    let guild_id = realm.rows.common.text(row, 0)? ?? fail .BadRow
+
+    let exp_rows = tx.ask(
+        "SELECT id, tier FROM guild_expeditions WHERE guild_id=$1::text AND status='recruiting' LIMIT 1",
+        [.Some(guild_id.clone())],
+    )?
+    let .Some(erow) = exp_rows.get(0) else {
+        return realm.parts.refused(realm.api.refusal(404, "NO_EXPEDITION", "No recruiting expedition found"), request_id)
+    }
+    let exp_id = realm.rows.common.text(erow, 0)? ?? fail .BadRow
+    if !tx.roots.contains(.Run(exp_id.clone())) { fail .Replan }
+    let tier = realm.rows.common.int(erow, 1)? ?? fail .BadRow
+
+    let count_rows = tx.ask("SELECT count(*) FROM guild_expedition_members WHERE expedition_id=$1::text", [.Some(exp_id.clone())])?
+    let current_count = realm.carry.i64(match count_rows.get(0) {
+        .Some(r) => match (match (try r.get_i64(0)).ok() {
+            .Some(x) => x
+            .None => Option<i64>.None
+        }) {
+            .Some(it) => it
+            .None => fail .BadRow
+        }
+        .None => fail .BadRow
+    }).to_u32()
+    let min_participants: u32 = 5
+    let bots_needed = min_participants.saturating_sub(current_count)
+    if bots_needed == 0 {
+        return realm.parts.json(
+            200,
+            .Object([("message", .Text("Expedition already has enough participants")), ("botsCreated", .Number(0.0))]),
+        )
+    }
+
+    let bot_level = realm.raids.least_level(tier.to_u32()).saturating_add(5).to_i32()
+    let max_hp: i32 = 100 + 20 * 5
+    let (stamina, mana) = realm.parts.rounds.rules.pools(10, 10, 10, 10)
+    let max_stamina = stamina.to_i32()
+    let max_mana = mana.to_i32()
+
+    let potion_rows = tx.ask(
+        "SELECT id FROM item_templates WHERE item_type='consumable' AND name ILIKE '%Health Potion%' ORDER BY tier ASC LIMIT 1",
+        [],
+    )?
+    let potion_id: Option<str> = match (match potion_rows.get(0) {
+        .Some(r) => Option<Option<str>>.Some(realm.rows.common.text(r, 0)?)
+        .None => Option<Option<str>>.None
+    }) {
+        .Some(item) => item
+        .None => .None
+    }
+
+    let bot_attrs = "{\"vitality\":20,\"strength\":20,\"dexterity\":20,\"intelligence\":20,\"luck\":10,\"evasion\":10}"
+    let timestamp = tx.now
+    let now_i64 = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
+    let bot_ids: Vec<str> = []
+
+    for index in 0..bots_needed {
+        let bot_name = "ExpBot_${timestamp}_$index"
+        let account = realm.rows.common.create(
+            realm.rows.accounts.accounts.Account {
+                email: "$bot_name@bot.local", password_hash: "bot-no-login", last_active_at: .Some(now_i64),
+                ..realm.rows.accounts.accounts.Account.default(),
+            },
+            mut tx, ["password_hash", "last_active_at"],
+        )?
+
+        let bot = realm.rows.common.create(
+            realm.rows.accounts.players.Player {
+                username: move bot_name, account_id: account.id.clone(), is_bot: true, character_level: bot_level,
+                attributes: bot_attrs.clone(), ..realm.rows.accounts.players.Player.default(),
+            },
+            mut tx, ["is_bot", "character_level", "attributes"],
+        )?
+
+        let _ = tx.ask(
+            "UPDATE accounts SET active_player_id=$2::text WHERE id=$1::text",
+            [.Some(account.id.clone()), .Some(bot.id.clone())],
+        )?
+
+        let _ = realm.rows.common.create(
+            realm.rows.guilds.guild_members.GuildMember {
+                guild_id: guild_id.clone(), player_id: bot.id.clone(), role: "member",
+                ..realm.rows.guilds.guild_members.GuildMember.default(),
+            },
+            mut tx, ["role"],
+        )?
+
+        let _ = realm.rows.common.create(
+            realm.rows.items.turn_banks.TurnBank {
+                player_id: bot.id.clone(), current_turns: 100_000, last_regen_at: now_i64,
+                ..realm.rows.items.turn_banks.TurnBank.default(),
+            },
+            mut tx, ["current_turns", "last_regen_at"],
+        )?
+
+        let _ = realm.rows.common.create(
+            realm.rows.events.player_stats.PlayerStats {
+                player_id: bot.id.clone(), ..realm.rows.events.player_stats.PlayerStats.default(),
+            },
+            mut tx, [],
+        )?
+
+        for skill in ALL_SKILLS {
+            let _ = realm.rows.common.create(
+                realm.rows.items.player_skills.PlayerSkill {
+                    player_id: bot.id.clone(), skill_type: skill.clone(), level: 10, xp: 0,
+                    ..realm.rows.items.player_skills.PlayerSkill.default(),
+                },
+                mut tx, ["level", "xp"],
+            )?
+        }
+
+        let tmpl = realm.rows.common.create(
+            realm.rows.quests.combat_templates.CombatTemplate {
+                player_id: bot.id.clone(), name: "Bot Expedition", is_active: true,
+                ..realm.rows.quests.combat_templates.CombatTemplate.default(),
+            },
+            mut tx, ["name", "is_active"],
+        )?
+
+        let items = ["light_attack", "venomous_strike", "rending_slash", "light_attack", "light_attack"]
+        for order in 0..items.len() {
+            let action = items[order]
+            let first = order == 0
+            let _ = realm.rows.common.create(
+                realm.rows.quests.combat_template_slots.CombatTemplateSlot {
+                    template_id: tmpl.id.clone(), sort_order: order.to_i32(), action_id: action.clone(),
+                    condition_type: .Some(if first { .NoBuff } else { .ResourceBelow }),
+                    resource: if !first { .Some(.Hp) } else { .None }, threshold: if !first { .Some(50) } else { .None },
+                    effect_name: if first { .Some("Battle Cry") } else { .None },
+                    then_action_id: .Some(if first { "battle_cry" } else { "use_hp_potion" }),
+                    ..realm.rows.quests.combat_template_slots.CombatTemplateSlot.default(),
+                },
+                mut tx,
+                ["sort_order", "action_id", "condition_type", "resource", "threshold", "effect_name", "then_action_id"],
+            )?
+        }
+
+        if potion_id is .Some(pid) {
+            if realm.shared.bag.add_stackable(mut tx, bot.id, pid, 100, false)? is .Err(err) {
+                return realm.parts.refused(err, request_id)
+            }
+        }
+
+        let _ = realm.rows.common.create(
+            realm.rows.guilds.guild_expedition_members.GuildExpeditionMember {
+                expedition_id: exp_id.clone(), player_id: bot.id.clone(), current_hp: max_hp,
+                current_stamina: max_stamina, current_mana: max_mana, max_hp, max_stamina, max_mana,
+                ..realm.rows.guilds.guild_expedition_members.GuildExpeditionMember.default(),
+            },
+            mut tx, [],
+        )?
+
+        bot_ids.push(move bot.id)
+    }
+
+    let id_json: Vec<realm.json.Json> = [.Text(id.clone()) for id in bot_ids]
+    realm.shared.progress.admin_audit(
+        mut tx, admin_id, "fill_expedition",
+        .Object([
+            ("expeditionId", .Text(exp_id.clone())), ("botsCreated", .Number(bots_needed.to_f64())),
+            ("botIds", .List(id_json.clone())),
+        ]),
+    )?
+
+    realm.parts.json(
+        200,
+        .Object([
+            ("message", .Text("Created $bots_needed bot participants")),
+            ("botsCreated", .Number(bots_needed.to_f64())), ("botIds", .List(move id_json)),
+            ("totalParticipants", .Number(current_count.saturating_add(bots_needed).to_f64())),
+            ("minRequired", .Number(min_participants.to_f64())),
+        ]),
+    )
+}

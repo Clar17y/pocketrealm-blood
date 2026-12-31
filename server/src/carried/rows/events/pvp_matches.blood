@@ -1,0 +1,139 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.events.pvp_matches
+
+const ID: str = "id"
+const ATTACKER_ID: str = "attacker_id"
+const DEFENDER_ID: str = "defender_id"
+const ATTACKER_RATING: str = "attacker_rating"
+const DEFENDER_RATING: str = "defender_rating"
+const ATTACKER_RATING_CHANGE: str = "attacker_rating_change"
+const DEFENDER_RATING_CHANGE: str = "defender_rating_change"
+const WINNER_ID: str = "winner_id"
+const COMBAT_LOG: str = "combat_log"
+const ATTACKER_STYLE: str = "attacker_style"
+const DEFENDER_STYLE: str = "defender_style"
+const TURNS_SPENT: str = "turns_spent"
+const IS_REVENGE: str = "is_revenge"
+const ATTACKER_READ: str = "attacker_read"
+const DEFENDER_READ: str = "defender_read"
+const CREATED_AT: str = "created_at"
+const COLUMNS: str = "id,attacker_id,defender_id,attacker_rating,defender_rating,attacker_rating_change,defender_rating_change,winner_id,combat_log::text AS combat_log,attacker_style,defender_style,turns_spent,is_revenge,attacker_read,defender_read,(extract(epoch from created_at)*1000)::bigint AS rattle_created_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "pvp_matches", projection: COLUMNS.clone(), unique: [],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "attacker_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "defender_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "attacker_rating", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "defender_rating", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "attacker_rating_change", cast: "integer", key: 0, fill: .Required,
+            definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "defender_rating_change", cast: "integer", key: 0, fill: .Required,
+            definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column { name: "winner_id", cast: "text", key: 0, fill: .Required, definition: "text NULL -" },
+        realm.rows.common.Column {
+            name: "combat_log", cast: "jsonb", key: 0, fill: .Required, definition: "jsonb NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "attacker_style", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(16) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "defender_style", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(16) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "turns_spent", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "is_revenge", cast: "boolean", key: 0, fill: .Database, definition: "boolean NOT NULL false",
+        },
+        realm.rows.common.Column {
+            name: "attacker_read", cast: "boolean", key: 0, fill: .Database, definition: "boolean NOT NULL true",
+        },
+        realm.rows.common.Column {
+            name: "defender_read", cast: "boolean", key: 0, fill: .Database, definition: "boolean NOT NULL false",
+        },
+        realm.rows.common.Column {
+            name: "created_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+    ],
+}
+
+@derive(Default)
+struct PvpMatch {
+    id: str,
+    attacker_id: str,
+    defender_id: str,
+    attacker_rating: i32,
+    defender_rating: i32,
+    attacker_rating_change: i32,
+    defender_rating_change: i32,
+    winner_id: Option<str>,
+    combat_log: str,
+    attacker_style: str,
+    defender_style: str,
+    turns_spent: i32,
+    is_revenge: bool,
+    attacker_read: bool,
+    defender_read: bool,
+    created_at: i64,
+}
+
+impl realm.rows.common.Record for PvpMatch {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> PvpMatch fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        PvpMatch {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            attacker_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            defender_id: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            attacker_rating: realm.rows.common.int(row, 3)? ?? fail .BadRow,
+            defender_rating: realm.rows.common.int(row, 4)? ?? fail .BadRow,
+            attacker_rating_change: realm.rows.common.int(row, 5)? ?? fail .BadRow,
+            defender_rating_change: realm.rows.common.int(row, 6)? ?? fail .BadRow,
+            winner_id: realm.rows.common.text(row, 7)?, combat_log: realm.rows.common.text(row, 8)? ?? fail .BadRow,
+            attacker_style: realm.rows.common.text(row, 9)? ?? fail .BadRow,
+            defender_style: realm.rows.common.text(row, 10)? ?? fail .BadRow,
+            turns_spent: realm.rows.common.int(row, 11)? ?? fail .BadRow,
+            is_revenge: realm.rows.common.flag(row, 12)? ?? fail .BadRow,
+            attacker_read: realm.rows.common.flag(row, 13)? ?? fail .BadRow,
+            defender_read: realm.rows.common.flag(row, 14)? ?? fail .BadRow,
+            created_at: realm.rows.common.ms(row, 15)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: PvpMatch) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.attacker_id.clone()))
+        values.push(.Some(me.defender_id.clone()))
+        values.push(.Some("${me.attacker_rating}"))
+        values.push(.Some("${me.defender_rating}"))
+        values.push(.Some("${me.attacker_rating_change}"))
+        values.push(.Some("${me.defender_rating_change}"))
+        values.push(me.winner_id.clone())
+        values.push(.Some(me.combat_log.clone()))
+        values.push(.Some(me.attacker_style.clone()))
+        values.push(.Some(me.defender_style.clone()))
+        values.push(.Some("${me.turns_spent}"))
+        values.push(.Some(if me.is_revenge { "t" } else { "f" }))
+        values.push(.Some(if me.attacker_read { "t" } else { "f" }))
+        values.push(.Some(if me.defender_read { "t" } else { "f" }))
+        values.push(.Some("${me.created_at}"))
+        values
+    }
+}

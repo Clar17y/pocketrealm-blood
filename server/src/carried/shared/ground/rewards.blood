@@ -1,0 +1,286 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.ground.rewards
+
+struct DropRow {
+    id: str,
+    name: str,
+    kind: str,
+    stack: bool,
+    durability: Option<i32>,
+    weight: f64,
+    low: i32,
+    high: i32,
+    rarity: str,
+    family: str,
+    zone: str,
+}
+
+fn string(row: realm.sql.Row, index: u64) -> str fails { realm.works.Fault } { realm.rows.common.text(row, index)? ?? fail .BadRow }
+
+fn DropRow.template(row: realm.sql.Row) -> DropRow fails { realm.works.Fault } {
+    let kind = string(row, 2)?
+    let durability: Option<i32> = if kind is "weapon" | "armor" { realm.rows.common.int(row, 4)? } else { .None }
+    DropRow {
+        id: string(row, 0)?, name: string(row, 1)?, kind: move kind,
+        stack: realm.rows.common.flag(row, 3)? ?? fail .BadRow, durability, weight: 1.0, low: 1, high: 1,
+        rarity: "", family: "", zone: "",
+    }
+}
+
+fn DropRow.signature(me: DropRow) -> bool { me.kind == "resource" && !realm.shared.ground.materials.ambient(me.name) }
+
+fn DropRow.preferred(me: DropRow) -> bool { realm.shared.ground.materials.preferred(me.family, me.zone, me.name) }
+
+fn DropRow.allowed(me: DropRow) -> bool {
+    me.kind != "resource" || !realm.shared.ground.materials.ambient(me.name) || realm.shared.ground.materials.thematic(me.family, me.name)
+}
+
+fn DropRow.pending(me: DropRow, quantity: i32) -> realm.shared.bag.Pending {
+    let wear: Option<f64> = if me.stack { .None } else {
+        match me.durability {
+            .Some(x) => .Some(x.to_f64())
+            .None => .None
+        }
+    }
+    realm.shared.bag.Pending {
+        template_id: me.id.clone(), template_name: me.name.clone(), rarity: "common", quantity,
+        bonus_stats: .None, current_durability: wear, max_durability: wear,
+    }
+}
+
+const RARITIES: [str; 5] = ["common", "uncommon", "rare", "epic", "legendary"]
+
+fn signatures(pool: [DropRow], rarities: [str]) -> Vec<DropRow> {
+    for rarity in rarities {
+        let matches: Vec<DropRow> = [d.clone() for d in pool if d.rarity == rarity && d.signature()]
+        if (std.slice.any(matches, { d => d.preferred() })) { matches.retain({ d => d.preferred() }) }
+        if !matches.is_empty() { return matches }
+    }
+    []
+}
+
+fn pick(mut rng: realm.works.Draw, pool: [DropRow]) -> Option<(DropRow, i32)> {
+    let total: f64 = 0.0
+    for d in pool { total += d.weight }
+    if total <= 0.0 { return .None }
+    let roll = rng.unit() * total
+    let found: Option<DropRow> = for d in pool {
+        roll -= d.weight
+        if roll <= 0.0 { break .Some(d.clone()) }
+    } else { .None }
+    let drop = (match found {
+        .Some(x) => Option<DropRow>.Some(x.clone())
+        .None => realm.carry.last(pool).cloned()
+    })?
+    let width = drop.high.to_f64() - drop.low.to_f64() + 1.0
+    let quantity = ((rng.unit() * width).floor() + drop.low.to_f64()).to_i32()
+    .Some((drop.clone(), std.num.max(quantity, 1)))
+}
+
+struct Grants {
+    player: str,
+    slots: Option<u32>,
+    used: u32,
+    stacks: realm.carry.TreeMap<str, str>,
+    overflow: Vec<realm.shared.bag.Pending>,
+    loot: Vec<(str, i32)>,
+    ids: realm.shared.bag.Granted,
+}
+
+fn add_id(mut ids: Vec<str>, move id: str) { if !ids.contains(id) { ids.push(move id) } }
+
+fn Grants.reserve(mut me: Grants) -> bool {
+    if me.slots is .Some(slots) {
+        if me.used >= slots { return false }
+        me.used = me.used.saturating_add(1)
+    }
+    true
+}
+
+// dropRollingService.ts groups stack overflow within a phase only. Gear appears in loot even when it overflows.
+fn Grants.roll(
+    mut me: Grants, mut tx: realm.works.Tx, entries: [DropRow], rolls: u32,
+) needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let start = me.overflow.len()
+    for x in 0..rolls {
+        let .Some((d, quantity)) = pick(mut tx.rng, entries) else { break }
+        if d.stack {
+            if me.stacks.get(d.id) is .Some(id) {
+                let updated = tx.ask(
+                    "UPDATE items SET quantity=quantity+$2::integer WHERE id=$1::text",
+                    [.Some(id.to_owned()), .Some("$quantity")],
+                )?
+                if updated.rows_affected() != .Some(1) { fail .BadRow }
+                add_id(mut me.ids.updated_item_ids, id.to_owned())
+            } else if me.reserve() {
+                let item = realm.rows.common.create(
+                    realm.rows.items.items.Item {
+                        owner_id: me.player.clone(), template_id: d.id.clone(), quantity,
+                        ..realm.rows.items.items.Item.default(),
+                    },
+                    mut tx, [realm.rows.items.items.QUANTITY.clone()],
+                )?
+                let _ = me.stacks.insert(d.id.clone(), item.id.clone())
+                me.ids.new_item_ids.push(move item.id)
+            } else {
+                let found: Option<u64> = for i in start..me.overflow.len() {
+                    let p = me.overflow[i]
+                    if p.template_id == d.id { break .Some(i) }
+                } else { .None }
+                if found is .Some(at) {
+                    me.overflow[at].quantity = me.overflow[at].quantity.checked_add(quantity) ?? fail .BadRow
+                } else { me.overflow.push(d.pending(quantity)) }
+                continue
+            }
+        } else {
+            for it in 0..quantity {
+                if !me.reserve() {
+                    me.overflow.push(d.pending(1))
+                    continue
+                }
+                let item = realm.rows.common.create(
+                    realm.rows.items.items.Item {
+                        template_id: d.id.clone(), owner_id: me.player.clone(), max_durability: d.durability,
+                        current_durability: match d.durability {
+                            .Some(x2) => .Some(x2.to_f64())
+                            .None => .None
+                        },
+                        ..realm.rows.items.items.Item.default(),
+                    },
+                    mut tx, [],
+                )?
+                me.ids.new_item_ids.push(move item.id)
+            }
+        }
+        if me.loot.find_index({ row => row.0 == d.id }) is .Some(place) {
+            me.loot[place].1 = me.loot[place].1.checked_add(quantity) ?? fail .BadRow
+        } else { me.loot.push((d.id.clone(), quantity)) }
+    }
+}
+
+fn Grants.special(
+    mut me: Grants, mut tx: realm.works.Tx, family: str, budget: realm.chests.Reward,
+) -> Option<realm.json.Json>
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let recipe = tx.rng.unit() < std.f64.from_bits(budget.recipe.to_bits())
+    let advanced = std.f64.from_bits(budget.advanced.to_bits())
+    if !recipe && tx.rng.unit() >= advanced { return .None }
+    let rows = tx.ask(
+        "SELECT t.id,t.name,t.item_type,t.stackable,t.max_durability,r.id,r.soulbound,k.recipe_id IS NULL\n            FROM crafting_recipes r JOIN item_templates t ON t.id=r.result_template_id\n            LEFT JOIN player_recipes k ON k.recipe_id=r.id AND k.player_id=$1::text\n            WHERE r.mob_family_id=$2::text AND r.is_advanced ORDER BY r.required_level,r.id",
+        [.Some(me.player.clone()), .Some(family.clone())],
+    )?
+    let r#all: Vec<realm.sql.Row> = []
+    let unknown: Vec<realm.sql.Row> = []
+    for row in rows.list {
+        r#all.push(row.clone())
+        if realm.rows.common.flag(row, 7)? == .Some(true) { unknown.push(row.clone()) }
+    }
+    if recipe {
+        if !unknown.is_empty() {
+            let index = (tx.rng.unit() * unknown.len().to_f64()).to_u64()
+            let row = unknown.get_view(index) ?? fail .BadRow
+            let id = string(row, 5)?
+            let _ = realm.rows.common.create(
+                realm.rows.world.player_recipes.PlayerRecipe {
+                    player_id: me.player.clone(), recipe_id: id.clone(),
+                    ..realm.rows.world.player_recipes.PlayerRecipe.default(),
+                },
+                mut tx, [],
+            )?
+            return .Some(.Object([
+                ("recipeId", .Text(move id)), ("resultTemplateId", .Text(string(row, 0)?)),
+                ("recipeName", .Text(string(row, 1)?)), ("soulbound", .Flag(realm.rows.common.flag(row, 6)? ?? false)),
+            ]))
+        }
+        if tx.rng.unit() >= advanced { return .None }
+    }
+    if !r#all.is_empty() {
+        let index = (tx.rng.unit() * r#all.len().to_f64()).to_u64()
+        let item = DropRow.template(r#all.get_view(index) ?? fail .BadRow)?
+        me.roll(mut tx, [item.clone()], 1)?
+    }
+    .None
+}
+
+/// chestService.ts:387. The kernel supplies the budget. The actual pools determine which draws occur.
+fn chest(
+    mut tx: realm.works.Tx, player: str, chest: realm.shared.ground.Chest,
+) -> realm.shared.ground.Rewards
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let zero: f64 = 0.0
+    let budget = realm.chests.rewards(
+        chest.total_rooms, std.num.min(chest.auto_resolved_bonus_rooms, chest.total_rooms),
+        std.num.min(chest.elites, 1000), std.num.min(chest.mini_bosses, 1000), 1, 1, 0, 0, tx.rng.unit(), zero,
+        zero, zero,
+    )
+    let tiers = realm.carry.between(RARITIES, budget.tier.to_u64(), RARITIES.len()) ?? fail .BadRow
+    let (rarity, higher) = realm.carry.split_first(tiers).clone() ?? fail .BadRow
+    let entries = pool(mut tx, chest, [rarity.clone()])?
+    let signature = signatures(entries, [rarity.clone()])
+    let fallback: Vec<DropRow> = []
+    if signature.is_empty() && !higher.is_empty() {
+        fallback = pool(mut tx, chest, higher)?
+        signature = signatures(fallback, higher)
+    }
+    let random: Vec<DropRow> = [d.clone() for d in entries if d.allowed()]
+    if (std.slice.all(random, { d => d.kind == "consumable" })) { random.clear() }
+    let bonus: Vec<DropRow> = [d.clone() for d in random if d.kind == "resource"]
+    let grants = Grants {
+        player: player.clone(), slots: chest.available_slots, used: 0, stacks: realm.carry.TreeMap.new(),
+        overflow: [], loot: [], ids: realm.shared.bag.Granted.default(),
+    }
+    for row in (tx.ask(
+        "SELECT DISTINCT ON (i.template_id) i.template_id,i.id FROM items i\n        JOIN item_templates t ON t.id=i.template_id WHERE i.owner_id=$1::text AND NOT i.in_stash AND t.stackable\n        ORDER BY i.template_id,i.ctid",
+        [.Some(player.clone())],
+    )?).list { let _ = grants.stacks.insert(string(row, 0)?, string(row, 1)?) }
+    grants.roll(mut tx, signature, budget.signature)?
+    grants.roll(mut tx, random, budget.base)?
+    grants.roll(mut tx, bonus, budget.extra)?
+    let recipe_unlocked = grants.special(mut tx, chest.family_id, budget)?
+    let loot: Vec<realm.json.Json> = []
+    for (id, n) in move grants.loot {
+        loot.push(.Object([("itemTemplateId", .Text(move id)), ("quantity", .Number(n.to_f64())), ("rarity", .Text("common"))]))
+    }
+    realm.shared.ground.Rewards {
+        chest_rarity: rarity.clone(), material_rolls: budget.reported, loot: move loot,
+        recipe_unlocked: move recipe_unlocked, overflow: move grants.overflow, slots_consumed: grants.used,
+        granted: move grants.ids,
+    }
+}
+
+// By hand, from tools/carry/by_hand.
+
+const DROPS: str = """
+SELECT t.id,t.name,t.item_type,t.stackable,t.max_durability,d.drop_chance::float8,
+    d.min_quantity,d.max_quantity,d.chest_rarity,f.name,z.name
+FROM chest_drop_tables d JOIN item_templates t ON t.id=d.item_template_id
+JOIN mob_families f ON f.id=d.mob_family_id LEFT JOIN zones z ON z.id=d.zone_id
+WHERE d.mob_family_id=$1::text AND d.zone_id IS NOT DISTINCT FROM $2::text AND d.chest_rarity=ANY($3::text[])
+"""
+
+/// What a chest can hold in its own zone. Without rows for that zone the rows without a zone count.
+fn pool(mut tx: realm.works.Tx, chest: realm.shared.ground.Chest, rarities: [str]) -> Vec<DropRow>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    if chest.zone_id is .Some(zone) && !zone.is_empty() {
+        let found = drops(mut tx, chest.family_id, .Some(zone.clone()), rarities)?
+        if !found.is_empty() { return found }
+    }
+    drops(mut tx, chest.family_id, .None, rarities)?
+}
+
+fn drops(mut tx: realm.works.Tx, family: str, move zone: Option<str>, rarities: [str]) -> Vec<DropRow>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(DROPS, [.Some(family.clone()), move zone, .Some(realm.sql.array_of_text(rarities))])?
+    let found: Vec<DropRow> = []
+    for row in rows.list {
+        let drop = DropRow.template(row)?
+        drop.weight = (realm.rows.common.real(row, 5)? ?? fail .BadRow).max(0.0)
+        drop.low = realm.rows.common.int(row, 6)? ?? fail .BadRow
+        drop.high = realm.rows.common.int(row, 7)? ?? fail .BadRow
+        drop.rarity = string(row, 8)?
+        drop.family = string(row, 9)?
+        drop.zone = realm.rows.common.text(row, 10)? ?? ""
+        found.push(move drop)
+    }
+    found
+}

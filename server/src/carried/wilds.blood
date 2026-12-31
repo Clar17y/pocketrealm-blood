@@ -1,0 +1,303 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.wilds
+
+@derive(Copy, Eq)
+struct Round {
+    player: u32,
+    mob: u32,
+    hp: u32,
+    enemy: u32,
+    stamina: u32,
+    mana: u32,
+    defend: u32,
+    spell: u32,
+}
+
+@derive(Eq)
+struct Fight {
+    outcome: u32,
+    rounds: u32,
+    used: u32,
+    seed: u32,
+    hp: u32,
+    stamina: u32,
+    mana: u32,
+    enemy: u32,
+    maximum: u32,
+    xp: u32,
+    first: u32,
+    player_hits: u32,
+    mob_hits: u32,
+    log: Vec<Round>,
+}
+
+fn next(seed: u32) -> u32 {
+    let wide = seed.to_u64() * 1_664_525 + 1_013_904_223
+    (wide % 4_294_967_296).to_u32()
+}
+
+fn fp(n: u32) -> f64 { n.to_f64() }
+
+/// Convert an already advanced word. This consumes no additional draw.
+fn draw(word: u32) -> f64 {
+    let scale: f64 = 4_294_967_296.0
+    fp(word) / scale
+}
+
+fn roll(low: u32, high: u32, word: u32) -> u32 {
+    let delta = high.saturating_sub(low)
+    let span: f64 = (delta.to_u64() + 1).to_f64()
+    let offset: u32 = (draw(word) * span).to_u32()
+    low + std.num.min(delta, offset)
+}
+
+fn species(mob: u32) -> (u32, u32, u32, u32, u32, u32, u32, u32, u32) {
+    match mob {
+        0 => (1, 12, 8, 2, 1, 3, 1, 4, 6)
+        1 => (1, 8, 8, 1, 0, 2, 1, 3, 4)
+        2 => (2, 22, 9, 5, 2, 3, 2, 6, 14)
+        3 => (3, 40, 10, 7, 3, 2, 3, 7, 30)
+        4 => (1, 10, 8, 2, 1, 3, 1, 4, 7)
+        5 => (1, 14, 8, 3, 1, 3, 1, 5, 8)
+        6 => (2, 20, 10, 4, 2, 5, 2, 7, 16)
+        7 => (3, 45, 10, 8, 3, 3, 3, 8, 35)
+        8 => (2, 20, 9, 6, 2, 1, 2, 6, 10)
+        9 => (3, 30, 10, 9, 3, 1, 3, 7, 20)
+        10 => (4, 50, 12, 12, 4, 1, 4, 9, 40)
+        _ => (0, 0, 0, 0, 0, 0, 0, 0, 0)
+    }
+}
+
+fn mob_level(mob: u32) -> u32 { species(mob).0 }
+
+// Role scaling rounds the already floored prefix stats. For nonnegative
+// products the checked ties-away rounding agrees with Math.round.
+fn promoted(raw: u32, percent: u32, minimum: u32) -> u32 { std.num.max(minimum, realm.progression.compute_gain(raw, fp(percent) / fp(100))) }
+
+fn promote(move foe: realm.prefixes.Stats) -> realm.prefixes.Stats {
+    let low = promoted(foe.low, 115, 1)
+    realm.prefixes.Stats {
+        hp: promoted(foe.hp, 160, 1), accuracy: promoted(foe.accuracy, 108, 0),
+        defence: promoted(foe.defence, 108, 0), magic_defence: promoted(foe.magic_defence, 108, 0),
+        evasion: foe.evasion, low, high: promoted(foe.high, 115, low), xp: promoted(foe.xp, 140, 1),
+        magic: foe.magic, drop_rate: foe.drop_rate,
+    }
+}
+
+/// Fresh Forest Edge template, with the prefix applied before the role.
+fn encounter_stats(mob: u32, prefix: u32, elite: u32) -> realm.prefixes.Stats {
+    let (_, base_hp, acc, armour, ward, evade, low, high, xp) = species(mob)
+    let prefixed = realm.prefixes.apply(prefix, base_hp, acc, armour, ward, evade, low, high, xp, 0)
+    if elite == 1 { promote(move prefixed) } else { prefixed }
+}
+
+@derive(Copy)
+struct Rotation { base: [u32; 2], first: u32, gap: u32, length: u32 }
+
+fn rotation(mob: u32, prefix: u32) -> Rotation {
+    // A zero placeholder never matches a one-based slot.
+    let base: [u32; 2] = match mob {
+        3 => [3, 0]
+        6 => [4, 0]
+        7 => [3, 6]
+        10 => [4, 0]
+        _ => [0, 0]
+    }
+    let schedule = realm.prefixes.schedule(prefix)
+    let first = schedule.first
+    let gap = schedule.gap
+    // The converter cycles the combined list through its last spell. A
+    // generated series extends it to round 99, 98 or 100 respectively.
+    let length: u32 = if first > 0 && first <= 100 && gap > 0 { 100 - (100 - first) % gap } else {
+        std.num.max(std.num.max(base[0], base[1]), 1)
+    }
+    Rotation { base, first, gap, length }
+}
+
+fn spell_at(pattern: Rotation, turn: u32) -> u32 {
+    let slot = realm.templates.slot(pattern.length, turn)
+    let choice = realm.prefixes.choose(pattern.first, pattern.gap, slot, pattern.base)
+    if choice.generated == 1 || choice.index > 0 { 1 } else { 0 }
+}
+
+@derive(Copy)
+struct Attack { low: u32, high: u32, chance: f64, armour: u32, light: bool }
+
+fn chance(accuracy: u32, avoid: u32) -> f64 {
+    realm.curves.chance(1, realm.power.key_bits(fp(accuracy)), realm.power.key_bits(fp(avoid))).value
+}
+
+// Both the unarmed skill tie and the mace select melee. Weapon power
+// changes the range before the roll, while accuracy uses skill alone.
+fn melee(hp: u32, level: u32, gear: realm.kit.Bonus) -> realm.damage.Player {
+    realm.damage.player(
+        0, 3, level, 1, 1, gear.attack, 0, 0, 0, 0, 0, 0, hp, 125 + gear.health, gear.armour, 0, gear.dodge, 0,
+        fp(0), fp(0),
+    )
+}
+
+/// Shared combat snapshot. The caller supplies effective HP and only the
+/// functioning equipment bits. Raising the maximum never heals the player.
+fn adventurer(
+    hp: u32, level: u32, mask: u32,
+) -> (realm.damage.Player, realm.resources.Pool) fails { realm.carry.Why } {
+    if mask > 15 { fail realm.carry.Why { text: "invalid equipment" } }
+    let gear = realm.kit.stats(mask)
+    if hp == 0 || hp > 125 + gear.health || level == 0 || level > 100 {
+        fail realm.carry.Why { text: "invalid combat stats" }
+    }
+    let energy = realm.resources.read_pool(1, level, 1, 1, 0, 0, 0, 0)
+    (melee(hp, level, gear), move energy)
+}
+
+fn resistance(armour: u32, magic: u32) -> u32 { if magic == 0 { armour } else { 0 } }
+
+fn light(raw: u32) -> u32 { (fp(raw) * (fp(6) / fp(10))).to_u32() }
+
+fn guarded(damage: u32) -> u32 {
+    let reduced: u32 = (fp(damage) * (fp(1) - fp(35) / fp(100))).to_u32()
+    std.num.max(reduced, 1)
+}
+
+// Return full damage, final word and draws consumed by this action.
+fn strike(attack: Attack, defend: u32, seed: u32) -> (u32, u32, u32) {
+    if attack.light && defend == 1 { return (0, seed, 0) }
+    let die = next(seed)
+    let face = roll(1, 20, die)
+    if face == 1 { return (0, die, 1) }
+    let (word, used): (u32, u32) = if face == 20 { (die, 1) } else {
+        let check = next(die)
+        if draw(check) < attack.chance { (check, 2) } else { return (0, check, 2) }
+    }
+    let damage_word = next(word)
+    let crit_word = next(damage_word)
+    let raw = roll(attack.low, attack.high, damage_word)
+    // All Forest Edge spells roll the normal range at multiplier one.
+    let scaled: u32 = if attack.light { light(raw) } else { raw }
+    let hit = realm.damage.mitigate_scaled(scaled, attack.armour, draw(crit_word))
+    let dealt: u32 = if defend == 1 { guarded(hit) } else { hit }
+    (dealt, crit_word, used + 2)
+}
+
+@derive(Copy)
+struct Encounter {
+    player: Attack,
+    mob: Attack,
+    first: u32,
+    pattern: Rotation,
+    max_stamina: u32,
+    stamina_regen: f64,
+    mana_regen: f64,
+}
+
+fn exchange(f: Encounter, hp: u32, enemy: u32, defend: u32, spell: u32, seed: u32) -> (u32, u32, u32, u32) {
+    // Template normal_attack defaults to physical even for a spectral mob.
+    // Only a converted spell slot explicitly selects magic defence.
+    let mob = f.mob
+    mob.armour = resistance(mob.armour, spell)
+    let (a, b, target): (Attack, Attack, u32) = if f.first == 1 { (f.player, mob, enemy) } else { (mob, f.player, hp) }
+    let (one, word, used) = strike(a, defend, seed)
+    let (two, end, more): (u32, u32, u32) = if one >= target { (0, word, 0) } else { strike(b, defend, word) }
+    if f.first == 1 { (one, two, end, used + more) } else { (two, one, end, used + more) }
+}
+
+fn valid_pool(pool: f64, cap: u32) -> u32 { if fp(0) <= pool && pool <= fp(cap) { 1 } else { 0 } }
+
+fn ready(turn: u32, pool: f64, regen: f64, cap: u32) -> f64 { if turn == 1 { pool } else { (pool + regen).min(fp(cap)) } }
+
+fn debit(pool: f64) -> (u32, f64) { if pool < fp(10) { (1, pool) } else { (0, pool - fp(10)) } }
+
+// Only landed strikes have a damage field in these templates. Mitigation
+// leaves at least one point, and a separate defeat message has no damage.
+fn landed(damage: u32) -> u32 { if damage == 0 { 0 } else { 1 } }
+
+// The unfilled suffix bounds recursion. Only the log projection is floored.
+fn run(
+    f: Encounter, hp: u32, enemy: u32, stamina: f64, mana: f64, seed: u32, mut out: [Round],
+) -> (u32, u32, u32, f64, f64, u32, u32) {
+    let turn = 101 - out.len().to_u32()
+    if out.len() == 0 { (0, 0, seed, stamina, mana, 0, 0) } else {
+        // Both actions resolve before either strike. Even a player killed
+        // before acting pays the cost, and a killed mob retains its slot.
+        let (defend, energy) = debit(ready(turn, stamina, f.stamina_regen, f.max_stamina))
+        let magic = ready(turn, mana, f.mana_regen, 53)
+        let spell = spell_at(f.pattern, turn)
+        let (player, mob, word, used) = exchange(f, hp, enemy, defend, spell, seed)
+        let remaining = hp.saturating_sub(mob)
+        let target = enemy.saturating_sub(player)
+        out[0] = Round {
+            player, mob, hp: remaining, enemy: target, stamina: energy.to_u32(), mana: magic.to_u32(), defend,
+            spell,
+        }
+        if remaining == 0 || target == 0 {
+            (1, used, word, energy, magic, landed(player), landed(mob))
+        } else {
+            let (rounds, more, end, end_stamina, end_mana, player_hits, mob_hits) = run(f, remaining, target, energy, magic, word, mut out[1..])
+            (1 + rounds, used + more, end, end_stamina, end_mana, landed(player) + player_hits, landed(mob) + mob_hits)
+        }
+    }
+}
+
+fn simulate(
+    mob: u32, prefix: u32, hp: u32, stamina: u32, mana: u32, level: u32, enemy: u32, seed: u32,
+) -> Fight fails { realm.carry.Why } { equipped(mob, prefix, hp, stamina, mana, level, enemy, seed, 0)? }
+
+fn equipped(
+    mob: u32, prefix: u32, hp: u32, stamina: u32, mana: u32, level: u32, enemy: u32, seed: u32, mask: u32,
+) -> Fight fails { realm.carry.Why } {
+    let (fight, _, _) = combat(mob, prefix, 0, hp, fp(stamina), fp(mana), level, enemy, seed, mask)?
+    fight
+}
+
+/// Fresh exploration fight. Carry the two exact pools into the next ambush
+/// with the departure level. Fight and its log retain their integer fields.
+fn ambush(
+    mob: u32, prefix: u32, elite: u32, hp: u32, stamina: f64, mana: f64, level: u32, seed: u32,
+) -> (Fight, f64, f64) fails { realm.carry.Why } { equipped_ambush(mob, prefix, elite, hp, stamina, mana, level, seed, 0)? }
+
+fn equipped_ambush(
+    mob: u32, prefix: u32, elite: u32, hp: u32, stamina: f64, mana: f64, level: u32, seed: u32, mask: u32,
+) -> (Fight, f64, f64) fails { realm.carry.Why } { combat(mob, prefix, elite, hp, stamina, mana, level, 0, seed, mask)? }
+
+fn combat(
+    mob: u32, prefix: u32, elite: u32, hp: u32, stamina: f64, mana: f64, level: u32, enemy: u32, seed: u32,
+    mask: u32,
+) -> (Fight, f64, f64) fails { realm.carry.Why } {
+    if mob > 10 || prefix > 10 || elite > 1 { fail realm.carry.Why { text: "invalid encounter" } }
+    let (hero, energy) = adventurer(hp, level, mask)?
+    // A direct hunt can recover a previously injured elite under a new prefix.
+    if valid_pool(mana, 53) == 0 || enemy > 160 {
+        fail realm.carry.Why { text: "invalid combat stats" }
+    }
+    if valid_pool(stamina, energy.maximum) == 0 { fail realm.carry.Why { text: "invalid stamina" } }
+    let magic = realm.resources.read_pool(2, 1, 0, 0, 0, 0, 0, 0)
+    let foe = encounter_stats(mob, prefix, elite)
+    let target: u32 = if enemy == 0 { foe.hp } else { enemy }
+    // Both speeds are zero. Ties go to the player.
+    let a = next(seed)
+    let b = next(a)
+    let first: u32 = if roll(1, 20, a) >= roll(1, 20, b) { 1 } else { 0 }
+    let fight = Encounter {
+        player: Attack {
+            low: hero.low, high: hero.high, chance: chance(hero.accuracy, foe.evasion), armour: foe.defence,
+            light: true,
+        },
+        mob: Attack {
+            low: foe.low, high: foe.high, chance: chance(foe.accuracy, hero.dodge), armour: hero.defence,
+            light: false,
+        },
+        first, pattern: rotation(mob, prefix), max_stamina: energy.maximum, stamina_regen: energy.combat,
+        mana_regen: magic.combat,
+    }
+    let empty = Round { player: 0, mob: 0, hp: 0, enemy: 0, stamina: 0, mana: 0, defend: 0, spell: 0 }
+    let log: Vec<Round> = Vec.filled(100, empty)
+    let (rounds, used, end, end_stamina, end_mana, player_hits, mob_hits) = run(fight, hp, target, stamina, mana, b, mut log)
+    let last = log[(rounds - 1).to_u64()]
+    log.truncate(rounds.to_u64())
+    let outcome: u32 = if last.enemy == 0 { 1 } else if last.hp == 0 { 2 } else { 3 }
+    let result = Fight {
+        outcome, rounds, used: used + 2, seed: end, hp: last.hp, stamina: last.stamina, mana: last.mana,
+        enemy: last.enemy, maximum: foe.hp, xp: foe.xp, first, player_hits, mob_hits, log: move log,
+    }
+    (move result, end_stamina, end_mana)
+}

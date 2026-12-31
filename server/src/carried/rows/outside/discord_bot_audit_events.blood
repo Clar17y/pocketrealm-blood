@@ -1,0 +1,89 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.outside.discord_bot_audit_events
+
+const ID: str = "id"
+const GUILD_ID: str = "guild_id"
+const ACTOR_DISCORD_USER_ID: str = "actor_discord_user_id"
+const TARGET_DISCORD_USER_ID: str = "target_discord_user_id"
+const COMMAND: str = "command"
+const STATUS: str = "status"
+const ERROR_CODE: str = "error_code"
+const METADATA: str = "metadata"
+const CREATED_AT: str = "created_at"
+const COLUMNS: str = "id,guild_id,actor_discord_user_id,target_discord_user_id,command,status,error_code,metadata::text AS metadata,(extract(epoch from created_at)*1000)::bigint AS rattle_created_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "discord_bot_audit_events", projection: COLUMNS.clone(), unique: [],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "guild_id", cast: "text", key: 0, fill: .Required, definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "actor_discord_user_id", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(32) NULL -",
+        },
+        realm.rows.common.Column {
+            name: "target_discord_user_id", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(32) NULL -",
+        },
+        realm.rows.common.Column {
+            name: "command", cast: "text", key: 0, fill: .Required, definition: "character varying(80) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "status", cast: "text", key: 0, fill: .Required, definition: "character varying(24) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "error_code", cast: "text", key: 0, fill: .Required, definition: "character varying(64) NULL -",
+        },
+        realm.rows.common.Column {
+            name: "metadata", cast: "jsonb", key: 0, fill: .Required, definition: "jsonb NULL -",
+        },
+        realm.rows.common.Column {
+            name: "created_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+    ],
+}
+
+@derive(Default)
+struct DiscordBotAuditEvent {
+    id: str,
+    guild_id: str,
+    actor_discord_user_id: Option<str>,
+    target_discord_user_id: Option<str>,
+    command: str,
+    status: str,
+    error_code: Option<str>,
+    metadata: Option<str>,
+    created_at: i64,
+}
+
+impl realm.rows.common.Record for DiscordBotAuditEvent {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> DiscordBotAuditEvent fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        DiscordBotAuditEvent {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            guild_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            actor_discord_user_id: realm.rows.common.text(row, 2)?,
+            target_discord_user_id: realm.rows.common.text(row, 3)?,
+            command: realm.rows.common.text(row, 4)? ?? fail .BadRow,
+            status: realm.rows.common.text(row, 5)? ?? fail .BadRow, error_code: realm.rows.common.text(row, 6)?,
+            metadata: realm.rows.common.text(row, 7)?, created_at: realm.rows.common.ms(row, 8)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: DiscordBotAuditEvent) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.guild_id.clone()))
+        values.push(me.actor_discord_user_id.clone())
+        values.push(me.target_discord_user_id.clone())
+        values.push(.Some(me.command.clone()))
+        values.push(.Some(me.status.clone()))
+        values.push(me.error_code.clone())
+        values.push(me.metadata.clone())
+        values.push(.Some("${me.created_at}"))
+        values
+    }
+}

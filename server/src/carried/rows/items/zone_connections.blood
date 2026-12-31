@@ -1,0 +1,49 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.items.zone_connections
+
+const ID: str = "id"
+const FROM_ZONE_ID: str = "from_zone_id"
+const TO_ZONE_ID: str = "to_zone_id"
+const EXPLORATION_THRESHOLD: str = "exploration_threshold"
+const COLUMNS: str = "id,from_zone_id,to_zone_id,exploration_threshold"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "zone_connections", projection: COLUMNS.clone(), unique: ["from_zone_id+to_zone_id"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "from_zone_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "to_zone_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "exploration_threshold", cast: "double precision", key: 0, fill: .Database,
+            definition: "double precision NOT NULL 0",
+        },
+    ],
+}
+
+@derive(Default)
+struct ZoneConnection { id: str, from_zone_id: str, to_zone_id: str, exploration_threshold: f64 }
+
+impl realm.rows.common.Record for ZoneConnection {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> ZoneConnection fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        ZoneConnection {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            from_zone_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            to_zone_id: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            exploration_threshold: realm.rows.common.real(row, 3)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: ZoneConnection) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.from_zone_id.clone()))
+        values.push(.Some(me.to_zone_id.clone()))
+        values.push(.Some(realm.sql.real(me.exploration_threshold)))
+        values
+    }
+}

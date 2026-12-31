@@ -1,0 +1,174 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.connections
+
+/// Milliseconds for a whole request, and again for taking a whole answer.
+const PATIENCE: u64 = 3_000
+
+const PLACES: u64 = 128
+
+/// Beside so many complete requests nobody else comes in. The other places stay
+/// for clients that still send a request or take an answer.
+const QUEUE: u64 = 64
+
+/// Bytes of all requests and unsent answers together.
+const HELD: u64 = 16 * 1024 * 1024
+
+/// The most that one read takes.
+const CHUNK: u64 = 1024
+
+const LONGEST: u64 = 2_147_483_647
+
+/// More sockets than the places, the door and a newcomer can have.
+const WATCHED: u32 = 256
+
+/// What Linux calls POLLIN and POLLOUT.
+const READABLE: u8 = 1
+
+const WRITABLE: u8 = 4
+
+/// One open connection.
+@derive(Copy, Eq)
+struct Seat {
+    /// Since when the program waits for this client, in milliseconds.
+    since: u64,
+    /// The place of its complete request in the order of all of them. Zero
+    /// waits for the client.
+    turn: u64,
+    /// Bytes that the program holds for it.
+    held: u64,
+}
+
+fn left(seat: Seat, now: u64) -> u64 {
+    if seat.turn == 0 {
+        PATIENCE.saturating_sub(now.saturating_sub(seat.since))
+    } else { 0 }
+}
+
+/// Whether the client took too long. Exactly three seconds are too long.
+fn over(seat: Seat, now: u64) -> bool { seat.turn == 0 && now.saturating_sub(seat.since) >= PATIENCE }
+
+/// Milliseconds that the program may sleep when it looks at its other work
+/// `until` then at the latest.
+fn pause(seats: [Seat], now: u64, until: u64) -> u32 {
+    if seats.len() == 0 {
+        std.num.min(until.saturating_sub(now), LONGEST).to_u32()
+    } else {
+        let seat = seats[0]
+        let rest = seats[1..]
+        std.num.min(left(seat, now), pause(rest, now, until).to_u64()).to_u32()
+    }
+}
+
+fn key(seat: Seat, waiting: bool) -> Option<u64> {
+    if waiting {
+        if seat.turn == 0 { .Some(seat.since) } else { .None }
+    } else if seat.turn == 0 { .None } else { .Some(seat.turn) }
+}
+
+// The place with the smallest key, and the first one of several.
+fn least(seats: [Seat], waiting: bool) -> Option<(u64, u64)> {
+    if seats.len() == 0 { .None } else {
+        let seat = seats[0]
+        let rest = seats[1..]
+        let later = least(rest, waiting)
+        match key(seat, waiting) {
+            .None => match later {
+                .None => .None
+                .Some((i, k)) => .Some((i + 1, k))
+            }
+            .Some(mine) => match later {
+                .None => .Some((0, mine))
+                .Some((i, k)) => if k < mine { .Some((i + 1, k)) } else { .Some((0, mine)) }
+            }
+        }
+    }
+}
+
+/// Who leaves first: whoever has kept the program waiting the longest.
+fn longest(seats: [Seat]) -> Option<u64> {
+    match least(seats, true) {
+        .None => .None
+        .Some((i, _)) => .Some(i)
+    }
+}
+
+/// Whose request the game handles next: the one that became complete first.
+fn next(seats: [Seat]) -> Option<u64> {
+    match least(seats, false) {
+        .None => .None
+        .Some((i, _)) => .Some(i)
+    }
+}
+
+fn total(seats: [Seat]) -> u64 {
+    if seats.len() == 0 { 0 } else {
+        let seat = seats[0]
+        let rest = seats[1..]
+        seat.held.saturating_add(total(rest))
+    }
+}
+
+/// Whether somebody has to leave.
+fn crowded(seats: [Seat]) -> bool { seats.len() > PLACES || total(seats) > HELD }
+
+fn complete(seats: [Seat]) -> u64 {
+    if seats.len() == 0 { 0 } else {
+        let seat = seats[0]
+        let rest = seats[1..]
+        if seat.turn == 0 { complete(rest) } else { complete(rest).saturating_add(1) }
+    }
+}
+
+/// Whether nobody else comes in for now. A newcomer could only wait as well.
+fn shut(seats: [Seat]) -> bool { complete(seats) >= QUEUE }
+
+/// Bytes for the next read of a request that ends after `end` bytes.
+fn missing(have: u64, end: u64) -> u64 { std.num.min(end.saturating_sub(have), CHUNK) }
+
+/// The end of a head, looked for since `from`, or where the next search has to
+/// begin when more has arrived.
+fn head_end(bytes: [u8], r#from: u64) -> u64 fails { realm.carry.Place } {
+    let i = r#from
+    while i < bytes.len().saturating_sub(3) {
+        if bytes[i] == '\r' && bytes[i + 1] == '\n' && bytes[i + 2] == '\r' && bytes[i + 3] == '\n' {
+            return i + 4
+        }
+        i += 1
+    }
+    fail realm.carry.Place { place: i }
+}
+
+/// A socket, and whether the program waits to write to it or to read from it.
+@derive(Copy, Eq)
+struct Watched { socket: i32, writes: bool }
+
+fn watch(mut set: Vec<u8>, who: Watched) {
+    let list = realm.carry.to_le_bytes_i32(who.socket)
+    let a = list[0]
+    let b = list[1]
+    let c = list[2]
+    let d = list[3]
+    let events: u8 = if who.writes { WRITABLE } else { READABLE }
+    set.push(a)
+    set.push(b)
+    set.push(c)
+    set.push(d)
+    set.push(events)
+    set.push(0)
+    set.push(0)
+    set.push(0)
+}
+
+/// The list that Linux's `poll` takes, and its length. The last two bytes of
+/// each eight are the answer.
+fn poll_set(first: Watched, more: [Watched]) -> (Vec<u8>, u32) {
+    let set: Vec<u8> = []
+    watch(mut set, first)
+    let count: u32 = 1
+    for who in more {
+        if count >= WATCHED { break }
+        watch(mut set, who)
+        count += 1
+    }
+    (move set, count)
+}

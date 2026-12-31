@@ -1,0 +1,445 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.goods.vex
+
+const TEMPER: str = "durability_reinforcement"
+const STONE: str = "boss_stone"
+
+enum Effect {
+    Create,
+    Transform,
+    Reinforce { min: i32, max: i32 },
+    Stone { targets: Vec<str>, bonuses: Vec<(str, f64)> },
+}
+
+fn Effect.accepts(me: Effect, tpl: realm.rows.items.item_templates.ItemTemplate) -> bool {
+    match me {
+        .Create => false
+        .Transform => tpl.name == "Wayfarer Aegis"
+        .Reinforce { min, max } => {
+            tpl.item_type is "weapon" | "armor" && tpl.max_durability > 0 && tpl.tier >= min && tpl.tier <= max
+        }
+        .Stone { targets, .. } => realm.carry.contains(targets, tpl.name)
+    }
+}
+
+const EFFECTS: [Effect; 6] = [
+    .Create, .Transform, .Reinforce { min: 1, max: 3 }, .Reinforce { min: 4, max: 5 },
+    .Stone {
+        targets: ["Wolfsbane Blade", "Alpha Pelt Chest"],
+        bonuses: [("attack", 2.0), ("accuracy", 2.0), ("armor", 1.0), ("health", 3.0)],
+    },
+    .Stone {
+        targets: ["Spirit Staff", "Ethereal Robes"],
+        bonuses: [("magicPower", 3.0), ("accuracy", 2.0), ("magicDefence", 2.0), ("health", 4.0)],
+    },
+]
+
+fn price(offer: u32) -> (i32, str, i32) {
+    let name: str = if realm.vex.trophy(offer) == 0 { "Alpha Wolf Fang" } else { "Spirit Essence" }
+    (realm.vex.gold(offer).to_i32(), name.clone(), realm.vex.trophies(offer).to_i32())
+}
+
+struct NamedTemplate { id: str, name: str, max_durability: i32 }
+
+fn find_template_by_name(
+    mut tx: realm.works.Tx, name: str, season_id: Option<str>,
+) -> Result<NamedTemplate, realm.api.Refusal> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT id, name, max_durability FROM public.item_templates\n         WHERE name=$1::text AND (season_id=$2::text OR season_id IS NULL)\n         ORDER BY season_id IS NULL, CASE WHEN season_id IS NULL THEN id END, ctid LIMIT 1",
+        [.Some(name.clone()), season_id.clone()],
+    )?
+    if rows.get(0) is .Some(row) {
+        return .Ok(NamedTemplate {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            name: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            max_durability: realm.rows.common.int(row, 2)? ?? fail .BadRow,
+        })
+    }
+    .Err(realm.api.refusal(500, "CONFIG_ERROR", "Item template not found for Vex exchange: $name"))
+}
+
+fn to_numeric_stats(raw: Option<str>) -> realm.json.Json fails { realm.works.Fault } {
+    let .Some(text) = raw else { return .Object([]) }
+    let .Some(.Object(fields)) = realm.json.read(realm.carry.bytes(text)) else { return .Object([]) }
+    let out: Vec<(str, realm.json.Json)> = []
+    for (k, v) in move fields { if v is .Number(n) { out.push((move k, .Number(n))) } }
+    .Object(move out)
+}
+
+fn merge_stats(raw: Option<str>, bonuses: [(str, f64)]) -> realm.json.Json fails { realm.works.Fault } {
+    let .Object(fields) = to_numeric_stats(raw)? else { fail .BadRow }
+    let fields = move fields
+    for (k, v) in bonuses {
+        if fields.find_index({ it => it.0 == k }) is .Some(at) {
+            if fields[at].1 is .Number(_) {
+                let .Number(cur) = std.mem.replace(mut fields[at].1, .Null) else { assert false }
+                cur += v
+                fields[at].1 = .Number(cur)
+            }
+        } else { fields.push((k.clone(), .Number(v))) }
+    }
+    .Object(move fields)
+}
+
+fn item_has_augment(
+    mut tx: realm.works.Tx, item_id: str, augment: str,
+) -> bool needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT 1 FROM public.item_augments WHERE item_id=$1::text AND augment_type=$2::text LIMIT 1",
+        [.Some(item_id.clone()), .Some(augment.clone())],
+    )?
+    rows.get(0).is_some()
+}
+
+fn total_owned_by_template(
+    mut tx: realm.works.Tx, player: str, template_id: str,
+) -> i64 needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT COALESCE(SUM(quantity), 0)::bigint FROM public.items WHERE owner_id=$1::text AND template_id=$2::text",
+        [.Some(player.clone()), .Some(template_id.clone())],
+    )?
+    realm.rows.common.big(rows.get(0) ?? fail .BadRow, 0)? ?? fail .BadRow
+}
+
+fn realm.parts.goods.Goods.vex_list(
+    me: realm.parts.goods.Goods, mut tx: realm.works.Tx,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let p = me.player
+    let p_rows = tx.ask("SELECT gold, season_id FROM public.players WHERE id=$1::text", [.Some(p.clone())])?
+    let .Some(p_row) = p_rows.get(0) else { return me.error(404, "NOT_FOUND", "Player not found") }
+    let gold = realm.rows.common.int(p_row, 0)? ?? fail .BadRow
+    let season_id = realm.rows.common.text(p_row, 1)?
+
+    // Load candidate unstacked backpack items once for target options.
+    let sql = "SELECT EXISTS (SELECT 1 FROM item_augments a WHERE a.item_id=i.id AND a.augment_type=$2::text),\n                    EXISTS (SELECT 1 FROM item_augments a WHERE a.item_id=i.id AND a.augment_type=$3::text),\n                    ${realm.shared.bag.JOINED_ITEM_COLS}\n             FROM items i JOIN item_templates t ON t.id=i.template_id\n             WHERE i.owner_id=$1::text AND i.quantity=1 AND NOT i.in_stash\n             ORDER BY i.created_at ASC, i.id COLLATE \"C\" ASC"
+    let owned: Vec<(realm.rows.items.items.Item, realm.rows.items.item_templates.ItemTemplate, bool, bool)> = []
+    for row in (tx.ask(sql, [.Some(p.clone()), .Some(TEMPER.clone()), .Some(STONE.clone())])?).list {
+        let (item, tpl) = realm.shared.bag.read_joined(row, 2)?
+        let tempered = realm.rows.common.flag(row, 0)? ?? fail .BadRow
+        let stone = realm.rows.common.flag(row, 1)? ?? fail .BadRow
+        owned.push((move item, move tpl, tempered, stone))
+    }
+
+    let exchanges_json: Vec<realm.json.Json> = []
+    let quantities: Vec<(str, i64)> = []
+    for index in 0..EFFECTS.len() {
+        let effect = EFFECTS[index]
+        let offer = index.to_u32()
+        let ex = realm.vex.offers.offer(offer) ?? fail .BadRow
+        let (cost, name, qty) = price(offer)
+        let found: Option<(str, i64)> = for (key, other) in quantities { if key == name { break .Some((key.clone(), other)) } } else { .None }
+        let held: i64 = match found {
+            .Some((_, amount)) => amount
+            .None => {
+                let trophy: NamedTemplate = match find_template_by_name(mut tx, name, season_id)? {
+                    .Ok(t) => t
+                    .Err(err) => return me.r#fail(err)
+                }
+                let amount = total_owned_by_template(mut tx, p, trophy.id)?
+                quantities.push((name.clone(), amount))
+                amount
+            }
+        }
+        let requirement: realm.json.Json = .Object([
+            ("itemTemplateName", .Text(name.clone())), ("quantity", .Number(qty.to_f64())),
+            ("ownedQuantity", .Number(held.to_f64())),
+        ])
+
+        let target_options: Vec<realm.json.Json> = []
+        let fresh = false
+        for (item, tpl, tempered, stone) in owned {
+            if !effect.accepts(tpl) { continue }
+            let already = realm.vex.taken(offer, tempered, if stone { 1 } else { 0 })
+            if !already { fresh = true }
+            let bonus_json: realm.json.Json = match item.bonus_stats {
+                .Some(raw) => to_numeric_stats(.Some(raw.clone()))?
+                .None => .Null
+            }
+            target_options.push(.Object([
+                ("itemId", .Text(item.id.clone())), ("itemName", .Text(tpl.name.clone())),
+                ("slot", match tpl.slot.clone() {
+                    .Some(x) => .Text(move x)
+                    .None => .Null
+                }),
+                ("rarity", .Text(item.rarity.clone())),
+                ("currentDurability", match item.current_durability {
+                    .Some(it) => .Number(it)
+                    .None => .Null
+                }),
+                ("maxDurability", match item.max_durability {
+                    .Some(x2) => .Number(x2.to_f64())
+                    .None => .Null
+                }),
+                ("alreadyApplied", .Flag(already)), ("baseStats", to_numeric_stats(.Some(tpl.base_stats.clone()))?),
+                ("bonusStats", bonus_json),
+            ]))
+        }
+
+        let blocked_reason: Option<str> = match (realm.vex.blocked(
+            offer, std.num.max(gold, 0).to_u32(), std.num.clamp(held, 0, std.u32.MAX.to_i64()).to_u32(),
+            if !target_options.is_empty() { 1 } else { 0 }, if fresh { 1 } else { 0 },
+        )) {
+            0 => .None
+            1 => .Some("Not enough gold")
+            2 => .Some("Not enough $name")
+            3 => .Some("No eligible target item")
+            4 => .Some("No eligible target item without this augment")
+            _ => fail .BadRow
+        }
+        let details_json: Vec<realm.json.Json> = [.Text(s.clone()) for s in ex.details if !s.is_empty()]
+        exchanges_json.push(.Object([
+            ("key", .Text(ex.key.clone())), ("name", .Text(ex.name.clone())),
+            ("description", .Text(ex.description.clone())),
+            ("preview", .Object([("summary", .Text(ex.summary.clone())), ("details", .List(move details_json))])),
+            ("category", .Text(ex.category.clone())), ("goldCost", .Number(cost.to_f64())),
+            ("playerGold", .Number(gold.to_f64())), ("requiredItems", .List([move requirement])),
+            ("targetOptions", .List(move target_options)), ("canPurchase", .Flag(blocked_reason.is_none())),
+            ("blockedReason", match move blocked_reason {
+                .Some(x3) => .Text(move x3)
+                .None => .Null
+            }),
+            ("sortOrder", .Number(offer.saturating_add(1).saturating_mul(10).to_f64())),
+        ]))
+    }
+
+    realm.parts.json(200, .Object([("exchanges", .List(move exchanges_json)), ("gold", .Number(gold.to_f64()))]))
+}
+
+fn realm.parts.goods.Goods.vex_target(
+    me: realm.parts.goods.Goods, mut tx: realm.works.Tx, id: Option<str>, effect: Effect,
+) -> Result<(realm.rows.items.items.Item, realm.rows.items.item_templates.ItemTemplate, bool), realm.works.Done>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some(id) = id else { return .Err(me.error(400, "TARGET_REQUIRED", "Target item is required")) }
+    let .Some((item, tpl)) = match realm.parts.goods.load_item_with_template(mut tx, id)? {
+        .Some((i, other)) => if i.owner_id == me.player { Option<(realm.rows.items.items.Item, realm.rows.items.item_templates.ItemTemplate)>.Some((move i, other.clone())) } else { Option<(realm.rows.items.items.Item, realm.rows.items.item_templates.ItemTemplate)>.None }
+        .None => Option<(realm.rows.items.items.Item, realm.rows.items.item_templates.ItemTemplate)>.None
+    } else { return .Err(me.error(404, "NOT_FOUND", "Item not found")) }
+    if item.in_stash { return .Err(me.error(400, "ITEM_STASHED", "Cannot modify stashed items")) }
+    if !effect.accepts(tpl) { return .Err(me.error(400, "INVALID_TARGET", "Invalid target item")) }
+    .Ok((move item, move tpl, realm.parts.goods.is_equipped(mut tx, me.player, id)?))
+}
+
+fn realm.parts.goods.Goods.vex_purchase(
+    me: realm.parts.goods.Goods, mut tx: realm.works.Tx, exchange_key: str, target_item_id: Option<str>,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let p = me.player
+    let found: Option<(u32, realm.vex.offers.Offer)> = for i in 0..realm.vex.offers.COUNT {
+        if (match realm.vex.offers.offer(i) {
+            .Some(e) => if e.key == exchange_key { Option<(u32, realm.vex.offers.Offer)>.Some((i, e.clone())) } else { Option<(u32, realm.vex.offers.Offer)>.None }
+            .None => Option<(u32, realm.vex.offers.Offer)>.None
+        }) is .Some(hit) { break .Some(move hit) }
+    } else { .None }
+    let .Some((offer, ex)) = found else { return me.error(400, "INVALID_EXCHANGE", "Invalid Vex exchange") }
+
+    let effect = (realm.carry.at(EFFECTS, offer.to_u64()) ?? fail .BadRow).to_owned()
+    if effect is .Create {
+        let inv = realm.shared.bag.state(mut tx, p)?
+        if inv.available_slots < 1 {
+            return me.error(400, "BACKPACK_FULL", "Backpack is full. Make space before trading with Vex.")
+        }
+    }
+
+    let p_rows = tx.ask("SELECT gold, season_id FROM public.players WHERE id=$1::text", [.Some(p.clone())])?
+    let .Some(p_row) = p_rows.get(0) else { return me.error(404, "NOT_FOUND", "Player not found") }
+    let player_gold = realm.rows.common.int(p_row, 0)? ?? fail .BadRow
+    let season_id = realm.rows.common.text(p_row, 1)?
+
+    // Validate effect target and resolve templates BEFORE any writes.
+
+    let plan: Plan = match effect {
+        .Create => {
+            let tpl: NamedTemplate = match find_template_by_name(mut tx, ex.name, season_id)? {
+                .Ok(t) => t
+                .Err(err) => return me.r#fail(err)
+            }
+            .Create { tpl: move tpl }
+        }
+        .Transform => {
+            let (target, tpl, eq): (realm.rows.items.items.Item, realm.rows.items.item_templates.ItemTemplate, bool) = match me.vex_target(mut tx, target_item_id, effect)? {
+                .Ok(v) => v
+                .Err(done) => return done
+            }
+            let to_tpl: NamedTemplate = match find_template_by_name(mut tx, ex.name, season_id)? {
+                .Ok(t) => t
+                .Err(err) => return me.r#fail(err)
+            }
+            .Transform { target_id: move target.id, from_tpl_id: move tpl.id, to_tpl: move to_tpl, equipped: eq }
+        }
+        .Reinforce { .. } => {
+            let augment = TEMPER
+            let (target, tpl, eq): (realm.rows.items.items.Item, realm.rows.items.item_templates.ItemTemplate, bool) = match me.vex_target(mut tx, target_item_id, effect)? {
+                .Ok(v) => v
+                .Err(done) => return done
+            }
+            if item_has_augment(mut tx, target.id, augment)? {
+                return me.error(400, "AUGMENT_ALREADY_APPLIED", "Item has already been tempered")
+            }
+            let prev_max = target.max_durability ?? tpl.max_durability
+            let reinforced = (tpl.max_durability.to_f64() * 1.2).ceil().to_i32()
+            let new_max = std.num.max(prev_max, reinforced)
+            .Reinforce {
+                target_id: move target.id, tpl_name: move tpl.name, augment: augment.clone(), prev_max, new_max,
+                equipped: eq,
+            }
+        }
+        .Stone { bonuses, .. } => {
+            let augment = STONE
+            let (target, tpl, eq): (realm.rows.items.items.Item, realm.rows.items.item_templates.ItemTemplate, bool) = match me.vex_target(mut tx, target_item_id, effect)? {
+                .Ok(v) => v
+                .Err(done) => return done
+            }
+            if item_has_augment(mut tx, target.id, augment)? {
+                return me.error(400, "AUGMENT_ALREADY_APPLIED", "Item already has a boss stone")
+            }
+            let merged = merge_stats(target.bonus_stats, bonuses)?
+            let out: Vec<(str, realm.json.Json)> = [(k.clone(), .Number(v)) for (k, v) in bonuses]
+            let bonus_meta: realm.json.Json = .Object(move out)
+            .BossStone {
+                target_id: move target.id, tpl_name: move tpl.name, augment: augment.clone(), merged: move merged,
+                bonus_meta: move bonus_meta, equipped: eq,
+            }
+        }
+    }
+
+    let (cost, name, qty) = price(offer)
+    if player_gold < cost { return me.error(400, "INSUFFICIENT_GOLD", "Not enough gold") }
+    let trophy: NamedTemplate = match find_template_by_name(mut tx, name, season_id)? {
+        .Ok(t) => t
+        .Err(err) => return me.r#fail(err)
+    }
+    if total_owned_by_template(mut tx, p, trophy.id)? < qty.to_i64() {
+        return me.error(400, "INSUFFICIENT_ITEMS", "Insufficient materials")
+    }
+
+    let g_res = tx.ask(
+        "UPDATE public.players SET gold = gold - $2::integer WHERE id=$1::text AND gold >= $2::integer",
+        [.Some(p.clone()), .Some("$cost")],
+    )?
+    if g_res.rows_affected() != .Some(1) {
+        return me.error(400, "INSUFFICIENT_GOLD", "Not enough gold")
+    }
+
+    let spent: realm.shared.bag.Consumed = match realm.shared.bag.consume(mut tx, p, trophy.id, qty)? {
+        .Ok(c) => c
+        .Err(err) => return me.r#fail(err)
+    }
+    let added_ids: Vec<str> = []
+    let updated_ids = move spent.partially_consumed_ids
+    let removed_ids = move spent.fully_consumed_ids
+
+    // Commit effect.
+    let (message, invalidates_equipment): (str, bool) = match move plan {
+        .Create { tpl } => {
+            let created = realm.rows.common.create(
+                realm.rows.items.items.Item {
+                    owner_id: p.clone(), template_id: move tpl.id, rarity: "common", quantity: 1,
+                    max_durability: .Some(tpl.max_durability), current_durability: .Some(tpl.max_durability.to_f64()),
+                    is_soulbound: true, ..realm.rows.items.items.Item.default(),
+                },
+                mut tx,
+                [
+                    realm.rows.items.items.RARITY.clone(), realm.rows.items.items.QUANTITY.clone(),
+                    realm.rows.items.items.IS_SOULBOUND.clone(),
+                ],
+            )?
+            added_ids.push(move created.id)
+            ("Created ${tpl.name}", false)
+        }
+        .Transform { target_id, from_tpl_id, to_tpl, equipped } => {
+            let dur = to_tpl.max_durability.to_f64()
+            let res = tx.ask(
+                "UPDATE public.items SET template_id=$2::text, max_durability=$3::integer, current_durability=$4::double precision, bonus_stats=NULL, is_soulbound=$5::boolean WHERE id=$1::text AND owner_id=$6::text AND template_id=$7::text AND quantity=1",
+                [
+                    .Some(target_id.clone()), .Some(to_tpl.id.clone()), .Some("${to_tpl.max_durability}"),
+                    .Some(realm.sql.real(dur)), .Some(if true { "t" } else { "f" }), .Some(p.clone()),
+                    .Some(from_tpl_id.clone()),
+                ],
+            )?
+            if res.rows_affected() != .Some(1) { return me.error(400, "INVALID_TARGET", "Invalid target item") }
+            updated_ids.push(move target_id)
+            ("Created ${to_tpl.name}", equipped)
+        }
+        .Reinforce { target_id, tpl_name, augment, prev_max, new_max, equipped } => {
+            let dur = new_max.to_f64()
+            let res = tx.ask(
+                "UPDATE public.items SET max_durability=$2::integer, current_durability=$3::double precision WHERE id=$1::text",
+                [.Some(target_id.clone()), .Some("$new_max"), .Some(realm.sql.real(dur))],
+            )?
+            if res.rows_affected() != .Some(1) { fail .BadRow }
+            let meta = realm.parts.encode(
+                .Object([("previousMaxDurability", .Number(prev_max.to_f64())), ("newMaxDurability", .Number(new_max.to_f64()))]),
+            )
+            let _ = realm.rows.common.create(
+                realm.rows.items.item_augments.ItemAugment {
+                    item_id: target_id.clone(), augment_type: augment.clone(), source_key: ex.key.clone(),
+                    metadata: .Some(move meta), ..realm.rows.items.item_augments.ItemAugment.default(),
+                },
+                mut tx, [],
+            )?
+            updated_ids.push(move target_id)
+            ("$tpl_name tempered", equipped)
+        }
+        .BossStone { target_id, tpl_name, augment, merged, bonus_meta, equipped } => {
+            let stats_text = realm.parts.encode(merged)
+            let res = tx.ask(
+                "UPDATE public.items SET bonus_stats=$2::jsonb WHERE id=$1::text",
+                [.Some(target_id.clone()), .Some(stats_text.clone())],
+            )?
+            if res.rows_affected() != .Some(1) { fail .BadRow }
+            let meta = realm.parts.encode(.Object([("bonusStats", bonus_meta)]))
+            let _ = realm.rows.common.create(
+                realm.rows.items.item_augments.ItemAugment {
+                    item_id: target_id.clone(), augment_type: augment.clone(), source_key: ex.key.clone(),
+                    metadata: .Some(move meta), ..realm.rows.items.item_augments.ItemAugment.default(),
+                },
+                mut tx, [],
+            )?
+            updated_ids.push(move target_id)
+            ("${ex.name} applied to $tpl_name", equipped)
+        }
+    }
+
+    // Normalize IDs (removed wins over added/updated, dedup preserving order).
+    let final_removed: Vec<str> = []
+    for id in move removed_ids { if !final_removed.contains(id) { final_removed.push(move id) } }
+    let final_added: Vec<str> = []
+    for id in move added_ids {
+        if !final_removed.contains(id) && !final_added.contains(id) { final_added.push(move id) }
+    }
+    let final_updated: Vec<str> = []
+    for id in move updated_ids {
+        if !final_removed.contains(id) && !final_updated.contains(id) { final_updated.push(move id) }
+    }
+
+    let state_updates = realm.shared.bag.updates(mut tx, p, [.Gold, .InventoryUsedSlots, .InventoryCapacity, .MaterialTotals])?
+    let added_dtos = realm.shared.bag.items(mut tx, final_added, .None)?
+    let updated_dtos = realm.shared.bag.items(mut tx, final_updated, .None)?
+    if !added_dtos.is_empty() {
+        realm.parts.goods.append(mut state_updates, "inventoryAdded", .List(move added_dtos))
+    }
+    if !updated_dtos.is_empty() {
+        realm.parts.goods.append(mut state_updates, "inventoryUpdated", .List(move updated_dtos))
+    }
+    if !final_removed.is_empty() {
+        realm.parts.goods.append(
+            mut state_updates, "inventoryRemoved", .List(realm.json.Json.list_of_text(final_removed)),
+        )
+    }
+    if invalidates_equipment {
+        realm.parts.goods.append(mut state_updates, "equipment", realm.shared.bag.equipment_map(mut tx, p)?)
+    }
+
+    realm.parts.json(
+        200,
+        .Object([("exchangeKey", .Text(ex.key.clone())), ("message", .Text(move message)), ("stateUpdates", state_updates)]),
+    )
+}
+
+// Validate effect target and resolve templates BEFORE any writes.
+enum Plan {
+    Create { tpl: NamedTemplate },
+    Transform { target_id: str, from_tpl_id: str, to_tpl: NamedTemplate, equipped: bool },
+    Reinforce { target_id: str, tpl_name: str, augment: str, prev_max: i32, new_max: i32, equipped: bool },
+    BossStone { target_id: str, tpl_name: str, augment: str, merged: realm.json.Json, bonus_meta: realm.json.Json, equipped: bool },
+}

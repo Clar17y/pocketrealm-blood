@@ -1,0 +1,485 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.growth
+
+struct Progression {
+    character_xp: i64,
+    character_level: i32,
+    attribute_points: i32,
+    attributes: realm.attributes.Stats,
+}
+
+struct Grant {
+    skill_type: str,
+    xp_gained: u32,
+    xp_after_efficiency: u32,
+    efficiency: f64,
+    base_leveled_up: bool,
+    base_level: u32,
+    at_daily_cap: bool,
+    boosted_xp_after_efficiency: u32,
+    new_total_xp: i64,
+    new_daily_xp_gained: i32,
+    new_level: u32,
+    skill_leveled_up: bool,
+    character_xp_gain: u32,
+    character_xp_after: i64,
+    character_level_before: i32,
+    character_level_after: u32,
+    attribute_points_after: i32,
+    character_leveled_up: bool,
+    skill_points_gained: u32,
+}
+
+struct Points {
+    /// In the order that talents expects.
+    levels: [u32; 15],
+    earned: i64,
+    spent: i64,
+    available: i64,
+    allocations: realm.json.Json,
+    unlocked_actions: Vec<str>,
+}
+
+struct Buff {
+    id: str,
+    kind: str,
+    remaining_uses: i32,
+    bonus_value: f64,
+    shop_item_name: str,
+    created_at: i64,
+}
+
+@derive(Copy, Default)
+struct Charge { bonus: f64, uses: i32 }
+
+@derive(Copy, Default)
+struct CombatBuffs { damage: Charge, defence: Charge, durability: Charge }
+
+/// attributesService.ts:16
+fn normalize(raw: realm.json.Json) -> realm.attributes.Stats fails { realm.works.Fault } {
+    realm.attributes.Stats {
+        vitality: {
+            let name = "vitality"
+            match raw.get(name) {
+                .Some(.Number(n)) if n > 4_294_967_295.0 => fail .BadRow
+                .Some(.Number(n)) if n.is_finite() => n.to_u32()
+                _ => 0
+            }
+        },
+        strength: {
+            let name = "strength"
+            match raw.get(name) {
+                .Some(.Number(n)) if n > 4_294_967_295.0 => fail .BadRow
+                .Some(.Number(n)) if n.is_finite() => n.to_u32()
+                _ => 0
+            }
+        },
+        dexterity: {
+            let name = "dexterity"
+            match raw.get(name) {
+                .Some(.Number(n)) if n > 4_294_967_295.0 => fail .BadRow
+                .Some(.Number(n)) if n.is_finite() => n.to_u32()
+                _ => 0
+            }
+        },
+        intelligence: {
+            let name = "intelligence"
+            match raw.get(name) {
+                .Some(.Number(n)) if n > 4_294_967_295.0 => fail .BadRow
+                .Some(.Number(n)) if n.is_finite() => n.to_u32()
+                _ => 0
+            }
+        },
+        luck: {
+            let name = "luck"
+            match raw.get(name) {
+                .Some(.Number(n)) if n > 4_294_967_295.0 => fail .BadRow
+                .Some(.Number(n)) if n.is_finite() => n.to_u32()
+                _ => 0
+            }
+        },
+        evasion: {
+            let name = "evasion"
+            match raw.get(name) {
+                .Some(.Number(n)) if n > 4_294_967_295.0 => fail .BadRow
+                .Some(.Number(n)) if n.is_finite() => n.to_u32()
+                _ => 0
+            }
+        },
+    }
+}
+
+/// attributesService.ts:34
+fn progression(mut tx: realm.works.Tx, player: str) -> Option<Progression>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let result = tx.ask(
+        "SELECT character_xp,character_level,attribute_points,attributes::text\n        FROM players WHERE id=$1::text",
+        [.Some(player.clone())],
+    )?
+    let .Some(row) = result.get(0) else { return .None }
+    let raw = realm.rows.common.text(row, 3)? ?? fail .BadRow
+    .Some(Progression {
+        character_xp: realm.rows.common.big(row, 0)? ?? fail .BadRow,
+        character_level: realm.rows.common.int(row, 1)? ?? fail .BadRow,
+        attribute_points: realm.rows.common.int(row, 2)? ?? fail .BadRow,
+        attributes: normalize(realm.json.read(realm.carry.bytes(raw)) ?? fail .BadRow)?,
+    })
+}
+
+/// combatStatsService.ts:21 Missing skill defaults to level one.
+fn skill_level(mut tx: realm.works.Tx, player: str, skill: str) -> i32
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let result = tx.ask(
+        "SELECT level FROM player_skills WHERE player_id=$1::text AND skill_type=$2::text",
+        [.Some(player.clone()), .Some(skill.clone())],
+    )?
+    match result.get(0) {
+        .Some(row) => realm.rows.common.int(row, 0)? ?? fail .BadRow
+        .None => 1
+    }
+}
+
+/// skillPointService.ts:50 The first lookup creates an empty allocation even before a later refusal. It reads before
+/// it writes, so a view can call it too.
+fn skill_points(mut tx: realm.works.Tx, player: str) -> Points
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let levels = realm.shared.growth.levels(mut tx, player)?
+    let found = tx.ask(
+        "SELECT allocations::text FROM skill_point_allocations WHERE player_id=$1::text",
+        [.Some(player.clone())],
+    )?
+    let raw: str = if found.get(0) is .Some(row) {
+        realm.rows.common.text(row, 0)? ?? fail .BadRow
+    } else {
+        let first = realm.rows.quests.skill_point_allocations.SkillPointAllocation {
+            player_id: player.clone(), ..realm.rows.quests.skill_point_allocations.SkillPointAllocation.default(),
+        }
+        (realm.rows.common.create(first, mut tx, [])?).allocations.clone()
+    }
+    points(levels, raw)?
+}
+
+/// xpService.ts:26 Consumes one XP buff per grant. None loads guild modifiers.
+fn grant_skill_xp(
+    mut tx: realm.works.Tx, player: str, skill: str, raw: u32, guild_boost: Option<f64>,
+) -> Grant needs { realm.sql.Database } fails { realm.works.Fault } {
+    let query = "${realm.rows.items.player_skills.TABLE.select()} WHERE player_id=$1::text AND skill_type=$2::text"
+    let found = tx.ask(query, [.Some(player.clone()), .Some(skill.clone())])?
+    let before = realm.rows.items.player_skills.PlayerSkill.read(found.get(0) ?? fail .BadRow)?
+    let p = progression(mut tx, player)? ?? fail .BadRow
+    let guild: f64 = match guild_boost {
+        .Some(value) => value
+        .None => (realm.shared.tax.modifiers(mut tx, player)?).xp_boost
+    }
+    let shop = buff(mut tx, player, "xp_boost")?
+    let (grant, reset) = award(
+        before, p, raw,
+        guild + (match shop {
+            .Some(b) => b.bonus
+            .None => 0.0
+        }),
+        tx.now,
+    )?
+    let next = before.clone()
+    next.xp = grant.new_total_xp
+    next.level = grant.new_level.to_i32()
+    next.daily_xp_gained = grant.new_daily_xp_gained
+    if reset { next.last_xp_reset_at = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow }
+    if shop is .Some(charge) { spend_buff(mut tx, player, "xp_boost", charge.uses)? }
+    realm.rows.common.patch(
+        before, mut tx, next,
+        [
+            realm.rows.items.player_skills.XP.clone(), realm.rows.items.player_skills.LEVEL.clone(),
+            realm.rows.items.player_skills.DAILY_XP_GAINED.clone(),
+            realm.rows.items.player_skills.LAST_XP_RESET_AT.clone(),
+        ],
+        true,
+    )?
+    let saved = tx.ask(
+        "UPDATE players SET character_xp=$2::bigint,character_level=$3::integer,attribute_points=$4::integer\n        WHERE id=$1::text",
+        [
+            .Some(player.clone()), .Some("${grant.character_xp_after}"), .Some("${grant.character_level_after}"),
+            .Some("${grant.attribute_points_after}"),
+        ],
+    )?
+    if saved.rows_affected() != .Some(1) { fail .BadRow }
+    grant
+}
+
+/// premiumEntitlement.ts:23 The account expiry must be strictly later than the transaction clock.
+fn premium(mut tx: realm.works.Tx, player: str) -> bool
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let result = tx.ask(
+        "SELECT a.is_premium,(extract(epoch FROM a.premium_expires_at)*1000)::bigint\n        FROM players p JOIN accounts a ON a.id=p.account_id WHERE p.id=$1::text",
+        [.Some(player.clone())],
+    )?
+    let .Some(row) = result.get(0) else { return false }
+    let expiry: Option<u64> = match realm.rows.common.ms(row, 1)? {
+        .Some(n) => match (try realm.carry.i64_to_u64(n)).ok() {
+            .Some(x) => .Some(x)
+            .None => .None
+        }
+        .None => .None
+    }
+    realm.rows.common.flag(row, 0)? == .Some(true) && (expiry is .Some(end) && tx.now < end)
+}
+
+/// buffService.ts:10 Oldest first.
+fn buffs(mut tx: realm.works.Tx, player: str) -> Vec<Buff>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT b.id,b.buff_type,b.remaining_uses,b.bonus_value,s.name,(extract(epoch FROM b.created_at)*1000)::bigint\n        FROM player_buffs b JOIN shop_items s ON s.id=b.shop_item_id WHERE b.player_id=$1::text ORDER BY b.created_at",
+        [.Some(player.clone())],
+    )?
+    let out: Vec<Buff> = []
+    for row in rows.list {
+        out.push(Buff {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            kind: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            remaining_uses: realm.rows.common.int(row, 2)? ?? fail .BadRow,
+            bonus_value: realm.rows.common.real(row, 3)? ?? fail .BadRow,
+            shop_item_name: realm.rows.common.text(row, 4)? ?? fail .BadRow,
+            created_at: realm.rows.common.ms(row, 5)? ?? fail .BadRow,
+        })
+    }
+    out
+}
+
+/// buffService.ts:27,35
+fn buff(mut tx: realm.works.Tx, player: str, kind: str) -> Option<Charge>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let result = tx.ask(
+        "SELECT bonus_value,remaining_uses FROM player_buffs WHERE player_id=$1::text AND buff_type=$2::text",
+        [.Some(player.clone()), .Some(kind.clone())],
+    )?
+    let .Some(row) = result.get(0) else { return .None }
+    .Some(Charge {
+        bonus: realm.rows.common.real(row, 0)? ?? fail .BadRow,
+        uses: realm.rows.common.int(row, 1)? ?? fail .BadRow,
+    })
+}
+
+/// buffService.ts:47,62,152 Zero if absent. Remove a spent charge at zero uses.
+fn consume_buff(mut tx: realm.works.Tx, player: str, kind: str) -> f64
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some(charge) = buff(mut tx, player, kind)? else { return 0.0 }
+    spend_buff(mut tx, player, kind, charge.uses)?
+    charge.bonus
+}
+
+fn spend_buff(mut tx: realm.works.Tx, player: str, kind: str, uses: i32)
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let sql: str = if uses <= 1 {
+        "DELETE FROM player_buffs WHERE player_id=$1::text AND buff_type=$2::text"
+    } else {
+        "UPDATE player_buffs SET remaining_uses=remaining_uses-1 WHERE player_id=$1::text AND buff_type=$2::text"
+    }
+    if (tx.ask(sql, [.Some(player.clone()), .Some(kind.clone())])?).rows_affected() != .Some(1) {
+        fail .BadRow
+    }
+}
+
+/// buffService.ts:80,100
+fn combat_buffs(mut tx: realm.works.Tx, player: str) -> CombatBuffs
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let result: CombatBuffs = CombatBuffs.default()
+    let rows = tx.ask(
+        "SELECT buff_type,bonus_value,remaining_uses FROM player_buffs\n        WHERE player_id=$1::text AND buff_type IN ('combat_damage','combat_defence','durability_shield')",
+        [.Some(player.clone())],
+    )?
+    for row in rows.list {
+        let charge = Charge {
+            uses: realm.rows.common.int(row, 2)? ?? fail .BadRow,
+            bonus: realm.rows.common.real(row, 1)? ?? fail .BadRow,
+        }
+        match realm.rows.common.text(row, 0)? ?? fail .BadRow {
+            "combat_damage" => { result.damage = charge }
+            "combat_defence" => { result.defence = charge }
+            "durability_shield" => { result.durability = charge }
+            _ => ()
+        }
+    }
+    result
+}
+
+/// buffService.ts:116,141 Use positive counts per mob or positive bonuses per fight.
+fn consume_combat(
+    mut tx: realm.works.Tx, player: str, mut buffs: CombatBuffs, per_mob: bool,
+) needs { realm.sql.Database } fails { realm.works.Fault } {
+    {
+        let name = "combat_damage"
+        let active: bool = if per_mob { buffs.damage.uses > 0 } else { buffs.damage.bonus > 0.0 }
+        if active {
+            spend_buff(mut tx, player, name, buffs.damage.uses)?
+            buffs.damage.uses = buffs.damage.uses.saturating_sub(1)
+            if buffs.damage.uses <= 0 { buffs.damage.bonus = 0.0 }
+        }
+    }
+    {
+        let name = "combat_defence"
+        let active: bool = if per_mob { buffs.defence.uses > 0 } else { buffs.defence.bonus > 0.0 }
+        if active {
+            spend_buff(mut tx, player, name, buffs.defence.uses)?
+            buffs.defence.uses = buffs.defence.uses.saturating_sub(1)
+            if buffs.defence.uses <= 0 { buffs.defence.bonus = 0.0 }
+        }
+    }
+    {
+        let name = "durability_shield"
+        let active: bool = if per_mob { buffs.durability.uses > 0 } else { buffs.durability.bonus > 0.0 }
+        if active {
+            spend_buff(mut tx, player, name, buffs.durability.uses)?
+            buffs.durability.uses = buffs.durability.uses.saturating_sub(1)
+            if buffs.durability.uses <= 0 { buffs.durability.bonus = 0.0 }
+        }
+    }
+}
+
+/// buffService.ts:127
+fn apply_combat(
+    buffs: CombatBuffs, min: f64, max: f64, defence: f64,
+) -> (f64, f64, f64) fails { realm.works.Fault } {
+    ({
+        let b = buffs.damage
+        let result: f64 = if b.bonus > 0.0 { (min * (1.0 + b.bonus)).floor() } else { min }
+        if result.is_finite() { result } else { fail .BadRow }
+    }, {
+        let b = buffs.damage
+        let result: f64 = if b.bonus > 0.0 { (max * (1.0 + b.bonus)).floor() } else { max }
+        if result.is_finite() { result } else { fail .BadRow }
+    }, {
+        let b = buffs.defence
+        let result: f64 = if b.bonus > 0.0 { (defence * (1.0 + b.bonus)).floor() } else { defence }
+        if result.is_finite() { result } else { fail .BadRow }
+    })
+}
+
+/// buffService.ts:167 Use the snapshot before consume_combat, including the final charge.
+fn badges(buffs: CombatBuffs) -> Vec<realm.json.Json> fails { realm.works.Fault } {
+    let out: Vec<realm.json.Json> = []
+    for (title, effect, charge) in [
+        ("Combat Power Scroll", "player_damage_up", buffs.damage),
+        ("Iron Skin Scroll", "player_defence_up", buffs.defence),
+        ("Durability Shield Scroll", "durability_shield", buffs.durability),
+    ] {
+        if charge.bonus > 0.0 {
+            out.push(.Object([
+                ("title", .Text(title.clone())), ("effectType", .Text(effect.clone())),
+                ("effectValue", .Number(charge.bonus)), ("isGlobal", .Flag(false)), ("appliedToThisMob", .Flag(true)),
+            ]))
+        }
+    }
+    out
+}
+
+const SKILLS: [str; 15] = [
+    "melee", "ranged", "magic", "mining", "foraging", "woodcutting", "refining", "tanning", "weaving",
+    "weaponsmithing", "armorsmithing", "leatherworking", "tailoring", "alchemy", "jewelcrafting",
+]
+
+/// Missing skills earn no points.
+fn levels(mut tx: realm.works.Tx, player: str) -> [u32; 15]
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let result: [u32; 15] = [1; 15]
+    let rows = tx.ask("SELECT skill_type,level FROM player_skills WHERE player_id=$1::text", [.Some(player.clone())])?
+    for row in rows.list {
+        let name = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        let index = std.slice.find_index(SKILLS, { key => key == name }) ?? fail .BadRow
+        let level = realm.rows.common.int(row, 1)? ?? fail .BadRow
+        if !(level >= 1 && level <= 100) { fail .BadRow }
+        if !(index < result.len()) { fail .BadRow }
+        result[index] = level.to_u32()
+    }
+    result
+}
+
+fn talent(id: str) -> Option<(u32, realm.talents.data.Node)> {
+    for index in 0..realm.talents.data.COUNT {
+        if realm.talents.data.node(index) is .Some(node) {
+            if node.id == id { return .Some((index, node.clone())) }
+        }
+    }
+    .None
+}
+
+/// The same view from levels that are loaded already and the stored text of the allocations.
+fn points(levels: [u32; 15], raw: str) -> Points fails { realm.works.Fault } {
+    let earned = realm.talents.earned(levels).to_i64()
+    let spent: i64 = 0
+    let unlocked_actions: Vec<str> = []
+    let allocations: Vec<(str, realm.json.Json)> = match realm.json.read(realm.carry.bytes(raw)) ?? fail .BadRow {
+        .Object(fields) => if (std.slice.all(fields, { it => it.1 is .Number(_) })) { fields } else { [] }
+        _ => []
+    }
+    for (key, value) in allocations {
+        if value is .Number(n) { spent = spent.checked_add(n.to_i64()) ?? fail .BadRow }
+        if talent(key) is .Some((_, node)) {
+            if !node.action.is_empty() { unlocked_actions.push(node.action.clone()) }
+        }
+    }
+    let available = earned.checked_sub(spent) ?? fail .BadRow
+    Points {
+        levels, earned, spent, available, allocations: .Object(move allocations),
+        unlocked_actions: move unlocked_actions,
+    }
+}
+
+fn age(now: u64, last: i64) -> u64 {
+    if last < 0 { now.saturating_add(last.unsigned_abs()) } else { now.saturating_sub(last.to_u64()) }
+}
+
+fn award(
+    s: realm.rows.items.player_skills.PlayerSkill, p: Progression, raw: u32, boost: f64, now: u64,
+) -> (Grant, bool) fails { realm.works.Fault } {
+    let category: u32 = match s.skill_type {
+        "mining" | "foraging" | "woodcutting" => 1
+        "refining" | "tanning" | "weaving" => 2
+        "weaponsmithing" | "armorsmithing" | "leatherworking" | "tailoring" | "alchemy" | "jewelcrafting" => 3
+        _ => 0
+    }
+    if !boost.is_finite() || s.xp < 0 || p.character_xp < 0 || s.daily_xp_gained < 0 || p.attribute_points < 0 {
+        fail .BadRow
+    }
+    let before = s.level.to_u32()
+    let rank = p.character_level.to_u32()
+    let elapsed = age(now, s.last_xp_reset_at)
+    let base = realm.shared.growth.rules.base(
+        category, s.xp.to_u64(), before, s.daily_xp_gained.to_u32(), raw, p.character_xp.to_u64(), rank,
+        p.attribute_points.to_u32(), elapsed, now,
+    ) ?? fail .BadRow
+    // Guild scaling is fractional. Rounding it to whole percent before multiplication loses XP.
+    let boosted = realm.guildworks.trained(base.base_gain, boost, 0)
+    let own = realm.progression.compute_character(boosted)
+    let total = s.xp.checked_add(boosted.to_i64()) ?? fail .BadRow
+    let character = p.character_xp.checked_add(own.to_i64()) ?? fail .BadRow
+    let level = realm.progression.level_from_xp(total.to_u64())
+    let new_rank = realm.progression.level_from_xp(character.to_u64())
+    let points = p.attribute_points.checked_add(new_rank.saturating_sub(rank).to_i32()) ?? fail .BadRow
+    (Grant {
+        skill_type: s.skill_type.clone(), xp_gained: raw, xp_after_efficiency: base.base_gain,
+        efficiency: std.f64.from_bits(base.efficiency.to_bits()), base_leveled_up: base.base_level > before,
+        base_level: base.base_level, at_daily_cap: base.at_cap != 0, boosted_xp_after_efficiency: boosted,
+        new_total_xp: total, new_daily_xp_gained: realm.carry.u64_to_i32(base.window_after) ?? fail .BadRow,
+        new_level: level, skill_leveled_up: level > before, character_xp_gain: own,
+        character_xp_after: character, character_level_before: p.character_level,
+        character_level_after: new_rank, attribute_points_after: points, character_leveled_up: new_rank > rank,
+        skill_points_gained: level.saturating_sub(before),
+    }, base.reset != 0)
+}
+
+fn grant_json(g: Grant) -> realm.json.Json {
+    .Object([
+        ("skillType", .Text(g.skill_type.clone())), ("xpGained", .Number(g.xp_gained.to_f64())),
+        ("xpAfterEfficiency", .Number(g.boosted_xp_after_efficiency.to_f64())),
+        ("efficiency", .Number(g.efficiency)), ("leveledUp", .Flag(g.skill_leveled_up)),
+        ("newLevel", .Number(g.new_level.to_f64())), ("atDailyCap", .Flag(g.at_daily_cap)),
+        ("newTotalXp", .Number(g.new_total_xp.to_f64())),
+        ("newDailyXpGained", .Number(g.new_daily_xp_gained.to_f64())),
+        ("characterXpGain", .Number(g.character_xp_gain.to_f64())),
+        ("characterXpAfter", .Number(g.character_xp_after.to_f64())),
+        ("characterLevelBefore", .Number(g.character_level_before.to_f64())),
+        ("characterLevelAfter", .Number(g.character_level_after.to_f64())),
+        ("attributePointsAfter", .Number(g.attribute_points_after.to_f64())),
+        ("characterLeveledUp", .Flag(g.character_leveled_up)),
+    ])
+}

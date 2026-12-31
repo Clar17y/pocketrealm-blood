@@ -1,0 +1,55 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.quests.pvp_scout_logs
+
+const ID: str = "id"
+const SCOUTER_ID: str = "scouter_id"
+const TARGET_ID: str = "target_id"
+const IS_READ: str = "is_read"
+const CREATED_AT: str = "created_at"
+const COLUMNS: str = "id,scouter_id,target_id,is_read,(extract(epoch from created_at)*1000)::bigint AS rattle_created_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "pvp_scout_logs", projection: COLUMNS.clone(), unique: [],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "scouter_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "target_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "is_read", cast: "boolean", key: 0, fill: .Database, definition: "boolean NOT NULL false",
+        },
+        realm.rows.common.Column {
+            name: "created_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+    ],
+}
+
+@derive(Default)
+struct PvpScoutLog { id: str, scouter_id: str, target_id: str, is_read: bool, created_at: i64 }
+
+impl realm.rows.common.Record for PvpScoutLog {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> PvpScoutLog fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        PvpScoutLog {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            scouter_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            target_id: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            is_read: realm.rows.common.flag(row, 3)? ?? fail .BadRow,
+            created_at: realm.rows.common.ms(row, 4)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: PvpScoutLog) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.scouter_id.clone()))
+        values.push(.Some(me.target_id.clone()))
+        values.push(.Some(if me.is_read { "t" } else { "f" }))
+        values.push(.Some("${me.created_at}"))
+        values
+    }
+}

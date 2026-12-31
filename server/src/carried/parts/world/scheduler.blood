@@ -1,0 +1,91 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.world.scheduler
+
+/// eventSchedulerService.ts:380. Expiration is independent of the one-minute gate.
+fn catch_up(mut tx: realm.works.Tx, mut done: realm.works.Done)
+    needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let (expired, due) = realm.shared.events.schedule.exploration_due(mut tx)?
+    if !(expired || due) || !realm.shared.events.schedule.try_spawn_slot(mut tx)? { return }
+    if !due {
+        let _ = realm.shared.events.manage.expire_stale(mut tx, mut done.live)?
+        return
+    }
+    // Due rounds need a shared resolver with the roster locked before the player.
+    realm.shared.events.schedule.check_and_spawn(mut tx, mut done.live, { _, _ => .Ok(()) })?
+}
+
+fn boss_available(mut tx: realm.works.Tx) -> bool needs { realm.sql.Database } fails { realm.works.Fault } {
+    (tx.ask("SELECT 1 FROM boss_encounters WHERE status IN ('waiting','in_progress') LIMIT 1", [])?).is_empty()
+}
+
+/// explorationOutcomeService.ts:295. Discovery rolls for a boss before choosing a zone-wide event.
+fn discover(
+    mut tx: realm.works.Tx, mut done: realm.works.Done, id: str, name: str, turn: u32,
+) -> Option<realm.json.Json>
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let _ = tx.rng.unit()
+    if realm.places.boss_roll(true, tx.rng.x) && boss_available(mut tx)? {
+        let mobs = tx.ask(
+            "SELECT id,name,coalesce(boss_base_hp,hp) FROM mob_templates WHERE is_boss AND id IN\n            (SELECT f.mob_template_id FROM mob_family_members f JOIN zone_mob_families z USING(mob_family_id)\n             WHERE z.zone_id=$1::text)",
+            [.Some(id.clone())],
+        )?
+        if !mobs.is_empty() {
+            let row = mobs.get((tx.rng.unit() * mobs.len().to_f64()).to_u64()) ?? fail .BadRow
+            if !realm.shared.events.schedule.try_spawn_slot(mut tx)? || !boss_available(mut tx)? {
+                return .None
+            }
+            let mob = realm.parts.world.string(row, 1)?
+            let hp = realm.rows.common.int(row, 2)? ?? fail .BadRow
+            let title = "$mob Awakens"
+            let event = realm.rows.common.create(
+                realm.rows.events.world_events.WorldEvent {
+                    kind: "boss", zone_id: .Some(id.clone()), title: title.clone(),
+                    description: "A powerful $mob has appeared in $name!", effect_type: "damage_up",
+                    created_by: "player_discovery", ..realm.rows.events.world_events.WorldEvent.default(),
+                },
+                mut tx, ["created_by"],
+            )?
+            let raid = realm.shared.events.schedule.create_boss_encounter(mut tx, event.id, realm.parts.world.string(row, 0)?, hp)?
+            realm.shared.news.system(
+                mut tx, "world", "world", "A boss has appeared in $name: $title!", false, mut done.live,
+            )?
+            realm.shared.news.system(
+                mut tx, "zone", "zone:$id", "$mob has awakened! Rally adventurers to defeat it.", false, mut done.live,
+            )?
+            let description = "You discovered a boss: **$title** — a powerful $mob has appeared in $name!"
+            let details: realm.json.Json = .Object([
+                ("eventId", .Text(move event.id)), ("eventTitle", .Text(move title)),
+                ("bossEncounterId", .Text(move raid.id)), ("bossMobName", .Text(move mob)),
+            ])
+            return .Some(.Object([
+                ("turn", .Number(turn.to_f64())), ("type", .Text("event_discovery")),
+                ("description", .Text(move description)), ("details", details),
+            ]))
+        }
+    }
+    let _ = tx.rng.unit()
+    let i = realm.worldevents.found(realm.wilds.roll(0, 9, tx.rng.x))
+    let template = realm.shared.events.templates.get(i.to_u64()) ?? fail .BadRow
+    if !realm.shared.events.schedule.try_spawn_slot(mut tx)? { return .None }
+    let .Some(event) = realm.shared.events.manage.spawn(
+        mut tx,
+        realm.shared.events.manage.SpawnParams {
+            kind: template.kind.clone(), zone_id: .Some(id.clone()), title: template.title.clone(),
+            description: template.description.clone(), effect_type: template.effect_type.clone(),
+            effect_value: template.effect_value, target_mob_id: .None, target_family: .None, target_resource: .None,
+            duration_hours: .Some(realm.shared.events.templates.duration_hours(template.index)),
+            created_by: "player_discovery",
+        },
+    )? else { return .None }
+    let title = move event.row.title
+    let description = move event.row.description
+    realm.shared.news.system(
+        mut tx, "world", "world", "New event in $name: $title — $description", false, mut done.live,
+    )?
+    let details: realm.json.Json = .Object([("eventId", .Text(move event.row.id)), ("eventTitle", .Text(title.clone()))])
+    let message = "You triggered a world event: **$title** — $description"
+    .Some(.Object([
+        ("turn", .Number(turn.to_f64())), ("type", .Text("event_discovery")),
+        ("description", .Text(move message)), ("details", details),
+    ]))
+}

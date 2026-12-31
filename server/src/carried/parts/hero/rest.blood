@@ -1,0 +1,170 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.hero.rest
+
+fn kind(name: str) -> realm.shared.pools.Kind { if name == "mana" { .Mana } else { .Stamina } }
+
+fn hp(value: realm.shared.pools.Hp) -> realm.json.Json fails { realm.works.Fault } {
+    .Object([
+        ("currentHp", .Number(value.current.to_f64())), ("maxHp", .Number(value.max.to_f64())),
+        ("regenPerSecond", .Number(value.regen_per_second)),
+        ("lastHpRegenAt", .Text(realm.online.turns.iso_ms(value.last)?)),
+        ("isRecovering", .Flag(value.recovering)),
+        ("recoveryCost", match value.recovery_cost {
+            .Some(x) => .Number(x.to_f64())
+            .None => .Null
+        }),
+    ])
+}
+
+fn resource(value: realm.shared.pools.Pool) -> realm.json.Json {
+    .Object([
+        ("current", .Number(value.current.to_f64())), ("max", .Number(value.max.to_f64())),
+        ("regenPerRound", .Number(value.regen_per_round)), ("regenPerSecond", .Number(value.regen_per_second)),
+        ("restHealPerTurn", .Number(value.rest_heal_per_turn)),
+    ])
+}
+
+fn resources(value: realm.shared.pools.Resources) -> realm.json.Json fails { realm.works.Fault } {
+    .Object([
+        ("stamina", resource(value.stamina)), ("mana", resource(value.mana)),
+        ("lastStaminaRegenAt", .Text(realm.online.turns.iso_ms(value.stamina.last)?)),
+        ("lastManaRegenAt", .Text(realm.online.turns.iso_ms(value.mana.last)?)),
+    ])
+}
+
+fn changed(value: realm.shared.pools.Pool) -> realm.json.Json fails { realm.works.Fault } {
+    .Object([
+        ("current", .Number(value.current.to_f64())), ("max", .Number(value.max.to_f64())),
+        ("regenPerSecond", .Number(value.regen_per_second)),
+        ("lastRegenAt", .Text(realm.online.turns.iso_ms(value.last)?)),
+    ])
+}
+
+fn realm.parts.hero.Hero.pools(
+    me: realm.parts.hero.Hero, mut tx: realm.works.Tx,
+) -> realm.works.Done
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let player = me.player
+    let (label, spent, details, reply, after, tax): (str, u32, realm.json.Json, realm.json.Json, realm.shared.pools.After, Option<realm.shared.tax.Tax>) = match me.action {
+        .Hp => return match realm.shared.pools.hp(mut tx, player)? {
+            .Some(state) => realm.parts.json(200, hp(state)?)
+            .None => me.missing()
+        }
+        .Resources => return match realm.shared.pools.resources(mut tx, player, .None)? {
+            .Some(state) => realm.parts.json(200, resources(state)?)
+            .None => me.missing()
+        }
+        .Estimate(kind, requested) => return me.estimate(mut tx, kind, requested)?
+        .Recover => {
+            let value: realm.shared.pools.Recovery = match realm.shared.pools.recover(mut tx, player)? {
+                .Ok(value) => value
+                .Err(error) => return realm.parts.refused(error, me.request)
+            }
+            let result: realm.json.Json = .Object([
+                ("previousState", .Text("recovering")), ("currentHp", .Number(value.current.to_f64())),
+                ("maxHp", .Number(value.max.to_f64())),
+            ])
+            // Recovery never contributes to the guild.
+            ("recovery", value.turns_spent, result.clone(), move result, move value.after, .None)
+        }
+        .Rest(kind, turns) => {
+            let value: realm.shared.pools.Rest = match realm.shared.pools.rest(mut tx, player, kind, turns)? {
+                .Ok(value) => value
+                .Err(error) => return realm.parts.refused(error, me.request)
+            }
+            let (label, details, body): (str, realm.json.Json, realm.json.Json) = if kind == .All {
+                let result: realm.json.Json = .Object([
+                    ("previousHp", .Number(value.previous.to_f64())), ("healedAmount", .Number(value.healed)),
+                    ("currentHp", .Number(value.previous.to_f64() + value.healed)), ("maxHp", .Number(value.max.to_f64())),
+                ])
+                ("rest", result.clone(), move result)
+            } else {
+                let (label, name): (str, str) = if kind == .Mana { ("rest_mana", "mana") } else { ("rest_stamina", "stamina") }
+                let result: realm.json.Json = .Object([
+                    ("type", .Text(name.clone())), ("healedAmount", .Number(value.healed)),
+                    ("newValue", .Number(value.current.to_f64())), ("max", .Number(value.max.to_f64())),
+                ])
+                let body: realm.json.Json = .Object([
+                    ("turnsUsed", .Number(value.turns_used.to_f64())), ("healedAmount", .Number(value.healed)),
+                    ("previousValue", .Number(value.previous.to_f64())), ("newValue", .Number(value.current.to_f64())),
+                    ("max", .Number(value.max.to_f64())),
+                ])
+                (label.clone(), move result, move body)
+            }
+            (label.clone(), value.tax.pre_tax_amount, move details, move body, move value.after, .Some(move value.tax))
+        }
+        _ => fail .BadRow
+    }
+    let bank = move after.bank
+    realm.parts.hero.append(mut reply, "turnsSpent", .Number(spent.to_f64()))
+    realm.parts.hero.append(
+        mut reply, "turns",
+        .Object([
+            ("currentTurns", .Number(bank.turns.to_f64())),
+            ("timeToCapMs", match bank.wait {
+                .Some(x) => .Number(x.to_f64())
+                .None => .Null
+            }),
+            ("lastRegenAt", .Text(realm.online.turns.iso(bank.last))),
+        ]),
+    )
+    if tax is .Some(tax) { realm.parts.hero.append(mut reply, "tax", realm.shared.tax.info(tax)?) }
+    let energy: realm.json.Json = .Object([("stamina", changed(after.resources.stamina)?), ("mana", changed(after.resources.mana)?)])
+    realm.parts.hero.append(mut reply, "stateUpdates", .Object([("hp", hp(after.hp)?), ("resources", energy)]))
+    let _ = realm.shared.progress.log(mut tx, player, label, spent, details)?
+    let done = realm.parts.json(200, reply)
+    let dues = realm.shared.settle.Dues { tax: move tax, ..realm.shared.settle.Dues.default() }
+    realm.shared.settle.settle(mut tx, player, dues, mut done.live)?
+    done
+}
+
+fn realm.parts.hero.Hero.estimate(
+    me: realm.parts.hero.Hero, mut tx: realm.works.Tx, kind: realm.shared.pools.Kind, requested: f64,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let (current, max, rate): (u32, u32, f64) = if kind == .All {
+        let .Some((h, rate, exit)) = realm.shared.pools.hp_for_rest(mut tx, me.player)? else { return me.missing() }
+        if h.recovering {
+            return realm.parts.json(
+                200,
+                .Object([
+                    ("isRecovering", .Flag(true)),
+                    ("recoveryCost", match h.recovery_cost {
+                        .Some(x) => .Number(x.to_f64())
+                        .None => .Null
+                    }),
+                    ("recoveryExitHp", .Number(exit.to_f64())),
+                ]),
+            )
+        }
+        (h.current, h.max, rate)
+    } else {
+        let .Some(r) = realm.shared.pools.resources(mut tx, me.player, .None)? else { return me.missing() }
+        let pool: realm.shared.pools.Pool = if kind == .Mana { r.mana } else { r.stamina }
+        (pool.current, pool.max, pool.rest_heal_per_turn)
+    }
+    let tax = (realm.shared.tax.rate(mut tx, me.player)?).percent
+    let effective = (requested * (1.0 - tax.to_f64() / 100.0)).floor()
+    let amount = max.saturating_sub(current).to_f64().min(rate * effective)
+    let amount: f64 = if kind == .All { amount } else { amount.floor() }
+    if rate <= 0.0 { fail .BadRow }
+    let needed = (amount / rate).ceil().min(effective)
+    let after = current.to_f64() + amount
+    let result: realm.json.Json = if kind == .All {
+        .Object([
+            ("isRecovering", .Flag(false)), ("currentHp", .Number(current.to_f64())),
+            ("maxHp", .Number(max.to_f64())), ("healPerTurn", .Number(rate)),
+            ("turnsRequested", .Number(requested)), ("effectiveTurns", .Number(effective)),
+            ("turnsNeeded", .Number(needed)), ("healAmount", .Number(amount)), ("resultingHp", .Number(after)),
+            ("taxRate", .Number(tax.to_f64())),
+        ])
+    } else {
+        .Object([
+            ("healPerTurn", .Number(rate)), ("turnsRequested", .Number(requested)),
+            ("effectiveTurns", .Number(effective)), ("turnsNeeded", .Number(needed)),
+            ("healAmount", .Number(amount)), ("taxRate", .Number(tax.to_f64())),
+            ("type", .Text(if kind == .Mana { "mana" } else { "stamina" })), ("current", .Number(current.to_f64())),
+            ("max", .Number(max.to_f64())), ("resultingValue", .Number(after)),
+        ])
+    }
+    realm.parts.json(200, result)
+}

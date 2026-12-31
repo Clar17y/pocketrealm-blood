@@ -1,0 +1,21 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts
+
+/// The board key of all ranking work that isn't for a visitor: the weekly job, season end, evaluation and merge.
+const RANKING_WORK: str = "awards/work"
+
+/// Serialize visitor requests that refresh the same rankings.
+const RANKING_READ: str = "awards/rankings"
+
+fn encode(value: realm.json.Json) -> str {
+    let bytes: Vec<u8> = []
+    realm.json.push_value(mut bytes, value)
+    std.text.from_utf8_slice(bytes) ?? ""
+}
+
+fn json(status: u16, value: realm.json.Json) -> realm.works.Done {
+    // Written out, because the default comes from a crate that may talk to the system. The prover would assume that it does.
+    realm.works.Done { status, body: encode(value), headers: [], live: [], save_refusal: false }
+}
+
+fn refused(error: realm.api.Refusal, id: str) -> realm.works.Done { json(error.status, error.body(id)) }

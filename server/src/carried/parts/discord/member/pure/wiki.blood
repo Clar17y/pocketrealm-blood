@@ -1,0 +1,80 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.discord.member.pure.wiki
+
+fn score(value: str, term: str, exact: u32, contains: u32) -> u32 {
+    let text = realm.parts.discord.member.pure.normalize(value)
+    if text == term { exact } else if text.contains(term) { contains } else { 0 }
+}
+
+fn best(values: [str], term: str, contains: u32) -> u32 {
+    let points: u32 = 0
+    for value in values { points = std.num.max(points, score(value, term, 100, contains)) }
+    points
+}
+
+fn search(q: str, base: str) -> realm.json.Json {
+    let query = realm.parts.discord.member.pure.normalize(q)
+    let root = base.strip_suffix("/") ?? base.clone()
+    let ranked: Vec<(u32, str, str, str, str)> = []
+    for (section, title, href, aliases) in PAGES {
+        let weight = score(title, query, 120, 0).saturating_add(best(aliases, query, 0))
+        for term in std.text.split(query, " ") {
+            if term.is_empty() { continue }
+            weight = weight.saturating_add(score(title, term, 120, 60)).saturating_add(best(aliases, term, 50)).saturating_add(score(section, term, 8, 8)).saturating_add(score(href, term, 5, 5))
+        }
+        if weight > 0 {
+            ranked.push((weight, realm.carry.lower(title), title.clone(), section.clone(), href.clone()))
+        }
+    }
+    ranked.sort_by({ a, b => b.0.cmp(a.0).then(a.1.cmp(b.1)) })
+    let results: Vec<realm.json.Json> = []
+    let some: u64 = 5
+    for i in 0..std.num.min(ranked.len(), some) {
+        let title = ranked[i].2
+        let section = ranked[i].3
+        let href = ranked[i].4
+        results.push(.Object([
+            ("title", .Text(title.clone())), ("section", .Text(section.clone())),
+            ("snippet", .Text("$section: $title")), ("url", .Text("$root$href")),
+        ]))
+    }
+    .Object([("results", .List(move results))])
+}
+
+// wikiNavigation.ts. No entry in this edition has keywords.
+const PAGES: Vec<(str, str, str, Vec<str>)> = [
+    ("Combat", "Damage Calculation", "/wiki/combat/damage", []),
+    ("Combat", "Hit Chance", "/wiki/combat/hit-chance", []),
+    ("Combat", "Critical Hits", "/wiki/combat/critical-hits", []),
+    ("Combat", "Actions & Abilities", "/wiki/combat/actions", []),
+    ("Combat", "Buffs, Debuffs & DoTs", "/wiki/combat/buffs-debuffs", []),
+    ("Combat", "Defensive Mechanics", "/wiki/combat/defensive-mechanics", []),
+    ("Combat", "Mob Prefixes", "/wiki/combat/mob-prefixes", []),
+    ("Bosses", "Boss Encounters", "/wiki/bosses/encounters", []),
+    ("Bosses", "Threat & Contribution", "/wiki/bosses/threat", []),
+    ("Bosses", "Expeditions", "/wiki/bosses/expeditions", []),
+    ("PvP", "PvP Combat", "/wiki/pvp/combat", ["duel", "arena", "pvp"]),
+    ("PvP", "ELO & Matchmaking", "/wiki/pvp/elo", ["elo", "rating", "ranked pvp"]),
+    ("Progression", "XP & Leveling", "/wiki/progression/xp-leveling", []),
+    ("Progression", "Efficiency & Caps", "/wiki/progression/efficiency", []),
+    ("Progression", "Skill Points", "/wiki/progression/skill-points", []),
+    ("Resources", "Turns & Regeneration", "/wiki/resources/turns", ["turns", "regen", "turn bank"]),
+    ("Resources", "Health", "/wiki/resources/health", []),
+    ("Resources", "Stamina", "/wiki/resources/stamina", []),
+    ("Resources", "Mana", "/wiki/resources/mana", []),
+    ("Resources", "Flee Mechanics", "/wiki/resources/flee", []),
+    ("Items & Equipment", "Rarity System", "/wiki/items/rarity", []),
+    ("Items & Equipment", "Drop Tables", "/wiki/items/drops", []),
+    ("Items & Equipment", "Forge & Upgrades", "/wiki/items/forge", []),
+    ("Items & Equipment", "Durability & Selling", "/wiki/items/durability", []),
+    ("Items & Equipment", "Inventory", "/wiki/items/inventory", []),
+    ("Crafting & Gathering", "Crafting Crits", "/wiki/crafting/crits", []),
+    ("Crafting & Gathering", "Gathering & Gems", "/wiki/crafting/gathering", []),
+    ("Crafting & Gathering", "Salvage", "/wiki/crafting/salvage", []),
+    ("Exploration & Zones", "Encounter Sites", "/wiki/exploration/encounter-sites", []),
+    ("Exploration & Zones", "Elites & Mini-Bosses", "/wiki/exploration/mob-roles", ["elite", "mini-boss", "miniboss", "champion", "role"]),
+    ("Exploration & Zones", "Probability Model", "/wiki/exploration/probability", []),
+    ("Exploration & Zones", "Room Generation", "/wiki/exploration/rooms", []),
+    ("Exploration & Zones", "Mob Tier Filtering", "/wiki/exploration/mob-tiers", []),
+    ("Exploration & Zones", "Zone Progression", "/wiki/exploration/zones", []),
+]

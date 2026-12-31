@@ -79,9 +79,7 @@ class Library:
             op = {"eq": "==", "ne": "!=", "lt": "<", "le": "<=", "gt": ">", "ge": ">="}[name]
             return self.x_binary_of(op, n)
         if c == "opt":
-            if name == "unwrap_or" or name in ("map", "filter", "and_then", "ok_or"):
-                return self.m_opt(n, name, self.lazy(n.e))
-            return self.m_opt(n, name, self.option(n.e))
+            return self.m_opt(n, name)
         if c == "res":
             return self.m_res(n, name)
         if c in ("iter", "range"):
@@ -102,13 +100,6 @@ class Library:
                 return v
             raise Stuck(n, f"method {c}.{name}")
         return f(n, name, self.ex(n.e))
-
-    def lazy(self, e):
-        """An Option that is only looked at as syntax first."""
-        q = self.bare(e)
-        if self.is_library(q) and cat(q.e.ty) == "opt" and q.name in ("map", "filter", "and_then"):
-            return V("", "temp", e.ty)
-        return self.option(e)
 
     def x_binary_of(self, op, n):
         b = Node("binary", n.pos, op=op, l=n.e, r=n.args[0])

@@ -1,0 +1,193 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.land
+
+/// Every wilderness length is divisible by four. Towns have no tiers.
+fn unlocked(zone: u32, progress: u32) -> u32 {
+    if zone >= realm.atlas.ZONE_COUNT || realm.atlas.town(zone) { return 0 }
+    let full = realm.atlas.turns_to_explore(zone)
+    if progress < full / 4 {
+        1
+    } else if progress < full / 2 {
+        2
+    } else if progress < full - full / 4 {
+        3
+    } else {
+        4
+    }
+}
+
+fn credit(full: u32, start: u32, active: bool, spent: u32) -> u32 { if active { start + std.num.min(spent, full - start) } else { start } }
+
+/// Check the tier at departure once. Spent includes the aborting turn.
+fn advance(zone: u32, progress: u32, tier: u32, spent: u32) -> u32 {
+    let full = realm.atlas.turns_to_explore(zone)
+    credit(full, std.num.min(progress, full), tier == unlocked(zone, progress), spent)
+}
+
+fn validate(zone: u32, progress: u32) fails { realm.carry.Why } {
+    let full = realm.atlas.turns_to_explore(zone)
+    if full == 0 { fail realm.carry.Why { text: "INVALID_ZONE" } }
+    if progress > full { fail realm.carry.Why { text: "INVALID_STATE" } }
+}
+
+fn fp(n: u32) -> f64 { n.to_f64() }
+
+/// Chance of a hidden cache on each turn of a Champion.
+fn champion_cache() -> f64 { fp(1) / fp(5_000) * (fp(11) / fp(10)) }
+
+fn roll(
+    zone: u32, progress: u32, known: u32, champion: bool, turns: u32, seed: u32,
+) -> realm.trail.Tape fails { realm.carry.Why } { roll_under([], zone, progress, known, champion, turns, seed)? }
+
+/// Zone events change how often a turn meets enemies.
+fn roll_under(
+    marks: [(u32, u32)], zone: u32, progress: u32, known: u32, champion: bool, turns: u32, seed: u32,
+) -> realm.trail.Tape fails { realm.carry.Why } { roll_taxed(0, marks, zone, progress, known, champion, turns, 0, seed)? }
+
+/// The player chooses the offer. A guild's tax in percent shortens the trip.
+fn roll_taxed(
+    focus: u32, marks: [(u32, u32)], zone: u32, progress: u32, known: u32, champion: bool, offer: u32,
+    rate: u32, seed: u32,
+) -> realm.trail.Tape fails { realm.carry.Why } {
+    validate(zone, progress)?
+    if !realm.atlas.valid_known(known) || !realm.atlas.known(known, zone) {
+        fail realm.carry.Why { text: "INVALID_STATE" }
+    }
+    if realm.exploration.validate(offer, 1) != 0 { fail realm.carry.Why { text: "INVALID_TURNS" } }
+    let turns = offer - realm.guildworks.tax(offer, rate)
+
+    // A hidden neighbor keeps the slot active even below its discovery gate.
+    let base = realm.atlas.exit_base(zone, known)
+    let percent = realm.atlas.percent(zone, progress)
+    let cache = champion_cache()
+    let present: u32 = if champion { 1 } else { 0 }
+    let n = turns.to_u64()
+    let draws: Vec<f64> = []
+    let word = seed
+    for x in 0..6 * n {
+        word = realm.wilds.next(word)
+        draws.push(realm.wilds.draw(word))
+    }
+    if draws.len() != 6 * n { fail realm.carry.Why { text: "INVALID_STATE" } }
+    let masks: Vec<u32> = Vec.filled(n, 0)
+    let chances = realm.journeys.chances(focus)
+    let rate = realm.worldevents.rate(marks, zone)
+    let spawn: f64 = if realm.journeys.tracks(focus) { rate * chances.encounters } else { rate }
+    let end = realm.traversal.simulate(spawn, chances.sites, chances.places, present, cache, base, percent, draws, mut masks)
+    // Unused slots after a one-shot hit belong to subsequent draws.
+    let cursor = seed
+    for it in 0..end.used { cursor = realm.wilds.next(cursor) }
+    realm.trail.Tape { masks: move masks, seed: cursor, used: end.used.to_u32() }
+}
+
+/// One check per paid turn. A zero fare preserves the cursor.
+fn travel(turns: u32, seed: u32) -> (Vec<u32>, u32) fails { realm.carry.Why } {
+    if turns > 600 { fail realm.carry.Why { text: "INVALID_TURNS" } }
+    let hits: Vec<u32> = []
+    let word = seed
+    for i in 0..turns {
+        word = realm.wilds.next(word)
+        if realm.exploration.travel(realm.wilds.draw(word)) == 1 { hits.push(i + 1) }
+    }
+    (move hits, word)
+}
+
+fn pick(ids: [u32], weights: [f64], word: u32) -> u32 fails { realm.carry.Why } {
+    let index = realm.spawns.pick(weights, realm.wilds.draw(word)).index
+    if index == 0 || index > ids.len() { fail realm.carry.Why { text: "EMPTY_POOL" } }
+    ids[index - 1]
+}
+
+// Preserve the original filtered order, including interleaved tiers.
+// Every seeded zone has positive weights in all four tiers. Zero-weight
+// expedition rows trail the ordinary rows and are absent from roster.
+fn choose(
+    focus: u32, marks: [(u32, u32)], zone: u32, highest: u32, band: u32, seed: u32,
+) -> (u32, u32, u32, u32) fails { realm.carry.Why } {
+    let (start, end) = realm.roster.data.mob_range(zone)
+    let several: u32 = if highest > 1 { 1 } else { 0 }
+    // A tracked family that has nobody in this band changes nothing.
+    let wanted = realm.journeys.family(focus)
+    let tracked = false
+    let ids: Vec<u32> = []
+    for id in start..end {
+        let mob = realm.roster.data.mob(id) ?? fail realm.carry.Why { text: "INVALID_STATE" }
+        if mob.tier <= highest && (band == 0 || mob.tier == band) {
+            ids.push(id)
+            if wanted == .Some(mob.family) { tracked = true }
+        }
+    }
+    let weights: Vec<f64> = []
+    for id in ids {
+        let mob = realm.roster.data.mob(id) ?? fail realm.carry.Why { text: "INVALID_STATE" }
+        let (own, general) = realm.worldevents.swarm(marks, mob.family)
+        let weight = realm.spawns.weight(mob.tier, highest, several, fp(mob.weight)) * (general * own)
+        weights.push(realm.journeys.pull(tracked, wanted == .Some(mob.family), weight))
+    }
+    let selection = realm.wilds.next(seed)
+    let mob = pick(ids, weights, selection)?
+    let prefix = realm.wilds.next(selection)
+    let role = realm.wilds.next(prefix)
+    (mob, realm.prefixes.roll(realm.wilds.draw(prefix)), realm.roles.elite(0, realm.wilds.draw(role)), role)
+}
+
+fn ambush(
+    zone: u32, progress: u32, tier: u32, seed: u32,
+) -> (u32, u32, u32, u32) fails { realm.carry.Why } { ambush_under([], zone, progress, tier, seed)? }
+
+/// Zone events change which enemies are likely.
+fn ambush_under(
+    marks: [(u32, u32)], zone: u32, progress: u32, tier: u32, seed: u32,
+) -> (u32, u32, u32, u32) fails { realm.carry.Why } { ambush_for(0, marks, zone, progress, tier, seed)? }
+
+/// The tier of a journey that tracks a family is the one it takes effect in.
+fn ambush_for(
+    focus: u32, marks: [(u32, u32)], zone: u32, progress: u32, tier: u32, seed: u32,
+) -> (u32, u32, u32, u32) fails { realm.carry.Why } {
+    validate(zone, progress)?
+    let highest = unlocked(zone, progress)
+    if tier == 0 || tier > highest { fail realm.carry.Why { text: "TIER_LOCKED" } }
+    let shift = realm.wilds.next(seed)
+    let target = realm.spawns.displace(tier, 1, 4, realm.wilds.draw(shift))
+    // With all four bands populated, searching downward stops at this cap.
+    choose(focus, marks, zone, highest, std.num.min(target.tier, highest), shift)?
+}
+
+fn travel_mob(zone: u32, progress: u32, seed: u32) -> (u32, u32, u32, u32) fails { realm.carry.Why } {
+    validate(zone, progress)?
+    choose(0, [], zone, unlocked(zone, progress), 0, seed)?
+}
+
+/// Capacity is inclusive and independent of the pick.
+fn node(zone: u32, seed: u32) -> (u32, u32, u32) fails { realm.carry.Why } { node_for(0, 1, zone, seed)? }
+
+/// A prospected resource of this zone has a fixed share. The level is the one
+/// of its skill.
+fn node_for(focus: u32, level: u32, zone: u32, seed: u32) -> (u32, u32, u32) fails { realm.carry.Why } {
+    let (start, end) = realm.roster.data.resource_range(zone)
+    if start >= end { fail realm.carry.Why { text: "INVALID_ZONE" } }
+    let wanted: Option<realm.roster.Resource> = match realm.journeys.resource(focus) {
+        .Some(id) if start <= id && id < end => realm.roster.data.resource(id)
+        _ => .None
+    }
+    let ids: Vec<u32> = []
+    let weights: Vec<f64> = []
+    for id in start..end {
+        let row = realm.roster.data.resource(id) ?? fail realm.carry.Why { text: "INVALID_STATE" }
+        ids.push(id)
+        weights.push(match wanted {
+            .None => fp(row.weight)
+            .Some(aim) => {
+                let share = realm.journeys.share(end - start, level, aim.level)
+                if id == aim.id { share } else {
+                    realm.journeys.other_share(end - start, share)
+                }
+            }
+        })
+    }
+    let selection = realm.wilds.next(seed)
+    let id = pick(ids, weights, selection)?
+    let row = realm.roster.data.resource(id) ?? fail realm.carry.Why { text: "INVALID_STATE" }
+    let word = realm.wilds.next(selection)
+    (id, realm.wilds.roll(row.min_capacity, row.max_capacity, word), word)
+}

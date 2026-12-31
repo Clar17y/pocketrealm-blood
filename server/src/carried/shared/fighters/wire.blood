@@ -1,0 +1,247 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.fighters.wire
+
+fn put(mut target: realm.json.Json, name: str, move field: realm.json.Json) {
+    if target is .Object(_) {
+        let .Object(fields) = std.mem.replace(mut target, .Null) else { assert false }
+        if fields.find_index({ it => it.0 == name }) is .Some(at) {
+            fields[at].1 = move field
+        } else {
+            fields.push((name.clone(), move field))
+        }
+        target = .Object(move fields)
+    }
+}
+
+fn text(value: realm.json.Json, name: str) -> Option<str> {
+    match value.get(name) {
+        .Some(.Text(s)) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+fn slot_json(slot: realm.rows.quests.combat_template_slots.CombatTemplateSlot) -> realm.json.Json {
+    let value: realm.json.Json = .Object([
+        ("id", .Text(slot.id.clone())), ("sortOrder", .Number(slot.sort_order.to_f64())),
+        ("actionId", .Text(slot.action_id.clone())),
+    ])
+    if slot.condition_type is .Some(kind) {
+        let condition: realm.json.Json = .Object([("type", .Text(kind.label()))])
+        if slot.resource is .Some(resource) { put(mut condition, "resource", .Text(resource.label())) }
+        if slot.threshold is .Some(n) { put(mut condition, "threshold", .Number(n.to_f64())) }
+        if (match slot.effect_name {
+            .Some(s) => if !s.is_empty() { Option<str>.Some(s.clone()) } else { Option<str>.None }
+            .None => Option<str>.None
+        }) is .Some(name) { put(mut condition, "effectName", .Text(name.clone())) }
+        put(mut value, "condition", move condition)
+        if slot.then_action_id is .Some(next) { put(mut value, "thenActionId", .Text(next.clone())) }
+    }
+    value
+}
+
+/// A stored effect as fights take it. Other effects are no potions.
+fn potion(move id: str, move name: str, effect: realm.json.Json, hp: u32) -> Option<realm.json.Json> {
+    let kind = text(effect, "type")?
+    let resource: str = match kind {
+        "heal_flat" | "heal_percent" => "hp"
+        "restore_stamina" => "stamina"
+        "restore_mana" => "mana"
+        "cleanse_magic_dot" => "cleanse"
+        "buff_attack" | "buff_defence" => kind.clone()
+        _ => return .None
+    }
+    let amount: Option<f64> = match effect.get("value") {
+        .None => .None
+        .Some(.Number(n)) => .Some(n)
+        _ => return .None
+    }
+    let heal: f64 = match kind {
+        "heal_percent" => (hp.to_f64() * amount?).floor()
+        "heal_flat" | "restore_stamina" | "restore_mana" => amount?
+        _ => 0.0
+    }
+    if !heal.is_finite() { return .None }
+    let item: realm.json.Json = .Object([
+        ("templateId", .Text(move id)), ("name", .Text(move name)), ("healAmount", .Number(heal)),
+        ("potionType", .Text(resource.clone())),
+    ])
+    if effect.get("duration") is .Some(duration) {
+        if !(duration is .Number(_)) { return .None }
+        put(mut item, "buffDuration", duration.to_owned())
+    }
+    if !(resource is "hp" | "stamina" | "mana") {
+        if amount is .Some(n) { put(mut item, "buffValue", .Number(n)) }
+    }
+    .Some(move item)
+}
+
+/// An effect as the rounds of rooms and expeditions save it (`raidPlayerPhase.ts:244`). Points of `attackPercent` are percent.
+fn active_effect(
+    name: str, stat: str, points: f64, left: u32, damage: u32, physical: bool,
+    move source: Option<realm.json.Json>,
+) -> realm.json.Json {
+    let modifier: f64 = if stat == "attackPercent" { points / 100.0 } else { points }
+    let value: realm.json.Json = .Object([
+        ("name", .Text(name.clone())), ("stat", .Text(stat.clone())), ("modifier", .Number(modifier)),
+        ("roundsRemaining", .Number(left.to_f64())),
+    ])
+    if damage > 0 {
+        put(mut value, "damagePerRound", .Number(damage.to_f64()))
+        // The original's table gives Death Mark no kind of damage (`combatActionDefinitions.ts:340`). It hurts like magic.
+        if name != "Death Mark" {
+            put(mut value, "dotDamageType", .Text(if physical { "physical" } else { "magic" }))
+        }
+        if source is .Some(skill) { put(mut value, "sourceScalingStat", skill.clone()) }
+    }
+    value
+}
+
+/// What the same rounds call a potion that fills no pool. `drink` is its action with the amount and the rounds.
+fn potion_label(name: str, drink: (u32, u32, u32), cures: str) -> Option<str> {
+    match drink {
+        (9, _, _) => .Some("$name (cleanse $cures)")
+        (10, value, left) => .Some("$name (defence +$value ($left rds), magicDefence +$value ($left rds))")
+        (11, value, left) => .Some("$name (attackPercent +${realm.carry.number(value.to_f64() / 100.0)} ($left rds))")
+        _ => .None
+    }
+}
+
+fn scaling_json(s: realm.shared.fighters.Scaling) -> realm.json.Json {
+    let a = s.attributes
+    let value: realm.json.Json = .Object([
+        ("skillLevels", .Object([("melee", .Number(s.levels.melee)), ("ranged", .Number(s.levels.ranged)), ("magic", .Number(s.levels.magic))])),
+        ("attributes", .Object([
+            ("strength", .Number(a.strength.to_f64())), ("dexterity", .Number(a.dexterity.to_f64())),
+            ("intelligence", .Number(a.intelligence.to_f64())),
+        ])),
+        ("weaponPower", .Object([
+            ("attack", .Number(s.weapon_power.melee)), ("rangedPower", .Number(s.weapon_power.ranged)),
+            ("magicPower", .Number(s.weapon_power.magic)),
+        ])),
+        ("equipmentAccuracy", .Number(s.accuracy)),
+        ("weaponRequiredSkill", match s.required_skill.clone() {
+            .Some(x) => .Text(move x)
+            .None => .Null
+        }),
+    ])
+    if s.guild_damage is .Some(damage) { put(mut value, "guildDamageMultiplier", .Number(damage)) }
+    value
+}
+
+fn available(id: str) -> bool {
+    id is "light_attack" | "normal_attack" | "heavy_attack" | "defend" | "counter" | "ward" || realm.shared.fighters.potion_action(id)
+}
+
+/// combatOrchestrationService.ts:157
+fn combatant(
+    player: str, username: str, stats: realm.json.Json, prepared: realm.shared.fighters.Prepared,
+) -> realm.json.Json fails { realm.works.Fault } {
+    let stamina = prepared.resources.stamina
+    let mana = prepared.resources.mana
+    let out: Vec<realm.json.Json> = [slot_json(x) for x in prepared.template]
+    .Object([
+        ("id", .Text(player.clone())), ("name", .Text(username.clone())), ("stats", stats.clone()),
+        ("template", .List(move out)), ("stamina", .Number(stamina.current.to_f64())),
+        ("maxStamina", .Number(stamina.max.to_f64())),
+        ("staminaRegenPerRound", .Number(stamina.regen_per_round)), ("mana", .Number(mana.current.to_f64())),
+        ("maxMana", .Number(mana.max.to_f64())), ("manaRegenPerRound", .Number(mana.regen_per_round)),
+        ("actionDefinitions", usable(prepared.unlocked_actions, [])?),
+        ("perActionScaling", scaling_json(prepared.scaling)),
+    ])
+}
+
+/// combatOrchestrationService.ts:196. Only the legacy damage range is boosted here.
+fn apply_guild(
+    mut stats: realm.json.Json, modifiers: realm.shared.tax.Modifiers,
+) fails { realm.works.Fault } {
+    if !(stats is .Object(_)) { fail .BadRow }
+    let .Object(fields) = std.mem.replace(mut stats, .Null) else { assert false }
+    for (key, field) in mut fields {
+        let bonus: f64 = match key {
+            "damageMin" | "damageMax" => modifiers.combat_damage
+            "defence" | "magicDefence" => modifiers.defense_boost
+            _ => continue
+        }
+        if bonus > 0.0 {
+            if !(field is .Number(_)) { fail .BadRow }
+            let .Number(value) = std.mem.replace(mut field, .Null) else { assert false }
+            let scaled = value * (1.0 + bonus)
+            if !scaled.is_finite() { fail .BadRow }
+            value = if scaled - scaled.floor() >= 0.5 { scaled.ceil() } else { scaled.floor() }
+            field = .Number(value)
+        }
+    }
+    stats = .Object(move fields)
+}
+
+/// combatLogMapper.ts:32. The actor may have null pools, while missing fields stay absent.
+fn map_log(entries: [realm.json.Json]) -> Vec<realm.json.Json> fails { realm.works.Fault } {
+    if entries.is_empty() { return [] }
+    let log: Vec<realm.json.Json> = []
+    for entry in entries {
+        let a = text(entry, "combatantAAction")
+        let b = text(entry, "combatantBAction")
+        let mapped = entry.clone()
+        if (a.clone() ?? "").is_empty() && (b.clone() ?? "").is_empty() {
+            log.push(move mapped)
+            continue
+        }
+        let (id, stamina, mana): (Option<str>, str, str) = if text(entry, "actor") == .Some("combatantA") {
+            (a.clone(), "combatantAStaminaAfter", "combatantAManaAfter")
+        } else {
+            (b.clone(), "combatantBStaminaAfter", "combatantBManaAfter")
+        }
+        let action: Option<realm.rotations.data.Action> = match id {
+            .Some(id) => match realm.rotations.data.action(realm.rotations.data.lookup(id)) {
+                .Some(x) => .Some(x.clone())
+                .None => .None
+            }
+            .None => .None
+        }
+        // A stored log already has mapped keys. Overwrite them in place as the original does.
+        if mapped is .Object(_) {
+            let .Object(fields) = std.mem.replace(mut mapped, .Null) else { assert false }
+            fields.retain({ it =>
+                match it.0 {
+                    "actionId" => id.is_some()
+                    "actionName" | "staminaCost" | "manaCost" => action.is_some()
+                    "staminaAfter" => entry.get(stamina).is_some()
+                    "manaAfter" => entry.get(mana).is_some()
+                    "wasExhausted" | "interactionResult" => !(it.1 is .Null)
+                    _ => true
+                }
+            })
+            mapped = .Object(move fields)
+        }
+        if id is .Some(id) {
+            put(mut mapped, "actionId", .Text(id.clone()))
+            if action is .Some(action) { put(mut mapped, "actionName", .Text(action.name.clone())) }
+        }
+        if entry.get(stamina) is .Some(n) { put(mut mapped, "staminaAfter", n.to_owned()) }
+        if entry.get(mana) is .Some(n) { put(mut mapped, "manaAfter", n.to_owned()) }
+        if action is .Some(action) {
+            put(mut mapped, "staminaCost", .Number(action.stamina.to_f64()))
+            put(mut mapped, "manaCost", .Number(action.mana.to_f64()))
+        }
+        log.push(move mapped)
+    }
+    log
+}
+
+// By hand, from tools/carry/by_hand.
+
+/// The common actions, the unlocked ones and those that the plan names.
+fn usable(
+    unlocked: [str], plan: [realm.rows.quests.combat_template_slots.CombatTemplateSlot],
+) -> realm.json.Json fails { realm.works.Fault } {
+    let .Some(.Object(actions)) = realm.json.read(realm.shared.fighters.actions.ACTIONS) else { fail .BadRow }
+    actions.retain({ action => available(action.0) || realm.carry.contains(unlocked, action.0) || named(plan, action.0) })
+    .Object(move actions)
+}
+
+fn named(plan: [realm.rows.quests.combat_template_slots.CombatTemplateSlot], id: str) -> bool {
+    for slot in plan {
+        if slot.action_id == id || slot.then_action_id is .Some(then) && then == id { return true }
+    }
+    false
+}

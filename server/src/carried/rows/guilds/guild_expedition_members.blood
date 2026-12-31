@@ -1,0 +1,175 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.guilds.guild_expedition_members
+
+const ID: str = "id"
+const EXPEDITION_ID: str = "expedition_id"
+const PLAYER_ID: str = "player_id"
+const CURRENT_HP: str = "current_hp"
+const CURRENT_STAMINA: str = "current_stamina"
+const CURRENT_MANA: str = "current_mana"
+const MAX_HP: str = "max_hp"
+const MAX_STAMINA: str = "max_stamina"
+const MAX_MANA: str = "max_mana"
+const TEMPLATE_ROUND: str = "template_round"
+const ACTIVE_EFFECTS: str = "active_effects"
+const THREAT_VALUE: str = "threat_value"
+const IS_KNOCKED_OUT: str = "is_knocked_out"
+const TOTAL_DAMAGE: str = "total_damage"
+const TOTAL_HEALING: str = "total_healing"
+const ROOM_DAMAGE: str = "room_damage"
+const ROOM_HEALING: str = "room_healing"
+const TARGET_MOB_ID: str = "target_mob_id"
+const HEAL_TARGET_PLAYER_ID: str = "heal_target_player_id"
+const TOKENS_EARNED: str = "tokens_earned"
+const SIGNED_UP_AT: str = "signed_up_at"
+const COLUMNS: str = "id,expedition_id,player_id,current_hp,current_stamina,current_mana,max_hp,max_stamina,max_mana,template_round,active_effects::text AS active_effects,threat_value,is_knocked_out,total_damage,total_healing,room_damage,room_healing,target_mob_id,heal_target_player_id,tokens_earned,(extract(epoch from signed_up_at)*1000)::bigint AS rattle_signed_up_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "guild_expedition_members", projection: COLUMNS.clone(), unique: ["expedition_id+player_id"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "expedition_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "player_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "current_hp", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "current_stamina", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "current_mana", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "max_hp", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "max_stamina", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "max_mana", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "template_round", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 1",
+        },
+        realm.rows.common.Column {
+            name: "active_effects", cast: "jsonb", key: 0, fill: .Database,
+            definition: "jsonb NOT NULL '[]'::jsonb",
+        },
+        realm.rows.common.Column {
+            name: "threat_value", cast: "double precision", key: 0, fill: .Database,
+            definition: "double precision NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "is_knocked_out", cast: "boolean", key: 0, fill: .Database, definition: "boolean NOT NULL false",
+        },
+        realm.rows.common.Column {
+            name: "total_damage", cast: "bigint", key: 0, fill: .Database, definition: "bigint NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "total_healing", cast: "bigint", key: 0, fill: .Database, definition: "bigint NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "room_damage", cast: "bigint", key: 0, fill: .Database, definition: "bigint NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "room_healing", cast: "bigint", key: 0, fill: .Database, definition: "bigint NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "target_mob_id", cast: "text", key: 0, fill: .Required, definition: "text NULL -",
+        },
+        realm.rows.common.Column {
+            name: "heal_target_player_id", cast: "text", key: 0, fill: .Required, definition: "text NULL -",
+        },
+        realm.rows.common.Column {
+            name: "tokens_earned", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "signed_up_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+    ],
+}
+
+@derive(Default)
+struct GuildExpeditionMember {
+    id: str,
+    expedition_id: str,
+    player_id: str,
+    current_hp: i32,
+    current_stamina: i32,
+    current_mana: i32,
+    max_hp: i32,
+    max_stamina: i32,
+    max_mana: i32,
+    template_round: i32,
+    active_effects: str,
+    threat_value: f64,
+    is_knocked_out: bool,
+    total_damage: i64,
+    total_healing: i64,
+    room_damage: i64,
+    room_healing: i64,
+    target_mob_id: Option<str>,
+    heal_target_player_id: Option<str>,
+    tokens_earned: i32,
+    signed_up_at: i64,
+}
+
+impl realm.rows.common.Record for GuildExpeditionMember {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> GuildExpeditionMember fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        GuildExpeditionMember {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            expedition_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            player_id: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            current_hp: realm.rows.common.int(row, 3)? ?? fail .BadRow,
+            current_stamina: realm.rows.common.int(row, 4)? ?? fail .BadRow,
+            current_mana: realm.rows.common.int(row, 5)? ?? fail .BadRow,
+            max_hp: realm.rows.common.int(row, 6)? ?? fail .BadRow,
+            max_stamina: realm.rows.common.int(row, 7)? ?? fail .BadRow,
+            max_mana: realm.rows.common.int(row, 8)? ?? fail .BadRow,
+            template_round: realm.rows.common.int(row, 9)? ?? fail .BadRow,
+            active_effects: realm.rows.common.text(row, 10)? ?? fail .BadRow,
+            threat_value: realm.rows.common.real(row, 11)? ?? fail .BadRow,
+            is_knocked_out: realm.rows.common.flag(row, 12)? ?? fail .BadRow,
+            total_damage: realm.rows.common.big(row, 13)? ?? fail .BadRow,
+            total_healing: realm.rows.common.big(row, 14)? ?? fail .BadRow,
+            room_damage: realm.rows.common.big(row, 15)? ?? fail .BadRow,
+            room_healing: realm.rows.common.big(row, 16)? ?? fail .BadRow,
+            target_mob_id: realm.rows.common.text(row, 17)?,
+            heal_target_player_id: realm.rows.common.text(row, 18)?,
+            tokens_earned: realm.rows.common.int(row, 19)? ?? fail .BadRow,
+            signed_up_at: realm.rows.common.ms(row, 20)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: GuildExpeditionMember) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.expedition_id.clone()))
+        values.push(.Some(me.player_id.clone()))
+        values.push(.Some("${me.current_hp}"))
+        values.push(.Some("${me.current_stamina}"))
+        values.push(.Some("${me.current_mana}"))
+        values.push(.Some("${me.max_hp}"))
+        values.push(.Some("${me.max_stamina}"))
+        values.push(.Some("${me.max_mana}"))
+        values.push(.Some("${me.template_round}"))
+        values.push(.Some(me.active_effects.clone()))
+        values.push(.Some(realm.sql.real(me.threat_value)))
+        values.push(.Some(if me.is_knocked_out { "t" } else { "f" }))
+        values.push(.Some("${me.total_damage}"))
+        values.push(.Some("${me.total_healing}"))
+        values.push(.Some("${me.room_damage}"))
+        values.push(.Some("${me.room_healing}"))
+        values.push(me.target_mob_id.clone())
+        values.push(me.heal_target_player_id.clone())
+        values.push(.Some("${me.tokens_earned}"))
+        values.push(.Some("${me.signed_up_at}"))
+        values
+    }
+}

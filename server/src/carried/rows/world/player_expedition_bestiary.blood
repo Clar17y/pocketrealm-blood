@@ -1,0 +1,64 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.world.player_expedition_bestiary
+
+const PLAYER_ID: str = "player_id"
+const MOB_TEMPLATE_ID: str = "mob_template_id"
+const THEME: str = "theme"
+const KILL_COUNT: str = "kill_count"
+const FIRST_ENCOUNTERED_AT: str = "first_encountered_at"
+const COLUMNS: str = "player_id,mob_template_id,theme,kill_count,(extract(epoch from first_encountered_at)*1000)::bigint AS rattle_first_encountered_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "player_expedition_bestiary", projection: COLUMNS.clone(), unique: [],
+    columns: [
+        realm.rows.common.Column {
+            name: "player_id", cast: "text", key: 1, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "mob_template_id", cast: "text", key: 2, fill: .Required,
+            definition: "character varying(64) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "theme", cast: "text", key: 0, fill: .Required, definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "kill_count", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "first_encountered_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+    ],
+}
+
+@derive(Default)
+struct PlayerExpeditionBestiary {
+    player_id: str,
+    mob_template_id: str,
+    theme: str,
+    kill_count: i32,
+    first_encountered_at: i64,
+}
+
+impl realm.rows.common.Record for PlayerExpeditionBestiary {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> PlayerExpeditionBestiary fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        PlayerExpeditionBestiary {
+            player_id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            mob_template_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            theme: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            kill_count: realm.rows.common.int(row, 3)? ?? fail .BadRow,
+            first_encountered_at: realm.rows.common.ms(row, 4)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: PlayerExpeditionBestiary) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.player_id.clone()))
+        values.push(.Some(me.mob_template_id.clone()))
+        values.push(.Some(me.theme.clone()))
+        values.push(.Some("${me.kill_count}"))
+        values.push(.Some("${me.first_encountered_at}"))
+        values
+    }
+}

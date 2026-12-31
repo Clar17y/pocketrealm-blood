@@ -1,0 +1,97 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rolls
+
+struct Roll {
+    gem: f64,
+    found: u32,
+    base_crit: f64,
+    base_rare: f64,
+    base_epic: f64,
+    crit: f64,
+    rare: f64,
+    epic: f64,
+    tier: u32,
+    success: u32,
+    initial: u32,
+    draws: u32,
+}
+
+fn fp(n: u32) -> f64 { n.to_f64() }
+
+fn frac(n: u32, d: u32) -> f64 { fp(n) / fp(d) }
+
+fn champion_factor(champion: u32) -> f64 { if 0 < champion { frac(11, 10) } else { fp(1) } }
+
+fn compute_rate(delta: f64, luck: u32, base: f64, per_level: f64, per_luck: f64) -> f64 {
+    let level_term: f64 = delta * per_level
+    let base_plus_level: f64 = base + level_term
+    let luck_term: f64 = fp(luck) * per_luck
+    base_plus_level + luck_term
+}
+
+fn gem(skill: u32, need: u32, luck: u32, champion: u32) -> f64 {
+    let surplus: u32 = skill.saturating_sub(need)
+    let raw: f64 = compute_rate(fp(surplus), luck, frac(3, 100), frac(1, 200), frac(3, 1000))
+    let scaled: f64 = raw * champion_factor(champion)
+    scaled.min(frac(1, 4))
+}
+
+fn hit(chance: f64, draw: f64) -> u32 { if draw < chance { 1 } else { 0 } }
+
+fn wins(chance: f64, rolls: [f64]) -> u64 {
+    let count: u64 = 0
+
+    for draw in rolls { if draw < chance { count += 1 } }
+
+    count
+}
+
+fn low_bound(k: u32) -> f64 { if k < 1 { frac(1, 100) } else { fp(0) } }
+
+fn high_bound(k: u32) -> f64 { if k < 1 { frac(1, 2) } else if k < 2 { frac(1, 25) } else { frac(1, 250) } }
+
+fn clamp_chance(k: u32, value: f64) -> f64 { low_bound(k).max(high_bound(k).min(value)) }
+
+fn base_chance(k: u32, skill: u32, need: u32, luck: u32) -> f64 {
+    let delta: f64 = fp(skill) - fp(need)
+    let raw: f64 = if k < 1 {
+        compute_rate(delta, luck, frac(1, 20), frac(1, 100), frac(1, 500))
+    } else if k < 2 {
+        compute_rate(delta, luck, frac(1, 200), frac(1, 1000), frac(1, 2000))
+    } else {
+        compute_rate(delta, luck, frac(1, 2000), frac(1, 10000), frac(1, 20000))
+    }
+    clamp_chance(k, raw)
+}
+
+fn adjusted_chance(k: u32, value: f64, champion: u32) -> f64 { clamp_chance(k, value * champion_factor(champion)) }
+
+fn compute_tier(eligible: u32, crit: f64, rare: f64, epic: f64, draw: f64) -> u32 {
+    if 0 < eligible {
+        if draw < crit {
+            if draw < epic { 3 } else if draw < rare { 2 } else { 1 }
+        } else { 0 }
+    } else { 0 }
+}
+
+fn compute_success(rarity: u32) -> u32 { if 0 < rarity { 1 } else { 0 } }
+
+fn roll(skill: u32, need: u32, luck: u32, champion: u32, eligible: u32, draw: f64) -> Roll {
+    let gem_chance = gem(skill, need, luck, champion)
+    let found = hit(gem_chance, draw)
+    let base_crit = base_chance(0, skill, need, luck)
+    let base_rare = base_chance(1, skill, need, luck)
+    let base_epic = base_chance(2, skill, need, luck)
+    let crit = adjusted_chance(0, base_crit, champion)
+    let rare = adjusted_chance(1, base_rare, champion)
+    let epic = adjusted_chance(2, base_epic, champion)
+    let tier = compute_tier(eligible, crit, rare, epic, draw)
+    let success = compute_success(tier)
+    let initial = eligible + 2 * success
+    let draws = initial + 2 * tier
+
+    Roll {
+        gem: gem_chance, found, base_crit, base_rare, base_epic, crit, rare, epic, tier, success, initial,
+        draws,
+    }
+}

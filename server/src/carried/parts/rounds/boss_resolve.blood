@@ -1,0 +1,430 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.rounds.boss_resolve
+
+const BOSS_ROUND_INTERVAL_MS: u64 = 5 * 60 * 1000
+const XP_PER_BOSS_ROUND: u32 = 10
+
+// Without signups an overdue encounter stays open. Idle clock ticks must not acquire its roster or write receipts.
+const DUE: str = "SELECT b.id FROM boss_encounters b WHERE b.status='in_progress'\n    AND b.next_round_at<=TIMESTAMP 'epoch'+$1::bigint*INTERVAL '1 ms'\n    AND EXISTS (SELECT 1 FROM boss_participants p WHERE p.encounter_id=b.id AND p.round_number=b.round_number::bigint+1)"
+
+fn boss_roster(mut db: realm.works.Tx, roots: [realm.works.Root]) -> Vec<str>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let players: Vec<str> = []
+    let boss_ids: Vec<str> = []
+    for r in roots {
+        if (match r {
+            .Boss(id) => Option<str>.Some(id.clone())
+            _ => Option<str>.None
+        }) is .Some(x) { boss_ids.push(move x) }
+    }
+    if !boss_ids.is_empty() {
+        let rows_out = db.ask(
+            "SELECT DISTINCT player_id FROM boss_participants WHERE encounter_id = ANY($1::text[])",
+            [.Some(realm.sql.array_of_text(boss_ids))],
+        )?
+        for r in rows_out.list { if realm.rows.common.text(r, 0)? is .Some(pid) { players.push(pid.clone()) } }
+    }
+    players
+}
+
+/// A guild earns the award just once per round, even if it sent several fighters.
+/// Each guild represented in multiple simultaneous encounters gets every round's credit.
+@derive(Default)
+struct Awards {
+    guilds: realm.carry.TreeMap<str, (str, realm.shared.settle.Dues)>,
+    signup: Option<(str, realm.shared.settle.Dues)>,
+    resolved: bool,
+}
+
+fn Awards.round(mut me: Awards, mut tx: realm.works.Tx, move ids: Vec<str>)
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    me.resolved = true
+    let guilds = tx.ask(
+        "SELECT guild_id,min(player_id COLLATE \"C\") FROM guild_members\n            WHERE player_id=ANY($1::text[]) GROUP BY guild_id",
+        [.Some(realm.sql.array_of_text(ids))],
+    )?
+    for row in guilds.list {
+        let guild = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        let player = realm.rows.common.text(row, 1)? ?? fail .BadRow
+        let at = me.guilds.slot(move guild, (move player, realm.shared.settle.Dues.default()))
+        me.guilds.vals[at].1.xp = me.guilds.vals[at].1.xp.saturating_add(XP_PER_BOSS_ROUND)
+    }
+}
+
+fn Awards.registered(mut me: Awards, id: str) {
+    let dues: realm.shared.settle.Dues = realm.shared.settle.Dues.default()
+    dues.contracts.push(("boss_rounds", 1))
+    me.signup = .Some((id.clone(), move dues))
+}
+
+fn Awards.finish(
+    move me: Awards, mut tx: realm.works.Tx, move done: realm.works.Done, move live: Vec<realm.works.Live>,
+) -> realm.works.Done
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    done.live = move live
+    if me.resolved && done.status >= 300 { done.save_refusal = true }
+    let items: Vec<(str, realm.shared.settle.Dues)> = []
+    for x in me.guilds.vals { items.push(x.clone()) }
+    if move me.signup is .Some(it) { items.push(move it) }
+    let entries: Vec<(str, realm.shared.settle.Dues)> = [(id.clone(), dues.clone()) for (id, dues) in items]
+    realm.shared.settle.settle_all(mut tx, entries, mut done.live)?
+    done
+}
+
+fn resolve(
+    mut tx: realm.works.Tx, id: str, mut live: Vec<realm.works.Live>, mut awards: Awards,
+)
+    needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    if tx.roots.is_empty() {
+        // A view only needs a write retry for this encounter, with at least one signup.
+        let now = tx.now
+        let query = "${DUE} AND b.id=$2::text"
+        if !(tx.ask(query, [.Some("$now"), .Some(id.clone())])?).is_empty() {
+            let _ = tx.ask("SELECT id FROM boss_encounters WHERE id=$1::text FOR NO KEY UPDATE", [.Some(id.clone())])?
+        }
+        return
+    }
+    if !tx.roots.contains(.Boss(id.clone())) { fail .Replan }
+    play(mut tx, id, mut live, mut awards)?
+}
+
+fn template(name: str) -> Option<u32> {
+    match name {
+        "Alpha Wolf" => .Some(realm.bossfight.ALPHA_WOLF)
+        "Ancient Spirit" => .Some(realm.bossfight.ANCIENT_SPIRIT)
+        _ => .None
+    }
+}
+
+fn play(
+    mut tx: realm.works.Tx, encounter_id: str, mut live: Vec<realm.works.Live>, mut awards: Awards,
+)
+    needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let sql = "${realm.rows.events.boss_encounters.TABLE.select()} WHERE id=$1::text"
+    let rows = tx.ask(sql, [.Some(encounter_id.clone())])?
+    let .Some(row) = rows.get(0) else { return }
+    let enc = realm.rows.events.boss_encounters.BossEncounter.read(row)?
+    let .Some(at) = enc.next_round_at else { return }
+    if !realm.encounters.due(enc.status == "in_progress", std.num.max(at, 0).to_u64(), tx.now) {
+        return
+    }
+    let next_round = enc.round_number.checked_add(1) ?? fail .BadRow
+    let sql = "${realm.rows.events.boss_participants.TABLE.select()} WHERE encounter_id=$1::text AND round_number=$2::integer"
+    let signups: Vec<realm.rows.events.boss_participants.BossParticipant> = []
+    for x in (tx.ask(sql, [.Some(encounter_id.clone()), .Some("$next_round")])?).list { signups.push(realm.rows.events.boss_participants.BossParticipant.read(x)?) }
+    if signups.is_empty() { return }
+    if signups.len() > realm.bossfight.ROSTER { fail .BadRow }
+    if (std.slice.any(signups, { s => !tx.players.contains(s.player_id) })) { fail .Replan }
+    let meta_rows = tx.ask(
+        "SELECT e.zone_id,z.name,z.difficulty,m.id,m.name,m.level\n        FROM world_events e LEFT JOIN zones z ON z.id=e.zone_id\n        JOIN mob_templates m ON m.id=$2::text WHERE e.id=$1::text",
+        [.Some(enc.event_id.clone()), .Some(enc.mob_template_id.clone())],
+    )?
+    let meta = meta_rows.get(0) ?? fail .BadRow
+    let zone_id = realm.rows.common.text(meta, 0)?
+    let zone_name = realm.rows.common.text(meta, 1)? ?? "unknown"
+    let zone_tier = realm.rows.common.int(meta, 2)? ?? 1
+    let mob_id = realm.rows.common.text(meta, 3)? ?? fail .BadRow
+    let mob_name = realm.rows.common.text(meta, 4)? ?? fail .BadRow
+    let mob_level = realm.rows.common.int(meta, 5)? ?? 1
+    let mob = template(mob_name) ?? fail .BadRow
+    let cap = realm.encounters.health(std.num.clamp(zone_tier, 1, 5).to_u32(), signups.len().to_u32())
+    let hp = realm.encounters.rescaled(std.num.max(enc.current_hp, 0).to_u32(), std.num.max(enc.max_hp, 0).to_u32(), cap)
+    let boss = realm.bossfight.Boss {
+        mob, hp: std.num.min(hp, cap), cap, round: realm.carry.i32_to_u32(next_round) ?? fail .BadRow,
+    }
+    let ids: Vec<str> = [s.player_id.clone() for s in signups]
+    let profiles = realm.parts.rounds.combat.profiles(mut tx, ids)?
+    let fighters: Vec<realm.bossfight.Member> = []
+    for s in signups {
+        fighters.push(load_fighter(mut tx, s, profiles.get(s.player_id) ?? fail .BadRow)?)
+    }
+    let result = realm.bossfight.resolve(boss, fighters, tx.rng.x) ?? fail .BadRow
+    tx.rng.x = result.seed
+    let boss_defeated = result.hp == 0
+    let alive: u64 = 0
+    for t in result.turns { if t.after.hp > 0 { alive += 1 } }
+    let all_dead = alive == 0
+    let total_player_dmg: u32 = 0
+    for t in result.turns { total_player_dmg = total_player_dmg.saturating_add(t.damage) }
+    let total_taken: u32 = 0
+    for t in result.turns { total_taken = total_taken.saturating_add(t.taken) }
+    let hp_pct = (result.hp.to_f64() / std.num.max(cap, 1).to_f64() * 100.0).round().to_u32()
+    let effects = realm.parts.encode(realm.parts.rounds.boss_json.effects(enc.boss_effects))
+    let summaries: Vec<realm.json.Json> = match realm.parts.rounds.boss_json.summaries(enc.round_summaries) {
+        .List(items) => items
+        _ => []
+    }
+    summaries.push(.Object([
+        ("round", .Number(next_round.to_f64())), ("bossDamage", .Number(total_taken.to_f64())),
+        ("totalPlayerDamage", .Number(total_player_dmg.to_f64())), ("bossHpPercent", .Number(hp_pct.to_f64())),
+        ("playersAlive", .Number(alive.to_u32().to_f64())),
+        ("playersDead", .Number(signups.len().saturating_sub(alive).to_u32().to_f64())),
+    ]))
+    let summaries_text = realm.parts.encode(.List(move summaries))
+    let killed_by: Option<str> = if boss_defeated {
+        let totals: realm.carry.TreeMap<str, i64> = realm.carry.TreeMap.new()
+        let order: Vec<str> = []
+        for row in (tx.ask(
+            "SELECT player_id,total_damage FROM boss_participants WHERE encounter_id=$1::text",
+            [.Some(encounter_id.clone())],
+        )?).list {
+            let id = realm.rows.common.text(row, 0)? ?? fail .BadRow
+            if !totals.has(id) { order.push(id.clone()) }
+            let place = totals.slot(move id, 0)
+            totals.vals[place] = totals.vals[place].saturating_add((realm.rows.common.int(row, 1)? ?? fail .BadRow).to_i64())
+        }
+        for i in 0..std.num.min(signups.len(), result.turns.len()) {
+            let signup = signups[i]
+            let t = result.turns[i]
+            let .Some(slot) = totals.spot(signup.player_id) else { fail .BadRow }
+            totals.vals[slot] = totals.vals[slot].saturating_add(t.damage.to_i64())
+        }
+        let list: Vec<str> = []
+        for k in 0..order.len() {
+            let p = order[order.len() - 1 - k]
+            if totals.get(p) is .Some(n) && n > 0 { list.push(order[order.len() - 1 - k].clone()) }
+        }
+        realm.carry.max_by_key(list, { p => totals.get(p).cloned() }).cloned()
+    } else { .None }
+
+    let next_at: Option<u64> = if boss_defeated && !all_dead { .None } else {
+        .Some(tx.now.saturating_add(BOSS_ROUND_INTERVAL_MS))
+    }
+    let status: str = if all_dead { "waiting" } else if boss_defeated { "defeated" } else { "in_progress" }
+    let scaled: Option<u64> = if all_dead { .None } else { .Some(tx.now) }
+    let changed = tx.ask(
+        "UPDATE boss_encounters SET max_hp=$2::integer,current_hp=$3::integer,round_number=$4::integer,\n        next_round_at=TIMESTAMP 'epoch'+$5::bigint*INTERVAL '1 ms',status=$6::text,killed_by=$7::text,\n        boss_effects=$11::jsonb,round_summaries=$8::jsonb,scaled_at=TIMESTAMP 'epoch'+$9::bigint*INTERVAL '1 ms'\n        WHERE id=$1::text AND status='in_progress' AND round_number=$10::integer RETURNING id",
+        [
+            .Some(encounter_id.clone()), .Some("$cap"), .Some("${result.hp}"), .Some("$next_round"),
+            match next_at {
+                .Some(it) => .Some("$it")
+                .None => .None
+            },
+            .Some(status.clone()), killed_by.clone(), .Some(summaries_text.clone()),
+            match scaled {
+                .Some(item) => .Some("$item")
+                .None => .None
+            },
+            .Some("${enc.round_number}"), .Some(effects.clone()),
+        ],
+    )?
+    if changed.is_empty() { fail .Replan }
+    let renewals: Vec<realm.rows.events.boss_participants.BossParticipant> = []
+    for j in 0..std.num.min(signups.len(), result.turns.len()) {
+        let signup = signups[j]
+        let t = result.turns[j]
+        if save_turn(mut tx, signup, t, mob_id, !all_dead && !boss_defeated)? is .Some(x2) { renewals.push(move x2) }
+    }
+    renew(mut tx, renewals)?
+    awards.round(mut tx, move ids)?
+    if all_dead {
+        for i2 in 0..std.num.min(signups.len(), fighters.len()) {
+            let p = signups[i2]
+            let f = fighters[i2]
+            let end = realm.shared.fighters.defeat(
+                mut tx, p.player_id, f.fighter.stats.evasion, std.num.max(mob_level, 1).to_u32(), f.fighter.stats.cap,
+                false,
+            )?
+            if end.outcome == "knockout" {
+                realm.shared.progress.achieve(mut tx, p.player_id, [("totalDeaths", 1)], .None, [], mut live)?
+            }
+        }
+        realm.shared.news.system(
+            mut tx, "world", "world", "The raid against $mob_name in $zone_name has been wiped!", false, mut live,
+        )?
+        if zone_id is .Some(zid) {
+            realm.shared.news.system(
+                mut tx, "zone", "zone:$zid", "The raid against $mob_name has been wiped! The boss is weakened...",
+                false, mut live,
+            )?
+        }
+        return
+    }
+
+    // Boss defeated
+    if boss_defeated {
+        // An original expires the event first and then takes the boss row that we already hold.
+        if tx.shared() && (tx.ask(
+            "SELECT id FROM world_events WHERE id=$1::text FOR NO KEY UPDATE SKIP LOCKED",
+            [.Some(enc.event_id.clone())],
+        )?).is_empty() { fail .Replan }
+        let _ = tx.ask(
+            "UPDATE world_events SET status='completed' WHERE id=$1::text AND status='active'",
+            [.Some(enc.event_id.clone())],
+        )?
+        let all_part_rows = tx.ask(
+            "SELECT player_id, total_damage, total_healing, damage_absorbed, status FROM boss_participants WHERE encounter_id=$1::text",
+            [.Some(encounter_id.clone())],
+        )?
+        let order: Vec<str> = []
+        let map: realm.carry.TreeMap<str, (i32, i32, i32, i32)> = realm.carry.TreeMap.new()
+        for r in all_part_rows.list {
+            let pid = realm.rows.common.text(r, 0)? ?? fail .BadRow
+            let dmg = realm.rows.common.int(r, 1)? ?? 0
+            let heal = realm.rows.common.int(r, 2)? ?? 0
+            let abs = realm.rows.common.int(r, 3)? ?? 0
+            let alive: i32 = if realm.rows.common.text(r, 4)? == .Some("alive") { 1 } else { 0 }
+            if map.spot(pid) is .Some(at2) {
+                map.vals[at2].0 = map.vals[at2].0.saturating_add(dmg)
+                map.vals[at2].1 = map.vals[at2].1.saturating_add(heal)
+                map.vals[at2].2 = map.vals[at2].2.saturating_add(abs)
+                map.vals[at2].3 = map.vals[at2].3.saturating_add(alive)
+            } else {
+                order.push(pid.clone())
+                let _ = map.insert(move pid, (dmg, heal, abs, alive))
+            }
+        }
+        let contributors: Vec<realm.parts.rounds.boss_loot.BossContributor> = []
+        for pid in move order {
+            let (dmg, heal, abs, survived) = map.get(pid).cloned() ?? (0, 0, 0, 0)
+            let skill = realm.shared.fighters.main_hand(mut tx, pid)? ?? "melee"
+            contributors.push(realm.parts.rounds.boss_loot.BossContributor {
+                player_id: move pid, total_damage: dmg, total_healing: heal, damage_absorbed: abs,
+                rounds_survived: survived, attack_skill: move skill,
+            })
+        }
+        let rewards_json = realm.parts.rounds.boss_loot.distribute_boss_loot(mut tx, mob_id, mob_level, contributors, zone_tier, mut live)?
+        let rewards_text = realm.parts.encode(rewards_json)
+        let _ = tx.ask(
+            "UPDATE boss_encounters SET rewards_by_player=$2::jsonb WHERE id=$1::text",
+            [.Some(encounter_id.clone()), .Some(rewards_text.clone())],
+        )?
+
+        // A failed name lookup skips only the announcement. Both notices still follow the rewards.
+        if tx.aside({ mut tx => try { realm.parts.rounds.boss.resolve_username(mut tx, killed_by)? } })? is .Some(name) {
+            let killer_name = name.clone() ?? "unknown"
+            realm.shared.news.activity(
+                mut tx,
+                realm.shared.news.Activity {
+                    event_type: "boss_defeat", global: true, zone_id: zone_id.clone(), actor_player_id: .None,
+                    actor_username: .Some(killer_name.clone()), subject_name: .Some(mob_name.clone()),
+                    subject_rarity: .None, metadata: .Object([("zoneName", .Text(zone_name.clone()))]),
+                },
+                mut live,
+            )?
+            if zone_id is .Some(zid) {
+                realm.shared.news.activity(
+                    mut tx,
+                    realm.shared.news.Activity {
+                        event_type: "boss_defeat", global: false, zone_id: .Some(zid.clone()), actor_player_id: .None,
+                        actor_username: .Some(move killer_name), subject_name: .Some(mob_name.clone()), subject_rarity: .None,
+                        metadata: .Object([]),
+                    },
+                    mut live,
+                )?
+            }
+        }
+        let items2: Vec<str> = [x3.clone() for x3 in map.keys]
+        realm.push.defeat(mut live, mob_name, encounter_id, realm.carry.walk(move items2))
+        for person in contributors {
+            realm.shared.news.notices.notify_player(mut tx, person.player_id, .Defeat(mob_name.clone()))?
+        }
+    } else {
+        let zid = zone_id.clone() ?? "null"
+        realm.shared.news.system(
+            mut tx, "zone", "zone:$zid",
+            "Boss round $next_round: $total_player_dmg damage dealt to $mob_name ($hp_pct% HP remaining)",
+            false, mut live,
+        )?
+    }
+
+}
+
+/// Returns the place that a survivor with automatic renewal takes in the next round.
+fn save_turn(
+    mut tx: realm.works.Tx, signup: realm.rows.events.boss_participants.BossParticipant,
+    t: realm.bossfight.Turn, mob: str, continuing: bool,
+) -> Option<realm.rows.events.boss_participants.BossParticipant>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let player = signup.player_id
+    let stamina = std.f64.from_bits(t.after.stamina.to_bits()).to_i32()
+    let mana = std.f64.from_bits(t.after.mana.to_bits()).to_i32()
+    let threat = realm.carry.i64_to_i32(t.after.threat / 2) ?? fail .BadRow
+    let status: str = if t.after.hp == 0 { "knocked_out" } else { "alive" }
+    let _ = tx.ask(
+        "UPDATE boss_participants SET total_damage=total_damage+$2::integer,total_healing=total_healing+$3::integer,\n        attacks=attacks+$4::integer,hits=hits+$5::integer,crits=crits+$6::integer,current_hp=$7::integer,\n        current_stamina=$8::integer,current_mana=$9::integer,threat=$10::integer,damage_absorbed=damage_absorbed+$11::integer,\n        template_round=$12::integer,status=$13::text WHERE id=$1::text",
+        [
+            .Some(signup.id.clone()), .Some("${t.damage}"), .Some("${t.healing}"),
+            .Some("${if t.action != 3 { 1u32 } else { 0 }}"), .Some("${if t.damage > 0 { 1u32 } else { 0 }}"),
+            .Some("${if t.critical { 1u32 } else { 0 }}"), .Some("${t.after.hp}"), .Some("$stamina"),
+            .Some("$mana"), .Some("$threat"), .Some("${t.absorbed}"), .Some("${t.after.turn}"),
+            .Some(status.clone()),
+        ],
+    )?
+    if t.after.hp == 0 { return .None }
+    let _ = tx.ask(
+        "INSERT INTO player_boss_rotations (player_id,mob_template_id,rounds_revealed) VALUES ($1::text,$2::text,$3::integer)\n        ON CONFLICT (player_id,mob_template_id) DO UPDATE SET\n        rounds_revealed=GREATEST(player_boss_rotations.rounds_revealed,$3::integer)",
+        [.Some(player.clone()), .Some(mob.clone()), .Some("${signup.round_number}")],
+    )?
+    if !continuing || !signup.auto_sign_up { return .None }
+    .Some(realm.rows.events.boss_participants.BossParticipant {
+        encounter_id: signup.encounter_id.clone(), player_id: player.clone(),
+        round_number: signup.round_number.checked_add(1) ?? fail .BadRow,
+        turns_committed: realm.parts.rounds.boss.BOSS_SIGNUP_TURN_COST.to_i32(),
+        current_hp: t.after.hp.to_i32(), current_stamina: stamina, current_mana: mana, threat,
+        template_round: t.after.turn.to_i32(), auto_sign_up: true,
+        ..realm.rows.events.boss_participants.BossParticipant.default(),
+    })
+}
+
+/// One savepoint serves all renewals. Only after a refusal does each of them get its own.
+fn renew(
+    mut tx: realm.works.Tx, renewals: [realm.rows.events.boss_participants.BossParticipant],
+)
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    if (renewals.is_empty() || (tx.aside({ mut tx => try { for next in renewals { renew_one(mut tx, next)? } } })?).is_some()) {
+        return
+    }
+    for next in renewals { let _ = tx.aside({ mut tx => try { renew_one(mut tx, next)? } })? }
+}
+
+fn renew_one(
+    mut tx: realm.works.Tx, next: realm.rows.events.boss_participants.BossParticipant,
+) needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    match try realm.shared.pools.debit(mut tx, next.player_id, realm.parts.rounds.boss.BOSS_SIGNUP_TURN_COST) {
+        .Ok(.Ok(_)) => {
+            let _ = realm.rows.common.create(
+                next, mut tx, ["current_stamina", "current_mana", "threat", "template_round", "auto_sign_up"],
+            )?
+            ()
+        }
+        // Too few turns, or a bank with impossible values. The others play on.
+        .Ok(.Err(_)) | .Err(.BadRow) => ()
+        .Err(error) => fail move error
+    }
+}
+
+fn load_fighter(
+    mut tx: realm.works.Tx, p: realm.rows.events.boss_participants.BossParticipant,
+    profile: realm.parts.rounds.combat.Profile,
+) -> realm.bossfight.Member needs { realm.sql.Database } fails { realm.works.Fault } {
+    let id = p.player_id
+    let hp = realm.shared.pools.hp(mut tx, id)? ?? fail .BadRow
+    let gear = realm.shared.gear.stats(mut tx, id)?
+    let skill = realm.shared.fighters.main_hand(mut tx, id)? ?? "melee"
+    let melee = profile.melee
+    let ranged = profile.ranged
+    let magic = profile.magic
+    let level: u32 = match skill {
+        "ranged" => ranged
+        "magic" => magic
+        _ => melee
+    }
+    let a = profile.attributes
+    // Only Evasion affects the carried pools. Damage and defence use the independent
+    // database stats below, which need not form a legal character-builder allocation.
+    let pools = realm.attributes.Stats {
+        vitality: 0, strength: 0, dexterity: 0, intelligence: 0, luck: 0, evasion: std.num.min(a.evasion, 160),
+    }
+    let plan = realm.parts.rounds.combat.slots(realm.shared.fighters.active_template(mut tx, id)?)
+    let form = realm.styles.Form { ranged, magic, broken: 0 }
+    let fighter = realm.bossfight.fighter(pools, melee, 0, [0; 12], form, move plan) ?? fail .BadRow
+    fighter.stats = realm.parts.rounds.combat.stats(hp.max, skill, level, a, gear)
+    let now = realm.bossfight.Carried {
+        hp: std.num.min(std.num.max(p.current_hp, 0).to_u32(), 900 + realm.outfit.MAX_HEALTH),
+        stamina: std.num.clamp(p.current_stamina, 0, 1000).to_f64(),
+        mana: std.num.clamp(p.current_mana, 0, 1000).to_f64(), threat: p.threat.to_i64().saturating_mul(2),
+        turn: std.num.max(p.template_round, 1).to_u32(),
+    }
+    realm.bossfight.Member { fighter: move fighter, now }
+}

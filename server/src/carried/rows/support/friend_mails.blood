@@ -1,0 +1,105 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.support.friend_mails
+
+const ID: str = "id"
+const SENDER_ID: str = "sender_id"
+const RECIPIENT_ID: str = "recipient_id"
+const SUBJECT: str = "subject"
+const BODY: str = "body"
+const GOLD_COST: str = "gold_cost"
+const IS_SYSTEM: str = "is_system"
+const IS_READ: str = "is_read"
+const IS_DELETED_BY_SENDER: str = "is_deleted_by_sender"
+const IS_DELETED_BY_RECIPIENT: str = "is_deleted_by_recipient"
+const CREATED_AT: str = "created_at"
+const COLUMNS: str = "id,sender_id,recipient_id,subject,body,gold_cost,is_system,is_read,is_deleted_by_sender,is_deleted_by_recipient,(extract(epoch from created_at)*1000)::bigint AS rattle_created_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "friend_mails", projection: COLUMNS.clone(), unique: [],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "sender_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "recipient_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "subject", cast: "text", key: 0, fill: .Required, definition: "character varying(100) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "body", cast: "text", key: 0, fill: .Required, definition: "character varying(1000) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "gold_cost", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "is_system", cast: "boolean", key: 0, fill: .Database, definition: "boolean NOT NULL false",
+        },
+        realm.rows.common.Column {
+            name: "is_read", cast: "boolean", key: 0, fill: .Database, definition: "boolean NOT NULL false",
+        },
+        realm.rows.common.Column {
+            name: "is_deleted_by_sender", cast: "boolean", key: 0, fill: .Database,
+            definition: "boolean NOT NULL false",
+        },
+        realm.rows.common.Column {
+            name: "is_deleted_by_recipient", cast: "boolean", key: 0, fill: .Database,
+            definition: "boolean NOT NULL false",
+        },
+        realm.rows.common.Column {
+            name: "created_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+    ],
+}
+
+@derive(Default)
+struct FriendMail {
+    id: str,
+    sender_id: str,
+    recipient_id: str,
+    subject: str,
+    body: str,
+    gold_cost: i32,
+    is_system: bool,
+    is_read: bool,
+    is_deleted_by_sender: bool,
+    is_deleted_by_recipient: bool,
+    created_at: i64,
+}
+
+impl realm.rows.common.Record for FriendMail {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> FriendMail fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        FriendMail {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            sender_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            recipient_id: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            subject: realm.rows.common.text(row, 3)? ?? fail .BadRow,
+            body: realm.rows.common.text(row, 4)? ?? fail .BadRow,
+            gold_cost: realm.rows.common.int(row, 5)? ?? fail .BadRow,
+            is_system: realm.rows.common.flag(row, 6)? ?? fail .BadRow,
+            is_read: realm.rows.common.flag(row, 7)? ?? fail .BadRow,
+            is_deleted_by_sender: realm.rows.common.flag(row, 8)? ?? fail .BadRow,
+            is_deleted_by_recipient: realm.rows.common.flag(row, 9)? ?? fail .BadRow,
+            created_at: realm.rows.common.ms(row, 10)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: FriendMail) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.sender_id.clone()))
+        values.push(.Some(me.recipient_id.clone()))
+        values.push(.Some(me.subject.clone()))
+        values.push(.Some(me.body.clone()))
+        values.push(.Some("${me.gold_cost}"))
+        values.push(.Some(if me.is_system { "t" } else { "f" }))
+        values.push(.Some(if me.is_read { "t" } else { "f" }))
+        values.push(.Some(if me.is_deleted_by_sender { "t" } else { "f" }))
+        values.push(.Some(if me.is_deleted_by_recipient { "t" } else { "f" }))
+        values.push(.Some("${me.created_at}"))
+        values
+    }
+}

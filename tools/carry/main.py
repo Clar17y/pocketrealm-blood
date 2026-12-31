@@ -1,9 +1,9 @@
 """Carries Rattle's rules over to Blood.
 
-    python -B tools/carry/main.py --rattle C:/dev/PocketRealm-Rattle/public --out server/src [NAMESPACE...]
+    python -B tools/carry/main.py [--rattle C:/dev/PocketRealm-Rattle/public] [--out server/src/carried] [NAMESPACE...]
 
-Without names every module is written. Pieces that need a person are listed and left out; the files in `by_hand` hold
-them, one file per namespace.
+Without names every module is written, and files of modules that no longer exist go away. Pieces that need a person are
+listed and left out; the files in `by_hand` hold them, one file per namespace.
 """
 
 import argparse
@@ -271,11 +271,30 @@ def named(space, names):
     return any(space == x or x.endswith("*") and space.startswith(x[:-1]) for x in names)
 
 
+def put_down(out, texts, names):
+    """Writes the files. It replaces or removes only what an earlier run has written."""
+    old = {os.path.join(path, x) for path, _, files in os.walk(out) for x in files}
+    for path in old:
+        if not read(path).startswith(NOTE):
+            raise SystemExit(f"{path} is no file of this program, so {out} is the wrong folder")
+    for space, text in texts.items():
+        if names and not named(space, names):
+            continue
+        path = os.path.join(out, file_of(space))
+        old.discard(path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf8", newline="\n") as f:
+            f.write(NOTE + f"namespace {space}\n\n" + text)
+    if not names:
+        for path in old:
+            os.remove(path)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--rattle", default="C:/dev/PocketRealm-Rattle/public")
     ap.add_argument("--made", default=os.path.join(HERE, "../../deps/made"))
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out", default=os.path.join(SERVER, "carried"))
     ap.add_argument("--list", help="a file for the pieces that need a person")
     ap.add_argument("--stubs", action="store_true", help="write the heads of those pieces, for a look at everything else")
     ap.add_argument("--notes", help="a file in which a run leaves for the next one what it found out")
@@ -297,13 +316,7 @@ def main():
     t = time.time()
     writer, texts, stuck, _ = write_all(world, mods, a.stubs, a.notes)
     texts[ROOT + ".app.statements"] = statements(os.path.join(a.rattle, STATEMENTS))
-    for space, text in texts.items():
-        if a.names and not named(space, a.names):
-            continue
-        path = os.path.join(a.out, file_of(space))
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf8", newline="\n") as f:
-            f.write(NOTE + f"namespace {space}\n\n" + text)
+    put_down(os.path.abspath(a.out), texts, a.names)
     print(f"wrote {len(texts)} files in {time.time() - t:.0f} s, {len(stuck)} pieces left for a person")
     rows = [f"{s[0]} {s[1]} {s[2].replace(chr(92), '/').split('/public/')[-1]} | {s[3]}" for s in stuck]
     for here, fn, name, other in sorted(set(writer.renamed)):

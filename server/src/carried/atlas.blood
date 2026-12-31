@@ -1,0 +1,261 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.atlas
+
+const MILLBROOK: u32 = 0
+const FOREST_EDGE: u32 = 1
+const DEEP_FOREST: u32 = 2
+const CAVE_ENTRANCE: u32 = 3
+const ANCIENT_GROVE: u32 = 4
+const DEEP_MINES: u32 = 5
+const WHISPERING_PLAINS: u32 = 6
+const THORNWALL: u32 = 7
+const HAUNTED_MARSH: u32 = 8
+const CRYSTAL_CAVERNS: u32 = 9
+const SUNKEN_RUINS: u32 = 10
+const ZONE_COUNT: u32 = 11
+const NO_RETURN: u32 = 11
+const START_KNOWN: u32 = 3
+const ALL_KNOWN: u32 = 2047
+
+fn town(id: u32) -> bool { id == MILLBROOK || id == THORNWALL }
+
+fn name(id: u32) -> str {
+    match id {
+        0 => "Millbrook"
+        1 => "Forest Edge"
+        2 => "Deep Forest"
+        3 => "Cave Entrance"
+        4 => "Ancient Grove"
+        5 => "Deep Mines"
+        6 => "Whispering Plains"
+        7 => "Thornwall"
+        8 => "Haunted Marsh"
+        9 => "Crystal Caverns"
+        10 => "Sunken Ruins"
+        _ => ""
+    }
+}
+
+fn description(id: u32) -> str {
+    match id {
+        0 => "A peaceful town nestled at the forest edge. Crafters and merchants ply their trade here."
+        1 => "A bright woodland border with gentle paths. Creatures stir among the undergrowth."
+        2 => "Dense and shadowed. Predators stalk between the ancient trees."
+        3 => "A yawning cavern mouth. Strange sounds echo from within."
+        4 => "A sacred woodland where spirits dwell among towering trees."
+        5 => "Abandoned mine shafts descending into darkness. Something lurks below."
+        6 => "Vast grasslands where the wind carries distant cries."
+        7 => "A fortified frontier settlement. Advanced crafting facilities line the main road."
+        8 => "Fetid swampland shrouded in mist. The dead do not rest here."
+        9 => "Glittering underground chambers pulsing with arcane energy."
+        10 => "Ancient ruins half-submerged in brackish water. Unspeakable things dwell in the depths."
+        _ => ""
+    }
+}
+
+fn max_crafting_level(id: u32) -> Option<u32> { if id == MILLBROOK { .Some(20) } else { .None } }
+
+// Difficulty, travel cost, turns to complete, exit chance in ten-millionths.
+fn stats(id: u32) -> (u32, u32, u32, u32) {
+    match id {
+        1 => (1, 50, 30_000, 1000)
+        2 | 3 => (2, 150, 45_000, 330)
+        4 | 5 => (3, 300, 60_000, 0)
+        6 => (3, 250, 60_000, 130)
+        8 => (4, 400, 80_000, 67)
+        9 => (4, 400, 80_000, 0)
+        10 => (5, 600, 100_000, 0)
+        _ => (0, 0, 0, 0)
+    }
+}
+
+fn difficulty(id: u32) -> u32 { stats(id).0 }
+
+fn cost(id: u32) -> u32 { stats(id).1 }
+
+fn turns_to_explore(id: u32) -> u32 { stats(id).2 }
+
+// Each non-root zone has exactly one incoming forward link in this seed.
+fn parent(id: u32) -> (u32, u32) {
+    match id {
+        1 => (0, 0)
+        2 => (1, 40)
+        3 => (1, 60)
+        4 => (2, 50)
+        5 => (3, 60)
+        6 => (2, 70)
+        7 => (6, 50)
+        8 => (7, 40)
+        9 => (7, 60)
+        10 => (8, 70)
+        _ => (NO_RETURN, 0)
+    }
+}
+
+fn threshold(origin: u32, target: u32) -> Option<u32> {
+    if origin >= ZONE_COUNT || target >= ZONE_COUNT { return .None }
+    let (r#from, gate) = parent(target)
+    if r#from == origin { .Some(gate) } else if parent(origin).0 == target { .Some(0) } else { .None }
+}
+
+fn bit(id: u32) -> u32 { if id < ZONE_COUNT { 1u32 << id } else { 0 } }
+
+fn known(mask: u32, id: u32) -> bool { mask & bit(id) != 0 }
+
+fn neighbors(id: u32) -> u32 {
+    let mask: u32 = 0
+    for target in 0..ZONE_COUNT { if threshold(id, target).is_some() { mask = mask | bit(target) } }
+    mask
+}
+
+/// A path back to the starter must exist for every discovery. Finding
+/// Thornwall and visiting it are distinct. Its two grants occur together.
+fn valid_known(mask: u32) -> bool {
+    if mask < START_KNOWN || mask > ALL_KNOWN || mask & START_KNOWN != START_KNOWN { return false }
+    for id in 2..ZONE_COUNT { if known(mask, id) && !known(mask, parent(id).0) { return false } }
+    known(mask, HAUNTED_MARSH) == known(mask, CRYSTAL_CAVERNS)
+}
+
+fn reveal_town(mask: u32, id: u32) -> u32 { if town(id) { mask | bit(id) | neighbors(id) } else { mask } }
+
+@derive(Copy, Eq)
+struct Position { zone: u32, previous: u32, home: u32, known: u32 }
+
+fn start() -> Position { Position { zone: MILLBROOK, previous: NO_RETURN, home: MILLBROOK, known: START_KNOWN } }
+
+/// A scroll brings a character to any known zone and leaves its home alone.
+fn possible(p: Position) -> bool {
+    valid_known(p.known) && known(p.known, p.zone) && town(p.home) && reveal_town(p.known, p.home) == p.known && (p.previous == NO_RETURN || known(p.known, p.previous) && threshold(p.zone, p.previous).is_some())
+}
+
+/// Whoever only walks is at home in every town where they arrive.
+fn valid(p: Position) -> bool {
+    possible(p) && (!town(p.zone) || p.zone == p.home) && (p.previous == NO_RETURN || !town(p.previous) || p.previous == p.home)
+}
+
+@derive(Copy, Eq)
+struct Plan {
+    fare: u32,
+    breadcrumb: bool,
+    ambush_turns: u32,
+    arrival: Position,
+    departure: Position,
+}
+
+fn fare(from_town: bool, returning: bool, origin: u32, target: u32) -> u32 { if returning { 0 } else if from_town { target } else { origin } }
+
+fn arrive(p: Position, target: u32) -> Position {
+    let home: u32 = if town(target) { target } else { p.home }
+    Position { zone: target, previous: p.zone, home, known: reveal_town(p.known, target) }
+}
+
+/// Check the snapshot before payment. Commit arrival only after all
+/// ambushes succeed. A free return needs neither payment nor draws.
+fn plan(p: Position, target: u32, can_act: bool, available: u32) -> Plan fails { realm.carry.Why } {
+    if !valid(p) { fail realm.carry.Why { text: "INVALID_STATE" } }
+    plan_moved(p, target, can_act, available)?
+}
+
+/// The same from where a scroll may have brought the character.
+fn plan_moved(p: Position, target: u32, can_act: bool, available: u32) -> Plan fails { realm.carry.Why } {
+    if !possible(p) { fail realm.carry.Why { text: "INVALID_STATE" } }
+    if target >= ZONE_COUNT { fail realm.carry.Why { text: "INVALID_ZONE" } }
+    if p.zone == target { fail realm.carry.Why { text: "ALREADY_IN_ZONE" } }
+    if !can_act { fail realm.carry.Why { text: "IS_RECOVERING" } }
+    if !known(p.known, target) { fail realm.carry.Why { text: "ZONE_NOT_DISCOVERED" } }
+    if threshold(p.zone, target).is_none() { fail realm.carry.Why { text: "NO_CONNECTION" } }
+    let breadcrumb = target == p.previous
+    let safe = town(p.zone)
+    let price = fare(safe, breadcrumb, cost(p.zone), cost(target))
+    if available < price { fail realm.carry.Why { text: "INSUFFICIENT_TURNS" } }
+    let ambush_turns: u32 = if safe { 0 } else { price }
+    Plan { fare: price, breadcrumb, ambush_turns, arrival: arrive(p, target), departure: p }
+}
+
+fn respawn(p: Position) -> Position {
+    Position { zone: p.home, previous: NO_RETURN, home: p.home, known: reveal_town(p.known, p.home) }
+}
+
+fn refund(price: u32, turn: u32) -> u32 { price - turn }
+
+/// Return the replacement position and unused turns. The caller also
+/// enters recovery on knockout and retains all earlier combat rewards.
+fn defeat(trip: Plan, turn: u32, knockout: bool) -> (Position, u32) fails { realm.carry.Why } {
+    if turn == 0 || turn > trip.ambush_turns || trip.ambush_turns != trip.fare {
+        fail realm.carry.Why { text: "INVALID_TURN" }
+    }
+    let p: Position = if knockout { respawn(trip.departure) } else { trip.departure }
+    (p, refund(trip.fare, turn))
+}
+
+fn fp(n: u32) -> f64 { n.to_f64() }
+
+fn percent(id: u32, progress: u32) -> f64 {
+    let full = turns_to_explore(id)
+    if full == 0 { fp(100) } else {
+        fp(std.num.min(progress, full)) / fp(full) * fp(100)
+    }
+}
+
+/// Zero means that the seed has no exit chance for this location.
+fn base_chance(id: u32) -> f64 { fp(stats(id).3) / fp(10_000_000) }
+
+/// Pass this base and percent separately to traversal::simulate. A
+/// hidden but still locked neighbor keeps the one-shot draw active.
+fn exit_base(id: u32, mask: u32) -> f64 {
+    let adjacent = neighbors(id)
+    if !valid_known(mask) || !known(mask, id) || mask & adjacent == adjacent {
+        fp(0)
+    } else {
+        base_chance(id)
+    }
+}
+
+fn exit_chance(id: u32, progress: u32, mask: u32) -> f64 {
+    let base = exit_base(id, mask)
+    realm.exploration.rates(0, fp(1), fp(1), fp(1), 0, fp(0), base, percent(id, progress)).exit
+}
+
+/// Eligible destination bits at departure. All seeded thresholds are
+/// integral percentages and each zone length is divisible by 100.
+fn eligible(id: u32, progress: u32, mask: u32) -> u32 {
+    if !valid_known(mask) || !known(mask, id) || town(id) { return 0 }
+    // A valid discovery set already contains the reverse link.
+    let unit = turns_to_explore(id) / 100
+    let choices: u32 = 0
+    for target in 1..ZONE_COUNT {
+        let (origin, gate) = parent(target)
+        if origin == id && !known(mask, target) && progress >= unit * gate {
+            choices = choices | bit(target)
+        }
+    }
+    choices
+}
+
+/// Resolve one zone_exit outcome with the live seed *after* tape generation
+/// and earlier outcomes. Seed index order equals connection order per origin.
+/// Even a single eligible destination consumes one selection draw.
+fn exit(id: u32, progress: u32, mask: u32, seed: u32) -> (u32, u32) {
+    let choices = eligible(id, progress, mask)
+    if choices == 0 { return (mask, seed) }
+    let word = realm.wilds.next(seed)
+    // No zone has more than two forward links. Both have equal weight.
+    let first: u32 = 0
+    for target in 0..ZONE_COUNT {
+        if known(choices, target) {
+            if first != 0 {
+                let hit: u32 = if realm.wilds.roll(0, 1, word) == 0 { first } else { bit(target) }
+                return (mask | hit, word)
+            }
+            first = bit(target)
+        }
+    }
+    (mask | first, word)
+}
+
+/// Use the actual progress after settlement, even on early termination.
+/// Completing a zone grants every remaining exit without further draws.
+fn finish_exits(id: u32, before: u32, after: u32, mask: u32) -> u32 {
+    let full = turns_to_explore(id)
+    if before < full && full <= after { mask | eligible(id, after, mask) } else { mask }
+}

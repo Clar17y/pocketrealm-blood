@@ -1,0 +1,563 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.app.entry
+
+enum Dispatch {
+    Say(realm.works.Done),
+    Reply(realm.door.Answer),
+    Busy(realm.works.Failure),
+    Password(realm.parts.entry.Request),
+    Payment(realm.app.payments.Payment),
+    Confirm(realm.shared.champion.Delivery, realm.shared.champion.Status),
+    Do(realm.acts.Act, Option<u32>),
+    Rounds(realm.parts.rounds.clock.CatchUp, realm.acts.Act),
+    /// The answer comes before the work, so that not even its time tells what the work has found.
+    Later(realm.acts.Act, realm.works.Done),
+    Lookup(Lookup, Admission),
+}
+
+fn Dispatch.prepared(move request: realm.parts.entry.Request) -> Dispatch {
+    if request.known() is .Some(done) { return .Later(.EntryRequest(move request), done.clone()) }
+    let catch_up = request.catch_up()
+    .Do(.EntryRequest(move request), catch_up)
+}
+
+struct Visit { player: str, now: u64 }
+
+fn Visit.players(me: Visit) -> Vec<str> { [me.player.clone()] }
+
+// It can happen twice without harm, so it needs no receipt.
+fn Visit.mode(me: Visit) -> realm.works.Mode { .One }
+
+fn Visit.seed(me: Visit) -> u32 { 0 }
+
+fn Visit.run(me: Visit, mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "UPDATE players SET last_active_at = greatest(last_active_at, TIMESTAMP 'epoch' + $2::bigint * INTERVAL '1 ms') WHERE id = $1::text",
+        [.Some(me.player.clone()), .Some("${me.now}")],
+    )?
+    realm.works.Done {
+        status: if rows.rows_affected() == .Some(1) { 204 } else { 404 }, ..realm.works.Done.default(),
+    }
+}
+
+enum Lookup { Season(str), Admin(str) }
+
+fn Lookup.players(me: Lookup) -> Vec<str> { [] }
+
+fn Lookup.mode(me: Lookup) -> realm.works.Mode { .One }
+
+fn Lookup.seed(me: Lookup) -> u32 { 0 }
+
+fn Lookup.run(me: Lookup, mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let status: u16 = match me {
+        .Admin(account) => {
+            let rows = tx.ask("SELECT role FROM accounts WHERE id = $1::text", [.Some(account.clone())])?
+            if (match rows.get(0) {
+                .Some(row) => match (try row.get_text(0)).ok() ?? .None {
+                    .Some(x) => Option<str>.Some(x.to_owned())
+                    .None => Option<str>.None
+                }
+                .None => Option<str>.None
+            }) == .Some("admin") { 200 } else { 403 }
+        }
+        .Season(id) => {
+            let rows = tx.ask("SELECT status FROM seasons WHERE id = $1::text", [.Some(id.clone())])?
+            match (match rows.get(0) {
+                .Some(row) => match (try row.get_text(0)).ok() ?? .None {
+                    .Some(it) => Option<str>.Some(it.to_owned())
+                    .None => Option<str>.None
+                }
+                .None => Option<str>.None
+            }) {
+                .Some("active") => 200
+                .Some("ended" | "ending") => 403
+                _ => 503
+            }
+        }
+    }
+    realm.works.Done { status, ..realm.works.Done.default() }
+}
+
+struct Admission {
+    since: realm.carry.Instant,
+    trace: realm.app.log.Trace,
+    route: realm.api.routes.Route,
+    call: realm.api.Call,
+    claims: Option<realm.jwt.Claims>,
+    next: u64,
+    seed: u32,
+}
+
+fn decode(raw: str, form: bool) -> Option<str> {
+    let out: Vec<u8> = []
+    let items: Vec<u8> = [x for x in realm.carry.bytes(raw)]
+    let bytes = realm.carry.walk(move items)
+    while bytes.next() is .Some(b) {
+        out.push(match b {
+            '+' if form => ' '
+            '%' => {
+                let a = realm.carry.digit(realm.carry.char(bytes.next()?), 16)?
+                let b = realm.carry.digit(realm.carry.char(bytes.next()?), 16)?
+                ((a << 4) | b).to_u8()
+            }
+            _ => b
+        })
+    }
+    (try std.text.from_utf8_slice(out)).ok()
+}
+
+// The original keeps the raw text of a name or a value that it can't decode, except for the pluses.
+fn field(raw: str) -> str { decode(raw, true) ?? raw.replace("+", " ") }
+
+// Decode only captured segments, after matching. An escaped slash belongs to the parameter.
+fn address(move params: realm.json.Json) -> Option<realm.json.Json> {
+    if params is .Object(_) {
+        let .Object(fields) = std.mem.replace(mut params, .Null) else { assert false }
+        for (_, value) in mut fields {
+            if value is .Text(_) {
+                let .Text(raw) = std.mem.replace(mut value, .Null) else { assert false }
+                raw = decode(raw, false)?
+                value = .Text(move raw)
+            }
+        }
+        params = .Object(move fields)
+    }
+    .Some(move params)
+}
+
+fn method(method: realm.online.words.Method) -> Option<realm.api.routes.Method> {
+    match method {
+        .Get | .Head => .Some(.Get)
+        .Post => .Some(.Post)
+        .Patch => .Some(.Patch)
+        .Put => .Some(.Put)
+        .Delete => .Some(.Delete)
+        .Options => .None
+    }
+}
+
+// Express answers this one itself, with a policy of its own and no entity tag.
+fn missing(method: realm.online.words.Method, path: str) -> Dispatch {
+    let method = realm.app.log.verb(method)
+    let path = path.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+    let body = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Error</title>\n</head>\n<body>\n<pre>Cannot $method $path</pre>\n</body>\n</html>\n"
+    let headers: [(str, str); 2] = [("content-security-policy", "default-src 'none'"), ("content-type", "text/html; charset=utf-8")]
+    .Say(realm.works.Done {
+        status: 404, body: move body,
+        headers: [{
+            let name = headers[0].0
+            let value = headers[0].1
+            (name.clone(), value.clone())
+        }, {
+            let name = headers[1].0
+            let value = headers[1].1
+            (name.clone(), value.clone())
+        }],
+        ..realm.works.Done.default(),
+    })
+}
+
+fn internal() -> realm.api.Refusal { realm.api.refusal(500, "INTERNAL_ERROR", "Internal server error") }
+
+fn unavailable() -> realm.api.Refusal {
+    realm.api.refusal(
+        503, "SEASON_STATE_UNAVAILABLE", "Season state is temporarily unavailable. Please retry in a moment.",
+    )
+}
+
+fn signed_in(sender: realm.api.Sender) fails { realm.api.Refusal } {
+    match sender {
+        .Nobody => fail realm.api.refusal(401, "UNAUTHORIZED", "Missing or invalid authorization header")
+        .Unknown => fail realm.api.refusal(401, "INVALID_TOKEN", "Invalid or expired token")
+        _ => ()
+    }
+}
+
+fn health(path: str, stopping: bool, well: bool) -> Option<Dispatch> {
+    let (code, status): (u16, str) = match path {
+        "/health/live" => (200, "ok")
+        "/health/ready" if stopping => (503, "shutting_down")
+        "/health/ready" if !well => (503, "error")
+        "/health" if !well => (200, "degraded")
+        "/health" | "/health/ready" => (200, "ok")
+        _ => return .None
+    }
+    .Some(.Say(realm.parts.json(code, .Object([("status", .Text(status.clone()))]))))
+}
+
+// The player whose visit this is, and the number of the request. The rankings also take requests without a sign-in.
+fn visitor(a: Admission) -> Option<(str, str)> {
+    let counts = std.slice.any(a.route.guards, { guard => guard is .SignedIn }) || a.route.path.starts_with("/api/v1/leaderboard/")
+    match a.claims {
+        .Some(x) => if counts {
+            .Some((x.player.clone(), a.trace.id.clone()))
+        } else { .None }
+        .None => .None
+    }
+}
+
+/// Call it after the last request has its place on the board. It would wait for its own visit otherwise.
+fn Game.visit(mut me: Game, now: u64)
+    needs { realm.app.entry.Visits, realm.board.Board, realm.memory.Memory, std.sys.Clock, std.sys.Stdio } { if me.visitor.take() is .Some((player, id)) { me.touch(player, id, now) } }
+
+fn Game.spends(me: Game, request: realm.online.words.Request) -> bool { me.trial && request.method == .Post && request.path == "/api/v1/turns/spend" }
+
+/// The line of the table. The extra action of the trials borrows one.
+fn Game.find(
+    me: Game, request: realm.online.words.Request,
+) -> Option<(realm.api.routes.Route, realm.json.Json)> {
+    if me.spends(request) { return realm.api.routes.find(.Get, "/api/v1/turns") }
+    let path = request.path.strip_suffix("/") ?? request.path.clone()
+    if !me.stripe && (path == "/api/v1/premium/webhook/stripe" || path.starts_with("/api/v1/admin/premium/purchases/")) {
+        return .None
+    }
+    if me.bot.is_none() && path.starts_with("/api/v1/discord/") && (path != "/api/v1/discord/link" || request.method == .Delete) {
+        return .None
+    }
+    match method(request.method) {
+        .Some(m) => match realm.api.routes.find(m, path) {
+            .Some(x) => .Some(move x)
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+fn Game.resume(
+    mut me: Game, move admission: Admission, move result: Result<u16, realm.works.Failure>, now: u64,
+    mut door: realm.door.Door, ticket: realm.door.Ticket,
+) -> Dispatch needs { realm.memory.Memory, realm.push.Push, std.sys.Clock } fails { realm.parts.entry.Stop } {
+    // Also for somebody whom this check refuses.
+    me.visitor = visitor(admission)
+    let admin = realm.carry.at(admission.route.guards, admission.next.saturating_sub(1)) is .Some(.Admin)
+    let status: u16 = match move result {
+        .Ok(x) => x
+        .Err(failure) => {
+            fail realm.parts.entry.Stop { error: if admin { internal() } else { unavailable() }, failure: .Some(move failure) }
+        }
+    }
+    match (admin, status) {
+        // Only a current database grant may satisfy the second guard pass in routes::check.
+        (true, 200) => { admission.call.sender = .Admin }
+        (true, _) => {
+            fail realm.parts.entry.Stop.from_refusal(realm.api.refusal(403, "FORBIDDEN", "Admin access required"))
+        }
+        (false, 200) => ()
+        (false, 403) => {
+            fail realm.parts.entry.Stop.from_refusal(realm.api.refusal(403, "SEASON_ENDED", "This season has ended. Your character is frozen pending merge."))
+        }
+        (false, _) => fail realm.parts.entry.Stop.from_refusal(unavailable())
+    }
+    me.advance(move admission, now, mut door, ticket)?
+}
+
+fn Game.advance(
+    mut me: Game, move a: Admission, now: u64, mut door: realm.door.Door, ticket: realm.door.Ticket,
+) -> Dispatch needs { realm.memory.Memory, realm.push.Push, std.sys.Clock } fails { realm.parts.entry.Stop } {
+    let disabled = me.mail.is_none() && realm.parts.entry.links.needs_mail(a.route.path)
+    let visitor: Option<(str, str)> = match realm.app.entry.visitor(a) {
+        .Some(x) => if !disabled { .Some(move x) } else { .None }
+        .None => .None
+    }
+    let result = try me.walk(move a, now, mut door, ticket)
+    me.visitor = match move visitor {
+        .Some(it) => if !(result is .Ok(.Lookup(_, _))) { .Some(move it) } else { .None }
+        .None => .None
+    }
+    result?
+}
+
+fn Game.walk(
+    me: Game, move a: Admission, now: u64, mut door: realm.door.Door, ticket: realm.door.Ticket,
+) -> Dispatch needs { realm.memory.Memory, realm.push.Push, std.sys.Clock } fails { realm.parts.entry.Stop } {
+    // The original decodes an address behind the guards of the whole router and before those of the single route.
+    // Only these routers have another one than the sign-in.
+    let broken = a.call.address == .Null
+    let shared = std.slice.any(["/api/v1/admin/", "/api/v1/combat/", "/api/v1/pvp/", "/api/v1/quests/"], { router => a.route.path.starts_with(router) })
+    while realm.carry.at(a.route.guards, a.next) is .Some(guard) {
+        if broken && !shared && !(guard is .SignedIn) { break }
+        a.next = a.next.saturating_add(1)
+        match guard {
+            .Bot => ()
+            .SignedIn => try { signed_in(a.call.sender)? } catch { e => fail realm.parts.entry.Stop.from_refusal(move e) }
+            .Admin => {
+                let account = (try { a.claims.clone() ?? fail internal() } catch { e => fail realm.parts.entry.Stop.from_refusal(move e) }).account.clone()
+                return .Lookup(.Admin(move account), move a)
+            }
+            .Season => if (match a.claims {
+                .Some(c) => match c.season.clone() {
+                    .Some(id) => if !id.is_empty() { Option<str>.Some(move id) } else { Option<str>.None }
+                    .None => Option<str>.None
+                }
+                .None => Option<str>.None
+            }) is .Some(id) { return .Lookup(.Season(id.clone()), move a) }
+            .Limit(rule) => if door.limit(ticket, rule.name, rule.most, rule.seconds, rule.message) is .Some(answer) {
+                return .Reply(answer.clone())
+            }
+        }
+    }
+    if broken { fail realm.parts.entry.Stop.from_refusal(internal()) }
+    let input: realm.api.input.Input = try { realm.api.routes.check(a.route, a.call)? } catch { e => fail realm.parts.entry.Stop.from_refusal(move e) }
+    if input is .DiscordAck { delivered_ids, failed_ids } {
+        if delivered_ids.is_empty() && failed_ids.is_empty() {
+            return .Say(
+                realm.parts.json(200, .Object([("result", .Object([("delivered", .Number(0.0)), ("failed", .Number(0.0))]))])),
+            )
+        }
+    }
+    if a.route.path == "/api/v1/guild/:id/log" && input is .Refused(error) {
+        let .Some(.Text(guild)) = a.call.address.get("id") else { fail realm.parts.entry.Stop.from_refusal(internal()) }
+        let guild = guild.clone()
+        let sender: realm.jwt.Claims = try { a.claims.clone() ?? fail internal() } catch { e => fail realm.parts.entry.Stop.from_refusal(move e) }
+        return .Do(realm.parts.hall.refused_log(sender, guild, error, a.trace.id, a.seed), .None)
+    }
+    if me.checkout && a.route.path is "/api/v1/premium/checkout" | "/api/v1/premium/confirm" {
+        let player = (try { move a.claims ?? fail internal() } catch { e => fail realm.parts.entry.Stop.from_refusal(move e) }).player.clone()
+        let session: Option<str> = match move input {
+            .Confirm { session_id } => .Some(move session_id)
+            .Empty => .None
+            _ => fail realm.parts.entry.Stop.from_refusal(internal())
+        }
+        return .Payment(realm.app.payments.Payment {
+            player: move player, session: move session, request: move a.trace.id, seed: a.seed,
+        })
+    }
+    if realm.parts.entry.handles(a.route) {
+        let scratch = try { realm.parts.entry.route(a.route, move input, move a.claims, move a.trace.id, a.seed, me.secret, now, me.ttl)? } catch { e => fail realm.parts.entry.Stop.from_refusal(move e) }
+        let request: realm.parts.entry.Request = try { scratch.with_mail(me.mail.clone())? } catch { e => fail realm.parts.entry.Stop.from_refusal(move e) }
+        return if request.password() { .Password(move request) } else { Dispatch.prepared(move request) }
+    }
+    if realm.parts.office.handles(a.route) {
+        if (try { realm.parts.office.route_since(a.route, input, a.claims, a.trace.id, a.seed, a.since)? } catch { e => fail realm.parts.entry.Stop.from_refusal(move e) }) is .Some(act) {
+            return .Do(act.clone(), .None)
+        }
+    }
+    let act: realm.acts.Act = try { action(a.route, move input, a.claims, a.trace.id, a.seed)? } catch { e => fail realm.parts.entry.Stop.from_refusal(move e) }
+    if (match a.claims {
+        .Some(who) => match realm.parts.rounds.clock.CatchUp.for_page(a.route.path, who.player, a.seed) {
+            .Some(x) => Option<realm.parts.rounds.clock.CatchUp>.Some(move x)
+            .None => Option<realm.parts.rounds.clock.CatchUp>.None
+        }
+        .None => Option<realm.parts.rounds.clock.CatchUp>.None
+    }) is .Some(scan) { return .Rounds(scan.clone(), move act) }
+    .Do(move act, .None)
+}
+
+// By hand, from tools/carry/by_hand.
+
+// In place of Rattle's Part, PARTS, Visits, forget.
+
+struct Game {
+    mail: Option<realm.post.Mailbox>,
+    secret: Vec<u8>,
+    bot: Option<[u8; 32]>,
+    stripe: bool,
+    checkout: bool,
+    webhook: Option<str>,
+    ttl: realm.parts.entry.identity.Lifetimes,
+    stopping: bool,
+    /// Only for comparisons: all random numbers of a request follow from its ID.
+    fixed: bool,
+    trial: bool,
+    /// The player and the number of the last request.
+    visitor: Option<(str, str)>,
+}
+
+/// Where the random numbers of an action begin.
+fn seed(id: str, fixed: bool) -> Option<u32> needs { std.sys.Random } {
+    if fixed {
+        if id.len() < 8 { return .None }
+        let last: str = std.text.get_view(id, id.len() - 8, id.len()).cloned()?
+        return (try realm.carry.parse_u32_radix(last, 16)).ok()
+    }
+    match try realm.crypto.array_4() {
+        .Ok(bytes) => .Some(realm.carry.from_le_bytes_u32(bytes))
+        .Err(_) => .None
+    }
+}
+
+/// When each player was last here. A visit is written down at most once a minute.
+shareable service Visits {
+    /// False if this player's last visit is younger than that, or if nobody else fits in.
+    fn begin(player: str, now: u64) -> bool
+    /// This visit has not been saved. A later one stays.
+    fn forget(player: str, now: u64)
+}
+
+fn nobody() -> std.sync.Shared<std.sync.Mutex<std.Map<str, u64>>> { std.sync.Shared.new_mutex(std.Map.new<str, u64>()) }
+
+layer Visits.Live: Visits {
+    let last: std.sync.Shared<std.sync.Mutex<std.Map<str, u64>>> = nobody()
+
+    fn begin(player: str, now: u64) -> bool {
+        last.with_mutex({ mut seen =>
+            if seen.get_cloned_str(player) is .Some(when) && now.saturating_sub(when) < 60_000 { return false }
+            if seen.len() >= 65_536 {
+                let old: Vec<str> = []
+                seen.for_each({ who, when => if now.saturating_sub(when) >= 60_000 { old.push(who.clone()) } })
+                for who in old { let _ = seen.remove(who) }
+                if seen.len() >= 65_536 { return false }
+            }
+            seen.insert(player.clone(), now)
+            true
+        })
+    }
+
+    fn forget(player: str, now: u64) {
+        last.with_mutex({ mut seen => if seen.get_cloned_str(player) == .Some(now) { let _ = seen.remove(player) } })
+    }
+}
+
+fn query(raw: str) -> realm.json.Json {
+    let pairs: Vec<(str, realm.json.Json)> = []
+    let positions: realm.carry.TreeMap<str, u64> = realm.carry.TreeMap.new()
+    let seen: u64 = 0
+    for pair in std.text.split(raw, "&") {
+        if seen >= 1000 { break }
+        seen += 1
+        if pair.is_empty() { continue }
+        let (name, value) = realm.carry.split_once(pair, "=") ?? (pair.clone(), "")
+        let name = field(name)
+        // The original's reader drops both names.
+        if name.is_empty() || name == "__proto__" { continue }
+        let value: realm.json.Json = .Text(field(value))
+        if positions.get(name).cloned() is .Some(place) {
+            pairs[place].1 = match move std.mem.replace(mut pairs[place].1, .Null) {
+                .List(items) => {
+                    items.push(move value)
+                    .List(move items)
+                }
+                first => .List([move first, move value])
+            }
+        } else {
+            let _ = positions.insert(name.clone(), pairs.len())
+            pairs.push((move name, move value))
+        }
+    }
+    .Object(move pairs)
+}
+
+/// Every route has exactly one owner, and only that one sees the checked input.
+fn action(
+    route: realm.api.routes.Route, move input: realm.api.input.Input, claims: Option<realm.jwt.Claims>, id: str, seed: u32,
+) -> realm.acts.Act needs { realm.memory.Memory, std.sys.Clock } fails { realm.api.Refusal } {
+    let act: Option<realm.acts.Act> = if realm.parts.awards.handles(route) {
+        realm.parts.awards.route(route, input, claims, id, seed)?
+    } else if realm.parts.battle.handles(route) {
+        realm.parts.battle.route(route, input, claims, id, seed)?
+    } else if realm.parts.discord.handles(route) {
+        realm.parts.discord.route(route, input, claims, id, seed)?
+    } else if realm.parts.goods.handles(route) {
+        realm.parts.goods.route(route, input, claims, id, seed)?
+    } else if realm.parts.hall.handles(route) {
+        realm.parts.hall.route(route, input, claims, id, seed)?
+    } else if realm.parts.hero.handles(route) {
+        realm.parts.hero.route(route, input, claims, id, seed)?
+    } else if realm.parts.people.handles(route) {
+        realm.parts.people.route(route, input, claims, id, seed)?
+    } else if realm.parts.rounds.handles(route) {
+        realm.parts.rounds.route(route, input, claims, id, seed)?
+    } else if realm.parts.world.handles(route) {
+        realm.parts.world.route(route, input, claims, id, seed)?
+    } else { .None }
+    match move act {
+        .Some(act) => return act
+        .None => ()
+    }
+    // An owner that never looks at the state of a marked route leaves the wrong fields to us.
+    fail match move input {
+        .Refused(error) => move error
+        _ => realm.api.refusal(404, "NOT_FOUND", "Not found")
+    }
+}
+
+fn Game.touch(me: Game, player: str, id: str, now: u64)
+    needs { Visits, realm.board.Board, realm.memory.Memory, std.sys.Clock, std.sys.Stdio } {
+    if !Visits.begin(player, now) { return }
+    let trace = realm.app.log.Trace.background(id, "visit")
+    if !realm.board.put(.Visit(Visit { player: player.clone(), now }), .Visit { trace: trace.clone(), player: player.clone(), now }) {
+        trace.crowded()
+        Visits.forget(player, now)
+    }
+}
+
+fn refuse(status: u16, code: str, message: str) -> realm.parts.entry.Stop {
+    realm.parts.entry.Stop.from_refusal(realm.api.refusal(status, code, message))
+}
+
+/// The word of Stripe about a payment. Its signature counts, not the sender.
+fn Game.receipt(me: Game, request: realm.online.words.Request, trace: realm.app.log.Trace, now: u64) -> Dispatch
+    needs { std.sys.Random } fails { realm.parts.entry.Stop } {
+    let signature = request.signature.clone() ?? ""
+    if signature.is_empty() { fail refuse(400, "STRIPE_SIGNATURE_MISSING", "Missing Stripe signature") }
+    if !me.checkout { fail refuse(503, "STRIPE_NOT_CONFIGURED", "Stripe is not configured") }
+    let .Some(secret) = me.webhook else { fail refuse(503, "STRIPE_WEBHOOK_NOT_CONFIGURED", "Stripe webhook is not configured") }
+    let raw: Vec<u8> = if request.json { request.body.clone() } else { [] }
+    let seed = seed(trace.id, me.fixed) ?? fail realm.parts.entry.Stop.from_refusal(internal())
+    let delivery = realm.shared.champion.webhook(realm.carry.bytes(secret), raw, signature, now, trace.id, seed) catch {
+        error => fail realm.parts.entry.Stop { error: error.refusal.clone(), failure: error.cause.clone() }
+    }
+    match move delivery {
+        .Some(delivery) => .Do(.Delivery(move delivery), .None)
+        .None => .Say(realm.shared.champion.received())
+    }
+}
+
+fn Game.route(
+    mut me: Game, request: realm.online.words.Request, move matched: Option<(realm.api.routes.Route, realm.json.Json)>,
+    trace: realm.app.log.Trace, now: u64, mut door: realm.door.Door, ticket: realm.door.Ticket, since: realm.carry.Instant,
+) -> Dispatch
+    needs { realm.board.Board, realm.memory.Memory, realm.push.Push, std.sys.Clock, std.sys.Random } fails { realm.parts.entry.Stop } {
+    let path: str = match matched {
+        .Some(found) => found.0.path.clone()
+        .None => ""
+    }
+    if path.starts_with("/health") {
+        let beat = realm.board.Board.beat() ?? std.u64.MAX
+        let well = realm.board.Board.connected() > 0 && beat < 3_000_000_000
+        match move health(path, me.stopping, well) {
+            .Some(answer) => return answer
+            .None => ()
+        }
+    }
+    if path == "/api/v1/premium/webhook/stripe" { return me.receipt(request, trace, now)? }
+    let body: realm.json.Json = if !request.json || request.body.is_empty() { .Object([]) } else {
+        match move realm.json.read(request.body) {
+            .Some(.Object(fields)) => .Object(move fields)
+            .Some(.List(items)) => .List(move items)
+            _ => fail realm.parts.entry.Stop.from_refusal(internal())
+        }
+    }
+    let .Some((route, params)) = move matched else { return missing(request.method, request.path) }
+    // An address that nobody can decode stays empty until `walk` refuses it.
+    let address = realm.app.entry.address(move params) ?? realm.json.Json.Null
+    let seed = seed(trace.id, me.fixed) ?? fail realm.parts.entry.Stop.from_refusal(internal())
+    let claims: Option<realm.jwt.Claims> = .None
+    let sender: realm.api.Sender = .Bot
+    if (route.guards.any({ guard => guard is .Bot })) {
+        let expected = me.bot ?? fail refuse(500, "BOT_AUTH_NOT_CONFIGURED", "Discord bot API key is not configured")
+        let provided = realm.carry.trim(request.bot_key.clone() ?? "")
+        if provided.is_empty() || !std.crypto.ct_eq(expected, realm.crypto.sha256(realm.carry.bytes(provided))) {
+            fail refuse(401, "BOT_UNAUTHORIZED", "Bot API key missing or invalid")
+        }
+    } else {
+        claims = match request.token {
+            .Some(raw) => realm.jwt.check(realm.carry.bytes(raw), now / 1000, me.secret)
+            .None => .None
+        }
+        sender = if claims.is_some() { .Player } else if request.token.is_some() { .Unknown } else { .Nobody }
+    }
+    let call = realm.api.Call { sender, address: move address, query: query(request.query), body: move body }
+    if me.spends(request) {
+        signed_in(sender) catch { error => fail realm.parts.entry.Stop.from_refusal(move error) }
+        let who = claims.clone() ?? fail realm.parts.entry.Stop.from_refusal(internal())
+        let act = realm.parts.hero.spend(call, who, trace.id, seed) catch { error => fail realm.parts.entry.Stop.from_refusal(move error) }
+        return .Do(move act, .None)
+    }
+    me.advance(
+        Admission { since, trace: trace.clone(), route: move route, call: move call, claims: move claims, next: 0, seed }, now,
+        mut door, ticket,
+    )?
+}

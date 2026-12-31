@@ -1,0 +1,370 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.app.settings
+
+const FEWEST_CONNECTIONS: u64 = 8
+const VERSION: str = "0.1.0"
+
+fn version() -> str needs { std.sys.Env, std.sys.Stdio } fails { realm.carry.Why } {
+    let text = read("APP_VERSION", "")?
+    let label = realm.carry.trim(text)
+    if label.is_empty() { return VERSION.clone() }
+    let out: str = ""
+    for c in label.chars() {
+        out.push_char(if realm.carry.char_is_control(c) { std.text.Char(' ') } else { c })
+    }
+    out
+}
+
+const KEYS: Vec<str> = [
+    "DISCORD_INTERNAL_API_KEY", "DISCORD_LINK_CODE_SECRET", "DISCORD_SUPPORT_TRIAGE_WEBHOOK_URL",
+    "POCKETREALM_WEB_BASE_URL", "PUBLIC_WEB_URL", "STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET",
+    "STRIPE_URL", "VAPID_PUBLIC_KEY", "VAPID_PRIVATE_KEY", "VAPID_SUBJECT", "RESEND_API_KEY", "EMAIL_FROM",
+    "APP_URL", "RESEND_URL", "SSL_CERT_FILE", "HOST", "PORT", "NODE_ENV", "TRUST_PROXY", "CORS_ORIGINS",
+    "CORS_ORIGIN", "DATABASE_URL", "ALLOW_INSECURE_DATABASE", "SHARED_WORLD", "REDIS_URL",
+    "ALLOW_INSECURE_REDIS", "JWT_SECRET", "WORKERS", "PASSWORD_THREADS", "CONNECTIONS", "PER_ADDRESS",
+    "PLACES", "LIVE_OPENINGS", "KEPT_STATEMENTS", "RANKING_SECONDS", "LOG_LEVEL", "APP_VERSION",
+    "ACCESS_TOKEN_TTL_MINUTES", "REFRESH_TOKEN_TTL_DAYS", "ONLINE_TRIAL", "REFERENCE_DEGRADED",
+    "REFERENCE_DRAINING",
+]
+
+// One missing, extra, replaced or transposed letter. Leave unrelated platform variables alone.
+fn close(a: str, b: str) -> bool {
+    let (a, b): (Vec<u8>, Vec<u8>) = if a.len() >= b.len() {
+        (realm.carry.list(realm.carry.bytes(a)), realm.carry.list(realm.carry.bytes(b)))
+    } else {
+        (realm.carry.list(realm.carry.bytes(b)), realm.carry.list(realm.carry.bytes(a)))
+    }
+    let common: u64 = 0
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let x = a[i]
+        let y = b[i]
+        if !(x == y) { break }
+        common += 1
+    }
+    let a = realm.carry.between(a, common, a.len()) ?? []
+    let b = realm.carry.between(b, common, b.len()) ?? []
+    a.is_empty() || realm.carry.between(a, 1, a.len()) == .Some(realm.carry.list(b)) || realm.carry.between(a, 1, a.len()) == realm.carry.between(b, 1, b.len()) || realm.carry.first(a).cloned() == realm.carry.at(b, 1).cloned() && realm.carry.at(a, 1).cloned() == realm.carry.first(b).cloned() && realm.carry.between(a, 2, a.len()) == realm.carry.between(b, 2, b.len())
+}
+
+fn number(key: str, r#default: str, low: u64, high: u64) -> u64
+    needs { std.sys.Env, std.sys.Stdio } fails { realm.carry.Why } {
+    let text = read(key, r#default)?
+    let number: Option<u64> = if (std.slice.all(realm.carry.bytes(text), { c => std.text.is_ascii_digit(c) })) {
+        (try realm.carry.parse_u64(text)).ok()
+    } else {
+        .None
+    }
+    match number {
+        .Some(n) => if n >= low && n <= high { n } else {
+            let most: str = if high == std.u64.MAX { "" } else { ", at most $high" }
+            fail realm.carry.Why { text: "$key needs a whole number, at least $low${most}." }
+        }
+        .None => {
+            let most: str = if high == std.u64.MAX { "" } else { ", at most $high" }
+            fail realm.carry.Why { text: "$key needs a whole number, at least $low${most}." }
+        }
+    }
+}
+
+/// The form in which a browser sends this origin. None stands for anything but HTTPS or a local page.
+fn sent(text: str) -> Option<str> {
+    let text = std.text.ascii_lower_str(text)
+    let (scheme, rest) = realm.carry.split_once(text, "://")?
+    let usual: u16 = match scheme {
+        "https" => 443
+        "http" => 80
+        _ => return .None
+    }
+    let (host, port): (str, u16) = match realm.carry.split_once(rest, ":") {
+        .Some((host, port)) => (host.clone(), (match (try realm.carry.parse_u16(port)).ok() {
+            .Some(p) => if p > 0 { Option<u16>.Some(p) } else { Option<u16>.None }
+            .None => Option<u16>.None
+        })?)
+        .None => (rest.clone(), usual)
+    }
+    if usual == 80 && !(host is "127.0.0.1" | "localhost") { return .None }
+    let valid: bool = for label in std.text.split(host, ".") {
+        if !((!label.is_empty() && !label.starts_with("-") && !label.ends_with("-") && std.slice.all(realm.carry.bytes(label), { c => std.text.is_ascii_alnum(c) || c == '-' }))) { break false }
+    } else { true }
+    if valid {
+        .Some(if port == usual { "$scheme://$host" } else { "$scheme://$host:$port" })
+    } else { .None }
+}
+
+/// The door compares whole texts. An origin that no browser sends would shut out the website.
+fn origin(text: str, problem: str) needs { std.sys.Stdio } fails { realm.carry.Why } {
+    let form = sent(text) ?? fail realm.carry.Why { text: problem.clone() }
+    if form == text { return }
+    realm.app.log.say("A browser writes this origin as $form")
+    fail realm.carry.Why { text: problem.clone() }
+}
+
+/// Return origin for checkout, mail and manual links.
+fn website() -> str needs { std.sys.Env, std.sys.Stdio } fails { realm.carry.Why } {
+    let text = read("APP_URL", "")?
+    origin(
+        text,
+        "APP_URL needs the origin of the website, such as https://play.example.org without a slash at the end.",
+    )?
+    text
+}
+
+fn database(
+    only: Option<str>, serving: bool,
+) -> realm.storage.client.address.Address needs { std.sys.Env, std.sys.Stdio } fails { realm.carry.Why } {
+    let form = "DATABASE_URL needs the form postgresql://USER:PASSWORD@HOST:PORT/DATABASE with no other options than sslmode (disable, require, verify-ca or verify-full), sslrootcert and channel_binding=prefer, each once. HOST has only letters, digits, dots and hyphens. Write special characters of the password as %XX."
+    let text = read("DATABASE_URL", "")?
+    let address = realm.storage.client.address.Address.read(text) ?? fail realm.carry.Why { text: form.clone() }
+    if only is .Some(name) {
+        if address.database != name || address.host != "127.0.0.1" {
+            fail realm.carry.Why { text: "This program doesn't work on a database of this name." }
+        }
+        return address
+    }
+    if address.port == 0 { fail realm.carry.Why { text: form.clone() } }
+    let options: str = match realm.carry.split_once(text, "?") {
+        .Some((_, query)) => query.clone()
+        .None => ""
+    }
+    for key in ["sslmode=", "sslrootcert=", "channel_binding="] {
+        let count: u64 = 0
+        for part in std.text.split(options, "&") { if part.starts_with(key) { count += 1 } }
+        if count > 1 { fail realm.carry.Why { text: form.clone() } }
+    }
+    let private = read("ALLOW_INSECURE_DATABASE", "0")?
+    if !(private is "0" | "1") {
+        fail realm.carry.Why { text: "ALLOW_INSECURE_DATABASE needs 0 or 1." }
+    }
+    let local_test = address.database == "pocketrealm_parity" && address.host == "127.0.0.1"
+    if address.password.is_empty() && !(local_test && private == "1") {
+        fail realm.carry.Why { text: "DATABASE_URL needs a password." }
+    }
+    if !address.secure && private != "1" && !(serving && fixture(address)) {
+        fail realm.carry.Why { text: "DATABASE_URL requires TLS. Only on a private network set ALLOW_INSECURE_DATABASE=1." }
+    }
+    address
+}
+
+/// Services use these values only at startup. No secrets in diagnostics.
+struct Outside {
+    bot: Option<[u8; 32]>,
+    link_secret: Option<str>,
+    triage: Option<str>,
+    web: str,
+    vapid: Option<(str, str, str)>,
+    push_reach: realm.https.Reach,
+    key: Option<str>,
+    webhook: Option<str>,
+    stripe_url: str,
+    app: str,
+}
+
+fn optional(name: str) -> Option<str> needs { std.sys.Env, std.sys.Stdio } fails { realm.carry.Why } {
+    let text = read(name, "")?
+    if !realm.carry.trim(text).is_empty() { .Some(move text) } else { .None }
+}
+
+fn stripe_secret(name: str) -> Option<str> needs { std.sys.Env, std.sys.Stdio } fails { realm.carry.Why } {
+    let text = optional(name)?
+    if text is .Some(s) && !realm.online.https.pure.line(s) {
+        fail realm.carry.Why { text: "$name needs a single visible token." }
+    }
+    text
+}
+
+fn discord_secret(name: str) -> Option<str> needs { std.sys.Env, std.sys.Stdio } fails { realm.carry.Why } {
+    let text: Option<str> = match optional(name)? {
+        .Some(text) => .Some(realm.carry.trim(text))
+        .None => .None
+    }
+    if (match text {
+        .Some(s) => {
+            let count: u64 = 0
+            for x in s.chars() { count += 1 }
+            count < 32
+        }
+        .None => false
+    }) { fail realm.carry.Why { text: "$name needs at least 32 characters." } }
+    text
+}
+
+fn url(name: str, website: bool) -> Option<str>
+    needs { std.sys.Env, std.sys.Stdio } fails { realm.carry.Why } {
+    let text: str = if name == "DISCORD_SUPPORT_TRIAGE_WEBHOOK_URL" {
+        let raw = read(name, "")?
+        let trimmed = realm.api.text.trimmed(raw)
+        if trimmed.is_empty() { return .None }
+        trimmed.clone()
+    } else {
+        let .Some(text) = optional(name)? else { return .None }
+        text
+    }
+    if !realm.https.valid_url(text) && !(website && sent(text).is_some()) {
+        fail realm.carry.Why { text: "$name needs a valid HTTPS URL." }
+    }
+    .Some(move text)
+}
+
+// By hand, from tools/carry/by_hand.
+
+struct Config {
+    address: realm.storage.client.address.Address,
+    /// The Redis of the world. All of its servers use the same one.
+    shared: realm.link.address.Address,
+    host: std.sys.IpAddr,
+    port: u16,
+    secret: str,
+    outside: Outside,
+    workers: u64,
+    places: u64,
+    kept: u64,
+    each: u64,
+    connections: u64,
+    hashes: u64,
+    rankings: u64,
+    ttl: realm.parts.entry.identity.Lifetimes,
+    trial: bool,
+}
+
+fn names() needs { std.sys.Env, std.sys.Stdio } fails { realm.carry.Why } {
+    for entry in std.sys.Env.vars_bytes() {
+        let .Ok(name) = try std.text.from_utf8_slice(entry.key) else { continue }
+        if KEYS.contains(name) || name.len() > 64 || !std.text.is_ascii(name) { continue }
+        let upper = std.text.ascii_upper_str(name)
+        let ours: Vec<str> = ["JWT_", "CORS_", "ONLINE_", "TRUST_PROXY", "ALLOW_INSECURE_"]
+        if (KEYS.any({ key => close(upper, key) }) || ours.any({ key => upper.starts_with(key) })) {
+            if (std.slice.all(realm.carry.bytes(upper), { c => std.text.is_ascii_alnum(c) || c == '_' })) { realm.app.log.say(name) }
+            fail realm.carry.Why { text: "Unknown server setting." }
+        }
+    }
+}
+
+fn read(key: str, r#default: str) -> str needs { std.sys.Env, std.sys.Stdio } fails { realm.carry.Why } {
+    if std.sys.Env.var(key) is .Some(value) { return value.clone() }
+    if std.sys.Env.var_bytes(key).is_none() { return r#default.clone() }
+    realm.app.log.say(key)
+    fail realm.carry.Why { text: "This setting is not text." }
+}
+
+/// Whether the environment says exactly this.
+fn says(key: str, value: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(key) {
+        .Some(text) => text == value
+        .None => false
+    }
+}
+
+/// The Redis of the world. This server always shares its world, so it can't do without one. Only in the lab there is a
+/// Redis on the same machine without encryption that nobody has to permit.
+fn shared(lab: bool) -> realm.link.address.Address needs { std.sys.Env, std.sys.Stdio } fails { realm.carry.Why } {
+    if read("SHARED_WORLD", "1")? != "1" {
+        fail realm.carry.Why { text: "This server always shares its world through Redis. Leave SHARED_WORLD out or set it to 1." }
+    }
+    let address = realm.link.address.Address.read(read("REDIS_URL", "")?) ?? fail realm.carry.Why {
+        text: "REDIS_URL needs the form rediss://:PASSWORD@HOST:PORT with no user but default and no database but 0. HOST has only letters, digits, dots and hyphens. Write special characters of the password as %XX."
+    }
+    let private = read("ALLOW_INSECURE_REDIS", "0")?
+    if !(private is "0" | "1") { fail realm.carry.Why { text: "ALLOW_INSECURE_REDIS needs 0 or 1." } }
+    if !address.secure && private != "1" && !(lab && address.host == "127.0.0.1") {
+        fail realm.carry.Why {
+            text: "REDIS_URL requires TLS, so it begins with rediss://. Only on a private network set ALLOW_INSECURE_REDIS=1."
+        }
+    }
+    address
+}
+
+// The lab supplies the disposable database and asks the kernel for a free loopback port.
+fn fixture(address: realm.storage.client.address.Address) -> bool needs { std.sys.Env } {
+    address.database == "pocketrealm_parity" && address.host == "127.0.0.1"
+        && (says("ONLINE_TRIAL", "1") || std.sys.Env.var_bytes("NODE_ENV").is_none()) && says("PORT", "0")
+        && (std.sys.Env.var_bytes("HOST").is_none() || says("HOST", "127.0.0.1"))
+}
+
+fn load(only: Option<str>) -> Config needs { std.sys.Env, std.sys.Stdio } fails { realm.carry.Why } {
+    names()?
+    let address = database(only, true)?
+    let lab = fixture(address) || only.is_some()
+    let shared = shared(lab)?
+    let secret = read("JWT_SECRET", "")?
+    if realm.carry.trim(secret).char_count() < 32 { fail realm.carry.Why { text: "JWT_SECRET needs at least 32 characters." } }
+    let host = std.sys.IpAddr.parse(read("HOST", "127.0.0.1")?) ??
+        fail realm.carry.Why { text: "HOST needs an IP address, such as 0.0.0.0 in a container." }
+    let port = number("PORT", "4000", if lab { 0 } else { 1 }, 65_535)?.to_u16()
+    let trial: bool = match read("ONLINE_TRIAL", "0")? {
+        "0" => false
+        "1" if lab => true
+        _ => fail realm.carry.Why { text: "ONLINE_TRIAL is only for tests." }
+    }
+    let minutes = read("ACCESS_TOKEN_TTL_MINUTES", "15")?
+    let days = read("REFRESH_TOKEN_TTL_DAYS", "30")?
+    if !lab { production()? }
+    let _ = number("LIVE_OPENINGS", "10", 1, 4_294_967_295)?
+    let outside = Outside.load(only.is_some())?
+    Config {
+        address: move address, shared: move shared, host, port, secret: move secret, trial, outside: move outside,
+        workers: number("WORKERS", "8", 1, 256)?,
+        hashes: number("PASSWORD_THREADS", "2", 1, 64)?,
+        connections: number("CONNECTIONS", "4096", FEWEST_CONNECTIONS, 1_000_000)?,
+        each: number("PER_ADDRESS", "256", 1, std.u64.MAX)?,
+        places: number("PLACES", "2048", 1, std.u64.MAX)?,
+        kept: number("KEPT_STATEMENTS", "512", 0, std.u64.MAX)?,
+        rankings: number("RANKING_SECONDS", "60", 0, 900)?,
+        ttl: realm.parts.entry.identity.Lifetimes.new(minutes, days),
+    }
+}
+
+/// What only a server for real players needs.
+fn production() needs { std.sys.Env, std.sys.Stdio } fails { realm.carry.Why } {
+    if read("NODE_ENV", "")? != "production" { fail realm.carry.Why { text: "Set NODE_ENV to production." } }
+    if (try number("TRUST_PROXY", "", 1, 8)).is_err() {
+        fail realm.carry.Why {
+            text: "TRUST_PROXY needs the number of trusted proxies in a row, usually 1, at most 8. Let each of them take connections only from the one before it, and the server only from the last one."
+        }
+    }
+    let cors = read("CORS_ORIGINS", read("CORS_ORIGIN", "")?)?
+    for text in std.text.split(cors, ",") {
+        origin(realm.carry.trim(text), "CORS_ORIGINS needs HTTPS origins or local loopback origins, as a browser sends them.")?
+    }
+    let mail = !read("RESEND_API_KEY", "")?.is_empty()
+    if mail || optional("STRIPE_SECRET_KEY")?.is_some() { let _ = website()? }
+    if mail && realm.carry.trim(read("EMAIL_FROM", realm.online.mail.pure.FROM)?).is_empty() {
+        fail realm.carry.Why { text: "EMAIL_FROM needs the sender of the letters." }
+    }
+    let _ = number("ACCESS_TOKEN_TTL_MINUTES", "15", 1, 143_999_999_999)?
+    let _ = number("REFRESH_TOKEN_TTL_DAYS", "30", 1, 99_999_999)?
+}
+
+fn Outside.load(comparison: bool) -> Outside needs { std.sys.Env, std.sys.Stdio } fails { realm.carry.Why } {
+    let discord = discord_secret("DISCORD_INTERNAL_API_KEY")?
+    let bot: Option<[u8; 32]> = match discord {
+        .Some(key) => .Some(realm.crypto.sha256(realm.carry.bytes(key)))
+        .None => .None
+    }
+    let link_secret = discord_secret("DISCORD_LINK_CODE_SECRET")?
+    if link_secret.is_none() { link_secret = move discord }
+    let triage = url("DISCORD_SUPPORT_TRIAGE_WEBHOOK_URL", false)?
+    let own = url("POCKETREALM_WEB_BASE_URL", true)?
+    let public_ = url("PUBLIC_WEB_URL", true)?
+    let web = own ?? public_ ?? realm.online.mail.pure.APP.clone()
+    let vapid: Option<(str, str, str)> =
+        match (optional("VAPID_PUBLIC_KEY")?, optional("VAPID_PRIVATE_KEY")?, optional("VAPID_SUBJECT")?) {
+            (.None, .None, .None) => .None
+            (.Some(open), .Some(closed), .Some(subject)) => {
+                let mail = (try subject.strip_prefix("mailto:")).ok() ?? ""
+                if !realm.https.valid_url(subject) && !(realm.online.https.pure.line(mail) && mail.contains("@")) {
+                    fail realm.carry.Why { text: "VAPID_SUBJECT needs a mailto or HTTPS URL." }
+                }
+                .Some((open.clone(), closed.clone(), subject.clone()))
+            }
+            _ => fail realm.carry.Why { text: "Set VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY and VAPID_SUBJECT together." }
+        }
+    let key = stripe_secret("STRIPE_SECRET_KEY")?
+    let webhook = stripe_secret("STRIPE_WEBHOOK_SECRET")?
+    let stripe_url = url("STRIPE_URL", false)? ?? "https://api.stripe.com"
+    if stripe_url.contains("?") { fail realm.carry.Why { text: "STRIPE_URL needs a base URL without a query." } }
+    let app = if key.is_some() { url("APP_URL", true)? ?? realm.online.mail.pure.APP.clone() } else { realm.online.mail.pure.APP.clone() }
+    Outside {
+        bot, link_secret: move link_secret, triage: move triage, web: move web, vapid: move vapid,
+        push_reach: if comparison { .Any } else { .Public }, key: move key, webhook: move webhook, stripe_url: move stripe_url, app: move app,
+    }
+}

@@ -1,0 +1,210 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.rounds.clock
+
+fn Scan.players(me: Scan) -> Vec<str> { [] }
+
+fn Scan.mode(me: Scan) -> realm.works.Mode { .One }
+
+fn Scan.seed(me: Scan) -> u32 { 0 }
+
+/// An original plays a raid at its deadline, without a lock. If our clock came in the middle, one of the two would
+/// work for nothing. Pages never wait.
+fn Scan.patience(me: Scan, shared: bool) -> u64 { if shared && !me.bosses && me.check.is_none() { 2_000 } else { 0 } }
+
+enum Check { Active(str), Events, Always }
+
+/// Some reads in the original can finish a fight even when the requested page is refused.
+/// Run the ordinary clock actions separately so each rechecks its deadline and commits alone.
+/// In a shared world this is also how the page of a boss and a signup play its due round, because only the clock takes
+/// the lock for it.
+struct CatchUp { scan: Scan, seed: u32 }
+
+fn CatchUp.for_page(path: str, player: str, seed: u32) -> Option<CatchUp> needs { realm.push.Push } {
+    let own = path is "/api/v1/boss/:id" | "/api/v1/boss/:id/signup"
+    if !(own && realm.link.shared().is_some()) { let _ = realm.push.public_key()? }
+    let (bosses, check): (bool, Check) = match path {
+        "/api/v1/boss/active" | "/api/v1/boss/:id" | "/api/v1/boss/:id/signup" => (true, .Always)
+        "/api/v1/events" => (true, .Events)
+        "/api/v1/expedition/active" => (false, .Active(player.clone()))
+        "/api/v1/expedition/:id" => (false, .Always)
+        _ => return .None
+    }
+    let scan = Scan { bosses, check: .Some(move check), ids: realm.carry.TreeSet.new() }
+    .Some(CatchUp { scan: move scan, seed })
+}
+
+@derive(Default)
+struct Retry { open: bool, failed: Option<realm.carry.Instant>, seconds: u64 }
+
+fn Retry.reserve(mut me: Retry, now: realm.carry.Instant) -> bool {
+    if me.open || me.failed is .Some(at) && now.saturating_duration_since(at) < realm.carry.Span.from_secs(me.seconds) {
+        return false
+    }
+    me.open = true
+    true
+}
+
+fn Retry.r#fail(mut me: Retry, now: realm.carry.Instant) {
+    me.open = false
+    me.failed = .Some(now)
+    me.seconds = std.num.clamp(me.seconds.saturating_mul(2), 5, 300)
+}
+
+fn report(kind: str, id: str, status: u16, delay: u64) needs { realm.works.Log, std.sys.Stdio } {
+    if !realm.works.enabled(realm.works.ERROR) { return }
+    // Only public round identifiers belong in this log. Never print an error body or arbitrary row text.
+    let id = realm.works.public_id(id)
+    realm.carry.say("background $kind/$id $status retry=${delay}s")
+}
+
+// By hand, from tools/carry/by_hand.
+
+// In place of Rattle's BOSSES, RUNS, Queue, Queue.finish, schedule_rounds.
+
+struct Scan {
+    bosses: bool,
+    check: Option<Check>,
+    /// What it has found, by its ID.
+    ids: realm.carry.TreeSet<str>,
+}
+
+fn Scan.run(mut me: Scan, mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    match me.check {
+        .Some(.Active(player)) => {
+            if realm.shared.tax.guild_id(mut tx, player)?.is_none() { return realm.parts.rounds.empty() }
+        }
+        .Some(.Events) => {
+            if !realm.shared.events.schedule.scheduler_due(mut tx)? { return realm.parts.rounds.empty() }
+        }
+        _ => ()
+    }
+    let now = tx.now.saturating_sub(me.patience(tx.shared()))
+    let query = if me.bosses { realm.parts.rounds.boss_resolve.DUE } else { realm.parts.rounds.raid.due(tx.shared()) }
+    let rows = tx.ask(query, [.Some("$now")])?
+    for row in rows.list { let _ = me.ids.insert(realm.rows.common.text(row, 0)? ?? fail .BadRow) }
+    realm.parts.rounds.empty()
+}
+
+/// The next step of a page: first the scan, then one due round after another. Whoever ran the scan gives back what it
+/// has found with `found`.
+fn CatchUp.next(mut me: CatchUp) -> Option<realm.acts.Act> {
+    let bosses = me.scan.bosses
+    match me.scan.check.take() {
+        .Some(check) => return .Some(.Scan(Scan { bosses, check: .Some(move check), ids: realm.carry.TreeSet.new() }))
+        .None => ()
+    }
+    if me.scan.ids.items.is_empty() { return .None }
+    let id = realm.carry.remove(mut me.scan.ids.items, 0)
+    let seed = me.seed
+    me.seed = realm.wilds.next(seed)
+    .Some(realm.parts.rounds.clock(if bosses { .BossClock(move id) } else { .RaidClock(move id) }, seed))
+}
+
+fn CatchUp.found(mut me: CatchUp, move scan: Scan) { me.scan.ids = move scan.ids }
+
+/// The rounds that the clock of this server plays. Of each kind at most one scan is under way.
+shareable service Queue {
+    /// False if the last scan of this kind isn't over.
+    fn begin(bosses: bool) -> bool;
+    fn end(bosses: bool);
+    /// Those of the due rounds that may be tried now. Jobs that are neither open nor due are forgotten.
+    fn reserve(bosses: bool, due: realm.carry.TreeSet<str>, now: realm.carry.Instant) -> Vec<str>;
+    /// Gives the seconds until the next try, if this one failed.
+    fn finish(bosses: bool, id: str, status: u16, now: realm.carry.Instant) -> Option<u64>;
+}
+
+@derive(Default)
+struct Jobs { scanning: bool, jobs: std.Map<str, Retry> }
+
+fn no_jobs() -> std.sync.Shared<std.sync.Mutex<Jobs>> { std.sync.Shared.new_mutex(Jobs.default()) }
+
+layer Queue.Live: Queue {
+    let bosses_due: std.sync.Shared<std.sync.Mutex<Jobs>> = no_jobs()
+    let runs_due: std.sync.Shared<std.sync.Mutex<Jobs>> = no_jobs()
+
+    fn begin(bosses: bool) -> bool {
+        if bosses { bosses_due.with_mutex({ mut q => q.begin() }) } else { runs_due.with_mutex({ mut q => q.begin() }) }
+    }
+    fn end(bosses: bool) {
+        if bosses { bosses_due.with_mutex({ mut q => q.scanning = false }) } else {
+            runs_due.with_mutex({ mut q => q.scanning = false })
+        }
+    }
+    fn reserve(bosses: bool, due: realm.carry.TreeSet<str>, now: realm.carry.Instant) -> Vec<str> {
+        if bosses { bosses_due.with_mutex({ mut q => q.reserve(due, now) }) } else {
+            runs_due.with_mutex({ mut q => q.reserve(due, now) })
+        }
+    }
+    fn finish(bosses: bool, id: str, status: u16, now: realm.carry.Instant) -> Option<u64> {
+        if bosses { bosses_due.with_mutex({ mut q => q.finish(id, status, now) }) } else {
+            runs_due.with_mutex({ mut q => q.finish(id, status, now) })
+        }
+    }
+}
+
+fn Jobs.begin(mut me: Jobs) -> bool {
+    let free = !me.scanning
+    me.scanning = true
+    free
+}
+
+fn Jobs.reserve(mut me: Jobs, due: realm.carry.TreeSet<str>, now: realm.carry.Instant) -> Vec<str> {
+    let gone: Vec<str> = []
+    me.jobs.for_each({ id, job => if !job.open && !due.has(id) { gone.push(id.clone()) } })
+    for id in gone { let _ = me.jobs.remove(id) }
+    let free: Vec<str> = []
+    for id in due.items {
+        let job = me.jobs.remove(id) ?? Retry.default()
+        if job.reserve(now) { free.push(id.clone()) }
+        me.jobs.insert(id.clone(), move job)
+    }
+    free
+}
+
+fn Jobs.finish(mut me: Jobs, id: str, status: u16, now: realm.carry.Instant) -> Option<u64> {
+    let job = me.jobs.remove(id)?
+    if status < 400 { return .None }
+    job.r#fail(now)
+    let delay = job.seconds
+    me.jobs.insert(id.clone(), move job)
+    .Some(delay)
+}
+
+fn kind(bosses: bool) -> str { if bosses { "boss" } else { "run" } }
+
+/// The scan for the clock's own rounds, once per second for each kind. Whoever takes it calls `scanned` at its end.
+fn scan(bosses: bool) -> Option<realm.acts.Act> needs { Queue } {
+    if !Queue.begin(bosses) { return .None }
+    .Some(.Scan(Scan { bosses, check: .None, ids: realm.carry.TreeSet.new() }))
+}
+
+/// The clock's scan is over. Gives the due rounds to play now. Whoever takes them calls `played` for each.
+fn scanned(bosses: bool, found: Option<realm.carry.TreeSet<str>>, seed: u32) -> Vec<(str, realm.acts.Act)>
+    needs { Queue, realm.works.Log, std.sys.Clock, std.sys.Stdio } {
+    let out: Vec<(str, realm.acts.Act)> = []
+    match found {
+        .Some(due) => {
+            let draw = seed
+            for id in Queue.reserve(bosses, due, realm.carry.Instant.now()) {
+                let action: realm.parts.rounds.Action = if bosses { .BossClock(id.clone()) } else { .RaidClock(id.clone()) }
+                out.push((id.clone(), realm.parts.rounds.clock(move action, draw)))
+                draw = realm.wilds.next(draw)
+            }
+        }
+        .None => report(kind(bosses), "scan", 500, 1)
+    }
+    Queue.end(bosses)
+    out
+}
+
+/// The board has no place for the scan.
+fn turned_away(bosses: bool) needs { Queue, realm.works.Log, std.sys.Stdio } {
+    Queue.end(bosses)
+    report(kind(bosses), "scan", 503, 1)
+}
+
+/// How a due round ended, with the status of its answer. 500 if there is none, 503 if the board had no place for it.
+fn played(bosses: bool, id: str, status: u16) needs { Queue, realm.works.Log, std.sys.Clock, std.sys.Stdio } {
+    if Queue.finish(bosses, id, status, realm.carry.Instant.now()) is .Some(delay) { report(kind(bosses), id, status, delay) }
+}

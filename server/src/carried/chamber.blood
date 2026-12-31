@@ -1,0 +1,305 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.chamber
+
+@derive(Copy, Eq)
+struct Snapshot { hp: u32, stamina: u32, mana: u32, enemies: [u32; 5] }
+
+@derive(Eq)
+struct Battle {
+    cleared: u32,
+    rounds: u32,
+    used: u32,
+    seed: u32,
+    hp: u32,
+    stamina: u32,
+    mana: u32,
+    killed: u32,
+    xp: u32,
+    player_hits: u32,
+    mob_hits: u32,
+    log: Vec<Snapshot>,
+}
+
+@derive(Copy)
+struct Hero { low: u32, high: u32, cap: u32, stamina_regen: f64, mana_regen: f64 }
+
+// Elite setup determines the entire rotation. Ordinary enemies always use
+// their basic attack, whose type follows the prefixed mob in raid combat.
+const BASIC: u32 = 0
+
+const ENRAGE: u32 = 1
+const ROOT: u32 = 2
+const WEAKEN: u32 = 3
+
+@derive(Copy)
+struct Foe {
+    setup: u32,
+    defence: u32,
+    basic_armour: u32,
+    low: u32,
+    high: u32,
+    player_chance: f64,
+    mob_chance: f64,
+}
+
+fn fp(n: u32) -> f64 { n.to_f64() }
+
+// The original theme lookup scans the *prefixed* name. "Venomous"
+// contains the spider keyword "venom", even on a rat or a boar.
+fn rotation(role: u32, family: u32, prefix: u32, magic: u32) -> u32 {
+    if role == 0 {
+        BASIC
+    } else if family == 1 || prefix == 8 {
+        ROOT
+    } else if magic == 1 {
+        WEAKEN
+    } else {
+        ENRAGE
+    }
+}
+
+fn prepare(
+    party: [realm.dens.Slot], family: u32, hero: realm.damage.Player, mut foes: [Foe], mut enemies: [u32],
+    mut rewards: [u32],
+) -> bool {
+    if party.len() >= 1 && foes.len() >= 1 && enemies.len() >= 1 && rewards.len() >= 1 {
+        let slot = party[0]
+        let slots = party[1..]
+        if slot.mob > 10 || slot.mob / 4 != family || slot.prefix > 10 || slot.role > 1 { return false }
+        let stats = realm.wilds.encounter_stats(slot.mob, slot.prefix, slot.role)
+        enemies[0] = stats.hp
+        rewards[0] = stats.xp
+        let setup = rotation(slot.role, family, slot.prefix, stats.magic)
+        foes[0] = Foe {
+            setup, defence: stats.defence, low: stats.low, high: stats.high,
+            basic_armour: realm.wilds.resistance(hero.defence, stats.magic),
+            player_chance: realm.wilds.chance(hero.accuracy, stats.evasion),
+            mob_chance: realm.wilds.chance(stats.accuracy, hero.dodge),
+        }
+        prepare(slots, family, hero, mut foes[1..], mut enemies[1..], mut rewards[1..])
+    } else { true }
+}
+
+fn defend(rooted: u32, stamina: f64) -> u32 { if rooted != 0 || stamina < fp(10) { 1 } else { 0 } }
+
+// Mana has no action cost. Both pools regenerate even on the terminal round.
+fn recover(guard: u32, pool: f64, regen: f64, cap: u32) -> f64 {
+    let paid: f64 = if guard == 0 { pool - fp(10) } else { pool }
+    (paid + regen).min(fp(cap))
+}
+
+// Return one-based target (zero on miss), last word and number of hit checks.
+// The primary has already missed. Scan the other living slots from the start.
+fn cascade(skip: u64, foes: [Foe], enemies: [u32], seed: u32) -> (u64, u32, u32) {
+    if foes.len() >= 1 && enemies.len() >= 1 {
+        let foe = foes[0]
+        let tail = foes[1..]
+        let hp = enemies[0]
+        let rest = enemies[1..]
+        let check = skip != 1 && hp > 0
+        let word: u32 = if check { realm.wilds.next(seed) } else { seed }
+        if check && realm.wilds.draw(word) < foe.player_chance { return (1, word, 1) }
+        let (target, end, used) = cascade(skip.saturating_sub(1), tail, rest, word)
+        let pos: u64 = if target == 0 { 0 } else { target + 1 }
+        (pos, end, if check { used + 1 } else { used })
+    } else { (0, seed, 0) }
+}
+
+// Last word, consumed draws, and service hit count. A successful cascade
+// marks both the main log entry and the successful splash attempt as hits.
+fn offensive(hero: Hero, guard: u32, foes: [Foe], mut enemies: [u32], seed: u32) -> (u32, u32, u32) {
+    let primary = realm.support.lowest(0, enemies)
+    if guard == 1 || primary == 0 { return (seed, 0, 0) }
+    let first = realm.wilds.next(seed)
+    let (target, word, extra): (u64, u32, u32) = if realm.wilds.draw(first) < foes[primary - 1].player_chance {
+        (primary, first, 0)
+    } else {
+        cascade(primary, foes, enemies, first)
+    }
+    if target == 0 { return (word, 1 + extra, 0) }
+    let i = target - 1
+    let damage_word = realm.wilds.next(word)
+    let crit = realm.wilds.next(damage_word)
+    let raw = realm.wilds.roll(hero.low, hero.high, damage_word)
+    let damage = realm.damage.mitigate_scaled(realm.wilds.light(raw), foes[i].defence, realm.wilds.draw(crit))
+    enemies[i] = enemies[i].saturating_sub(damage)
+    (crit, 3 + extra, if extra == 0 { 1 } else { 2 })
+}
+
+fn spike(raw: u32, percent: u32) -> u32 {
+    let factor = fp(percent) / fp(100) * (fp(3) / fp(2))
+    let scaled: u32 = (fp(raw) * factor).to_u32()
+    std.num.max(scaled, 1)
+}
+
+// Raid mobs never roll a critical. Reduce the already floored action damage
+// before applying Defend, keeping both binary64 roundings.
+fn incoming(base: u32, armour: u32) -> u32 {
+    let safe = fp(0).max(fp(armour))
+    let reduction = safe / (safe + fp(100))
+    let reduced: u32 = (fp(base) * (fp(1) - reduction)).to_u32()
+    std.num.max(reduced, 1)
+}
+
+// One mob action. A basic attack checks accuracy, specials always hit and
+// Enrage only buffs. Root and Weaken still roll damage at multiplier zero.
+// Weaken modifies "attack", which raidPlayerPhase never reads for Light Attack.
+fn respond(foe: Foe, phase: u32, guard: u32, seed: u32) -> (u32, u32, u32) {
+    let setup = foe.setup != BASIC && phase == 1
+    let special = foe.setup != BASIC && phase == 3
+    if setup && foe.setup == ENRAGE { return (0, seed, 0) }
+    let (word, used): (u32, u32) = if setup || special { (realm.wilds.next(seed), 1) } else {
+        let check = realm.wilds.next(seed)
+        if realm.wilds.draw(check) < foe.mob_chance {
+            (realm.wilds.next(check), 2)
+        } else {
+            return (0, check, 1)
+        }
+    }
+    // Enrage ticks on application, then boosts the next two actions. All
+    // survivors started together and none can skip or delay their rotation.
+    let bonus: u32 = if foe.setup == ENRAGE && (phase == 2 || phase == 3) { 10 } else { 0 }
+    let raw = realm.wilds.roll(foe.low.saturating_add(bonus), foe.high.saturating_add(bonus), word)
+    let (base, armour): (u32, u32) = if setup { (0, 0) } else if special {
+        // Venom Strike and Arcane Lance are magic even on a physical
+        // spider. Only physical mobs with Enrage can use Crushing Blow.
+        if foe.setup == ROOT {
+            (spike(raw, 150), 0)
+        } else if foe.setup == WEAKEN {
+            (spike(raw, 165), 0)
+        } else {
+            (spike(raw, 170), foe.basic_armour)
+        }
+    } else { (raw, foe.basic_armour) }
+    let damage = incoming(base, armour)
+    (if guard == 1 { realm.wilds.guarded(damage) } else { damage }, word, used)
+}
+
+@derive(Copy)
+struct Replies { hp: u32, seed: u32, used: u32, hits: u32, rooted: u32, venom: u32 }
+
+fn replies(phase: u32, guard: u32, hp: u32, seed: u32, foes: [Foe], enemies: [u32]) -> Replies {
+    if foes.len() >= 1 && enemies.len() >= 1 {
+        let foe = foes[0]
+        let tail = foes[1..]
+        let enemy = enemies[0]
+        let rest = enemies[1..]
+        let (damage, word, used): (u32, u32, u32) = if hp == 0 || enemy == 0 { (0, seed, 0) } else { respond(foe, phase, guard, seed) }
+        let left = hp.saturating_sub(damage)
+        let later = replies(phase, guard, left, word, tail, rest)
+        let spider_hit = foe.setup == ROOT && damage > 0 && left > 0
+        Replies {
+            hp: later.hp, seed: later.seed, used: used + later.used,
+            hits: later.hits + (if damage > 0 { 1 } else { 0 }),
+            rooted: if spider_hit && phase == 1 { 1 } else { later.rooted },
+            venom: later.venom + (if spider_hit && phase == 3 { 4 } else { 0 }),
+        }
+    } else {
+        Replies { hp, seed, used: 0, hits: 0, rooted: 0, venom: 0 }
+    }
+}
+
+// All venom stacks begin on phase 3 and tick on 3, 0 and 1. Keep them
+// independently of their sources through death. They bypass Defend.
+fn tick(phase: u32, hp: u32, previous: u32, applied: u32) -> (u32, u32) {
+    let venom: u32 = if phase == 3 { applied } else { previous }
+    (hp.saturating_sub(venom), if phase == 1 { 0 } else { venom })
+}
+
+@derive(Copy)
+struct State {
+    hp: u32,
+    stamina: f64,
+    mana: f64,
+    seed: u32,
+    rooted: u32,
+    venom: u32,
+    enemies: [u32; 5],
+}
+
+@derive(Copy)
+struct Trace { rounds: u32, seed: u32, used: u32, player_hits: u32, mob_hits: u32 }
+
+// The unfilled suffix is the round budget. Project only after resource costs,
+// regeneration and effect ticks, including the last round of a defeat.
+fn run(hero: Hero, foes: [Foe], state: State, mut out: [Snapshot]) -> Trace {
+    let turn = 101 - out.len().to_u32()
+    if out.len() == 0 {
+        Trace { rounds: 0, seed: state.seed, used: 0, player_hits: 0, mob_hits: 0 }
+    } else {
+        let phase = turn % 4
+        let guard = defend(state.rooted, state.stamina)
+        let enemies = state.enemies
+        let (word, used, hits) = offensive(hero, guard, foes, mut enemies, state.seed)
+        let response = replies(phase, guard, state.hp, word, foes, enemies)
+        let stamina = recover(guard, state.stamina, hero.stamina_regen, hero.cap)
+        let mana = recover(1, state.mana, hero.mana_regen, 53)
+        let (hp, venom) = tick(phase, response.hp, state.venom, response.venom)
+        out[0] = Snapshot { hp, stamina: stamina.to_u32(), mana: mana.to_u32(), enemies }
+        let more: Trace = if hp == 0 || realm.support.lowest(0, enemies) == 0 {
+            Trace { rounds: 0, seed: response.seed, used: 0, player_hits: 0, mob_hits: 0 }
+        } else {
+            let after = State { hp, stamina, mana, seed: response.seed, rooted: response.rooted, venom, enemies }
+            run(hero, foes, after, mut out[1..])
+        }
+        Trace {
+            rounds: 1 + more.rounds, seed: more.seed, used: used + response.used + more.used,
+            player_hits: hits + more.player_hits, mob_hits: response.hits + more.mob_hits,
+        }
+    }
+}
+
+// Fold only selected slots, never padding. The five width bounds justify
+// shifting the suffix mask up one bit without losing any original slot.
+fn tally(hp: [u32], rewards: [u32]) -> (u32, u32, u64) {
+    if hp.len() >= 1 && rewards.len() >= 1 {
+        let h = hp[0]
+        let tail = hp[1..]
+        let xp = rewards[0]
+        let rest = rewards[1..]
+        let (alive, mask, sum) = tally(tail, rest)
+        let dead: u32 = if h == 0 { 1 } else { 0 }
+        (alive + (1 - dead), dead + 2 * mask, xp.to_u64() + sum)
+    } else { (0, 0, 0) }
+}
+
+fn outcome(alive: u32, total: u32) -> (u32, u32) { if alive == 0 { (1, total) } else { (0, 0) } }
+
+fn resolve(
+    hp: u32, stamina: u32, mana: u32, level: u32, seed: u32, party: [realm.dens.Slot],
+) -> Battle fails { realm.carry.Why } { equipped(hp, stamina, mana, level, seed, party, 0)? }
+
+fn equipped(
+    hp: u32, stamina: u32, mana: u32, level: u32, seed: u32, party: [realm.dens.Slot], mask: u32,
+) -> Battle fails { realm.carry.Why } {
+    let (stats, energy) = realm.wilds.adventurer(hp, level, mask)?
+    if mana > 53 { fail realm.carry.Why { text: "invalid combat stats" } }
+    let count = party.len()
+    if count == 0 || count > 5 { fail realm.carry.Why { text: "invalid room size" } }
+    if stamina > energy.maximum { fail realm.carry.Why { text: "invalid stamina" } }
+    let magic = realm.resources.read_pool(2, 1, 0, 0, 0, 0, 0, 0)
+    let hero = Hero {
+        low: stats.low, high: stats.high, cap: energy.maximum, stamina_regen: energy.combat,
+        mana_regen: magic.combat,
+    }
+    let empty = Foe { setup: BASIC, defence: 0, basic_armour: 0, low: 0, high: 0, player_chance: fp(0), mob_chance: fp(0) }
+    let foes: [Foe; 5] = [empty; 5]
+    let enemies: [u32; 5] = [0; 5]
+    let rewards: [u32; 5] = [0; 5]
+    if !prepare(party, party[0].mob / 4, stats, mut foes, mut enemies, mut rewards) {
+        fail realm.carry.Why { text: "invalid room occupant" }
+    }
+    let initial = State { hp, stamina: fp(stamina), mana: fp(mana), seed, rooted: 0, venom: 0, enemies }
+    let blank = Snapshot { hp: 0, stamina: 0, mana: 0, enemies: [0; 5] }
+    let log: Vec<Snapshot> = Vec.filled(100, blank)
+    let trace = run(hero, foes, initial, mut log)
+    let last = log[(trace.rounds - 1).to_u64()]
+    log.truncate(trace.rounds.to_u64())
+    let (alive, killed, sum) = tally(last.enemies[..count], rewards[..count])
+    if sum > 4_294_967_295 { fail realm.carry.Why { text: "invalid room XP" } }
+    let (cleared, xp) = outcome(alive, sum.to_u32())
+    Battle {
+        cleared, rounds: trace.rounds, used: trace.used, seed: trace.seed, hp: last.hp, stamina: last.stamina,
+        mana: last.mana, killed, xp, player_hits: trace.player_hits, mob_hits: trace.mob_hits, log: move log,
+    }
+}

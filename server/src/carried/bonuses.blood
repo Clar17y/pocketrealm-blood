@@ -1,0 +1,192 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.bonuses
+
+fn fp(n: u32) -> f64 { n.to_f64() }
+
+fn frac(n: u32, d: u32) -> f64 { fp(n) / fp(d) }
+
+fn prepend(base: u32, key: u32, rest: u32) -> u32 { if 0 < base { key + 16 * rest } else { rest } }
+
+fn offense(a: u32, m: u32, r: u32, tail: u32) -> u32 {
+    let sum: u64 = a.to_u64() + m.to_u64() + r.to_u64()
+    if 0 < sum {
+        let step_r: u32 = prepend(r, 3, tail)
+        let step_m: u32 = prepend(m, 2, step_r)
+        prepend(a, 1, step_m)
+    } else { 0x321 + 4096 * tail }
+}
+
+fn defense(armor: u32, health: u32) -> u32 {
+    let sum: u64 = armor.to_u64() + health.to_u64()
+    if 0 < sum {
+        let step_h: u32 = prepend(health, 5, 0x876)
+        prepend(armor, 4, step_h)
+    } else { 0x54 + 256 * 0x876 }
+}
+
+// Read each hex digit from right to left in pool order. See CONTRACT.md.
+fn fixed(slot: u32) -> u32 {
+    if slot < 3 {
+        0x85694
+    } else if slot < 4 {
+        0x87594
+    } else if slot < 5 {
+        0x8594
+    } else if slot < 6 {
+        0x86594
+    } else if slot < 7 {
+        0x8946
+    } else if slot < 8 {
+        0x81b7a
+    } else if slot < 9 {
+        0x785
+    } else if slot < 10 {
+        0xc8594
+    } else if slot < 11 {
+        0x6ba78
+    } else if slot < 12 {
+        0x5ba678
+    } else {
+        0x8c
+    }
+}
+
+fn pool(kind: u32, slot: u32, a: u32, m: u32, r: u32, armor: u32, health: u32) -> u32 {
+    if kind < 1 { 0 } else if slot < 1 {
+        if kind < 2 { offense(a, m, r, 0x876) } else { defense(armor, health) }
+    } else if slot < 2 { offense(a, m, r, 0x87ba) } else { fixed(slot) }
+}
+
+fn width(code: u32) -> u32 {
+    if code < 1 {
+        0
+    } else if code < 16 {
+        1
+    } else if code < 256 {
+        2
+    } else if code < 4096 {
+        3
+    } else if code < 65536 {
+        4
+    } else if code < 1048576 {
+        5
+    } else if code < 16777216 {
+        6
+    } else {
+        7
+    }
+}
+
+fn count(code: u32, tier: u32) -> u32 { if 0 < code { tier } else { 0 } }
+
+fn used(n: u32, supplied: u32) -> u32 { if 0 < supplied { 0 } else { 2 * n } }
+
+fn unit(supplied: u32, draw: f64) -> f64 {
+    if 0 < supplied {
+        frac(999_999_999, 1_000_000_000).min(draw)
+    } else { draw }
+}
+
+fn divisor(i: u32) -> u32 {
+    if i < 1 {
+        1
+    } else if i < 2 {
+        16
+    } else if i < 3 {
+        256
+    } else if i < 4 {
+        4096
+    } else if i < 5 {
+        65536
+    } else if i < 6 {
+        1048576
+    } else {
+        16777216
+    }
+}
+
+fn index(code: u32, supplied: u32, draw: f64) -> u32 {
+    let u: f64 = unit(supplied, draw)
+    let w: f64 = fp(width(code))
+    let prod: f64 = u * w
+    prod.to_u32()
+}
+
+fn selected(code: u32, n: u32, position: u32, supplied: u32, draw: f64) -> u32 {
+    if position < n {
+        let d: u32 = divisor(index(code, supplied, draw))
+        code / d % 16
+    } else { 0 }
+}
+
+fn base(
+    key: u32, a: u32, m: u32, r: u32, armor: u32, health: u32, dodge: u32, accuracy: u32, luck: u32,
+    magic: u32, slots: u32,
+) -> u32 {
+    if key < 1 {
+        0
+    } else if key < 2 {
+        a
+    } else if key < 3 {
+        m
+    } else if key < 4 {
+        r
+    } else if key < 5 {
+        armor
+    } else if key < 6 {
+        health
+    } else if key < 7 {
+        dodge
+    } else if key < 8 {
+        accuracy
+    } else if key < 9 {
+        luck
+    } else if key < 10 {
+        magic
+    } else if key < 12 {
+        0
+    } else {
+        slots
+    }
+}
+
+fn interpolate(low: f64, high: f64, u: f64) -> f64 {
+    let span: f64 = high - low
+    let step: f64 = u * span
+    low + step
+}
+
+fn hundredths(low: f64, high: f64, u: f64) -> f64 {
+    let scaled_pct: f64 = interpolate(low, high, u) * fp(100)
+    scaled_pct.round() / fp(100)
+}
+
+fn scaled(value: u32, u: f64) -> f64 {
+    let pct: f64 = interpolate(frac(1, 10), frac(3, 10), u)
+    let raw: f64 = fp(value) * pct
+    fp(1).max(raw.round())
+}
+
+fn amount(key: u32, value: u32, supplied: u32, draw: f64) -> f64 {
+    let u: f64 = unit(supplied, draw)
+    if key < 1 {
+        fp(0)
+    } else if key < 10 {
+        scaled(value, u)
+    } else if key < 11 {
+        hundredths(frac(3, 100), frac(1, 20), u)
+    } else if key < 12 {
+        hundredths(frac(1, 10), frac(1, 5), u)
+    } else {
+        scaled(value, u)
+    }
+}
+
+fn credit(key: u32, picked: u32, value: f64, prior: f64) -> f64 { if key == picked { prior + value } else { prior } }
+
+fn total(key: u32, s0: u32, v0: f64, s1: u32, v1: f64, s2: u32, v2: f64, s3: u32, v3: f64) -> f64 {
+    let t0: f64 = credit(key, s0, v0, fp(0))
+    let t1: f64 = credit(key, s1, v1, t0)
+    let t2: f64 = credit(key, s2, v2, t1)
+    credit(key, s3, v3, t2)
+}

@@ -1,0 +1,199 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.support.api_latency_snapshots
+
+const ID: str = "id"
+const BUCKET_START: str = "bucket_start"
+const BUCKET_SIZE_SECONDS: str = "bucket_size_seconds"
+const ACTION: str = "action"
+const METHOD: str = "method"
+const ROUTE: str = "route"
+const REQUEST_COUNT: str = "request_count"
+const SUCCESS_COUNT: str = "success_count"
+const CLIENT_ERROR_COUNT: str = "client_error_count"
+const SERVER_ERROR_COUNT: str = "server_error_count"
+const AVG_MS: str = "avg_ms"
+const MIN_MS: str = "min_ms"
+const MAX_MS: str = "max_ms"
+const P50_MS: str = "p50_ms"
+const P75_MS: str = "p75_ms"
+const P90_MS: str = "p90_ms"
+const P95_MS: str = "p95_ms"
+const P99_MS: str = "p99_ms"
+const DURATION_HISTOGRAM: str = "duration_histogram"
+const ACTIVE_CONNECTIONS: str = "active_connections"
+const CONNECTED_PLAYERS: str = "connected_players"
+const EVENT_LOOP_LAG_MS: str = "event_loop_lag_ms"
+const MEMORY_USAGE_MB: str = "memory_usage_mb"
+const CREATED_AT: str = "created_at"
+const COLUMNS: str = "id,(extract(epoch from bucket_start)*1000)::bigint AS rattle_bucket_start,bucket_size_seconds,action,method,route,request_count,success_count,client_error_count,server_error_count,avg_ms,min_ms,max_ms,p50_ms,p75_ms,p90_ms,p95_ms,p99_ms,duration_histogram::text AS duration_histogram,active_connections,connected_players,event_loop_lag_ms,memory_usage_mb,(extract(epoch from created_at)*1000)::bigint AS rattle_created_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "api_latency_snapshots", projection: COLUMNS.clone(),
+    unique: ["bucket_start+bucket_size_seconds+action+method+route"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "bucket_start", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "bucket_size_seconds", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "action", cast: "text", key: 0, fill: .Required, definition: "character varying(64) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "method", cast: "text", key: 0, fill: .Required, definition: "character varying(8) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "route", cast: "text", key: 0, fill: .Required, definition: "character varying(160) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "request_count", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "success_count", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "client_error_count", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "server_error_count", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "avg_ms", cast: "double precision", key: 0, fill: .Required,
+            definition: "double precision NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "min_ms", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "max_ms", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "p50_ms", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "p75_ms", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "p90_ms", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "p95_ms", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "p99_ms", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "duration_histogram", cast: "jsonb", key: 0, fill: .Required, definition: "jsonb NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "active_connections", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "connected_players", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "event_loop_lag_ms", cast: "double precision", key: 0, fill: .Required,
+            definition: "double precision NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "memory_usage_mb", cast: "double precision", key: 0, fill: .Required,
+            definition: "double precision NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "created_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+    ],
+}
+
+@derive(Default)
+struct ApiLatencySnapshot {
+    id: str,
+    bucket_start: i64,
+    bucket_size_seconds: i32,
+    action: str,
+    method: str,
+    route: str,
+    request_count: i32,
+    success_count: i32,
+    client_error_count: i32,
+    server_error_count: i32,
+    avg_ms: f64,
+    min_ms: i32,
+    max_ms: i32,
+    p50_ms: i32,
+    p75_ms: i32,
+    p90_ms: i32,
+    p95_ms: i32,
+    p99_ms: i32,
+    duration_histogram: str,
+    active_connections: i32,
+    connected_players: i32,
+    event_loop_lag_ms: f64,
+    memory_usage_mb: f64,
+    created_at: i64,
+}
+
+impl realm.rows.common.Record for ApiLatencySnapshot {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> ApiLatencySnapshot fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        ApiLatencySnapshot {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            bucket_start: realm.rows.common.ms(row, 1)? ?? fail .BadRow,
+            bucket_size_seconds: realm.rows.common.int(row, 2)? ?? fail .BadRow,
+            action: realm.rows.common.text(row, 3)? ?? fail .BadRow,
+            method: realm.rows.common.text(row, 4)? ?? fail .BadRow,
+            route: realm.rows.common.text(row, 5)? ?? fail .BadRow,
+            request_count: realm.rows.common.int(row, 6)? ?? fail .BadRow,
+            success_count: realm.rows.common.int(row, 7)? ?? fail .BadRow,
+            client_error_count: realm.rows.common.int(row, 8)? ?? fail .BadRow,
+            server_error_count: realm.rows.common.int(row, 9)? ?? fail .BadRow,
+            avg_ms: realm.rows.common.real(row, 10)? ?? fail .BadRow,
+            min_ms: realm.rows.common.int(row, 11)? ?? fail .BadRow,
+            max_ms: realm.rows.common.int(row, 12)? ?? fail .BadRow,
+            p50_ms: realm.rows.common.int(row, 13)? ?? fail .BadRow,
+            p75_ms: realm.rows.common.int(row, 14)? ?? fail .BadRow,
+            p90_ms: realm.rows.common.int(row, 15)? ?? fail .BadRow,
+            p95_ms: realm.rows.common.int(row, 16)? ?? fail .BadRow,
+            p99_ms: realm.rows.common.int(row, 17)? ?? fail .BadRow,
+            duration_histogram: realm.rows.common.text(row, 18)? ?? fail .BadRow,
+            active_connections: realm.rows.common.int(row, 19)? ?? fail .BadRow,
+            connected_players: realm.rows.common.int(row, 20)? ?? fail .BadRow,
+            event_loop_lag_ms: realm.rows.common.real(row, 21)? ?? fail .BadRow,
+            memory_usage_mb: realm.rows.common.real(row, 22)? ?? fail .BadRow,
+            created_at: realm.rows.common.ms(row, 23)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: ApiLatencySnapshot) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some("${me.bucket_start}"))
+        values.push(.Some("${me.bucket_size_seconds}"))
+        values.push(.Some(me.action.clone()))
+        values.push(.Some(me.method.clone()))
+        values.push(.Some(me.route.clone()))
+        values.push(.Some("${me.request_count}"))
+        values.push(.Some("${me.success_count}"))
+        values.push(.Some("${me.client_error_count}"))
+        values.push(.Some("${me.server_error_count}"))
+        values.push(.Some(realm.sql.real(me.avg_ms)))
+        values.push(.Some("${me.min_ms}"))
+        values.push(.Some("${me.max_ms}"))
+        values.push(.Some("${me.p50_ms}"))
+        values.push(.Some("${me.p75_ms}"))
+        values.push(.Some("${me.p90_ms}"))
+        values.push(.Some("${me.p95_ms}"))
+        values.push(.Some("${me.p99_ms}"))
+        values.push(.Some(me.duration_histogram.clone()))
+        values.push(.Some("${me.active_connections}"))
+        values.push(.Some("${me.connected_players}"))
+        values.push(.Some(realm.sql.real(me.event_loop_lag_ms)))
+        values.push(.Some(realm.sql.real(me.memory_usage_mb)))
+        values.push(.Some("${me.created_at}"))
+        values
+    }
+}

@@ -1,0 +1,77 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.quests.player_quest_state
+
+const ID: str = "id"
+const PLAYER_ID: str = "player_id"
+const LAST_DAILY_RESET: str = "last_daily_reset"
+const LAST_WEEKLY_RESET: str = "last_weekly_reset"
+const DAILY_BONUS_CLAIMED: str = "daily_bonus_claimed"
+const REROLLS_USED: str = "rerolls_used"
+const QUEST_TOKENS: str = "quest_tokens"
+const COLUMNS: str = "id,player_id,(extract(epoch from last_daily_reset)*1000)::bigint AS rattle_last_daily_reset,(extract(epoch from last_weekly_reset)*1000)::bigint AS rattle_last_weekly_reset,daily_bonus_claimed,rerolls_used,quest_tokens"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "player_quest_state", projection: COLUMNS.clone(), unique: ["player_id"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "player_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "last_daily_reset", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+        realm.rows.common.Column {
+            name: "last_weekly_reset", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+        realm.rows.common.Column {
+            name: "daily_bonus_claimed", cast: "boolean", key: 0, fill: .Database,
+            definition: "boolean NOT NULL false",
+        },
+        realm.rows.common.Column {
+            name: "rerolls_used", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "quest_tokens", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+    ],
+}
+
+@derive(Default)
+struct PlayerQuestState {
+    id: str,
+    player_id: str,
+    last_daily_reset: i64,
+    last_weekly_reset: i64,
+    daily_bonus_claimed: bool,
+    rerolls_used: i32,
+    quest_tokens: i32,
+}
+
+impl realm.rows.common.Record for PlayerQuestState {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> PlayerQuestState fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        PlayerQuestState {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            player_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            last_daily_reset: realm.rows.common.ms(row, 2)? ?? fail .BadRow,
+            last_weekly_reset: realm.rows.common.ms(row, 3)? ?? fail .BadRow,
+            daily_bonus_claimed: realm.rows.common.flag(row, 4)? ?? fail .BadRow,
+            rerolls_used: realm.rows.common.int(row, 5)? ?? fail .BadRow,
+            quest_tokens: realm.rows.common.int(row, 6)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: PlayerQuestState) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.player_id.clone()))
+        values.push(.Some("${me.last_daily_reset}"))
+        values.push(.Some("${me.last_weekly_reset}"))
+        values.push(.Some(if me.daily_bonus_claimed { "t" } else { "f" }))
+        values.push(.Some("${me.rerolls_used}"))
+        values.push(.Some("${me.quest_tokens}"))
+        values
+    }
+}

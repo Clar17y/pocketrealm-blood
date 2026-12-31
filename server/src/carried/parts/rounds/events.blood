@@ -1,0 +1,90 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.rounds.events
+
+fn by_zone(mut tx: realm.works.Tx, zone_id: str) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let active = realm.shared.events.active(mut tx, .Some(zone_id.clone()))?
+    let items: Vec<realm.json.Json> = []
+    for ev in active { items.push(realm.shared.events.manage.to_json(ev)?) }
+    realm.parts.json(200, .Object([("events", .List(move items))]))
+}
+
+fn detail(
+    mut tx: realm.works.Tx, id: str, request_id: str,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some(ev) = realm.shared.events.manage.by_id(mut tx, id)? else {
+        return realm.parts.refused(realm.api.refusal(404, "NOT_FOUND", "Event not found"), request_id)
+    }
+    realm.parts.json(200, .Object([("event", realm.shared.events.manage.to_json(ev)?)]))
+}
+
+/// The event scheduler never resolves a combat round.
+fn tick(mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let done = realm.parts.rounds.empty()
+    realm.shared.events.schedule.check_and_spawn(mut tx, mut done.live, { _, _ => .Ok(()) })?
+    done
+}
+
+fn page(mut tx: realm.works.Tx, mut saved: bool) -> realm.works.Done
+    needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let live: Vec<realm.works.Live> = []
+    if !saved {
+        match try tick(mut tx) {
+            .Ok(done) => { live = move done.live }
+            // Keep the normal View to Write transition, and the one to a strict transaction. Any other failure must
+            // first roll back the entire attempt, including its cooldowns and any queued announcements.
+            .Err(.Db(.Refused(code))) if code == "25006" || tx.shared() && code == "25001" => fail .Db(.Refused(move code))
+            .Err(_) => {
+                saved = true
+                fail .Replan
+            }
+        }
+    }
+    let rows = realm.shared.events.manage.all_active(mut tx)?
+    let events: Vec<realm.json.Json> = []
+    for x in rows { events.push(realm.shared.events.manage.to_json(x)?) }
+    let done = realm.parts.json(200, .Object([("events", .List(move events))]))
+    done.live = move live
+    done
+}
+
+// By hand, from tools/carry/by_hand.
+
+/// When this process began.
+shareable service Boot { fn since(now: u64) -> u64; }
+
+layer Boot.Live: Boot {
+    let began: std.sync.Shared<std.sync.Mutex<Option<u64>>> = std.sync.Shared.new_mutex(Option.None)
+
+    fn since(now: u64) -> u64 {
+        began.with_mutex({ mut at =>
+            if at is .Some(first) { first } else {
+                at = .Some(now)
+                now
+            }
+        })
+    }
+}
+
+fn background(mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { realm.works.Fault } {
+    let now = tx.now
+    let boot = Boot.since(now)
+    let hour: u64 = 3_600_000
+    if tx.ask(
+        "SELECT 1 FROM rattle.cooldowns WHERE subject='accounts:premium' AND until_ms>$1::bigint AND until_ms>=$2::bigint",
+        [.Some("$now"), .Some("${boot.saturating_add(hour)}")],
+    )?.is_empty() {
+        let _ = tx.ask(
+            "UPDATE accounts SET is_premium=false WHERE is_premium AND premium_expires_at<=TIMESTAMP 'epoch'+$1::bigint*INTERVAL '1 ms'",
+            [.Some("$now")],
+        )?
+        let _ = tx.ask(
+            "INSERT INTO rattle.cooldowns(subject,until_ms) VALUES('accounts:premium',$1::bigint) ON CONFLICT(subject) DO UPDATE SET until_ms=excluded.until_ms",
+            [.Some("${now.saturating_add(hour)}")],
+        )?
+    }
+    tick(mut tx)?
+}

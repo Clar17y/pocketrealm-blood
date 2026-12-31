@@ -1,0 +1,392 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.awards.weekly
+
+const WEEK: i64 = 604_800_000
+const SLOT: i64 = 73_829_106
+
+// One admission fixes the realms for the entire run, including empty categories.
+// A duplicate tick reads the remaining work without extending that set.
+const ADMIT: str = "INSERT INTO rattle.week_jobs(monday,realm,category)\n    SELECT $1::bigint,realm,category\n    FROM (SELECT 'permanent' AS realm UNION ALL SELECT id FROM seasons WHERE status='active') realms\n    CROSS JOIN unnest($2::text[]) AS categories(category)\n    WHERE NOT EXISTS (SELECT 1 FROM rattle.week_jobs WHERE monday=$1::bigint)\n    ORDER BY realm COLLATE \"C\",category COLLATE \"C\""
+
+const PENDING: str = "SELECT monday,realm,category FROM rattle.week_jobs WHERE job=$1::bigint AND earned IS NULL"
+const CURRENT: str = "SELECT id,points,is_bot AS bot FROM scores\n    WHERE COALESCE(season_id,'permanent')=$2::text AND category=$3::text"
+
+// Limit the scan before excluding bots. Equal gains share a rank, e.g. 1,1,3.
+// Only one category in one realm is involved in either the plan or the recheck.
+const WINNERS: str = "\n, samples AS (\n    SELECT id,points,bot,NULL::bigint AS old FROM fresh\n    UNION ALL\n    SELECT id,NULL,NULL,points FROM rattle.week_scores WHERE monday=$1::bigint AND realm=$2::text AND category=$3::text\n), scanned AS (\n    SELECT id,bool_or(bot) AS bot,max(points)-max(old) AS gain FROM samples\n    GROUP BY id HAVING max(points)>max(old) ORDER BY gain DESC,id COLLATE \"C\" DESC LIMIT 500\n), placed AS (\n    SELECT id,rank() OVER (ORDER BY gain DESC) AS place,gain FROM scanned WHERE NOT bot\n)\nSELECT id,place::int FROM placed WHERE place<=3 ORDER BY gain DESC,id COLLATE \"C\" DESC LIMIT 5"
+
+fn empty() -> realm.works.Done { realm.works.Done { status: 204, body: "", headers: [], live: [], save_refusal: false } }
+
+struct Monday {
+    start: i64,
+    /// What `enter` has decided, in a world that other servers share.
+    turn: Option<Turn>,
+}
+
+struct Piece {
+    job: i64,
+    /// False if another server gives the crowns of this week. Then only the new start scores are ours.
+    crowns: bool,
+}
+
+// The original does its job in the first two minutes of a Monday. After this time it is no longer expected to.
+const PATIENT_MS: i64 = 900_000
+
+const JOB_SECONDS: u32 = 600
+
+/// What a tick may do in a shared world.
+@derive(Copy, Eq)
+enum Turn {
+    /// The pieces of this week exist already, and a row tells whether they give crowns.
+    Continue,
+    /// Only new start scores. The crowns are given, or this server has no scores to give them from.
+    Scores,
+    /// The original has done its job. Only the crowns tell whether it had start scores to give them from.
+    Ran,
+    /// We hold the lock after the original ran. Recover only realms without any crowns.
+    Recover,
+    /// The crowns too. This server holds the lock of the week.
+    Crowns,
+}
+
+/// What the database knows about a week.
+struct Known { admitted: bool, scores: bool, realms: Vec<str> }
+
+fn known(mut desk: realm.works.Tx, monday: i64) -> Known
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = desk.ask(
+        "SELECT EXISTS (SELECT 1 FROM rattle.week_jobs WHERE monday=$1::bigint),\n        EXISTS (SELECT 1 FROM rattle.week_scores WHERE monday=$2::bigint),\n        ARRAY(SELECT id FROM seasons WHERE status='active')",
+        [.Some("$monday"), .Some("${monday.saturating_sub(WEEK)}")],
+    )?
+    let row = rows.get(0) ?? fail .BadRow
+    let realms: Vec<str> = ["permanent"]
+    let items: Vec<Option<str>> = realm.rows.common.array(row, 2)? ?? fail .BadRow
+    for x in move items { if move x is .Some(it) { realms.push(move it) } }
+    Known {
+        admitted: realm.rows.common.flag(row, 0)? ?? fail .BadRow,
+        scores: realm.rows.common.flag(row, 1)? ?? fail .BadRow, realms: move realms,
+    }
+}
+
+/// The first day of the week, as the keys of the original name it.
+fn day(monday: i64) -> str {
+    let items: Vec<std.text.Char> = [x for x in realm.online.turns.iso(std.num.max(monday, 0).unsigned_abs()).chars()]
+    let some: u64 = 10
+    let out: str = ""
+    for it in realm.carry.part(items, some) { out.push_char(it) }
+    out
+}
+
+fn lock_key(monday: i64) -> str { "leaderboard:weekly_job_lock:${day(monday)}" }
+
+fn has_run(store: realm.link.Store, monday: i64) -> bool
+    needs { realm.link.Redis } fails { realm.link.Away } {
+    let key = "leaderboard:weekly_job_ran:${day(monday)}"
+    store.ask([b"GET", realm.carry.list(realm.carry.bytes(key))], realm.link.PATIENCE)? != .Nothing
+}
+
+// The original saves its crowns before it writes that it has run. So this is asked after that.
+fn given(mut desk: realm.works.Tx, monday: i64, known: Known) -> bool
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = desk.ask(
+        "SELECT NOT EXISTS (SELECT 1 FROM unnest($2::text[]) AS r(realm)\n        WHERE NOT EXISTS (SELECT 1 FROM player_crowns WHERE realm_id=r.realm\n            AND week_start=TIMESTAMP 'epoch'+($1::bigint/86400000)*INTERVAL '1 day'))",
+        [.Some("${monday.saturating_sub(WEEK)}"), .Some(realm.sql.array_of_text(known.realms))],
+    )?
+    realm.rows.common.flag(rows.get(0) ?? fail .BadRow, 0)? ?? fail .BadRow
+}
+
+fn take(store: realm.link.Store, monday: i64) -> bool
+    needs { realm.link.Redis } fails { realm.link.Away } { realm.waits.claim(store, realm.carry.bytes(lock_key(monday)), b"1", JOB_SECONDS)? }
+
+/// Gives the lock back. A transaction ends long before the life of this lock, so it is still ours.
+fn release(store: realm.link.Store, monday: i64) needs { realm.link.Redis } {
+    let _ = try store.ask([b"DEL", realm.carry.list(realm.carry.bytes(lock_key(monday)))], realm.link.PATIENCE)
+}
+
+/// Whose turn it is. None means to look again with the next tick. If Redis fails after the claim, the lock ends with its time.
+/// Giving it back then would let an original go first that finds no marks and gives no crowns.
+fn turn(
+    store: realm.link.Store, monday: i64, now: i64, known: Known,
+) -> Option<Turn> needs { realm.link.Redis } fails { realm.link.Away } {
+    if known.admitted { return .Some(.Continue) }
+    if !known.scores { return .Some(.Scores) }
+    if now.saturating_sub(monday) < PATIENT_MS { return .None }
+    if has_run(store, monday)? { return .Some(.Ran) }
+    if !take(store, monday)? { return .None }
+    // The original writes that it has finished before it gives the lock back, perhaps since the last question.
+    if has_run(store, monday)? {
+        release(store, monday)
+        return .Some(.Ran)
+    }
+    // Without these marks an original gives no crowns for this week, whenever it starts. So they go before the first
+    // crown: if this server stops now, no crown can be given twice.
+    let marks: Vec<str> = ["leaderboard:weekly_snapshot:$realm_" for realm_ in known.realms]
+    let words: Vec<Vec<u8>> = [b"DEL"]
+    for mark in marks { words.push(realm.carry.list(realm.carry.bytes(mark))) }
+    let _ = store.ask(words, realm.link.PATIENCE)?
+    .Some(.Crowns)
+}
+
+/// The original may have lost just one realm's mark. Keep all its fresh marks for next Monday.
+fn after(store: realm.link.Store, monday: i64, given: bool) -> Option<Turn>
+    needs { realm.link.Redis } fails { realm.link.Away } {
+    if given { return .Some(.Scores) }
+    if take(store, monday)? { .Some(.Recover) } else { .None }
+}
+
+/// The first available tick of a week may admit it, even after a missed Monday.
+fn weekly(now: u64) -> Option<realm.acts.Act> {
+    let monday = realm.quests.week(now)
+    let start = (try realm.carry.u64_to_i64(monday)).ok()?
+    if start < WEEK { return .None }
+    .Some(.Monday(Monday { start, turn: .None }))
+}
+
+/// Every minute, including after a restart.
+fn weekly_tick(now: u64) -> realm.acts.Act { weekly(now) ?? realm.acts.Act.Monday(Monday { start: -1, turn: .None }) }
+
+/// Submit these one by one after the tick commits. Continue with siblings on failure.
+/// The internal reply carries database job numbers, never player or realm names.
+fn weekly_pieces(plan: realm.works.Done) -> Vec<realm.acts.Act> {
+    let out: Vec<realm.acts.Act> = []
+    for s in realm.carry.words(plan.body) {
+        if (try realm.carry.parse_i64(s)).ok() is .Some(job) { out.push(.Piece(Piece { job, crowns: true })) }
+    }
+    out
+}
+
+fn Monday.players(me: Monday) -> Vec<str> { [] }
+
+fn Monday.mode(me: Monday) -> realm.works.Mode { .Write }
+
+fn Monday.seed(me: Monday) -> u32 { 0 }
+
+fn Monday.shared_keys(me: Monday) -> Vec<str> { [realm.parts.RANKING_WORK.clone()] }
+
+// Redis is asked only until the pieces of a week exist.
+fn Monday.enter(
+    mut me: Monday, mut base: realm.works.Tx,
+) -> Option<realm.works.Done> needs { realm.link.Redis, realm.sql.Database } fails { realm.works.Failure } {
+    let .Some(store) = match realm.link.shared() {
+        .Some(x) => if me.start >= WEEK { Option<realm.link.Store>.Some(x.clone()) } else { Option<realm.link.Store>.None }
+        .None => Option<realm.link.Store>.None
+    } else { return .None }
+    let known = try realm.parts.awards.weekly.known(mut base, me.start)
+    let known = realm.waits.said(base, move known)?
+    let turn = try realm.parts.awards.weekly.turn(store, me.start, realm.waits.time(base), known)
+    if turn == .Ok(.Some(.Ran)) {
+        let given = try realm.parts.awards.weekly.given(mut base, me.start, known)
+        turn = try after(store, me.start, realm.waits.said(base, move given)?)
+    }
+    match turn {
+        .Ok(.Some(turn)) => {
+            let _ = if me.turn is .None { me.turn = .Some(turn) }
+            .None
+        }
+        _ => .Some(empty())
+    }
+}
+
+fn Monday.leave(me: Monday, known: bool) needs { realm.link.Redis } {
+    let items = realm.link.shared()
+    if known == true && me.turn is .Some(.Crowns | .Recover) && items is .Some(store) {
+        release(store, me.start)
+    }
+}
+
+fn Monday.locks(
+    me: Monday, mut _db: realm.works.Tx, _now: u64,
+) -> realm.works.Locks fails { realm.works.Fault } { realm.works.Locks { roots: [.Slot(SLOT)], due: true } }
+
+fn Monday.run(me: Monday, mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.sql.Database, realm.works.Log } fails { realm.works.Fault } {
+    let done = empty()
+    if (try realm.carry.u64_to_i64(realm.quests.week(tx.now))).ok() != .Some(me.start) { return done }
+    me.close(mut tx)?
+    let categories = realm.parts.awards.leaderboard.categories()
+    // Another server may have admitted them since this one asked, and then its word counts.
+    if (tx.ask(ADMIT, [.Some("${me.start}"), .Some(realm.sql.array_of_text(categories))])?).rows_affected() != .Some(0) {
+        me.settle_turn(mut tx)?
+    }
+    let keep = me.start.saturating_sub(WEEK)
+    let _ = tx.ask("DELETE FROM rattle.week_jobs WHERE monday<$1::bigint", [.Some("$keep")])?
+    // Drain a full batch again next tick. Only an exhausted sweep waits an hour.
+    let now = realm.parts.awards.now_ms(tx)?
+    if (tx.ask("SELECT 1 FROM rattle.cooldowns WHERE subject='awards:sweep' AND until_ms>$1::bigint", [.Some("$now")])?).is_empty() {
+        let deleted = tx.ask(
+            "DELETE FROM rattle.week_scores WHERE ctid IN\n                (SELECT ctid FROM rattle.week_scores WHERE monday<$1::bigint LIMIT 20000)",
+            [.Some("$keep")],
+        )?
+        if (deleted.rows_affected() ?? fail .BadRow) < 20000 {
+            let _ = tx.ask(
+                "INSERT INTO rattle.cooldowns(subject,until_ms) VALUES ('awards:sweep',$1::bigint)\n                    ON CONFLICT(subject) DO UPDATE SET until_ms=excluded.until_ms",
+                [.Some("${now.saturating_add(3_600_000)}")],
+            )?
+        }
+    }
+    let rows = tx.ask(
+        "SELECT job FROM rattle.week_jobs WHERE monday=$1::bigint AND earned IS NULL ORDER BY job",
+        [.Some("${me.start}")],
+    )?
+    for job in numbers(rows)? {
+        done.body.push("$job")
+        done.body.push(" ")
+    }
+    done
+}
+
+// Every server of ours may work on the pieces, now or after a restart. They all find here whether they give crowns.
+fn Monday.settle_turn(me: Monday, mut tx: realm.works.Tx)
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    match me.turn {
+        .Some(.Crowns) => {
+            let _ = tx.ask(
+                "INSERT INTO rattle.cooldowns(subject,until_ms) VALUES ('awards:crowns',$1::bigint)\n                    ON CONFLICT(subject) DO UPDATE SET until_ms=excluded.until_ms",
+                [.Some("${me.start.saturating_add(WEEK)}")],
+            )?
+        }
+        .Some(.Recover) => {
+            // Decide once under the lock. The first recovered category must not suppress its siblings on restart.
+            let _ = tx.ask(
+                "INSERT INTO rattle.cooldowns(subject,until_ms)\n                    SELECT DISTINCT 'awards:crowns:'||j.realm,$2::bigint FROM rattle.week_jobs j\n                    WHERE j.monday=$1::bigint AND NOT EXISTS (SELECT 1 FROM player_crowns WHERE realm_id=j.realm\n                        AND week_start=TIMESTAMP 'epoch'+($3::bigint/86400000)*INTERVAL '1 day')\n                    ON CONFLICT(subject) DO UPDATE SET until_ms=excluded.until_ms",
+                [.Some("${me.start}"), .Some("${me.start.saturating_add(WEEK)}"), .Some("${me.start.saturating_sub(WEEK)}")],
+            )?
+        }
+        .Some(.Scores) => { let _ = tx.ask("DELETE FROM rattle.cooldowns WHERE subject='awards:crowns'", [])? }
+        .Some(.Continue | .Ran) | .None => ()
+    }
+}
+
+// What an older week has not finished by now has failed. Without an open piece that week announces nothing.
+fn Monday.close(me: Monday, mut tx: realm.works.Tx)
+    needs { realm.sql.Database, realm.works.Log } fails { realm.works.Fault } {
+    let failed = tx.ask(
+        "UPDATE rattle.week_jobs SET earned=0 WHERE monday<$1::bigint AND earned IS NULL RETURNING job",
+        [.Some("${me.start}")],
+    )?
+    let failed = numbers(failed)?
+    if failed.is_empty() || !realm.works.enabled(realm.works.ERROR) { return }
+    tx.after_commit(.Say(std.text.join(["background weekly-piece/$job 500 closed" for job in failed], "\n")))
+}
+
+fn numbers(rows: realm.sql.Rows) -> Vec<i64> fails { realm.works.Fault } {
+    let jobs: Vec<i64> = []
+    for row in rows.list { jobs.push(realm.rows.common.big(row, 0)? ?? fail .BadRow) }
+    jobs
+}
+
+struct Task { monday: i64, previous: i64, realm: str, category: str }
+
+fn task(row: realm.sql.Row) -> Task fails { realm.works.Fault } {
+    let monday = realm.rows.common.big(row, 0)? ?? fail .BadRow
+    Task {
+        monday, previous: monday.checked_sub(WEEK) ?? fail .BadRow,
+        realm: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+        category: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+    }
+}
+
+fn Piece.players(me: Piece) -> Vec<str> { [] }
+
+fn Piece.mode(me: Piece) -> realm.works.Mode { .Write }
+
+fn Piece.seed(me: Piece) -> u32 { 0 }
+
+fn Piece.shared_keys(me: Piece) -> Vec<str> { [realm.parts.RANKING_WORK.clone()] }
+
+fn Piece.locks(
+    me: Piece, mut _db: realm.works.Tx, _now: u64,
+) -> realm.works.Locks fails { realm.works.Fault } { realm.works.Locks { roots: [.Slot(SLOT)], due: true } }
+
+fn Piece.roster(
+    mut me: Piece, mut db: realm.works.Tx, _roots: [realm.works.Root],
+) -> Vec<str> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let pending = db.ask(PENDING, [.Some("${me.job}")])?
+    let .Some(row) = pending.get(0) else { return [] }
+    let t = task(row)?
+    let crowns = realm.link.shared().is_none() || t.ours(mut db)?
+    me.crowns = crowns
+    if !crowns || realm.shared.progress.stats.crown_group(t.category).is_none() { return [] }
+    let previous = db.ask(
+        "SELECT 1 FROM rattle.week_scores\n            WHERE monday=$1::bigint AND realm=$2::text AND category=$3::text LIMIT 1",
+        [.Some("${t.previous}"), .Some(t.realm.clone()), .Some(t.category.clone())],
+    )?
+    if previous.is_empty() { return [] }
+    let scores = (realm.shared.progress.scores.scores(t.category)?).replace("$$CATEGORY", "$3")
+    let sql = "$scores, fresh AS MATERIALIZED (${CURRENT}) ${WINNERS}"
+    let rows = db.ask(sql, [.Some("${t.previous}"), .Some(t.realm.clone()), .Some(t.category.clone())])?
+    let ids: Vec<str> = []
+    for row in rows.list { ids.push(realm.rows.common.text(row, 0)? ?? fail .BadRow) }
+    ids
+}
+
+fn Piece.run(me: Piece, mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let done = empty()
+    let pending = tx.ask(PENDING, [.Some("${me.job}")])?
+    let .Some(row) = pending.get(0) else { return done }
+    let t = task(row)?
+    // Planned before midnight, but the next week has begun. Its tick closes this piece.
+    if (try realm.carry.u64_to_i64(realm.quests.week(tx.now))).ok() != .Some(t.monday) { return done }
+    let count = t.save(mut tx, me.crowns)?
+    if count > 0 { tx.after_commit(.ForgetWinners) }
+    let _ = tx.ask("UPDATE rattle.week_jobs SET earned=$2::int WHERE job=$1::bigint", [.Some("${me.job}"), .Some("$count")])?
+    let totals = tx.ask(
+        "SELECT sum(earned) FROM rattle.week_jobs WHERE monday=$1::bigint\n            HAVING count(*)=count(earned) AND sum(earned)>0",
+        [.Some("${t.monday}")],
+    )?
+    if totals.get(0) is .Some(row) {
+        let total = realm.rows.common.big(row, 0)? ?? fail .BadRow
+        let message = "Weekly crowns awarded! $total crowns earned this week."
+        realm.shared.news.system(mut tx, "world", "world", message, false, mut done.live)?
+    }
+    done
+}
+
+// In a shared world somebody else may have begun with this category, even if Redis has forgotten it.
+fn Task.ours(me: Task, mut db: realm.works.Tx) -> bool
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = db.ask(
+        "SELECT 1 FROM rattle.cooldowns\n            WHERE subject IN ('awards:crowns','awards:crowns:'||$3::text) AND until_ms=$1::bigint\n            AND NOT EXISTS (SELECT 1 FROM player_crowns WHERE category=$2::text AND realm_id=$3::text\n                AND week_start=TIMESTAMP 'epoch'+($4::bigint/86400000)*INTERVAL '1 day')",
+        [
+            .Some("${me.monday.saturating_add(WEEK)}"), .Some(me.category.clone()), .Some(me.realm.clone()),
+            .Some("${me.previous}"),
+        ],
+    )?
+    !rows.is_empty()
+}
+
+fn Task.save(me: Task, mut tx: realm.works.Tx, crowns: bool) -> i32
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let scores = (realm.shared.progress.scores.scores(me.category)?).replace("$$CATEGORY", "$3")
+    let sql = "$scores, fresh AS (\n            INSERT INTO rattle.week_scores(monday,realm,category,id,points,bot)\n            SELECT $4::bigint,$2::text,$3::text,id,points,bot FROM (${CURRENT}) board ORDER BY id COLLATE \"C\"\n            RETURNING id,points,bot\n        ) ${WINNERS}"
+    let winners = tx.ask(
+        sql,
+        [.Some("${me.previous}"), .Some(me.realm.clone()), .Some(me.category.clone()), .Some("${me.monday}")],
+    )?
+    let .Some(group) = match realm.shared.progress.stats.crown_group(me.category) {
+        .Some(x) => if crowns { Option<str>.Some(x.clone()) } else { Option<str>.None }
+        .None => Option<str>.None
+    } else { return 0 }
+    let key = "crowns_$group"
+    let count: i32 = 0
+    let now = realm.parts.awards.now_ms(tx)?
+    for row in winners.list {
+        let player = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        let rank = realm.rows.common.int(row, 1)? ?? fail .BadRow
+        // A score may have moved during lock acquisition. Roll back this baseline and replan.
+        if (try realm.carry.binary_search(tx.players, player)).is_err() { fail .Replan }
+        let inserted = tx.ask(
+            "INSERT INTO player_crowns(id,player_id,category,realm_id,rank,week_start,awarded_at)\n                VALUES(gen_random_uuid()::text,$1::text,$2::text,$3::text,$4::int,\n                    TIMESTAMP 'epoch'+($5::bigint/86400000)*INTERVAL '1 day',\n                    TIMESTAMP 'epoch'+($6::bigint/86400000)*INTERVAL '1 day'+($6::bigint%86400000)*INTERVAL '1 ms')\n                ON CONFLICT DO NOTHING RETURNING id",
+            [
+                .Some(player.clone()), .Some(me.category.clone()), .Some(me.realm.clone()), .Some("$rank"),
+                .Some("${me.previous}"), .Some("$now"),
+            ],
+        )?
+        if !inserted.is_empty() {
+            count = count.saturating_add(1)
+            let _ = realm.shared.progress.check(mut tx, player, [key.clone()], .None)?
+        }
+    }
+    count
+}

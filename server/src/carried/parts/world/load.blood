@@ -1,0 +1,59 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.world.load
+
+fn mob(
+    row: realm.rows.world.mob_templates.MobTemplate, zone: str, hp: f64, damage: f64,
+) -> realm.roster.Mob fails { realm.works.Fault } {
+    let found: Option<realm.roster.Mob> = for x in 0..realm.roster.data.MOB_COUNT {
+        if realm.roster.data.mob(x) is .Some(m) {
+            if m.name == row.name && realm.atlas.name(m.zone) == zone && m.boss == row.is_boss { break .Some(m.clone()) }
+        }
+    } else { .None }
+    let .Some(m) = move found else { fail .BadRow }
+    realm.shared.foes.stats(m, row, hp, damage)?
+}
+
+struct ResultLog {
+    battle: realm.shared.hand.tactics.Battle,
+    log: Vec<realm.json.Json>,
+    ids: Vec<str>,
+    stamina: f64,
+    mana: f64,
+}
+
+/// On a road the guild's defence counts, in an exploration only the defence scroll, rounded down. The damage scroll never
+/// counts: the original changes the plain damage with it, but takes each strike from the scaling of its action.
+fn might(
+    prep: realm.shared.fighters.Prepared, buffs: realm.shared.growth.CombatBuffs, road: bool,
+) -> realm.shared.hand.tactics.Might fails { realm.works.Fault } {
+    let armor = prep.equipment.armor
+    let (_, _, raised) = realm.shared.growth.apply_combat(buffs, 0.0, 0.0, armor)?
+    let defence: f64 = if road { prep.guild.defense_boost } else if raised > armor { raised / armor - 1.0 } else { 0.0 }
+    realm.shared.hand.tactics.Might {
+        damage: prep.guild.combat_damage, defence, ..realm.shared.hand.tactics.alone(),
+    }
+}
+
+fn play(
+    mut tx: realm.works.Tx, username: str, hp: u32, prep: realm.shared.fighters.Prepared, stamina: f64,
+    mana: f64, might: realm.shared.hand.tactics.Might, mob: realm.roster.Mob, name: str, prefix: u32,
+    elite: u32,
+) -> ResultLog fails { realm.works.Fault } {
+    let levels = prep.scaling.levels
+    let form = realm.styles.Form { ranged: levels.ranged.to_u32(), magic: levels.magic.to_u32(), broken: 0 }
+    let (mask, worn) = realm.shared.fighters.load.gear(prep)
+    let plan: Vec<realm.rotations.Slot> = []
+    for x in prep.template { plan.push(realm.shared.fighters.load.slot(x)?) }
+    let book = realm.shared.fighters.load.book(prep.unlocked_actions)?
+    let (quantities, bottles) = realm.shared.foes.stock(prep.potions)?
+    let (battle, stamina, mana) = realm.shared.hand.tactics.ambush_detail(
+        prep.progression.attributes, hp, stamina, mana, levels.melee.to_u32(), mask, worn, form, mob, prefix,
+        elite, tx.rng.x, plan, book, quantities, might, true,
+    ) ?? fail .BadRow
+    tx.rng.x = battle.fight.seed
+    tx.rng.count = tx.rng.count.saturating_add(battle.fight.used.to_u64())
+    let drunk = realm.shared.foes.drunk(battle.steps, bottles)?
+    let log = realm.shared.foes.journal.render(battle, username, name, drunk)?
+    let ids: Vec<str> = [b.id.clone() for it in drunk if it is .Some(b)]
+    ResultLog { battle: move battle, log: move log, ids: move ids, stamina, mana }
+}

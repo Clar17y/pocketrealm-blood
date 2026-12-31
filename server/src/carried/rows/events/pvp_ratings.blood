@@ -1,0 +1,115 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.events.pvp_ratings
+
+const ID: str = "id"
+const PLAYER_ID: str = "player_id"
+const RATING: str = "rating"
+const WINS: str = "wins"
+const LOSSES: str = "losses"
+const DRAWS: str = "draws"
+const WIN_STREAK: str = "win_streak"
+const BEST_WIN_STREAK: str = "best_win_streak"
+const BEST_RATING: str = "best_rating"
+const LAST_FOUGHT_AT: str = "last_fought_at"
+const CREATED_AT: str = "created_at"
+const UPDATED_AT: str = "updated_at"
+const COLUMNS: str = "id,player_id,rating,wins,losses,draws,win_streak,best_win_streak,best_rating,(extract(epoch from last_fought_at)*1000)::bigint AS rattle_last_fought_at,(extract(epoch from created_at)*1000)::bigint AS rattle_created_at,(extract(epoch from updated_at)*1000)::bigint AS rattle_updated_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "pvp_ratings", projection: COLUMNS.clone(), unique: ["player_id"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "player_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "rating", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 1000",
+        },
+        realm.rows.common.Column {
+            name: "wins", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "losses", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "draws", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "win_streak", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "best_win_streak", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "best_rating", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 1000",
+        },
+        realm.rows.common.Column {
+            name: "last_fought_at", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NULL -",
+        },
+        realm.rows.common.Column {
+            name: "created_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+        realm.rows.common.Column {
+            name: "updated_at", cast: "ms", key: 0, fill: .Updated,
+            definition: "timestamp(3) without time zone NOT NULL -",
+        },
+    ],
+}
+
+@derive(Default)
+struct PvpRating {
+    id: str,
+    player_id: str,
+    rating: i32,
+    wins: i32,
+    losses: i32,
+    draws: i32,
+    win_streak: i32,
+    best_win_streak: i32,
+    best_rating: i32,
+    last_fought_at: Option<i64>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl realm.rows.common.Record for PvpRating {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> PvpRating fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        PvpRating {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            player_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            rating: realm.rows.common.int(row, 2)? ?? fail .BadRow,
+            wins: realm.rows.common.int(row, 3)? ?? fail .BadRow,
+            losses: realm.rows.common.int(row, 4)? ?? fail .BadRow,
+            draws: realm.rows.common.int(row, 5)? ?? fail .BadRow,
+            win_streak: realm.rows.common.int(row, 6)? ?? fail .BadRow,
+            best_win_streak: realm.rows.common.int(row, 7)? ?? fail .BadRow,
+            best_rating: realm.rows.common.int(row, 8)? ?? fail .BadRow,
+            last_fought_at: realm.rows.common.ms(row, 9)?,
+            created_at: realm.rows.common.ms(row, 10)? ?? fail .BadRow,
+            updated_at: realm.rows.common.ms(row, 11)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: PvpRating) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.player_id.clone()))
+        values.push(.Some("${me.rating}"))
+        values.push(.Some("${me.wins}"))
+        values.push(.Some("${me.losses}"))
+        values.push(.Some("${me.draws}"))
+        values.push(.Some("${me.win_streak}"))
+        values.push(.Some("${me.best_win_streak}"))
+        values.push(.Some("${me.best_rating}"))
+        values.push(match me.last_fought_at {
+            .Some(x) => .Some("$x")
+            .None => .None
+        })
+        values.push(.Some("${me.created_at}"))
+        values.push(.Some("${me.updated_at}"))
+        values
+    }
+}

@@ -1,0 +1,568 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.worldevents
+
+const MINUTE: u64 = 60_000
+
+/// The zone of a free place in the record.
+const NOWHERE: u32 = 4_294_967_295
+
+// Where the original looks for a zone, in its order.
+const WILD: [u32; 9] = [1, 3, 2, 4, 5, 6, 9, 8, 10]
+
+// The first template that is everywhere.
+const WIDE: u32 = 15
+
+@derive(Copy, Eq)
+struct Event {
+    template: u32,
+    /// Zero for an event that is everywhere.
+    zone: u32,
+    /// A roster family or item, or zero without a target.
+    target: u32,
+    start: u64,
+}
+
+/// A free place. Its event ended long ago.
+const NONE: Event = Event { template: realm.worldevents.data.COUNT, zone: NOWHERE, target: 0, start: 0 }
+
+/// What the clock reads from the rest of the world.
+@derive(Copy, Eq)
+struct Facts {
+    /// The [`bit`]s of all zones where a character stands.
+    zones: u32,
+    /// The zone of the open boss fight, or zero.
+    boss: u32,
+    /// When the latest boss appeared, or zero.
+    seen: u64,
+}
+
+/// The effect of a template by the number that [`label`] knows, and its
+/// percentage. Odd effects raise, even ones lower.
+fn effect(template: u32) -> (u32, u32) {
+    let (effect, percent, _, _, _) = realm.worldevents.data.numbers(template)
+    (effect, percent)
+}
+
+fn lifetime(template: u32) -> u64 { if template < WIDE { 21_600_000 } else { 14_400_000 } }
+
+/// Milliseconds until the event is over.
+fn left(e: Event, now: u64) -> u64 { lifetime(e.template).saturating_sub(now.saturating_sub(e.start)) }
+
+fn over(e: Event, now: u64) -> bool { left(e, now) == 0 }
+
+/// The template of an event that a journey finds, from its code there.
+fn found(code: u32) -> u32 {
+    if code < 4 { code } else if code < 10 { code + 2 } else { realm.worldevents.data.COUNT }
+}
+
+// The first draw of the clock.
+fn everywhere(word: u32) -> bool { word < 2_147_483_648 }
+
+/// Whole hours and minutes, as a page shows them.
+fn clock(milliseconds: u64) -> (u64, u64) { (milliseconds / 3_600_000, milliseconds % 3_600_000 / MINUTE) }
+
+fn latest(seen: u64, events: [Event]) -> u64 {
+    if events.len() == 0 { seen } else {
+        let e = events[0]
+        let rest = events[1..]
+        std.num.max(e.start, latest(seen, rest))
+    }
+}
+
+fn resting(last: u64, now: u64) -> bool { now.saturating_sub(last) <= 1_800_000 }
+
+fn crowd(zone: u32, events: [Event]) -> u32 {
+    if events.len() == 0 { 0 } else {
+        let e = events[0]
+        let rest = events[1..]
+        let others = crowd(zone, rest)
+        if e.zone == zone { 1 + others } else { others }
+    }
+}
+
+fn repeated(zone: u32, kind: u32, events: [Event]) -> bool {
+    if events.len() == 0 { false } else {
+        let e = events[0]
+        let rest = events[1..]
+        let later = repeated(zone, kind, rest)
+        e.zone == zone && realm.worldevents.data.numbers(e.template).0 == kind || later
+    }
+}
+
+/// Zero if a zone can take another event with this effect.
+fn admission(zone: u32, kind: u32, boss: u32, events: [Event; 4]) -> u32 {
+    let guest = zone == boss
+    if (crowd(zone, events) + (if guest { 1 } else { 0 }) >= 2) {
+        1
+    } else if crowd(NOWHERE, events) == 0 {
+        2
+    } else if guest && kind == 1 || repeated(zone, kind, events) {
+        3
+    } else {
+        0
+    }
+}
+
+fn vacant(zone: u32, boss: u32, events: [Event; 4]) -> bool { zone != boss && crowd(zone, events) == 0 }
+
+fn vacancies(boss: u32, events: [Event; 4]) -> u32 {
+    let count: u32 = 0
+    for zone in WILD { if vacant(zone, boss, events) { count += 1 } }
+    count
+}
+
+// Zero if there are not that many. Three events and a boss leave five.
+fn vacancy(index: u32, boss: u32, events: [Event; 4]) -> u32 {
+    let before = index
+    for zone in WILD {
+        if vacant(zone, boss, events) {
+            if before == 0 { return zone }
+            before -= 1
+        }
+    }
+    0
+}
+
+fn lives(zone: u32, family: u32) -> bool {
+    let (start, end) = realm.roster.data.site_range(zone)
+    for id in start..end {
+        if realm.roster.data.site(id) is .Some(row) { if row.family == family { return true } }
+    }
+    false
+}
+
+fn grows(zone: u32, item: u32) -> bool {
+    let (start, end) = realm.roster.data.resource_range(zone)
+    for id in start..end {
+        if realm.roster.data.resource(id) is .Some(row) { if row.item == item { return true } }
+    }
+    false
+}
+
+/// The part of [`Facts::zones`] for a character in this zone. Towns have none.
+fn bit(zone: u32) -> u32 {
+    let (start, end) = realm.roster.data.site_range(zone)
+    if start < end && zone < 32 { 1u32 << zone } else { 0 }
+}
+
+// Whether a family (aim 1) or a resource (aim 2) exists in one of these zones.
+fn near(zones: u32, aim: u32, target: u32) -> bool {
+    for zone in 0u32..32 {
+        if (zones >> zone) & 1 == 1 && (if aim == 1 { lives(zone, target) } else { grows(zone, target) }) {
+            return true
+        }
+    }
+    false
+}
+
+// A template with a fixed target needs a character near it, unless all of them
+// are in town.
+fn possible(zones: u32, template: u32) -> bool {
+    let (_, _, _, aim, fixed) = realm.worldevents.data.numbers(template)
+    match fixed {
+        .Some(target) => zones == 0 || near(zones, aim, target)
+        .None => true
+    }
+}
+
+// Weigh the possible templates in their order. A second pass finds the one
+// that the original's picker takes.
+fn choose(first: u32, end: u32, zones: u32, word: u32) -> u32 {
+    let weights: [f64; 64] = [realm.wilds.draw(0); 64]
+    let count: u64 = 0
+    for template in first..end {
+        if possible(zones, template) && count < 64 {
+            weights[count] = realm.worldevents.data.numbers(template).2.to_f64()
+            count += 1
+        }
+    }
+    let used = weights[..count]
+    let place = realm.spawns.pick(used, realm.wilds.draw(word)).index
+    for template in first..end {
+        if possible(zones, template) {
+            if place <= 1 { return template }
+            place -= 1
+        }
+    }
+    first
+}
+
+// One of the families or kinds of resource in a zone, or in all of them.
+fn drawn(zone: u32, aim: u32, word: u32) -> u32 {
+    if aim == 1 {
+        let (start, end): (u32, u32) = if zone == 0 { (0, realm.roster.data.SITE_COUNT) } else { realm.roster.data.site_range(zone) }
+        let id = start + realm.wilds.roll(0, end.saturating_sub(start).saturating_sub(1), word)
+        return match realm.roster.data.site(id) {
+            .Some(row) => row.family
+            .None => 0
+        }
+    }
+    let (start, end): (u32, u32) = if zone == 0 {
+        (0, realm.roster.data.RESOURCE_COUNT)
+    } else {
+        realm.roster.data.resource_range(zone)
+    }
+    let items: [u32; 25] = [0; 25]
+    let count: u64 = 0
+    for id in start..end {
+        if realm.roster.data.resource(id) is .Some(row) {
+            // Two zones have Tin Ore.
+            if count < 25 && !realm.carry.contains(items, row.item) {
+                items[count] = row.item
+                count += 1
+            }
+        }
+    }
+    let index = realm.wilds.roll(0, count.to_u32().saturating_sub(1), word).to_u64()
+    if index < 25 { items[index] } else { 0 }
+}
+
+// Draw a template and its target. Zone zero is everywhere.
+fn begin(zone: u32, zones: u32, now: u64, seed: u32) -> (Event, u32) {
+    let word = realm.wilds.next(seed)
+    let template: u32 = if zone == 0 {
+        choose(WIDE, realm.worldevents.data.COUNT, zones, word)
+    } else { choose(0, WIDE, 0, word) }
+    let (_, _, _, aim, fixed) = realm.worldevents.data.numbers(template)
+    if fixed is .Some(target) { return (Event { template, zone, target, start: now }, word) }
+    if aim == 0 { return (Event { template, zone, target: 0, start: now }, word) }
+    let last = realm.wilds.next(word)
+    (Event { template, zone, target: drawn(zone, aim, last), start: now }, last)
+}
+
+/// What the clock brings when nothing holds it back, or [`NONE`], and the last
+/// word drawn.
+fn attempt(facts: Facts, events: [Event; 4], now: u64, seed: u32) -> (Event, u32) {
+    let coin = realm.wilds.next(seed)
+    if everywhere(coin) {
+        if crowd(0, events) > 0 { return (NONE, coin) }
+        return begin(0, facts.zones, now, coin)
+    }
+    let word = realm.wilds.next(coin)
+    let count = vacancies(facts.boss, events)
+    let zone = vacancy(realm.wilds.roll(0, count.saturating_sub(1), word), facts.boss, events)
+    if zone == 0 { return (NONE, word) }
+    begin(zone, 0, now, word)
+}
+
+fn before(e: Event, later: [Event]) -> [Event; 4] {
+    if later.len() == 4 {
+        let a = later[0]
+        let b = later[1]
+        let c = later[2]
+        [e, a, b, c]
+    } else { [NONE; 4] }
+}
+
+// What is still active, without gaps.
+fn current(events: [Event], now: u64) -> [Event; 4] {
+    if events.len() == 0 { [NONE, NONE, NONE, NONE] } else {
+        let e = events[0]
+        let rest = events[1..]
+        let later = current(rest, now)
+        if over(e, now) { later } else { before(e, later) }
+    }
+}
+
+// The first free place takes the event. A full record stays as it is.
+fn add(events: [Event], new: Event) -> [Event; 4] {
+    if events.len() == 4 {
+        let a = events[0]
+        let b = events[1]
+        let c = events[2]
+        let d = events[3]
+        if a.zone == NOWHERE {
+            [new, b, c, d]
+        } else if b.zone == NOWHERE {
+            [a, new, c, d]
+        } else if c.zone == NOWHERE {
+            [a, b, new, d]
+        } else if d.zone == NOWHERE {
+            [a, b, c, new]
+        } else {
+            [a, b, c, d]
+        }
+    } else { [NONE; 4] }
+}
+
+/// The whole record. Events come first, oldest before newest, then free places.
+@derive(Copy, Eq)
+struct World {
+    /// The last check of the clock. The next one is a minute later.
+    checked: u64,
+    /// The last random word drawn.
+    seed: u32,
+    events: [Event; 4],
+}
+
+// One run of the original scheduler, apart from bosses.
+fn check(w: World, facts: Facts, now: u64) -> World {
+    if resting(latest(facts.seen, w.events), now) {
+        return World { checked: now, seed: w.seed, events: w.events }
+    }
+    let events = current(w.events, now)
+    if crowd(NOWHERE, events) == 0 { return World { checked: now, seed: w.seed, events } }
+    let (e, seed) = attempt(facts, events, now, w.seed)
+    World { checked: now, seed, events: if e.zone == NOWHERE { events } else { add(events, e) } }
+}
+
+/// Start the clock. Its first check runs at once.
+fn open(seed: u32, facts: Facts, now: u64) -> World { check(World { checked: now, seed, events: [NONE; 4] }, facts, now) }
+
+/// Run every check up to this time, in order. The facts must have held since
+/// the last one. It does not matter how the time is cut into calls.
+fn settle(w: World, facts: Facts, now: u64) -> World {
+    let state = w
+    while now.saturating_sub(state.checked) >= MINUTE {
+        let at = state.checked + MINUTE
+        state = check(state, facts, at)
+    }
+    active(state, now)
+}
+
+// A find neither moves the minutes of the clock nor draws from its stream.
+fn joined(w: World, e: Event) -> World { World { checked: w.checked, seed: w.seed, events: add(w.events, e) } }
+
+/// Whether the clock has reached everything in the record. A journey can have
+/// found an event after the last check.
+fn reached(w: World, now: u64) -> bool { latest(w.checked, w.events) <= now }
+
+/// A journey finds the event with this code at the time to which the record is
+/// settled. None if the limits refuse it, or if the clock was set back.
+fn discover(w: World, zone: u32, code: u32, boss: u32, now: u64) -> Option<World> {
+    let template = found(code)
+    if bit(zone) == 0 || template >= WIDE || !reached(w, now) || admission(zone, realm.worldevents.data.numbers(template).0, boss, w.events) > 0 { .None } else {
+        .Some(joined(w, Event { template, zone, target: 0, start: now }))
+    }
+}
+
+fn ended(events: [Event], template: u32, zone: u32) -> [Event; 4] {
+    if events.len() == 4 {
+        let a = events[0]
+        let b = events[1]
+        let c = events[2]
+        let d = events[3]
+        if a.zone == zone && a.template == template {
+            [b, c, d, NONE]
+        } else if b.zone == zone && b.template == template {
+            [a, c, d, NONE]
+        } else if c.zone == zone && c.template == template {
+            [a, b, d, NONE]
+        } else if d.zone == zone && d.template == template {
+            [a, b, c, NONE]
+        } else {
+            [a, b, c, d]
+        }
+    } else { [NONE; 4] }
+}
+
+/// The record without the event of this template in this zone. A record has it
+/// once at most. The others keep their order.
+fn without(w: World, template: u32, zone: u32) -> World { World { checked: w.checked, seed: w.seed, events: ended(w.events, template, zone) } }
+
+/// The record without the events that are over. No check runs.
+fn active(w: World, now: u64) -> World { World { checked: w.checked, seed: w.seed, events: current(w.events, now) } }
+
+/// Whether the clock can bring a boss to this zone when these are the events.
+/// A boss that a journey meets does not ask.
+fn hosts(w: World, zone: u32) -> bool { crowd(zone, w.events) < 2 && !repeated(zone, 1, w.events) }
+
+// The limits, for an event that joins these. Bosses are not known here.
+fn room(e: Event, events: [Event; 4]) -> bool {
+    if e.zone == 0 { crowd(0, events) == 0 } else {
+        admission(e.zone, realm.worldevents.data.numbers(e.template).0, 0, events) == 0
+    }
+}
+
+// Whether the event has a possible zone and target.
+fn fits(e: Event) -> bool {
+    if e.template >= realm.worldevents.data.COUNT || (e.zone == 0) != (e.template >= WIDE) {
+        return false
+    }
+    let zones: u32 = if e.zone == 0 { std.u32.MAX } else { bit(e.zone) }
+    let (_, _, _, aim, fixed) = realm.worldevents.data.numbers(e.template)
+    if fixed is .Some(target) { return e.target == target }
+    if aim == 0 { zones != 0 && e.target == 0 } else { near(zones, aim, e.target) }
+}
+
+// No journey finds an event with a target or one that is everywhere.
+fn timed(e: Event) -> bool { e.zone == 0 || realm.worldevents.data.numbers(e.template).3 != 0 }
+
+// Whether the clock or a journey can have added the event after one that
+// started at this moment. A journey may have come after the last check.
+fn placed(e: Event, last: u64, checked: u64) -> bool {
+    if timed(e) {
+        e.start <= checked && checked.saturating_sub(e.start) % MINUTE == 0 && !resting(last, e.start)
+    } else {
+        e.start >= last && e.start.saturating_sub(checked) < MINUTE
+    }
+}
+
+fn free(e: Event, boss: u32, events: [Event; 4]) -> bool {
+    if e.zone == 0 {
+        crowd(0, events) == 0 && crowd(NOWHERE, events) > 0
+    } else {
+        admission(e.zone, realm.worldevents.data.numbers(e.template).0, boss, events) == 0
+    }
+}
+
+/// What stands against an event that the host starts, at the time to which the
+/// record is settled: 1 there is no such event, 2 the clock is behind the
+/// record, 3 its area has no room, 4 it needs a rest after the last event. Zero
+/// if nothing does. The start in `e` does not count.
+fn refusal(w: World, e: Event, boss: u32, now: u64) -> u32 {
+    if !fits(e) {
+        1
+    } else if !reached(w, now) {
+        2
+    } else if !free(e, boss, w.events) {
+        3
+    } else if timed(e) && resting(latest(0, w.events), w.checked) {
+        4
+    } else {
+        0
+    }
+}
+
+/// The record with an event that the host starts, or None if something stands
+/// against it. What otherwise only the clock brings starts at its last check,
+/// so the record stays one that the clock and journeys can have left.
+fn start(w: World, e: Event, boss: u32, now: u64) -> Option<World> {
+    if refusal(w, e, boss, now) > 0 { .None } else {
+        let start: u64 = if timed(e) { w.checked } else { now }
+        .Some(joined(w, Event { template: e.template, zone: e.zone, target: e.target, start }))
+    }
+}
+
+/// Whether the clock and journeys can have left this record at some moment up
+/// to now, wherever the characters were.
+fn valid(w: World, now: u64) -> bool {
+    if w.checked < 946_684_800_000 || w.checked > now { return false }
+    let before: [Event; 4] = [NONE; 4]
+    let last: u64 = 0
+    let full = true
+    for e in w.events {
+        if e.zone == NOWHERE { full = false } else {
+            if !full || !fits(e) || !room(e, before) || !placed(e, last, w.checked) || e.start > now || over(e, w.checked) {
+                return false
+            }
+            before = add(before, e)
+            last = e.start
+        }
+    }
+    true
+}
+
+/// The subject of [`shown`] is an enemy family.
+const ENEMY: u32 = 1
+
+/// The subject of [`shown`] is a resource.
+const RESOURCE: u32 = 2
+
+/// What acts on a zone at the time to which the record is settled. Its own
+/// events come from the newest on, before the one that is everywhere. Towns
+/// have no enemies or resources.
+fn here(w: World, zone: u32) -> Vec<(u32, u32)> {
+    let marks: Vec<(u32, u32)> = []
+    if bit(zone) == 0 { return marks }
+    for place in [zone, 0] {
+        for i in 0..w.events.len() {
+            let e = w.events[w.events.len() - 1 - i]
+            if e.zone == place { marks.push((e.template, e.target)) }
+        }
+    }
+    marks
+}
+
+/// Whether these events can act on a zone together, in this order.
+fn coherent(marks: [(u32, u32)], zone: u32) -> bool {
+    let before: [Event; 4] = [NONE; 4]
+    for (template, target) in marks {
+        let e = Event { template, zone: if template < WIDE { zone } else { 0 }, target, start: 0 }
+        // One that is everywhere comes last.
+        if !fits(e) || !room(e, before) || crowd(0, before) != 0 { return false }
+        before = add(before, e)
+    }
+    true
+}
+
+fn concerns(m: (u32, u32), kind: u32, id: u32) -> bool {
+    let aim = realm.worldevents.data.numbers(m.0).3
+    aim == 0 || aim == kind && m.1 == id
+}
+
+/// Whether a page names the event next to this enemy family or resource.
+fn shown(m: (u32, u32), kind: u32, id: u32) -> bool {
+    let about: u32 = if realm.worldevents.data.numbers(m.0).0 < 7 { ENEMY } else { RESOURCE }
+    concerns(m, kind, id) && kind == about
+}
+
+fn fp(n: u32) -> f64 { n.to_f64() }
+
+// What one event does to one of the channels of the events kernel.
+fn factor(channel: u32, m: (u32, u32), kind: u32, id: u32) -> f64 {
+    let (effect, percent, _, _, _) = realm.worldevents.data.numbers(m.0)
+    let code: u32 = if concerns(m, kind, id) { effect * 1001 + percent } else { 0 }
+    realm.events.fold(channel, [code])
+}
+
+fn product(channel: u32, marks: [(u32, u32)], kind: u32, id: u32) -> f64 {
+    let state = fp(1)
+    for m in marks { state = state * factor(channel, m, kind, id) }
+    state
+}
+
+fn kin(marks: [(u32, u32)], family: u32) -> f64 {
+    let state = fp(1)
+    for m in marks {
+        if realm.worldevents.data.numbers(m.0).3 == 1 { state = state * factor(2, m, ENEMY, family) }
+    }
+    state
+}
+
+/// The factors for the health and the damage of an enemy.
+fn strength(marks: [(u32, u32)], family: u32) -> (f64, f64) { (product(1, marks, ENEMY, family), product(0, marks, ENEMY, family)) }
+
+/// The enemy that these events make of an ordinary one. Its prefix and role
+/// come afterwards, except in a room.
+fn changed(m: realm.roster.Mob, marks: [(u32, u32)]) -> realm.roster.Mob {
+    let (health, damage) = strength(marks, m.family)
+    let e = realm.events.mob(m.hp, m.low, m.high, health, damage)
+    realm.roster.Mob { hp: e.hp, low: e.low, high: e.high, ..m.clone() }
+}
+
+/// The factors for the number of enemies, first for this family alone and
+/// then for all. The original multiplies them in a different order for an
+/// ambush and for an encounter site.
+fn swarm(marks: [(u32, u32)], family: u32) -> (f64, f64) { (kin(marks, family), product(2, marks, 0, 0)) }
+
+/// The factor for the yield of a resource.
+fn harvest(marks: [(u32, u32)], item: u32) -> f64 { product(4, marks, RESOURCE, item) }
+
+fn mean(general: f64, rows: [(u32, f64)]) -> f64 {
+    let scaled = fp(0)
+    let plain = fp(0)
+    for (weight, own) in rows {
+        scaled = scaled + fp(weight) * own * general
+        plain = plain + fp(weight)
+    }
+    scaled / plain
+}
+
+/// How much more often a journey in this zone meets an ambush or a site.
+fn rate(marks: [(u32, u32)], zone: u32) -> f64 {
+    let (start, end) = realm.roster.data.site_range(zone)
+    if start == end { return fp(1) }
+    let rows: [(u32, f64); 27] = [(0, fp(1)); 27]
+    let count: u64 = 0
+    for id in start..end {
+        if realm.roster.data.site(id) is .Some(row) {
+            if count < 27 {
+                rows[count] = (row.weight, kin(marks, row.family))
+                count += 1
+            }
+        }
+    }
+    let used = rows[..count]
+    mean(product(2, marks, 0, 0), used)
+}

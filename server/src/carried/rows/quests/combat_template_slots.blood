@@ -1,0 +1,97 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.quests.combat_template_slots
+
+const ID: str = "id"
+const TEMPLATE_ID: str = "template_id"
+const SORT_ORDER: str = "sort_order"
+const ACTION_ID: str = "action_id"
+const CONDITION_TYPE: str = "condition_type"
+const RESOURCE: str = "resource"
+const THRESHOLD: str = "threshold"
+const EFFECT_NAME: str = "effect_name"
+const THEN_ACTION_ID: str = "then_action_id"
+const COLUMNS: str = "id,template_id,sort_order,action_id,condition_type::text AS condition_type,resource::text AS resource,threshold,effect_name,then_action_id"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "combat_template_slots", projection: COLUMNS.clone(), unique: [],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "template_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "sort_order", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "action_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "condition_type", cast: "public.\"ConditionType\"", key: 0, fill: .Required,
+            definition: "\"ConditionType\" NULL -",
+        },
+        realm.rows.common.Column {
+            name: "resource", cast: "public.\"ResourceType\"", key: 0, fill: .Required,
+            definition: "\"ResourceType\" NULL -",
+        },
+        realm.rows.common.Column {
+            name: "threshold", cast: "integer", key: 0, fill: .Required, definition: "integer NULL -",
+        },
+        realm.rows.common.Column {
+            name: "effect_name", cast: "text", key: 0, fill: .Required, definition: "text NULL -",
+        },
+        realm.rows.common.Column {
+            name: "then_action_id", cast: "text", key: 0, fill: .Required, definition: "text NULL -",
+        },
+    ],
+}
+
+@derive(Default)
+struct CombatTemplateSlot {
+    id: str,
+    template_id: str,
+    sort_order: i32,
+    action_id: str,
+    condition_type: Option<realm.rows.common.labels.ConditionType>,
+    resource: Option<realm.rows.common.labels.ResourceType>,
+    threshold: Option<i32>,
+    effect_name: Option<str>,
+    then_action_id: Option<str>,
+}
+
+impl realm.rows.common.Record for CombatTemplateSlot {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> CombatTemplateSlot fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        CombatTemplateSlot {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            template_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            sort_order: realm.rows.common.int(row, 2)? ?? fail .BadRow,
+            action_id: realm.rows.common.text(row, 3)? ?? fail .BadRow,
+            condition_type: realm.rows.common.read_condition_type(row, 4)?,
+            resource: realm.rows.common.read_resource(row, 5)?, threshold: realm.rows.common.int(row, 6)?,
+            effect_name: realm.rows.common.text(row, 7)?, then_action_id: realm.rows.common.text(row, 8)?,
+        }
+    }
+    fn values(me: CombatTemplateSlot) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.template_id.clone()))
+        values.push(.Some("${me.sort_order}"))
+        values.push(.Some(me.action_id.clone()))
+        values.push(match me.condition_type {
+            .Some(x) => realm.rows.common.labels.ConditionType.to_param(x)
+            .None => .None
+        })
+        values.push(match me.resource {
+            .Some(it) => realm.rows.common.labels.ResourceType.to_param(it)
+            .None => .None
+        })
+        values.push(match me.threshold {
+            .Some(item) => .Some("$item")
+            .None => .None
+        })
+        values.push(me.effect_name.clone())
+        values.push(me.then_action_id.clone())
+        values
+    }
+}

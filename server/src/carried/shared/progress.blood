@@ -1,0 +1,348 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.progress
+
+/// The counters of player_stats by the original's names. The peak of gold is a maximum, so it is not among them.
+const COUNTERS: [str; 13] = [
+    "totalCrafts", "totalRaresCrafted", "totalEpicsCrafted", "totalLegendariesCrafted", "totalSalvages",
+    "totalForgeUpgrades", "totalGatheringActions", "totalTurnsSpent", "totalDeaths", "tutorialCompleted",
+    "totalBetsPlaced", "totalGoldWagered", "totalTurnsExchanged",
+]
+
+@derive(Default)
+struct Metadata { prefix: Option<str>, zone_id: Option<str>, rarity: Option<str> }
+
+@derive(Eq)
+struct Achievement { id: str, title: str, category: str }
+
+fn now_ms(tx: realm.works.Tx) -> i64 fails { realm.works.Fault } { realm.carry.u64_to_i64(tx.now) ?? fail .BadRow }
+
+fn quest_template(key: str) -> Option<(str, str, bool)> {
+    // (progressType, name, has_prefix_filter) matching QUEST_TEMPLATE_DEFINITIONS
+    match key {
+        "kill_mobs" => .Some(("kill_count", "Slay Monsters", false))
+        "kill_prefix" => .Some(("kill_prefix", "Hunt the {prefix}", true))
+        "explore_turns" => .Some(("exploration_turns", "Explore the Wilds", false))
+        "open_chests" => .Some(("chest_open", "Treasure Seeker", false))
+        "travel_zones" => .Some(("zone_travel", "Wanderer", false))
+        "gather_resources" => .Some(("gather_actions", "Resource Run", false))
+        "craft_items" => .Some(("craft_items", "Busy Hands", false))
+        "pvp_wins" => .Some(("pvp_wins", "Arena Victor", false))
+        "pvp_damage" => .Some(("pvp_damage", "Arena Brawler", false))
+        "casino_wager" => .Some(("casino_wagers", "High Roller", false))
+        "casino_bets" => .Some(("casino_bets", "Gambler", false))
+        "weekly_kills" => .Some(("kill_count", "Weekly Bounty", false))
+        "weekly_gather" => .Some(("gather_actions", "Stockpile", false))
+        "weekly_explore" => .Some(("exploration_turns", "Cartographer", false))
+        "weekly_craft" => .Some(("craft_rare", "Quality Crafter", false))
+        _ => .None
+    }
+}
+
+/// progressService.ts:13. Quests only. The same call for a contract goes into `onlinesettle::Dues`.
+fn track(
+    mut tx: realm.works.Tx, player: str, kind: str, amount: u32, metadata: Metadata,
+) -> Vec<realm.json.Json> needs { realm.sql.Database } fails { realm.works.Fault } {
+    if amount == 0 { return [] }
+    let delta = realm.carry.u32_to_i32(amount) ?? fail .BadRow
+
+    let active = tx.ask(
+        "SELECT id,quest_key,target_value,filter_value FROM player_quests WHERE player_id=$1::text AND status='active'",
+        [.Some(player.clone())],
+    )?
+    let now = now_ms(tx)?
+    let updates: Vec<realm.json.Json> = []
+
+    for row in active.list {
+        let quest_id = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        let quest_key = realm.rows.common.text(row, 1)? ?? fail .BadRow
+        let target_value = realm.rows.common.int(row, 2)? ?? fail .BadRow
+        let filter_value = realm.rows.common.text(row, 3)?
+
+        let .Some((progress_type, quest_name, has_prefix_filter)) = quest_template(quest_key) else { continue }
+        if progress_type != kind { continue }
+        if has_prefix_filter {
+            if filter_value is .Some(expected) {
+                if !expected.is_empty() && metadata.prefix != .Some(expected.clone()) { continue }
+            }
+        }
+
+        let changed = tx.ask(
+            "UPDATE player_quests SET current_value=LEAST(current_value+$2::integer,target_value),\n                status=CASE WHEN current_value+$2::integer>=target_value THEN 'completed' ELSE status END,\n                completed_at=CASE WHEN current_value+$2::integer>=target_value THEN\n                    TIMESTAMP 'epoch'+($3::bigint/86400000)*INTERVAL '1 day'+($3::bigint%86400000)*INTERVAL '1 ms'\n                    ELSE completed_at END\n             WHERE id=$1::text AND status='active' RETURNING current_value,status='completed'",
+            [.Some(quest_id.clone()), .Some("$delta"), .Some("$now")],
+        )?
+        let saved = changed.get(0) ?? fail .BadRow
+        let new_value = realm.rows.common.int(saved, 0)? ?? fail .BadRow
+        let completed = realm.rows.common.flag(saved, 1)? ?? fail .BadRow
+
+        updates.push(.Object([
+            ("questId", .Text(move quest_id)), ("questName", .Text(quest_name.clone())),
+            ("current", .Number(new_value.to_f64())), ("target", .Number(target_value.to_f64())),
+            ("completed", .Flag(completed)),
+        ]))
+    }
+
+    updates
+}
+
+fn amounts(counters: [(str, u32)]) -> [i32; 13] fails { realm.works.Fault } {
+    let sums: [i32; 13] = [0; 13]
+    for (name, amount) in counters {
+        let place = std.slice.find_index(COUNTERS, { known => known == name }) ?? fail .BadRow
+        if !(place < sums.len()) { fail .BadRow }
+        sums[place] = match (try realm.carry.u32_to_i32(amount)).ok() {
+            .Some(n) => match (try sums[place].checked_add(n)).ok() {
+                .Some(x) => x
+                .None => fail .BadRow
+            }
+            .None => fail .BadRow
+        }
+    }
+    sums
+}
+
+/// statsService.ts:41. Adds to the player's counters by the original's names. Zeros alone write nothing.
+fn count(mut tx: realm.works.Tx, player: str, counters: [(str, u32)])
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let sums = amounts(counters)?
+    if (std.slice.all(sums, { sum => sum == 0 })) { return }
+    let crafts = sums[0]
+    let rares = sums[1]
+    let epics = sums[2]
+    let legendaries = sums[3]
+    let salvages = sums[4]
+    let upgrades = sums[5]
+    let gathered = sums[6]
+    let spent = sums[7]
+    let deaths = sums[8]
+    let tutorial = sums[9]
+    let bets = sums[10]
+    let wagered = sums[11]
+    let exchanged = sums[12]
+    let now = now_ms(tx)?
+    let _ = tx.ask(
+        "INSERT INTO player_stats AS s (player_id,total_crafts,total_rares_crafted,total_epics_crafted,total_legendaries_crafted,total_salvages,total_forge_upgrades,total_gathering_actions,total_turns_spent,total_deaths,tutorial_completed,total_bets_placed,total_gold_wagered,total_turns_exchanged,updated_at) VALUES ($1::text,$2::integer,$3::integer,$4::integer,$5::integer,$6::integer,$7::integer,$8::integer,$9::integer,$10::integer,$11::integer,$12::integer,$13::integer,$14::integer,TIMESTAMP 'epoch'+($15::bigint/86400000)*INTERVAL '1 day'+($15::bigint%86400000)*INTERVAL '1 ms') ON CONFLICT (player_id) DO UPDATE SET total_crafts=s.total_crafts+EXCLUDED.total_crafts,total_rares_crafted=s.total_rares_crafted+EXCLUDED.total_rares_crafted,total_epics_crafted=s.total_epics_crafted+EXCLUDED.total_epics_crafted,total_legendaries_crafted=s.total_legendaries_crafted+EXCLUDED.total_legendaries_crafted,total_salvages=s.total_salvages+EXCLUDED.total_salvages,total_forge_upgrades=s.total_forge_upgrades+EXCLUDED.total_forge_upgrades,total_gathering_actions=s.total_gathering_actions+EXCLUDED.total_gathering_actions,total_turns_spent=s.total_turns_spent+EXCLUDED.total_turns_spent,total_deaths=s.total_deaths+EXCLUDED.total_deaths,tutorial_completed=s.tutorial_completed+EXCLUDED.tutorial_completed,total_bets_placed=s.total_bets_placed+EXCLUDED.total_bets_placed,total_gold_wagered=s.total_gold_wagered+EXCLUDED.total_gold_wagered,total_turns_exchanged=s.total_turns_exchanged+EXCLUDED.total_turns_exchanged,updated_at=EXCLUDED.updated_at",
+        [
+            .Some(player.clone()), .Some("$crafts"), .Some("$rares"), .Some("$epics"), .Some("$legendaries"),
+            .Some("$salvages"), .Some("$upgrades"), .Some("$gathered"), .Some("$spent"), .Some("$deaths"),
+            .Some("$tutorial"), .Some("$bets"), .Some("$wagered"), .Some("$exchanged"), .Some("$now"),
+        ],
+    )?
+}
+
+/// utils/routeHelpers.ts:119. Count, check, then announce everything together. Without `stat_keys` the names of the
+/// counters are checked. An empty list checks families only.
+fn achieve(
+    mut tx: realm.works.Tx, player: str, counters: [(str, u32)], stat_keys: Option<Vec<str>>,
+    families: [str], mut live: Vec<realm.works.Live>,
+)
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    count(mut tx, player, counters)?
+    let counted: Vec<str> = [name.clone() for (name, _) in counters]
+    let unlocked = check_many(mut tx, player, stat_keys.clone() ?? counted.clone(), families)?
+    emit(mut tx, player, unlocked, mut live)?
+}
+
+/// achievementService.ts:32 Insert and return newly unlocked achievements.
+fn check(
+    mut tx: realm.works.Tx, player: str, stat_keys: [str], family_id: Option<str>,
+) -> Vec<Achievement> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let families: Vec<str> = []
+    if family_id is .Some(id) { families.push(id.clone()) }
+    check_many(mut tx, player, stat_keys, families)?
+}
+
+fn check_many(
+    mut tx: realm.works.Tx, player: str, stat_keys: [str], families: [str],
+) -> Vec<Achievement> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let metrics: Vec<u32> = [x for key in stat_keys if realm.shared.progress.stats.stat_metric(key) is .Some(x)]
+    if metrics.is_empty() && families.is_empty() { return [] }
+
+    let unlocked: realm.carry.TreeSet<str> = realm.carry.TreeSet.new()
+    for row in (tx.ask("SELECT achievement_id FROM player_achievements WHERE player_id=$1::text", [.Some(player.clone())])?).list { let _ = unlocked.insert(realm.rows.common.text(row, 0)? ?? fail .BadRow) }
+    // Shop titles and the link badge have no metric. They cannot require a family lookup.
+    let locked: Vec<realm.badges.Definition> = []
+    for it in 0..realm.badges.data.COUNT {
+        if realm.badges.data.definition(it) is .Some(def) {
+            if def.metric < realm.badges.METRICS.to_u32() && !unlocked.has(def.id) { locked.push(def.clone()) }
+        }
+    }
+    metrics.retain({ m => std.slice.any(locked, { def => def.metric == m }) })
+    let values = realm.shared.progress.stats.selected(mut tx, player, .Some(metrics.clone()))?
+    // Caller order, then catalogue order. Report only rows actually inserted, even on conflicts.
+    let grants: Vec<realm.badges.Definition> = []
+    for metric in metrics {
+        {
+            {
+                for def in locked {
+                    if def.metric == metric {
+                        if realm.badges.progress(def, values) >= def.threshold && unlocked.insert(def.id.clone()) {
+                            grants.push(def.clone())
+                        }
+                    }
+                }
+            }
+            ()
+        }
+    }
+    if (!families.is_empty() && std.slice.any(locked, { def => def.metric >= 36 })) {
+        let ids = realm.carry.list(families)
+        let rows = tx.ask(
+            "SELECT f.name,COALESCE(sum(b.kills)::bigint,0)\n            FROM unnest($2::text[]) WITH ORDINALITY AS input(id,place)\n            JOIN mob_families f ON f.id=input.id\n            LEFT JOIN mob_family_members m ON m.mob_family_id=f.id\n            LEFT JOIN player_bestiary b ON b.mob_template_id=m.mob_template_id AND b.player_id=$1::text\n            GROUP BY input.place,f.name ORDER BY input.place",
+            [.Some(player.clone()), .Some(realm.sql.array_of_text(ids))],
+        )?
+        for row in rows.list {
+            let name = realm.rows.common.text(row, 0)? ?? fail .BadRow
+            let .Some(metric) = realm.shared.progress.stats.family_metric_by_name(name) else { continue }
+            let kills = std.num.max(realm.rows.common.big(row, 1)? ?? fail .BadRow, 0).to_u64()
+            let at: u64 = metric.to_u64()
+            if !(at < values.len()) { fail .BadRow }
+            values[at] = kills
+            {
+                {
+                    for def in locked {
+                        if def.metric == metric {
+                            if realm.badges.progress(def, values) >= def.threshold && unlocked.insert(def.id.clone()) {
+                                grants.push(def.clone())
+                            }
+                        }
+                    }
+                }
+                ()
+            }
+        }
+    }
+    if grants.is_empty() { return [] }
+    let ids: Vec<str> = [def.id.clone() for def in grants]
+    let now = now_ms(tx)?
+    let saved = tx.ask(
+        "INSERT INTO player_achievements(player_id,achievement_id,unlocked_at)\n        SELECT $1::text,id,TIMESTAMP 'epoch'+($3::bigint/86400000)*INTERVAL '1 day'+($3::bigint%86400000)*INTERVAL '1 ms'\n        FROM unnest($2::text[]) WITH ORDINALITY AS badges(id,place) ORDER BY place\n        ON CONFLICT (player_id,achievement_id) DO NOTHING RETURNING achievement_id",
+        [.Some(player.clone()), .Some(realm.sql.array_of_text(ids)), .Some("$now")],
+    )?
+    if saved.rows_affected() != .Some(saved.len()) { fail .BadRow }
+    let inserted: realm.carry.TreeSet<str> = realm.carry.TreeSet.new()
+    for row in saved.list { let _ = inserted.insert(realm.rows.common.text(row, 0)? ?? fail .BadRow) }
+    let result: Vec<Achievement> = []
+    for def in grants {
+        if inserted.has(def.id) {
+            result.push(Achievement { id: def.id.clone(), title: def.title.clone(), category: def.category.clone() })
+        }
+    }
+    if result.len() != saved.len() { fail .BadRow }
+    result
+}
+
+/// achievementService.ts:270 for one player.
+fn emit(
+    mut tx: realm.works.Tx, player: str, achievements: [Achievement], mut live: Vec<realm.works.Live>,
+)
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } { announce(mut tx, [(player.clone(), realm.carry.list(achievements))], mut live)? }
+
+/// achievementService.ts:270 for several players, in the given order. All logs come before the first message.
+fn announce(
+    mut tx: realm.works.Tx, unlocked: [(str, Vec<Achievement>)], mut live: Vec<realm.works.Live>,
+)
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    for (player, achievements) in unlocked {
+        for item in achievements {
+            let result: realm.json.Json = .Object([("achievementId", .Text(item.id.clone())), ("title", .Text(item.title.clone()))])
+            let _ = log(mut tx, player, "achievement", 0, result)?
+        }
+    }
+    let ids: Vec<str> = [id.clone() for (id, list) in unlocked if !list.is_empty()]
+    if ids.is_empty() { return }
+    let recipients: realm.carry.TreeMap<str, (str, Option<str>)> = realm.carry.TreeMap.new()
+    for row in (tx.ask(
+        "SELECT id,username,current_zone_id FROM players WHERE id=ANY($1::text[])",
+        [.Some(realm.sql.array_of_text(ids))],
+    )?).list {
+        let id = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        let name = realm.rows.common.text(row, 1)? ?? fail .BadRow
+        let _ = recipients.insert(move id, (move name, match realm.rows.common.text(row, 2)? {
+            .Some(s) => if !s.is_empty() { .Some(move s) } else { .None }
+            .None => .None
+        }))
+    }
+    for (player, list) in unlocked {
+        if !list.is_empty() {
+            let pair = recipients.get(player) ?? fail .BadRow
+            for item in list {
+                realm.shared.news.emit_room(
+                    mut live, player, "achievement_unlocked",
+                    .Object([
+                        ("id", .Text(item.id.clone())), ("title", .Text(item.title.clone())),
+                        ("category", .Text(item.category.clone())),
+                    ]),
+                )
+                if pair.1.is_none() { continue }
+                realm.shared.news.activity(
+                    mut tx,
+                    realm.shared.news.Activity {
+                        event_type: "achievement", global: false, zone_id: pair.1.clone(),
+                        actor_player_id: .Some(player.clone()), actor_username: .Some(pair.0.clone()),
+                        subject_name: .Some(item.title.clone()), subject_rarity: .None, metadata: .Null,
+                    },
+                    mut live,
+                )?
+            }
+        }
+    }
+}
+
+fn shorten(mut value: realm.json.Json) fails { realm.works.Fault } {
+    if value is .Number(_) {
+        let .Number(n) = std.mem.replace(mut value, .Null) else { assert false }
+        n = stored_number(n)?
+        value = .Number(n)
+    } else if value is .List(_) {
+        let .List(items) = std.mem.replace(mut value, .Null) else { assert false }
+        for item in mut items { shorten(mut item)? }
+        value = .List(move items)
+    } else if value is .Object(_) {
+        let .Object(fields) = std.mem.replace(mut value, .Null) else { assert false }
+        for (_, item) in mut fields { shorten(mut item)? }
+        value = .Object(move fields)
+    } else {}
+}
+
+// The original driver rounds fractional JSON numbers only on the way to storage.
+fn stored(result: realm.json.Json) -> str fails { realm.works.Fault } {
+    let r#copy = result.clone()
+    shorten(mut r#copy)?
+    realm.parts.encode(r#copy)
+}
+
+/// activityLogService.ts:22
+fn log(
+    mut tx: realm.works.Tx, player: str, kind: str, turns: u32, result: realm.json.Json,
+) -> realm.rows.world.activity_logs.ActivityLog
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let row = realm.rows.world.activity_logs.ActivityLog {
+        player_id: player.clone(), activity_type: kind.clone(),
+        turns_spent: realm.carry.u32_to_i32(turns) ?? fail .BadRow, result: stored(result)?,
+        ..realm.rows.world.activity_logs.ActivityLog.default(),
+    }
+    realm.rows.common.create(row, mut tx, [])?
+}
+
+/// admin/adminAuditService.ts:4
+fn admin_audit(
+    mut tx: realm.works.Tx, admin: str, action: str, details: realm.json.Json,
+) needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let fields: Vec<(str, realm.json.Json)> = [("action", .Text(action.clone()))]
+    if details is .Object(extra) {
+        for (k, v) in extra {
+            if k == "action" {
+                if fields.len() > 0 { fields[0].1 = v.clone() }
+            } else { fields.push((k.clone(), v.clone())) }
+        }
+    }
+    let _ = log(mut tx, admin, "admin_action", 0, .Object(move fields))?
+}
+
+// By hand, from tools/carry/by_hand.
+
+/// The database keeps 16 digits of a fraction inside stored JSON.
+fn stored_number(n: f64) -> f64 fails { realm.works.Fault } {
+    if n.fract() == 0.0 { return n }
+    std.num.parse_f64(std.text.fmt_f64_sci(n, 15)) ?? fail .BadRow
+}

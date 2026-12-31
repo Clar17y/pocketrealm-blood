@@ -1,0 +1,228 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.entry.links
+
+fn link() -> str needs { std.sys.Random } fails { realm.works.Fault } {
+    let raw = realm.crypto.array_32() ?? fail .BadRow
+    realm.jwt.names.hex(raw)
+}
+
+fn verify_link(mut tx: realm.works.Tx, account: str) -> str
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let token = link()?
+    let now = tx.now
+    let _ = tx.ask(
+        "DELETE FROM email_verification_tokens WHERE account_id = $1 OR expires_at < TIMESTAMP 'epoch' + $2::bigint * INTERVAL '1 ms'",
+        [.Some(account.clone()), .Some("$now")],
+    )?
+    let _ = realm.rows.common.create(
+        realm.rows.accounts.email_verification_tokens.EmailVerificationToken {
+            account_id: account.clone(), token_hash: realm.parts.entry.digest(token),
+            expires_at: realm.parts.entry.time(now.saturating_add(86_400_000))?,
+            ..realm.rows.accounts.email_verification_tokens.EmailVerificationToken.default(),
+        },
+        mut tx, [],
+    )?
+    token
+}
+
+fn reset_link(mut tx: realm.works.Tx, account: str) -> str
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let token = link()?
+    let now = tx.now
+    let _ = tx.ask(
+        "DELETE FROM password_reset_tokens WHERE account_id = $1 OR used_at IS NOT NULL OR expires_at < TIMESTAMP 'epoch' + $2::bigint * INTERVAL '1 ms'",
+        [.Some(account.clone()), .Some("$now")],
+    )?
+    let _ = realm.rows.common.create(
+        realm.rows.accounts.password_reset_tokens.PasswordResetToken {
+            account_id: account.clone(), token_hash: realm.parts.entry.digest(token),
+            expires_at: realm.parts.entry.time(now.saturating_add(3_600_000))?,
+            ..realm.rows.accounts.password_reset_tokens.PasswordResetToken.default(),
+        },
+        mut tx, [],
+    )?
+    token
+}
+
+/// The same for every address.
+const SENT: str = "If that email is verified with us, we've sent a reset link."
+
+fn message(body: str) -> realm.works.Done { realm.parts.json(200, .Object([("message", .Text(body.clone()))])) }
+
+struct Manual { kind: realm.online.mail.pure.Kind, name: str }
+
+fn Manual.players(me: Manual) -> Vec<str> { [] }
+
+fn Manual.mode(me: Manual) -> realm.works.Mode { .Write }
+
+fn Manual.seed(me: Manual) -> u32 { 0 }
+
+fn Manual.run(me: Manual, mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    // A character name can be reused in another season. Never guess which account owns it.
+    let rows = tx.ask(
+        "SELECT a.id, p.is_bot FROM accounts a JOIN players p ON p.account_id = a.id WHERE p.username = $1 ORDER BY a.id COLLATE \"C\" FOR NO KEY UPDATE OF a",
+        [.Some(me.name.clone())],
+    )?
+    let .Some(first) = rows.get(0) else { return realm.parts.json(404, .Null) }
+    let account = realm.parts.entry.text(first, 0)?
+    for row in rows.list {
+        if realm.parts.entry.text(row, 0)? != account { return realm.parts.json(409, .Null) }
+        if (match (try row.get_bool(1)).ok() {
+            .Some(x) => x
+            .None => Option<bool>.None
+        }) ?? fail .BadRow { return realm.parts.json(403, .Null) }
+    }
+    let body: str = match me.kind {
+        .Verify => verify_link(mut tx, account)?
+        .Reset => {
+            let _ = tx.ask("UPDATE accounts SET email_verified = true WHERE id = $1", [.Some(account.clone())])?
+            reset_link(mut tx, account)?
+        }
+    }
+    realm.works.Done { status: 200, body: move body, live: [], headers: [], save_refusal: false }
+}
+
+fn active(
+    mut tx: realm.works.Tx, account: realm.rows.accounts.accounts.Account,
+) -> str needs { realm.sql.Database } fails { realm.works.Fault } {
+    if account.active_player_id is .Some(id) {
+        let rows = tx.ask("SELECT username FROM players WHERE id = $1", [.Some(id.clone())])?
+        if rows.get(0) is .Some(row) { return realm.parts.entry.text(row, 0)? }
+    }
+    "Adventurer"
+}
+
+fn needs_mail(path: str) -> bool { path is "/api/v1/auth/resend-verification" | "/api/v1/auth/forgot-password" }
+
+fn realm.parts.entry.Request.with_mail(
+    move me: realm.parts.entry.Request, move mail: Option<realm.post.Mailbox>,
+) -> realm.parts.entry.Request fails { realm.api.Refusal } {
+    if mail.is_none() && needs_mail(me.path) {
+        fail realm.api.refusal(503, "EMAIL_NOT_CONFIGURED", "This server sends no mail.")
+    }
+    me.mail = move mail
+    me
+}
+
+fn realm.parts.entry.Request.deliver(
+    me: realm.parts.entry.Request, mut tx: realm.works.Tx, kind: realm.online.mail.pure.Kind, email: str,
+    move token: str, name: str,
+) needs { std.sys.Random } fails { realm.works.Fault } {
+    if me.mail.clone() is .Some(mail) {
+        let key = realm.crypto.array_16() ?? fail .BadRow
+        let letter = realm.online.mail.pure.Letter.new(key, kind, email, move token, name)
+        tx.after_commit(.Letter(move letter))
+    }
+}
+
+fn realm.parts.entry.Request.confirmation(
+    me: realm.parts.entry.Request, mut tx: realm.works.Tx, account: str, email: str, name: str,
+) needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let token = verify_link(mut tx, account)?
+    me.deliver(mut tx, .Verify, email, move token, name)?
+}
+
+/// The answer, if it must not depend on what the work finds, not even by its time.
+fn realm.parts.entry.Request.known(me: realm.parts.entry.Request) -> Option<realm.works.Done> { if (me.input is .Email { .. }) { .Some(message(SENT)) } else { .None } }
+
+fn realm.parts.entry.Request.verify(
+    me: realm.parts.entry.Request, mut tx: realm.works.Tx, token: str,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let now = tx.now
+    let rows = tx.ask(
+        "SELECT a.id, a.premium_trial_claimed, v.id FROM accounts a JOIN email_verification_tokens v ON a.id = v.account_id WHERE v.token_hash = $1 AND v.expires_at >= TIMESTAMP 'epoch' + $2::bigint * INTERVAL '1 ms' FOR NO KEY UPDATE OF a",
+        [.Some(realm.parts.entry.digest(token)), .Some("$now")],
+    )?
+    let .Some(row) = rows.get(0) else {
+        return me.error(realm.api.refusal(400, "INVALID_TOKEN", "Invalid or expired verification token"))
+    }
+    let grant = !((match (try row.get_bool(1)).ok() {
+        .Some(x) => x
+        .None => Option<bool>.None
+    }) ?? fail .BadRow)
+    let removed = tx.ask("DELETE FROM email_verification_tokens WHERE id = $1", [.Some(realm.parts.entry.text(row, 2)?)])?
+    if removed.rows_affected() != .Some(1) {
+        return me.error(realm.api.refusal(400, "INVALID_TOKEN", "Invalid or expired verification token"))
+    }
+    let _ = tx.ask(
+        "UPDATE accounts SET email_verified = true, premium_trial_claimed = true, is_premium = is_premium OR $2::boolean, premium_expires_at = CASE WHEN $2 THEN greatest(premium_expires_at, TIMESTAMP 'epoch' + $3::bigint * INTERVAL '1 ms') + INTERVAL '3 days' ELSE premium_expires_at END WHERE id = $1",
+        [.Some(realm.parts.entry.text(row, 0)?), .Some(if grant { "t" } else { "f" }), .Some("$now")],
+    )?
+    let body: str = if grant {
+        "Email verified! You've been awarded 3 days of Champion."
+    } else { "Email verified!" }
+    realm.parts.json(200, .Object([("message", .Text(body.clone())), ("championTrialGranted", .Flag(grant))]))
+}
+
+fn realm.parts.entry.Request.resend(
+    me: realm.parts.entry.Request, mut tx: realm.works.Tx, a: realm.rows.accounts.accounts.Account,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    if a.email_verified {
+        return me.error(realm.api.refusal(400, "ALREADY_VERIFIED", "Email is already verified"))
+    }
+    let name = active(mut tx, a)?
+    me.confirmation(mut tx, a.id, a.email, name)?
+    message("Verification email sent")
+}
+
+fn realm.parts.entry.Request.change_email(
+    me: realm.parts.entry.Request, mut tx: realm.works.Tx, a: realm.rows.accounts.accounts.Account,
+    email: str,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    if a.email == email {
+        return me.error(realm.api.refusal(409, "EMAIL_TAKEN", "Email already in use"))
+    }
+    match try tx.ask(
+        "UPDATE accounts SET email = $2, email_verified = false WHERE id = $1",
+        [.Some(a.id.clone()), .Some(email.clone())],
+    ) {
+        .Err(.Db(.Refused(code))) if code == "23505" => { return me.error(realm.api.refusal(409, "EMAIL_TAKEN", "Email already in use")) }
+        other => { let _ = other? }
+    }
+    let name = active(mut tx, a)?
+    me.confirmation(mut tx, a.id, email, name)?
+    message("Email updated. Check your inbox to verify your new address.")
+}
+
+fn realm.parts.entry.Request.forgot(
+    me: realm.parts.entry.Request, mut tx: realm.works.Tx, email: str,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let done = message(SENT)
+    let rows = tx.ask(
+        "SELECT a.id, coalesce(p.username, 'Adventurer') FROM accounts a LEFT JOIN players p ON p.id = a.active_player_id WHERE a.email = $1 AND a.email_verified FOR NO KEY UPDATE OF a",
+        [.Some(email.clone())],
+    )?
+    let .Some(row) = rows.get(0) else { return done }
+    let account = realm.parts.entry.text(row, 0)?
+    let key = "reset/${realm.parts.entry.digest(realm.carry.lower(email))}"
+    if !me.counted && realm.parts.entry.identity.count(mut tx, key, 3_600_000)? > 3 { return done }
+    let token = reset_link(mut tx, account)?
+    me.deliver(mut tx, .Reset, email, move token, realm.parts.entry.text(row, 1)?)?
+    done
+}
+
+fn realm.parts.entry.Request.update_password(
+    me: realm.parts.entry.Request, mut tx: realm.works.Tx, a: realm.rows.accounts.accounts.Account,
+    token: Option<str>,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let (body, reason): (str, str) = if token is .Some(token) {
+        let now = tx.now
+        let used = tx.ask(
+            "UPDATE password_reset_tokens SET used_at = TIMESTAMP 'epoch' + $3::bigint * INTERVAL '1 ms' WHERE account_id = $1 AND token_hash = $2 AND used_at IS NULL AND expires_at >= TIMESTAMP 'epoch' + $3::bigint * INTERVAL '1 ms'",
+            [.Some(a.id.clone()), .Some(realm.parts.entry.digest(token)), .Some("$now")],
+        )?
+        if used.rows_affected() != .Some(1) { return me.error(realm.parts.entry.bad_reset()) }
+        ("Password reset successfully. Please log in with your new password.", "password_reset")
+    } else {
+        ("Password updated. Please log in again.", "password_changed")
+    }
+    let _ = tx.ask("UPDATE accounts SET password_hash = $2 WHERE id = $1", [.Some(a.id.clone()), .Some(me.hash()?)])?
+    let _ = tx.ask("DELETE FROM refresh_tokens WHERE account_id = $1", [.Some(a.id.clone())])?
+    let done = message(body)
+    done.live.push(realm.parts.entry.revoke(a.id, reason))
+    done
+}

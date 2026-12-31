@@ -1,0 +1,49 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.events.pvp_cooldowns
+
+const ID: str = "id"
+const ATTACKER_ID: str = "attacker_id"
+const DEFENDER_ID: str = "defender_id"
+const EXPIRES_AT: str = "expires_at"
+const COLUMNS: str = "id,attacker_id,defender_id,(extract(epoch from expires_at)*1000)::bigint AS rattle_expires_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "pvp_cooldowns", projection: COLUMNS.clone(), unique: ["attacker_id+defender_id"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "attacker_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "defender_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "expires_at", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NOT NULL -",
+        },
+    ],
+}
+
+@derive(Default)
+struct PvpCooldown { id: str, attacker_id: str, defender_id: str, expires_at: i64 }
+
+impl realm.rows.common.Record for PvpCooldown {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> PvpCooldown fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        PvpCooldown {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            attacker_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            defender_id: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            expires_at: realm.rows.common.ms(row, 3)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: PvpCooldown) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.attacker_id.clone()))
+        values.push(.Some(me.defender_id.clone()))
+        values.push(.Some("${me.expires_at}"))
+        values
+    }
+}

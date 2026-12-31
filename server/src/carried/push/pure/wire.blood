@@ -1,0 +1,87 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.push.pure.wire
+
+// The bytes signed for VAPID and the single record sent to a browser.
+const THREADS: u64 = 8
+
+const PER_SERVICE: u64 = 5
+const WAITING: u64 = 4096
+const BEHIND: u64 = 500
+const SECONDS: u64 = 10
+
+fn encode(bytes: [u8]) -> Option<str> {
+    let out: Vec<u8> = []
+    realm.base64.push_base64(mut out, bytes, realm.base64.URL)
+    (try std.text.from_utf8_slice(out)).ok()
+}
+
+fn decode(text: str) -> Option<Vec<u8>> { realm.base64.read_base64(realm.carry.bytes(text), realm.base64.URL) }
+
+/// Subscription keys can include base64url padding. Signing keys remain unpadded.
+fn subscription(text: str) -> Option<Vec<u8>> {
+    let bare = (match (try text.strip_suffix("==")).ok() {
+        .Some(x) => Option<str>.Some(x.clone())
+        .None => (try text.strip_suffix("=")).ok()
+    }) ?? text.clone()
+    if bare.len() != text.len() && text.len() % 4 != 0 { return .None }
+    decode(bare)
+}
+
+fn destination(url: str) -> str {
+    match realm.carry.split_once(url, "#") {
+        .Some((path, _)) => path.clone()
+        .None => url.clone()
+    }
+}
+
+fn subject(value: str) -> bool {
+    if (std.slice.any(realm.carry.bytes(value), { b => b <= 32 || b == 127 })) { return false }
+    if (try value.strip_prefix("mailto:")).ok() is .Some(address) { return !address.is_empty() }
+    audience(value).is_some()
+}
+
+fn audience(url: str) -> Option<str> {
+    let (authority, _, _, _) = realm.online.https.pure.endpoint(url)?
+    .Some("https://${std.text.ascii_lower_str(authority)}")
+}
+
+fn token(origin: str, contact: str, now: u64) -> Option<str> {
+    let exp = (try now.checked_add(43200)).ok()?
+    if exp > 9_007_199_254_740_991 { return .None }
+    let header = encode(b"{\"typ\":\"JWT\",\"alg\":\"ES256\"}")?
+    let claims: realm.json.Json = .Object([("aud", .Text(origin.clone())), ("exp", .Number(exp.to_f64())), ("sub", .Text(contact.clone()))])
+    let bytes: Vec<u8> = []
+    realm.json.push_value(mut bytes, claims)
+    let payload = encode(bytes)?
+    .Some("${header}.$payload")
+}
+
+fn authorization(token: str, signature: [u8; 64], public: str) -> Option<str> {
+    let signed = encode(signature)?
+    .Some("vapid t=${token}.$signed, k=$public")
+}
+
+fn fits(size: u64) -> bool { size <= 4079 }
+
+fn info(receiver: [u8; 65], sender: [u8; 65]) -> Vec<u8> {
+    let bytes = realm.carry.list(b"WebPush: info\x00")
+    realm.carry.extend(mut bytes, receiver)
+    realm.carry.extend(mut bytes, sender)
+    bytes
+}
+
+fn plaintext(payload: [u8]) -> Option<Vec<u8>> {
+    if !fits(payload.len()) { return .None }
+    let bytes = realm.carry.list(payload)
+    bytes.push(2)
+    .Some(move bytes)
+}
+
+fn record(salt: [u8; 16], sender: [u8; 65], sealed: [u8]) -> Option<Vec<u8>> {
+    if sealed.len() < 17 || sealed.len() > 4096 { return .None }
+    let bytes = realm.carry.list(salt)
+    realm.carry.extend(mut bytes, [0u8, 0, 16, 0, 65])
+    realm.carry.extend(mut bytes, sender)
+    realm.carry.extend(mut bytes, sealed)
+    .Some(move bytes)
+}

@@ -1,0 +1,538 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.hand.pvp.fight
+
+// Actions with a rule of their own.
+const DEFEND: u32 = 3
+
+const COUNTER: u32 = 4
+const WARD: u32 = 5
+const STAMINA_POTION: u32 = 7
+const LOST: str = "invalid effect"
+
+/// Everything about one member that a fight reads. A stored fight keeps both,
+/// so the replay does not change when a member levels or changes gear.
+@derive(Eq)
+struct Loadout {
+    stats: realm.attributes.Stats,
+    melee: u32,
+    form: realm.styles.Form,
+    mask: u32,
+    worn: [u32; 12],
+    slots: Vec<realm.rotations.Slot>,
+    book: [u32; 4],
+}
+
+@derive(Copy)
+struct Power { low: u32, high: u32, accuracy: u32, aim: i64 }
+
+/// A checked loadout. HP, stamina and mana are the maxima. The style is the
+/// one that history shows, and bare hands count as melee there.
+struct Fighter {
+    hp: u32,
+    stamina: u32,
+    mana: u32,
+    style: u32,
+    hero: realm.damage.Player,
+    energy: f64,
+    magic: f64,
+    powers: [Power; 3],
+    slots: Vec<realm.rotations.Slot>,
+    book: [u32; 4],
+}
+
+@derive(Copy, Eq)
+enum Kind {
+    /// Pools recovered at the start of a round.
+    Recovery,
+    /// A defensive action without an effect.
+    Stance,
+    /// Counter or Ward stopped the attack without a roll.
+    Avoided,
+    Miss,
+    Hit,
+    /// Healing or an effect without an attack.
+    Spell,
+    /// Nobody carries potions into an Arena fight.
+    NoPotion,
+    /// The hit in the previous line brought the opponent down.
+    Fall,
+    /// Damage or healing over time.
+    Harm,
+    Cure,
+}
+
+struct Applied { effect: realm.tactics.Effect, defender: bool }
+
+/// One line of the original log. Over time, the actor is whoever deals the
+/// damage or receives the healing. Pools are those right after the line.
+struct Event {
+    round: u32,
+    kind: Kind,
+    defender: bool,
+    action: u32,
+    choices: [u32; 2],
+    exhausted: bool,
+    pinned: bool,
+    check: Option<realm.tactics.journal.Check>,
+    raw: u32,
+    damage: u32,
+    critical: bool,
+    magic: bool,
+    healed: u32,
+    applied: Option<Applied>,
+    hp: [u32; 2],
+    stamina: [f64; 2],
+    mana: [f64; 2],
+}
+
+/// The outcome is the attacker's. Hits include damage over time, which also
+/// wears gear. The attacker's side comes first in every pair.
+struct Fight {
+    outcome: u32,
+    rounds: u32,
+    hp: [u32; 2],
+    stamina: [f64; 2],
+    mana: [f64; 2],
+    hits: [u32; 2],
+    damage: [u32; 2],
+    seed: u32,
+    log: Vec<Event>,
+}
+
+struct Active { effect: realm.tactics.Effect, defender: bool, left: u32, damage: u32 }
+
+struct State {
+    hp: [u32; 2],
+    stamina: [f64; 2],
+    mana: [f64; 2],
+    hits: [u32; 2],
+    damage: [u32; 2],
+    seed: u32,
+    active: Vec<Active>,
+    log: Vec<Event>,
+}
+
+/// What one side does this round.
+struct Turn {
+    id: u32,
+    action: realm.rotations.data.Action,
+    rule: realm.tactics.Rule,
+    exhausted: bool,
+    pinned: bool,
+}
+
+/// What an attacker meets. Read before either side acts.
+@derive(Copy)
+struct Guard { defence: u32, magic: u32, avoid: u32, dodge: u32 }
+
+fn flag(value: bool) -> u32 { if value { 1 } else { 0 } }
+
+fn at(defender: bool) -> u64 { if defender { 1 } else { 0 } }
+
+fn power(skill: u32, l: Loadout, g: realm.outfit.Stats) -> Power fails { realm.carry.Why } {
+    let s = l.stats
+    if skill > 2 || l.melee > 100 || l.form.ranged > 100 || l.form.magic > 100 || g.attack > 1000 || g.ranged_power > 1000 || g.magic_power > 1000 || g.accuracy > 1000 || s.strength > 160 || s.dexterity > 160 || s.intelligence > 160 {
+        fail realm.carry.Why { text: "invalid combat stats" }
+    }
+    let p = realm.damage.player(
+        skill, 3, l.melee, l.form.ranged, l.form.magic, g.attack, g.ranged_power, g.magic_power, s.strength,
+        s.dexterity, s.intelligence, g.accuracy, 0, 0, 0, 0, 0, 0, realm.shared.hand.pvp.fp(0),
+        realm.shared.hand.pvp.fp(0),
+    )
+    Power { low: p.low, high: p.high, accuracy: p.accuracy, aim: p.accuracy.to_i64() }
+}
+
+/// Check one loadout. The caller has checked where its awards came from.
+fn fighter(l: Loadout) -> Fighter fails { realm.carry.Why } {
+    let cap = realm.shared.hand.rewarded_maximum(l.stats, l.mask, l.worn)
+    let hero = realm.shared.hand.rewarded(l.stats, cap, l.melee, l.mask, l.worn, l.form, false)?
+    let gear = realm.shared.hand.awarded(l.mask, l.worn)?
+    if l.melee > 100 || l.form.ranged > 100 || l.form.magic > 100 {
+        fail realm.carry.Why { text: "invalid combat stats" }
+    }
+    for slot in l.slots {
+        if !realm.rotations.valid(slot) { fail realm.carry.Why { text: "INVALID_SLOT" } }
+    }
+    // The original averages a skill named evasion that nobody can train.
+    let energy = realm.resources.read_pool(1, l.melee, l.form.ranged, 1, 0, 0, 0, 0)
+    let magic = realm.resources.read_pool(2, l.form.magic, 0, 0, 0, 0, 0, 0)
+    Fighter {
+        hp: hero.cap, stamina: energy.maximum, mana: magic.maximum,
+        style: realm.shared.hand.chosen(l.melee, l.form, l.mask, l.worn, true)?, hero: move hero,
+        energy: energy.combat, magic: magic.combat,
+        powers: [power(0, l, gear)?, power(1, l, gear)?, power(2, l, gear)?], slots: l.slots.clone(),
+        book: l.book,
+    }
+}
+
+fn natural(n: i64) -> u32 {
+    if n <= 0 { return 0 }
+    if n >= 4_294_967_295 { return std.u32.MAX }
+    n.to_u32()
+}
+
+// Sum signed changes before stopping at zero.
+fn signed(base: u32, active: [Active], defender: bool, stat: str) -> i64 {
+    let total = base.to_i64()
+    for a in active {
+        if a.defender == defender && a.effect.stat == stat {
+            total = total.saturating_add(a.effect.modifier.to_i64())
+        }
+    }
+    total
+}
+
+fn changed(base: u32, active: [Active], defender: bool, stat: str) -> u32 { natural(signed(base, active, defender, stat)) }
+
+fn guard(f: Fighter, active: [Active], defender: bool) -> Guard {
+    Guard {
+        defence: changed(f.hero.defence, active, defender, "defence"),
+        magic: changed(f.hero.magic_defence, active, defender, "magicDefence"), dodge: f.hero.dodge,
+        avoid: f.hero.dodge.saturating_add(changed(f.hero.evasion, active, defender, "evasion")),
+    }
+}
+
+// Unlike the guard, this also sees what a faster opponent did this round.
+fn boosted(base: Power, active: [Active], defender: bool) -> Power {
+    let low = std.num.max(changed(base.low, active, defender, "attack"), 1)
+    let high = std.num.max(changed(base.high, active, defender, "attack"), low)
+    let aim = signed(base.accuracy, active, defender, "accuracy")
+    let accuracy = natural(aim)
+    let change = realm.shared.hand.pvp.fp(0)
+    for a in active {
+        if a.defender != defender || a.effect.stat != "attackPercent" { continue }
+        let points = realm.shared.hand.pvp.fp(a.effect.modifier.unsigned_abs()) / realm.shared.hand.pvp.fp(100)
+        change = if a.effect.modifier < 0 { change - points } else { change + points }
+    }
+    if change == realm.shared.hand.pvp.fp(0) { return Power { low, high, accuracy, aim } }
+    let least: u32 = (realm.shared.hand.pvp.fp(low) * (realm.shared.hand.pvp.fp(1) + change)).to_u32()
+    let most: u32 = (realm.shared.hand.pvp.fp(high) * (realm.shared.hand.pvp.fp(1) + change)).to_u32()
+    let low = std.num.max(least, 1)
+    Power { low, high: std.num.max(most, low), accuracy, aim }
+}
+
+fn has(active: [Active], defender: bool, stat: str) -> bool {
+    for a in active { if a.defender == defender && a.effect.stat == stat { return true } }
+    false
+}
+
+// Refresh in place before checking the limit for buffs. A pin or damage over
+// time also takes a buff's place, because it changes no number.
+fn apply(
+    mut active: Vec<Active>, effect: realm.tactics.Effect, caster: bool, damage: u32,
+) -> Option<Applied> {
+    let defender = caster != effect.debuff
+    let pin = effect.stat == "pinned"
+    if pin && (has(active, defender, "pinned") || has(active, defender, "pinnedImmunity")) {
+        return .None
+    }
+    let value = Active {
+        effect: effect.clone(), defender, left: effect.duration.saturating_add(flag(pin)),
+        damage: effect.flat.saturating_add(damage.saturating_mul(effect.percent) / 100),
+    }
+    let applied: Option<Applied> = .Some(Applied { effect: effect.clone(), defender })
+    let buffs: u32 = 0
+    for a in mut active {
+        if a.defender != defender { continue }
+        if a.effect.name == effect.name {
+            a = value.clone()
+            return applied.clone()
+        }
+        if a.effect.modifier >= 0 && a.effect.stat != "pinnedImmunity" { buffs = buffs.saturating_add(1) }
+    }
+    if !effect.debuff && buffs >= realm.tactics.data.BUFF_LIMIT { return .None }
+    active.push(value.clone())
+    applied.clone()
+}
+
+fn expire(mut active: Vec<Active>) {
+    for a in mut active {
+        let pin = a.effect.stat == "pinned"
+        if pin && a.left == 1 {
+            a.effect = realm.tactics.Effect {
+                name: "Pinned Immunity", stat: "pinnedImmunity", modifier: 0, duration: realm.tactics.data.IMMUNITY,
+                debuff: false, always: false, flat: 0, percent: 0, physical: false, heal: 0,
+            }
+        }
+        a.left = realm.tactics.age(a.left, pin)
+    }
+    active.retain({ a => a.left != 0 })
+}
+
+fn condition(slot: realm.rotations.Slot, f: Fighter, state: State, defender: bool) -> u32 {
+    let me = at(defender)
+    if slot.condition == 1 || slot.condition == 2 {
+        let (current, cap): (f64, u32) = match slot.resource {
+            0 => (realm.shared.hand.pvp.fp(state.hp[me]), f.hp)
+            1 => (state.stamina[me], f.stamina)
+            _ => (state.mana[me], f.mana)
+        }
+        return realm.tactics.threshold(slot.condition, current, cap, slot.threshold)
+    }
+    let named = false
+    let buff = false
+    let debuff = false
+    let dot = false
+    for a in state.active {
+        if a.defender != defender { continue }
+        let e = a.effect.clone()
+        if e.name == slot.effect {
+            named = true
+            if e.modifier > 0 { buff = true }
+        }
+        if e.modifier < 0 && a.damage == 0 { debuff = true }
+        if a.damage > 0 && !e.physical { dot = true }
+    }
+    realm.actions.condition(slot.condition, 0, 0, 0, flag(named), flag(buff), flag(debuff), flag(dot))
+}
+
+fn choose(f: Fighter, state: State, defender: bool, round: u32) -> Turn fails { realm.carry.Why } {
+    let me = at(defender)
+    let plain = realm.rotations.plain(0)
+    let slot = plain.clone()
+    if f.slots.len() != 0 {
+        let index = round.saturating_sub(1).to_u64() % f.slots.len()
+        if f.slots.get_view(index) is .Some(s) { slot = s.to_owned() }
+    }
+    let met = condition(slot, f, state, defender)
+    let pinned = has(state.active, defender, "pinned")
+    let c = realm.tactics.pick(slot, f.book, met, pinned, state.stamina[me], state.mana[me])
+    // Only one step back, even when the other branch is a potion as well.
+    let id = realm.shared.hand.pvp.usable(c.action, c.alternate)
+    Turn {
+        id, pinned, rule: realm.tactics.data.rule(id),
+        action: realm.rotations.data.action(id) ?? fail realm.carry.Why { text: "UNKNOWN_ACTION" },
+        exhausted: if realm.shared.hand.pvp.potion(c.action) {
+            c.alternate >= realm.rotations.data.COUNT
+        } else { c.reason != 0 },
+    }
+}
+
+fn line(round: u32, kind: Kind, defender: bool) -> Event {
+    Event {
+        round, kind, defender, action: realm.rotations.data.COUNT, choices: [realm.rotations.data.COUNT; 2],
+        exhausted: false, pinned: false, check: .None, raw: 0, damage: 0, critical: false, magic: false,
+        healed: 0, applied: .None, hp: [0; 2], stamina: [realm.shared.hand.pvp.fp(0); 2],
+        mana: [realm.shared.hand.pvp.fp(0); 2],
+    }
+}
+
+fn note(mut state: State, e: Event) {
+    state.log.push(Event { hp: state.hp, stamina: state.stamina, mana: state.mana, ..e.clone() })
+}
+
+fn recover(mut state: State, pair: [Fighter; 2], round: u32) {
+    let moved = false
+    for defender in [false, true] {
+        let me = at(defender)
+        let f = pair[me]
+        let stamina = realm.tactics.ready(round, state.stamina[me], f.energy, f.stamina)
+        let mana = realm.tactics.ready(round, state.mana[me], f.magic, f.mana)
+        if stamina != state.stamina[me] || mana != state.mana[me] { moved = true }
+        state.stamina[me] = stamina
+        state.mana[me] = mana
+    }
+    if moved { note(mut state, line(round, .Recovery, false)) }
+}
+
+fn heal(mut state: State, me: u64, cap: u32, amount: u32) -> u32 {
+    let before = state.hp[me]
+    state.hp[me] = std.num.max(std.num.min(cap, before.saturating_add(amount)), before)
+    state.hp[me].saturating_sub(before)
+}
+
+// Carry out one paid action. Whoever acts may already be at zero HP. Only a
+// landed hit can end the fight here.
+fn act(
+    mut state: State, f: Fighter, turns: [Turn; 2], shown: [Guard; 2], defender: bool, round: u32,
+) -> bool fails { realm.carry.Why } {
+    let me = at(defender)
+    let foe = at(!defender)
+    let own = turns[me].clone()
+    let other = turns[foe].clone()
+    let e = Event {
+        action: own.id, choices: [turns[0].id, turns[1].id], exhausted: own.exhausted, pinned: own.pinned,
+        ..line(round, .Stance, defender),
+    }
+    let effect = realm.tactics.data.effect(own.id)
+    if realm.shared.hand.pvp.potion(own.id) {
+        note(mut state, Event { kind: .NoPotion, ..e.clone() })
+        return false
+    }
+    if own.action.category != "offensive" {
+        if own.rule.heal > 0 {
+            let amount: u32 = (realm.shared.hand.pvp.fp(own.rule.heal) / realm.shared.hand.pvp.fp(100) * realm.shared.hand.pvp.fp(f.hp)).to_u32()
+            e.healed = heal(mut state, me, f.hp, amount)
+        }
+        if effect is .Some(effect) { e.applied = apply(mut state.active, effect, defender, 0) }
+        if own.action.category == "supportive" || effect.is_some() || own.rule.heal > 0 { e.kind = .Spell }
+        note(mut state, e)
+        return false
+    }
+
+    // Counter and Ward look at the damage type that the action declares.
+    let interaction = realm.actions.interact(
+        1, flag(own.rule.magic), flag(other.id == COUNTER), flag(other.id == WARD),
+        flag(other.action.channeling), realm.shared.hand.pvp.fp(0),
+    )
+    if interaction.miss != 0 {
+        note(mut state, Event { kind: .Avoided, ..e.clone() })
+        return false
+    }
+    // A weapon attack takes its armour type from the weapon.
+    let weapon = own.action.scaling == "weapon"
+    let skill: u32 = if weapon {
+        f.hero.skill
+    } else if own.action.scaling == "melee" {
+        0
+    } else if own.action.scaling == "ranged" {
+        1
+    } else {
+        2
+    }
+    let base = realm.carry.at(f.powers, skill.to_u64()) ?? fail realm.carry.Why { text: "invalid combat skill" }
+    let power = boosted(
+        Power { accuracy: base.accuracy.saturating_add(own.rule.accuracy), ..base.to_owned() },
+        state.active, defender,
+    )
+    let target = shown[foe]
+    let magic: bool = if weapon { skill == 2 } else { own.rule.magic }
+    let armour: u32 = if magic { target.magic } else {
+        realm.tactics.pierce(target.defence, own.rule.pierce)
+    }
+    let blow = realm.shared.hand.pvp.strike(
+        (power.accuracy, target.avoid, power.low, power.high, own.rule.power, armour, interaction.multiplier, other.id == DEFEND, f.hero.crit_chance, f.hero.crit_damage),
+        state.seed,
+    )
+    state.seed = blow.last
+    let dodge = shown[foe].dodge
+    let c = realm.tactics.journal.check(
+        blow.face, power.aim, dodge, target.avoid.saturating_sub(dodge),
+        realm.shared.hand.pvp.chance(power.accuracy, target.avoid), blow.sample,
+    )
+    e.check = .Some(if blow.damage == 0 { c } else {
+        c.landed(
+            blow.raw, blow.critical == 1, f.hero.crit_damage, magic,
+            if magic { target.magic } else { target.defence }, armour,
+        )
+    })
+    e.kind = if blow.damage == 0 { .Miss } else { .Hit }
+    e.raw = blow.raw
+    e.damage = blow.damage
+    e.critical = blow.critical == 1
+    e.magic = magic && blow.damage > 0
+    state.hp[foe] = state.hp[foe].saturating_sub(blow.damage)
+    state.hits[me] = state.hits[me].saturating_add(flag(blow.damage > 0))
+    state.damage[me] = state.damage[me].saturating_add(blow.damage)
+    e.healed = heal(mut state, me, f.hp, blow.damage.saturating_mul(own.rule.leech) / 100)
+    if effect is .Some(effect) {
+        if blow.damage > 0 || effect.always {
+            e.applied = apply(mut state.active, effect, defender, blow.damage)
+        }
+    }
+    note(mut state, e)
+    let fallen = blow.damage > 0 && state.hp[foe] == 0
+    if fallen {
+        note(
+            mut state,
+            Event {
+                action: own.id, choices: [turns[0].id, turns[1].id], exhausted: own.exhausted, pinned: own.pinned,
+                ..line(round, .Fall, defender),
+            },
+        )
+    }
+    fallen
+}
+
+// Every effect sees the armour after both actions. HP can pass zero and
+// return, so the fight ends only after the last tick.
+fn ticks(mut state: State, pair: [Fighter; 2], round: u32) fails { realm.carry.Why } {
+    let guards: [Guard; 2] = [guard(pair[0], state.active, false), guard(pair[1], state.active, true)]
+    let debts: [u32; 2] = [0; 2]
+    for i in 0..state.active.len() {
+        let a = (state.active.get_view(i) ?? fail realm.carry.Why { text: LOST.clone() }).to_owned()
+        let on = at(a.defender)
+        let by = at(!a.defender)
+        let applied: Option<Applied> = .Some(Applied { effect: a.effect.clone(), defender: a.defender })
+        if a.damage > 0 {
+            let armour: u32 = if a.effect.physical { guards[on].defence } else { guards[on].magic }
+            let hit = realm.shared.hand.pvp.tick(a.damage, armour)
+            if debts[on] > 1_000_000 || hit > 1_000_000 { fail realm.carry.Why { text: LOST.clone() } }
+            let next: (u32, u32) = realm.shared.hand.pvp.wound((state.hp[on], debts[on]), hit)
+            state.hp[on] = next.0
+            debts[on] = next.1
+            state.hits[by] = state.hits[by].saturating_add(1)
+            state.damage[by] = state.damage[by].saturating_add(hit)
+            note(
+                mut state,
+                Event { damage: hit, applied: applied.clone(), magic: !a.effect.physical, ..line(round, .Harm, !a.defender) },
+            )
+        }
+        if a.effect.heal > 0 {
+            let cap = pair[on].hp
+            let room = cap.saturating_sub(state.hp[on]).saturating_add(debts[on])
+            let amount = std.num.min(a.effect.heal, room)
+            if amount == 0 { continue }
+            if amount > 1_000_000 || state.hp[on] > 1_000_000 { fail realm.carry.Why { text: LOST.clone() } }
+            let both: (u32, u32) = realm.shared.hand.pvp.mend(cap, (state.hp[on], debts[on]), amount)
+            state.hp[on] = both.0
+            debts[on] = both.1
+            note(mut state, Event { healed: amount, applied: applied.clone(), ..line(round, .Cure, a.defender) })
+        }
+    }
+}
+
+fn play(mut state: State, pair: [Fighter; 2], first: bool, round: u32) -> u32 fails { realm.carry.Why } {
+    recover(mut state, pair, round)
+    let turns: [Turn; 2] = [choose(pair[0], state, false, round)?, choose(pair[1], state, true, round)?]
+    let shown: [Guard; 2] = [guard(pair[0], state.active, false), guard(pair[1], state.active, true)]
+    let outcome = realm.shared.hand.pvp.OPEN
+    for defender in [!first, first] {
+        let me = at(defender)
+        let own = turns[me].clone()
+        state.stamina[me] = realm.shared.hand.pvp.pay(state.stamina[me], own.action.stamina, own.id == STAMINA_POTION)
+        state.mana[me] = realm.shared.hand.pvp.pay(state.mana[me], own.action.mana, false)
+        // The slower side has paid even when the fight is already over.
+        if outcome != realm.shared.hand.pvp.OPEN { break }
+        if act(mut state, pair[me], turns, shown, defender, round)? {
+            outcome = if defender { realm.shared.hand.pvp.LOSS } else { realm.shared.hand.pvp.WIN }
+        }
+    }
+    if outcome != realm.shared.hand.pvp.OPEN { return outcome }
+    ticks(mut state, pair, round)?
+    let outcome = realm.shared.hand.pvp.verdict(state.hp[0], state.hp[1])
+    if outcome == realm.shared.hand.pvp.OPEN { expire(mut state.active) }
+    outcome
+}
+
+/// Rounds without a winner that end in a draw.
+const PATIENCE: u32 = 100
+
+/// Fight to the end from the attacker's HP, stamina and mana.
+fn fight(
+    attacker: Fighter, start: [u32; 3], target: Fighter, seed: u32,
+) -> Fight fails { realm.carry.Why } {
+    if start[0] > attacker.hp || start[1] > attacker.stamina || start[2] > attacker.mana {
+        fail realm.carry.Why { text: "invalid combat stats" }
+    }
+    let pair: [Fighter; 2] = [attacker.clone(), target.clone()]
+    let first = realm.shared.hand.pvp.leads(attacker.hero.speed, target.hero.speed, seed)
+    let state = State {
+        hp: [start[0], target.hp],
+        stamina: [realm.shared.hand.pvp.fp(start[1]), realm.shared.hand.pvp.fp(target.stamina)],
+        mana: [realm.shared.hand.pvp.fp(start[2]), realm.shared.hand.pvp.fp(target.mana)], hits: [0; 2],
+        damage: [0; 2], seed: realm.wilds.next(realm.wilds.next(seed)), active: [], log: [],
+    }
+    let outcome = realm.shared.hand.pvp.OPEN
+    let rounds: u32 = 0
+    for round in 1..PATIENCE + 1 {
+        rounds = round
+        outcome = play(mut state, pair, first, round)?
+        if outcome != realm.shared.hand.pvp.OPEN { break }
+    }
+    Fight {
+        outcome: if outcome == realm.shared.hand.pvp.OPEN { realm.shared.hand.pvp.DRAW } else { outcome },
+        rounds, hp: state.hp, stamina: state.stamina, mana: state.mana, hits: state.hits, damage: state.damage,
+        seed: state.seed, log: move state.log,
+    }
+}

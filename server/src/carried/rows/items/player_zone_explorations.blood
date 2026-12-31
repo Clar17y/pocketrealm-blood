@@ -1,0 +1,48 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.items.player_zone_explorations
+
+const ID: str = "id"
+const PLAYER_ID: str = "player_id"
+const ZONE_ID: str = "zone_id"
+const TURNS_EXPLORED: str = "turns_explored"
+const COLUMNS: str = "id,player_id,zone_id,turns_explored"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "player_zone_explorations", projection: COLUMNS.clone(), unique: ["player_id+zone_id"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Cuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "player_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "zone_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "turns_explored", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+    ],
+}
+
+@derive(Default)
+struct PlayerZoneExploration { id: str, player_id: str, zone_id: str, turns_explored: i32 }
+
+impl realm.rows.common.Record for PlayerZoneExploration {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> PlayerZoneExploration fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        PlayerZoneExploration {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            player_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            zone_id: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            turns_explored: realm.rows.common.int(row, 3)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: PlayerZoneExploration) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.player_id.clone()))
+        values.push(.Some(me.zone_id.clone()))
+        values.push(.Some("${me.turns_explored}"))
+        values
+    }
+}

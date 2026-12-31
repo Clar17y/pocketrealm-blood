@@ -1,0 +1,423 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.events.schedule
+
+/// Advisory lock slot for event spawning catch-up and periodic ticks.
+const SPAWN_SLOT: i64 = -21
+
+/// Private request for the application to run the boss clock after the scheduler commits.
+const CHECK_BOSSES: str = "events:checkBosses"
+
+const BOSS_INITIAL_WAIT_MS: u64 = 15 * 60 * 1000
+const BOSS_SPAWN_INTERVAL_MS: u64 = 12 * 60 * 60 * 1000
+const EVENT_RESPAWN_DELAY_MS: u64 = 30 * 60 * 1000
+const MAX_BOSS_ENCOUNTERS: i64 = 1
+
+fn time_ms(now: u64) -> i64 fails { realm.works.Fault } { realm.carry.u64_to_i64(now) ?? fail .BadRow }
+
+fn pick_random<T: std.Clone>(
+    mut tx: realm.works.Tx, options: [T],
+) -> Option<T> fails { realm.works.Fault } {
+    let .Some(last) = (try options.len().checked_sub(1)).ok() else { return .None }
+    let last = realm.carry.u64_to_u32(last) ?? fail .BadRow
+    let _ = tx.rng.unit()
+    realm.carry.pick(options, realm.wilds.roll(0, last, tx.rng.x).to_u64())
+}
+
+fn wild_zones(mut tx: realm.works.Tx) -> Vec<(str, str)>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows_out = tx.ask(
+        "SELECT id, name FROM zones WHERE zone_type='wild' ORDER BY is_starter DESC, difficulty ASC, name ASC",
+        [],
+    )?
+    let zones: Vec<(str, str)> = []
+    for r in rows_out.list {
+        let id = realm.rows.common.text(r, 0)? ?? fail .BadRow
+        let name = realm.rows.common.text(r, 1)? ?? fail .BadRow
+        zones.push((move id, move name))
+    }
+    zones
+}
+
+/// bossEncounter/registration.ts:10
+fn create_boss_encounter(
+    mut tx: realm.works.Tx, event_id: str, mob_template_id: str, base_hp: i32,
+) -> realm.rows.events.boss_encounters.BossEncounter
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    // The boss of a player's discovery does not come through `spawn`.
+    tx.strict()?
+    let next_round_at: Option<i64> = .Some(time_ms(tx.now.saturating_add(BOSS_INITIAL_WAIT_MS))?)
+    realm.rows.common.create(
+        realm.rows.events.boss_encounters.BossEncounter {
+            event_id: event_id.clone(), mob_template_id: mob_template_id.clone(), current_hp: base_hp,
+            max_hp: base_hp, base_hp, next_round_at, ..realm.rows.events.boss_encounters.BossEncounter.default(),
+        },
+        mut tx, [],
+    )?
+}
+
+struct ResolvedTarget {
+    title: str,
+    description: str,
+    target_family: Option<str>,
+    target_resource: Option<str>,
+}
+
+/// eventSchedulerService.ts:31
+fn resolve_target(
+    mut tx: realm.works.Tx, template: realm.shared.events.templates.Template, zone_id: Option<str>,
+) -> Option<ResolvedTarget> needs { realm.sql.Database } fails { realm.works.Fault } {
+    if template.targeting == "zone" {
+        return .Some(ResolvedTarget {
+            title: template.title.clone(), description: template.description.clone(), target_family: .None,
+            target_resource: .None,
+        })
+    }
+    if template.targeting == "family" {
+        let rows_out = tx.ask(
+            "SELECT f.id, f.name FROM zone_mob_families zmf JOIN mob_families f ON f.id=zmf.mob_family_id WHERE ($1::text IS NULL OR zmf.zone_id=$1::text)",
+            [zone_id.clone()],
+        )?
+        let families: Vec<(str, str)> = []
+        for r in rows_out.list {
+            let id = realm.rows.common.text(r, 0)? ?? fail .BadRow
+            let name = realm.rows.common.text(r, 1)? ?? fail .BadRow
+            families.push((move id, move name))
+        }
+        if families.is_empty() { return .None }
+        let picked: Option<(str, str)> = if template.fixed_target is .Some(fixed) {
+            let found: Option<(str, str)> = for (other, name) in families {
+                if name.eq_ignore_ascii_case(fixed) { break .Some((other.clone(), name.clone())) }
+            } else { .None }
+            found
+        } else { pick_random(mut tx, families)? }
+        let .Some((id, name)) = picked else { return .None }
+        return .Some(ResolvedTarget {
+            title: realm.carry.replacen(template.title, "{target}", name, 1),
+            description: template.description.replace("{target}", name), target_family: .Some(id.clone()),
+            target_resource: .None,
+        })
+    }
+    if template.targeting == "resource" {
+        let rows_out = tx.ask(
+            "SELECT resource_type FROM resource_nodes WHERE ($1::text IS NULL OR zone_id=$1::text)",
+            [zone_id.clone()],
+        )?
+        let resources: Vec<str> = []
+        for r in rows_out.list {
+            let name = realm.rows.common.text(r, 0)? ?? fail .BadRow
+            if !resources.contains(name) { resources.push(move name) }
+        }
+        if resources.is_empty() { return .None }
+        let picked: Option<str> = if template.fixed_target is .Some(fixed) {
+            let hit: Option<view str> = for name in resources { if name.eq_ignore_ascii_case(fixed) { break .Some(name) } } else { .None }
+            hit.cloned()
+        } else { pick_random(mut tx, resources)? }
+        let .Some(name) = picked else { return .None }
+        return .Some(ResolvedTarget {
+            title: realm.carry.replacen(template.title, "{target}", name, 1),
+            description: template.description.replace("{target}", name), target_family: .None,
+            target_resource: .Some(name.clone()),
+        })
+    }
+    .None
+}
+
+/// eventSchedulerService.ts:208
+fn try_spawn_boss(
+    mut tx: realm.works.Tx, zone_id: str, zone_name: str, mut live: Vec<realm.works.Live>,
+) -> bool
+    needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let active_rows = tx.ask("SELECT count(*) FROM boss_encounters WHERE status IN ('waiting', 'in_progress')", [])?
+    let active: i64 = match active_rows.get(0) {
+        .Some(r) => match (match (try r.get_i64(0)).ok() {
+            .Some(x) => x
+            .None => Option<i64>.None
+        }) {
+            .Some(it) => it
+            .None => fail .BadRow
+        }
+        .None => fail .BadRow
+    }
+    if active >= MAX_BOSS_ENCOUNTERS { return false }
+
+    spawn_boss(mut tx, zone_id, zone_name, mut live)?
+}
+
+fn spawn_boss(
+    mut tx: realm.works.Tx, zone_id: str, zone_name: str, mut live: Vec<realm.works.Live>,
+) -> bool
+    needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let mob_rows = tx.ask(
+        "SELECT id, name, coalesce(boss_base_hp, hp) FROM mob_templates WHERE is_boss AND id IN (SELECT m.mob_template_id FROM mob_family_members m JOIN zone_mob_families z ON z.mob_family_id=m.mob_family_id WHERE z.zone_id=$1::text)",
+        [.Some(zone_id.clone())],
+    )?
+    let boss_mobs: Vec<(str, str, i32)> = []
+    for r in mob_rows.list {
+        let id = realm.rows.common.text(r, 0)? ?? fail .BadRow
+        let name = realm.rows.common.text(r, 1)? ?? fail .BadRow
+        let hp = realm.rows.common.int(r, 2)? ?? fail .BadRow
+        boss_mobs.push((move id, move name, hp))
+    }
+    let .Some((mob_id, mob_name, boss_hp)) = pick_random(mut tx, boss_mobs)? else { return false }
+
+    let spawned = realm.shared.events.manage.spawn(
+        mut tx,
+        realm.shared.events.manage.SpawnParams {
+            kind: "boss", zone_id: .Some(zone_id.clone()), title: "$mob_name Appears",
+            description: "A fearsome $mob_name has been spotted in $zone_name!", effect_type: "damage_up",
+            effect_value: 0.0, target_mob_id: .None, target_family: .None, target_resource: .None,
+            duration_hours: .None, created_by: "system",
+        },
+    )?
+    let .Some(event) = move spawned else { return false }
+    let _ = create_boss_encounter(mut tx, event.row.id, mob_id, boss_hp)?
+    realm.shared.news.system(
+        mut tx, "world", "world", "A boss has appeared in $zone_name: $mob_name!", false, mut live,
+    )?
+    realm.shared.news.system(
+        mut tx, "zone", "zone:$zone_id", "A boss has appeared: $mob_name! Sign up for the raid!", false,
+        mut live,
+    )?
+    realm.push.appearance(mut live, mob_name, zone_name)
+    realm.shared.news.notices.boss_appeared(mut tx, mob_name, zone_name)?
+    true
+}
+
+// The caller holds SPAWN_SLOT for writes. The clocks commit with the event.
+const SCHEDULER: str = "events:scheduler"
+
+const BOSS: str = "events:boss"
+
+/// A player already holds a later lock in the global order, so the slot must never block.
+fn try_spawn_slot(mut tx: realm.works.Tx) -> bool needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask("SELECT pg_try_advisory_xact_lock($1::bigint)", [.Some("${SPAWN_SLOT}")])?
+    realm.rows.common.flag(rows.get(0) ?? fail .BadRow, 0)? ?? fail .BadRow
+}
+
+/// A system spawn also marks the minute in recordings without private cooldown rows.
+/// This is only a hint. Expiry and the scheduler check again after acquiring the slot.
+fn exploration_due(mut tx: realm.works.Tx) -> (bool, bool)
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let now = time_ms(tx.now)?
+    let rows = tx.ask(
+        "SELECT\n        EXISTS (SELECT 1 FROM world_events WHERE status='active' AND expires_at <= instant),\n        NOT EXISTS (SELECT 1 FROM rattle.cooldowns WHERE subject=$2::text AND until_ms>$1::bigint)\n        AND NOT EXISTS (SELECT 1 FROM world_events WHERE created_by='system'\n            AND started_at > instant - interval '1 minute' AND started_at <= instant)\n        FROM (SELECT timestamp 'epoch' + ($1::bigint / 86400000) * interval '1 day'\n            + ($1::bigint % 86400000) * interval '1 ms' AS instant) clock",
+        [.Some("$now"), .Some(SCHEDULER.clone())],
+    )?
+    let row = rows.get(0) ?? fail .BadRow
+    (realm.rows.common.flag(row, 0)? ?? fail .BadRow, realm.rows.common.flag(row, 1)? ?? fail .BadRow)
+}
+
+fn scheduler_due(mut tx: realm.works.Tx) -> bool
+    needs { realm.sql.Database } fails { realm.works.Fault } { ready(mut tx, SCHEDULER)? }
+
+fn ready(mut tx: realm.works.Tx, subject: str) -> bool
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let now = time_ms(tx.now)?
+    (tx.ask(
+        "SELECT 1 FROM rattle.cooldowns WHERE subject=$1::text AND until_ms>$2::bigint",
+        [.Some(subject.clone()), .Some("$now")],
+    )?).is_empty()
+}
+
+fn postpone(mut tx: realm.works.Tx, subject: str, delay: u64)
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let until = time_ms(tx.now.saturating_add(delay))?
+    let _ = tx.ask(
+        "INSERT INTO rattle.cooldowns(subject,until_ms) VALUES($1::text,$2::bigint)\n        ON CONFLICT(subject) DO UPDATE SET until_ms=excluded.until_ms",
+        [.Some(subject.clone()), .Some("$until")],
+    )?
+}
+
+/// eventSchedulerService.ts:269
+fn check_and_spawn_boss(
+    mut tx: realm.works.Tx, mut live: Vec<realm.works.Live>,
+) -> bool
+    needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let now = time_ms(tx.now)?
+    let cutoff = time_ms(tx.now.saturating_sub(BOSS_SPAWN_INTERVAL_MS))?
+    let blocked = tx.ask(
+        "SELECT 1 WHERE\n        EXISTS (SELECT 1 FROM rattle.cooldowns WHERE subject=$1::text AND until_ms>$2::bigint)\n        OR (SELECT count(*) FROM boss_encounters WHERE status IN ('waiting','in_progress')) >= $3::bigint\n        OR EXISTS (SELECT 1 FROM boss_encounters b JOIN world_events e ON e.id=b.event_id\n            WHERE e.started_at >= TIMESTAMP 'epoch' + ($4::bigint / 86400000) * INTERVAL '1 day'\n            + ($4::bigint % 86400000) * INTERVAL '1 ms')",
+        [.Some(BOSS.clone()), .Some("$now"), .Some("${MAX_BOSS_ENCOUNTERS}"), .Some("$cutoff")],
+    )?
+    if !blocked.is_empty() { return false }
+
+    let zones = wild_zones(mut tx)?
+    let .Some((zone_id, zone_name)) = pick_random(mut tx, zones)? else { return false }
+    // A zone without a boss still consumes the attempt.
+    postpone(mut tx, BOSS, BOSS_SPAWN_INTERVAL_MS)?
+    spawn_boss(mut tx, zone_id, zone_name, mut live)?
+}
+
+/// eventSchedulerService.ts:152
+fn try_spawn_world_wide(
+    mut tx: realm.works.Tx, mut live: Vec<realm.works.Live>,
+) -> Option<realm.shared.events.Event>
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let active_rows = tx.ask("SELECT count(*) FROM world_events WHERE zone_id IS NULL AND status='active'", [])?
+    let active: i64 = match active_rows.get(0) {
+        .Some(r) => match (match (try r.get_i64(0)).ok() {
+            .Some(x) => x
+            .None => Option<i64>.None
+        }) {
+            .Some(it) => it
+            .None => fail .BadRow
+        }
+        .None => fail .BadRow
+    }
+    if active >= realm.shared.events.manage.MAX_WORLD_EVENTS { return .None }
+
+    let wild_player_rows = tx.ask(
+        "SELECT DISTINCT z.id FROM players p JOIN zones z ON z.id=p.current_zone_id WHERE p.current_zone_id IS NOT NULL AND z.zone_type='wild'",
+        [],
+    )?
+    let family_names: realm.carry.TreeSet<str> = realm.carry.TreeSet.new()
+    let resource_types: realm.carry.TreeSet<str> = realm.carry.TreeSet.new()
+    let has_players = !wild_player_rows.is_empty()
+    if has_players {
+        let zone_ids: Vec<str> = []
+        for r in wild_player_rows.list { zone_ids.push(realm.rows.common.text(r, 0)? ?? fail .BadRow) }
+        let fam_rows = tx.ask(
+            "SELECT f.name FROM zone_mob_families zmf JOIN mob_families f ON f.id=zmf.mob_family_id WHERE zmf.zone_id = ANY($1::text[])",
+            [.Some(realm.sql.array_of_text(zone_ids))],
+        )?
+        for r in fam_rows.list {
+            if realm.rows.common.text(r, 0)? is .Some(name) {
+                let _ = family_names.insert(std.text.ascii_lower_str(name))
+            }
+        }
+        let res_rows = tx.ask(
+            "SELECT DISTINCT resource_type FROM resource_nodes WHERE zone_id = ANY($1::text[])",
+            [.Some(realm.sql.array_of_text(zone_ids))],
+        )?
+        for r in res_rows.list {
+            if realm.rows.common.text(r, 0)? is .Some(name) {
+                let _ = resource_types.insert(std.text.ascii_lower_str(name))
+            }
+        }
+    }
+
+    let eligible: Vec<u64> = []
+    for i in 15..realm.shared.events.templates.COUNT {
+        if (realm.carry.now<bool>({ =>
+            let .Some(t) = realm.shared.events.templates.get(i) else { return false }
+            if !has_players { return true }
+            let .Some(fixed) = t.fixed_target else { return true }
+            let lower = std.text.ascii_lower_str(fixed)
+            match t.targeting {
+                "family" => family_names.has(lower)
+                "resource" => resource_types.has(lower)
+                _ => true
+            }
+        })) { eligible.push(i) }
+    }
+    if eligible.is_empty() { return .None }
+
+    let _ = tx.rng.unit()
+    let .Some(index) = realm.shared.events.templates.pick_weighted(eligible, tx.rng.x) else { return .None }
+    let .Some(template) = realm.shared.events.templates.get(index) else { return .None }
+    let .Some(resolved) = resolve_target(mut tx, template, .None)? else { return .None }
+
+    let spawned = realm.shared.events.manage.spawn(
+        mut tx,
+        realm.shared.events.manage.SpawnParams {
+            kind: template.kind.clone(), zone_id: .None, title: move resolved.title,
+            description: move resolved.description, effect_type: template.effect_type.clone(),
+            effect_value: template.effect_value, target_mob_id: .None, target_family: move resolved.target_family,
+            target_resource: move resolved.target_resource,
+            duration_hours: .Some(realm.shared.events.templates.duration_hours(index)), created_by: "system",
+        },
+    )?
+    if spawned is .Some(event) {
+        let msg = "World event: ${event.row.title} — ${event.row.description}"
+        realm.shared.news.system(mut tx, "world", "world", msg, false, mut live)?
+    }
+    spawned
+}
+
+/// eventSchedulerService.ts:296
+fn try_spawn_zone(
+    mut tx: realm.works.Tx, mut live: Vec<realm.works.Live>,
+) -> Option<realm.shared.events.Event>
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let zones = wild_zones(mut tx)?
+    if zones.is_empty() { return .None }
+
+    let active_rows = tx.ask("SELECT zone_id, effect_type FROM world_events WHERE zone_id IS NOT NULL AND status='active'", [])?
+    let effects_by_zone: realm.carry.TreeMap<str, realm.carry.TreeSet<str>> = realm.carry.TreeMap.new()
+    for r in active_rows.list {
+        let items = realm.rows.common.text(r, 0)?
+        let list = realm.rows.common.text(r, 1)?
+        if items is .Some(zid) && list is .Some(eff) {
+            let at = effects_by_zone.slot(zid.clone(), realm.carry.TreeSet.new())
+            let _ = effects_by_zone.vals[at].insert(eff.clone())
+        }
+    }
+
+    let free: Vec<(str, str)> = [x.clone() for x in zones if !effects_by_zone.has(x.0)]
+    let pool: Vec<(str, str)> = if free.is_empty() { zones.clone() } else { free.clone() }
+    let .Some((zone_id, zone_name)) = pick_random(mut tx, pool)? else { return .None }
+    let zone_effects = effects_by_zone.get(zone_id)
+
+    let eligible: Vec<u64> = []
+    for i in 0u64..15 {
+        if (realm.carry.now<bool>({ =>
+            let .Some(t) = realm.shared.events.templates.get(i) else { return false }
+            !(zone_effects is .Some(set) && set.has(t.effect_type))
+        })) { eligible.push(i) }
+    }
+    if eligible.is_empty() { return .None }
+
+    let _ = tx.rng.unit()
+    let .Some(index) = realm.shared.events.templates.pick_weighted(eligible, tx.rng.x) else { return .None }
+    let .Some(template) = realm.shared.events.templates.get(index) else { return .None }
+    let .Some(resolved) = resolve_target(mut tx, template, .Some(zone_id.clone()))? else { return .None }
+
+    let spawned = realm.shared.events.manage.spawn(
+        mut tx,
+        realm.shared.events.manage.SpawnParams {
+            kind: template.kind.clone(), zone_id: .Some(zone_id.clone()), title: move resolved.title,
+            description: move resolved.description, effect_type: template.effect_type.clone(),
+            effect_value: template.effect_value, target_mob_id: .None, target_family: move resolved.target_family,
+            target_resource: move resolved.target_resource,
+            duration_hours: .Some(realm.shared.events.templates.duration_hours(index)), created_by: "system",
+        },
+    )?
+    if spawned is .Some(event) {
+        let summary = "${event.row.title} — ${event.row.description}"
+        realm.shared.news.system(mut tx, "world", "world", "New event in $zone_name: $summary", false, mut live)?
+        realm.shared.news.system(mut tx, "zone", "zone:$zone_id", "New event: $summary", false, mut live)?
+    }
+    spawned
+}
+
+/// eventSchedulerService.ts:361. Runs expiry, due boss hook, boss spawn check, and ambient spawn check.
+fn check_and_spawn(
+    mut tx: realm.works.Tx, mut live: Vec<realm.works.Live>,
+    resolve_due_bosses: (mut realm.works.Tx, mut Vec<realm.works.Live>) -> Result<(), realm.works.Fault>,
+)
+    needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let _ = realm.shared.events.manage.expire_stale(mut tx, mut live)?
+    resolve_due_bosses(mut tx, mut live)?
+    // A conditional upsert would force even idle events pages out of their read-only snapshot.
+    if !ready(mut tx, SCHEDULER)? { return }
+    postpone(mut tx, SCHEDULER, 60_000)?
+    // Sign-in and exploration also drive the clock. They cannot lock a roster here.
+    // A successful spawn already means there was no active encounter to advance.
+    if !check_and_spawn_boss(mut tx, mut live)? && realm.push.public_key().is_some() {
+        live.push(realm.works.Live { to: .Room(""), event: CHECK_BOSSES.clone(), json: "${tx.rng.x}" })
+    }
+
+    let cutoff = time_ms(tx.now.saturating_sub(EVENT_RESPAWN_DELAY_MS))?
+    // Check the cap before drawing, even though spawn also checks it with the other limits.
+    let blocked = tx.ask(
+        "SELECT 1 WHERE\n        EXISTS (SELECT 1 FROM world_events WHERE started_at >= TIMESTAMP 'epoch'\n            + ($1::bigint / 86400000) * INTERVAL '1 day' + ($1::bigint % 86400000) * INTERVAL '1 ms')\n        OR (SELECT count(*) FROM world_events WHERE status='active' AND type <> 'boss') >= $2::bigint",
+        [.Some("$cutoff"), .Some("${realm.shared.events.manage.MAX_ACTIVE_EVENTS}")],
+    )?
+    if !blocked.is_empty() { return }
+
+    if tx.rng.unit() < 0.5 {
+        let _ = try_spawn_world_wide(mut tx, mut live)?
+    } else {
+        let _ = try_spawn_zone(mut tx, mut live)?
+    }
+}

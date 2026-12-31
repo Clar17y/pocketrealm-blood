@@ -1,0 +1,68 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.outside.push_subscriptions
+
+const ID: str = "id"
+const PLAYER_ID: str = "player_id"
+const ENDPOINT: str = "endpoint"
+const P256DH: str = "p256dh"
+const AUTH: str = "auth"
+const CREATED_AT: str = "created_at"
+const COLUMNS: str = "id,player_id,endpoint,p256dh,auth,(extract(epoch from created_at)*1000)::bigint AS rattle_created_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "push_subscriptions", projection: COLUMNS.clone(), unique: ["player_id+endpoint"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "player_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "endpoint", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "p256dh", cast: "text", key: 0, fill: .Required, definition: "character varying(255) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "auth", cast: "text", key: 0, fill: .Required, definition: "character varying(255) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "created_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+    ],
+}
+
+@derive(Default)
+struct PushSubscription {
+    id: str,
+    player_id: str,
+    endpoint: str,
+    p256dh: str,
+    auth: str,
+    created_at: i64,
+}
+
+impl realm.rows.common.Record for PushSubscription {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> PushSubscription fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        PushSubscription {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            player_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            endpoint: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            p256dh: realm.rows.common.text(row, 3)? ?? fail .BadRow,
+            auth: realm.rows.common.text(row, 4)? ?? fail .BadRow,
+            created_at: realm.rows.common.ms(row, 5)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: PushSubscription) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.player_id.clone()))
+        values.push(.Some(me.endpoint.clone()))
+        values.push(.Some(me.p256dh.clone()))
+        values.push(.Some(me.auth.clone()))
+        values.push(.Some("${me.created_at}"))
+        values
+    }
+}

@@ -1,0 +1,255 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.rounds.raid_party
+
+fn text(obj: realm.json.Json, key: str) -> str fails { realm.works.Fault } {
+    match obj.get(key) {
+        .Some(.Text(s)) => s.clone()
+        _ => fail .BadRow
+    }
+}
+
+fn number(obj: realm.json.Json, key: str) -> u32 {
+    match obj.get(key) {
+        .Some(.Number(n)) => n.to_u32()
+        _ => 0
+    }
+}
+
+fn active(
+    value: Option<realm.json.Json>,
+) -> Vec<realm.shared.hand.raidfight.Active> fails { realm.works.Fault } {
+    let .Some(.List(list)) = value else { return [] }
+    let out: Vec<realm.shared.hand.raidfight.Active> = []
+    for entry in list {
+        let name = text(entry, "name")?
+        let stat = text(entry, "stat")?
+        let source = entry.get("sourceScalingStat")
+        let items: Vec<u32> = []
+        for n in 0u32..104 {
+            if realm.shared.hand.raidfight.nature(n) is .Some(e) && e.name == name && e.stat == stat { items.push(n) }
+        }
+        let origin = realm.carry.min_by_key(items, { n => realm.parts.rounds.raid_log.source(n) != source.cloned() }) ?? fail .BadRow
+        out.push(realm.shared.hand.raidfight.Active {
+            origin, left: number(entry, "roundsRemaining"), bite: number(entry, "damagePerRound"),
+        })
+    }
+    out
+}
+
+fn effects(items: [realm.shared.hand.raidfight.Active]) -> realm.json.Json fails { realm.works.Fault } {
+    let items2: Vec<Result<realm.json.Json, realm.works.Fault>> = []
+    for item in items[..] {
+        items2.push(try realm.carry.now<realm.json.Json>({ =>
+            let e = realm.shared.hand.raidfight.nature(item.origin) ?? fail .BadRow
+            realm.shared.fighters.wire.active_effect(
+                e.name, e.stat, e.modifier.to_f64(), item.left, item.bite, e.physical,
+                realm.parts.rounds.raid_log.source(item.origin),
+            )
+        }))
+    }
+    let list = realm.carry.walk(move items2)
+    let out: Vec<realm.json.Json> = []
+    while list.next() is .Some(x) { out.push(x?) }
+    .List(move out)
+}
+
+fn put(mut obj: realm.json.Json, key: str, move value: realm.json.Json) fails { realm.works.Fault } {
+    if !(obj is .Object(_)) { fail .BadRow }
+    let .Object(fields) = std.mem.replace(mut obj, .Null) else { assert false }
+    if fields.find_index({ it => it.0 == key }) is .Some(at) {
+        fields[at].1 = move value
+    } else {
+        fields.push((key.clone(), move value))
+    }
+    obj = .Object(move fields)
+}
+
+fn identity(mob: realm.json.Json, theme: u32) -> u32 fails { realm.works.Fault } {
+    let name = text(mob, "name")?
+    let found: Option<u32> = for n in 0u32..8 {
+        if realm.shared.hand.raidfight.enemy(theme, n) is .Some(e) && e.name == name { break .Some(n) }
+    } else { .None }
+    let code = found ?? fail .BadRow
+    let id = text(mob, "id")?
+    let slot: u32 = match realm.carry.first(realm.carry.rsplit(id, "-")) {
+        .Some(s) => match (try realm.carry.parse_u32(s)).ok() {
+            .Some(n) => if n < 8 { n } else { fail .BadRow }
+            .None => fail .BadRow
+        }
+        .None => fail .BadRow
+    }
+    let round: u32 = if (try id.strip_prefix("mob-summon-")).ok() is .Some(tail) {
+        match realm.carry.first(std.text.split(tail, "-")) {
+            .Some(s) => match (try realm.carry.parse_u32(s)).ok() {
+                .Some(x) => x
+                .None => fail .BadRow
+            }
+            .None => fail .BadRow
+        }
+    } else { 0 }
+    match (try round.checked_mul(64)).ok() {
+        .Some(base) => match (try base.checked_add(slot.saturating_mul(8).saturating_add(code))).ok() {
+            .Some(it) => it
+            .None => fail .BadRow
+        }
+        .None => fail .BadRow
+    }
+}
+
+fn enemies(
+    room: realm.json.Json, theme: u32,
+) -> Vec<realm.shared.hand.raidfight.Foe> fails { realm.works.Fault } {
+    let result: Vec<realm.shared.hand.raidfight.Foe> = []
+    for mob in realm.parts.rounds.expedition.mobs(room) {
+        let hp = number(mob, "hp")
+        if hp == 0 { continue }
+        let id = identity(mob, theme)?
+        let foe = realm.shared.hand.raidfight.foe(theme, id) ?? fail .BadRow
+        foe.hp = std.num.min(hp, foe.hp)
+        foe.active = active(mob.get("activeEffects").cloned())?
+        if mob.get("phaseTemplates") is .Some(.List(phases)) {
+            for i in 0..phases.len() {
+                let phase = phases[i]
+                if phase.get("template").cloned() == mob.get("actionTemplate").cloned() {
+                    foe.phase = 3u32.saturating_sub(i.to_u32())
+                }
+            }
+        }
+        result.push(move foe)
+    }
+    result
+}
+
+fn update_room(
+    mut tx: realm.works.Tx, mut room: realm.json.Json, theme: u32, foes: [realm.shared.hand.raidfight.Foe],
+) -> Vec<str> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let killed: Vec<str> = []
+    let list = realm.carry.list(realm.parts.rounds.expedition.mobs(room))
+    for mob in mut list {
+        if number(mob, "hp") == 0 { continue }
+        let id = identity(mob, theme)?
+        let found: Option<view realm.shared.hand.raidfight.Foe> = for f in foes { if f.id == id { break .Some(f) } } else { .None }
+        if found is .Some(f) {
+            put(mut mob, "hp", .Number(f.hp.to_f64()))?
+            put(mut mob, "activeEffects", effects(f.active)?)?
+            if id % 8 == 7 {
+                let index = theme.saturating_mul(10).saturating_add(6).saturating_add(f.phase)
+                put(mut mob, "actionTemplate", realm.parts.rounds.layout.pattern(index)?)?
+            }
+        } else {
+            killed.push(text(mob, "mobTemplateId")?)
+            put(mut mob, "hp", .Number(0.0))?
+        }
+    }
+    for f in foes {
+        if f.id >= realm.shared.hand.raidfight.SUMMONED {
+            let id = realm.parts.rounds.raid_log.mob_id(0, f.id)
+            if (std.slice.any(list, { m => (try text(m, "id")).ok() == .Some(id.clone()) })) { continue }
+            let name = (realm.shared.hand.raidfight.enemy(theme, f.id) ?? fail .BadRow).name
+            let sql = "${realm.rows.world.mob_templates.TABLE.select()} WHERE is_expedition_mob AND name=$1::text"
+            let rows = tx.ask(sql, [.Some(name.clone())])?
+            let template = realm.rows.world.mob_templates.MobTemplate.read(rows.get(0) ?? fail .BadRow)?
+            let mob = realm.parts.rounds.layout.enemy(template, move id, theme, f.id % 8)?
+            put(mut mob, "hp", .Number(f.hp.to_f64()))?
+            put(mut mob, "activeEffects", effects(f.active)?)?
+            list.push(move mob)
+        }
+    }
+    put(mut room, "mobs", .List(move list))?
+    killed
+}
+
+struct Load {
+    names: Vec<(str, str)>,
+    fighters: Vec<realm.shared.hand.raidfight.Member>,
+    bags: Vec<Vec<realm.shared.foes.Bottle>>,
+}
+
+fn load(
+    mut tx: realm.works.Tx, e: realm.rows.guilds.guild_expeditions.GuildExpedition,
+    party: [realm.rows.guilds.guild_expedition_members.GuildExpeditionMember],
+    foes: [realm.shared.hand.raidfight.Foe], first: bool,
+) -> Load
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let room = e.current_room.to_u32()
+    let names: Vec<(str, str)> = []
+    let fighters: Vec<realm.shared.hand.raidfight.Member> = []
+    let bags: Vec<Vec<realm.shared.foes.Bottle>> = []
+    let out: Vec<str> = [m.player_id.clone() for m in party]
+    let players = realm.parts.rounds.usernames(mut tx, move out)?
+    for m in party {
+        names.push((m.player_id.clone(), players.remove(m.player_id) ?? fail .BadRow))
+        let (fighter, template, potions) = realm.parts.rounds.raid_stats.fighter(mut tx, m.player_id, e, first)?
+        let found: Option<view realm.shared.hand.raidfight.Foe> = for f in foes {
+            if m.target_mob_id == .Some(realm.parts.rounds.raid_log.mob_id(room, f.id)) { break .Some(f) }
+        } else { .None }
+        let target: u32 = match found {
+            .Some(f) => f.id
+            .None => realm.shared.hand.raidfight.NOBODY
+        }
+        let ally: u32 = match (std.slice.find_index(party, { p => Option<str>.Some(p.player_id.clone()) == m.heal_target_player_id })) {
+            .Some(i) => i.to_u32()
+            .None => realm.shared.hand.raidfight.NOBODY
+        }
+        let known: Vec<realm.json.Json> = []
+        for potion in move potions { if (realm.shared.foes.kind(potion)?).is_some() { known.push(move potion) } }
+        let (stock, bag) = realm.shared.foes.stock(known)?
+        bags.push(move bag)
+        fighters.push(realm.shared.hand.raidfight.Member {
+            fighter: move fighter, slots: realm.parts.rounds.combat.slots(template), stock, target, ally,
+            hp: std.num.min(std.num.max(m.current_hp, 0).to_u32(), 900 + realm.outfit.MAX_HEALTH),
+            stamina: std.num.clamp(m.current_stamina, 0, 1000).to_f64(),
+            mana: std.num.clamp(m.current_mana, 0, 1000).to_f64(),
+            threat: if first { 0 } else {
+                std.num.clamp((m.threat_value * 2.0).to_i64(), -4_294_967_296, 4_294_967_296)
+            },
+            taunt: 0, turn: std.num.max(m.template_round, 1).to_u32(),
+            active: active(realm.json.read(realm.carry.bytes(m.active_effects)))?, dealt: 0, healed: 0,
+        })
+    }
+    Load { names: move names, fighters: move fighters, bags: move bags }
+}
+
+fn Load.save(
+    me: Load, mut tx: realm.works.Tx, run: str, theme: str, killed: [str], sweep: bool,
+) needs { realm.sql.Database } fails { realm.works.Fault } {
+    for i in 0..std.num.min(me.names.len(), me.fighters.len()) {
+        let id = me.names[i].0
+        let m = me.fighters[i]
+        let hp = m.hp.to_i32()
+        let stamina = std.f64.from_bits(m.stamina.to_bits()).to_i32()
+        let mana = std.f64.from_bits(m.mana.to_bits()).to_i32()
+        let dealt = realm.carry.u64_to_i64(m.dealt) ?? fail .BadRow
+        let turn = realm.carry.u32_to_i32(m.turn) ?? fail .BadRow
+        let _ = tx.ask(
+            "UPDATE guild_expedition_members SET current_hp=$3::integer,current_stamina=$4::integer,current_mana=$5::integer,\n                total_damage=total_damage+$6::bigint,room_damage=room_damage+$6::bigint,\n                total_healing=total_healing+$7::bigint,room_healing=room_healing+$7::bigint,\n                is_knocked_out=($3::integer=0),target_mob_id=CASE WHEN $3::integer=0 THEN NULL ELSE target_mob_id END,\n                template_round=$8::integer,active_effects=$9::jsonb,threat_value=$10::double precision\n                WHERE expedition_id=$1::text AND player_id=$2::text",
+            [
+                .Some(run.clone()), .Some(id.clone()), .Some("$hp"), .Some("$stamina"), .Some("$mana"), .Some("$dealt"),
+                .Some("${m.healed}"), .Some("$turn"), .Some(realm.parts.encode(effects(m.active)?)),
+                .Some(realm.sql.real(m.threat.to_f64() / 2.0)),
+            ],
+        )?
+        if sweep && hp == 0 { continue }
+        let now = tx.now
+        for mob in killed {
+            let _ = tx.ask(
+                "INSERT INTO player_expedition_bestiary(player_id,mob_template_id,theme,kill_count,first_encountered_at)\n                    VALUES($1::text,$2::text,$3::text,1,TIMESTAMP 'epoch'+$4::bigint*INTERVAL '1 ms')\n                    ON CONFLICT(player_id,mob_template_id) DO UPDATE SET kill_count=player_expedition_bestiary.kill_count+1",
+                [.Some(id.clone()), .Some(mob.clone()), .Some(theme.clone()), .Some("$now")],
+            )?
+        }
+    }
+    for k in 0..std.num.min(std.num.min(me.names.len(), me.fighters.len()), me.bags.len()) {
+        let id = me.names[k].0
+        let m = me.fighters[k]
+        let bag = me.bags[k]
+        let used: Vec<str> = []
+        for at in 0..m.stock.len() {
+            let kind = at.to_u32()
+            let left = m.stock[at]
+            let held: u32 = 0
+            for b in bag { if b.index == kind { held = held.saturating_add(b.count) } }
+            for drunk in 0..held.saturating_sub(left) { used.push((realm.shared.foes.dose(bag, kind, drunk)?).id.clone()) }
+        }
+        if !used.is_empty() { let _ = realm.shared.bag.deduct_potions(mut tx, id, used)? }
+    }
+}

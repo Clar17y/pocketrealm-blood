@@ -1,0 +1,132 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.discord.links
+
+struct Settings { secret: str, web: str, rankings: u64 }
+
+enum Action {
+    Status(bool),
+    Claim(str),
+    Code(str, str),
+    Waiting(str),
+    Sync(str),
+    Character(str, str, realm.parts.discord.member.reads.Read),
+    Rank(str, str, str),
+    Search(realm.parts.discord.member.search.Kind, str),
+    Duel(str, str, str, str),
+    Message(str, str),
+    Resolve(str, str),
+    Replay(str, u32),
+}
+
+struct Request { player: Option<str>, account: str, action: Action, request: str, seed: u32 }
+
+fn route(
+    route: realm.api.routes.Route, input: realm.api.input.Input, claims: Option<realm.jwt.Claims>, id: str,
+    seed: u32,
+) -> Option<realm.acts.Act> fails { realm.api.Refusal } {
+    let action: Action = match (route.method, route.path.clone(), input.clone()) {
+        (.Get, "/api/v1/discord/link", .Empty) => .Status(false)
+        (.Delete, "/api/v1/discord/link", .Empty) => .Status(true)
+        (.Post, "/api/v1/discord/link", .Discord { code }) => .Claim(code.clone())
+        (_, _, .DiscordLink { discord_user_id, discord_guild_id }) => { .Code(discord_guild_id.clone(), discord_user_id.clone()) }
+        (_, _, .DiscordGuild { guild_id }) => .Waiting(guild_id.clone())
+        (_, "/api/v1/discord/links/:id/synced", .Id { id }) => .Sync(id.clone())
+        _ => match (match (match realm.parts.discord.reads.action(route, input) {
+            .Some(x) => Option<Action>.Some(move x)
+            .None => realm.parts.discord.search.action(route, input)
+        }) {
+            .Some(it) => Option<Action>.Some(move it)
+            .None => realm.parts.discord.duels.action(route, input)
+        }) {
+            .Some(action) => action
+            .None => return .None
+        }
+    }
+    let (player, account): (Option<str>, str) = if action is .Status(_) | .Claim(_) {
+        let .Some(actor) = claims else {
+            fail realm.api.refusal(401, "UNAUTHORIZED", "Missing or invalid authorization header")
+        }
+        (.Some(actor.player.clone()), actor.account.clone())
+    } else { (.None, "") }
+    .Some(
+        .LinksRequest(Request { player: move player, account: move account, action: move action, request: id.clone(), seed }),
+    )
+}
+
+fn Request.players(me: Request) -> Vec<str> {
+    match me.player {
+        .Some(player) => [player.clone()]
+        .None => []
+    }
+}
+
+fn Request.shared_keys(me: Request) -> Vec<str> {
+    if me.player.is_some() {
+        ["account/${me.account}"]
+    } else if me.action is .Rank(_, _, _) {
+        [realm.parts.RANKING_READ.clone()]
+    } else {
+        []
+    }
+}
+
+fn Request.mode(me: Request) -> realm.works.Mode needs { realm.parts.discord.links.Links } {
+    match me.action {
+        .Status(false) | .Waiting(_) | .Replay(_, _) | .Search(.Wiki, _) => .One
+        .Claim(_) => if settings().secret.is_empty() { .One } else { .Write }
+        .Character(_, _, _) | .Rank(_, _, _) | .Search(_, _) => .Snapshot
+        _ => .Write
+    }
+}
+
+fn Request.seed(me: Request) -> u32 { me.seed }
+
+fn Request.run(me: Request, mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let req = me.request
+    match me.action {
+        .Status(unlink) => realm.parts.discord.member.links.status(mut tx, me.account, unlink)?
+        .Claim(code) => realm.parts.discord.member.links.claim(
+            mut tx, req, me.account, me.player.clone() ?? fail .BadRow, settings().secret, code,
+        )?
+        .Code(guild, user) => realm.parts.discord.member.links.issue(mut tx, req, settings().secret, guild, user)?
+        .Waiting(guild) => realm.parts.discord.member.links.waiting(mut tx, guild)?
+        .Sync(id) => realm.parts.discord.member.links.sync(mut tx, req, id)?
+        .Character(guild, user, read) => realm.parts.discord.member.reads.show(mut tx, req, guild, user, read)?
+        .Rank(guild, user, category) => {
+            realm.parts.discord.member.reads.show(mut tx, req, guild, user, .Rank(category.clone(), settings().rankings))?
+        }
+        .Search(kind, query) => realm.parts.discord.member.search.lookup(mut tx, kind, query, settings().web)?
+        .Duel(guild, channel, a, b) => realm.parts.discord.member.duels.create(mut tx, req, guild, channel, a, b)?
+        .Message(id, message) => realm.parts.discord.member.duels.message(mut tx, req, id, message)?
+        .Resolve(id, user) => realm.parts.discord.member.duels.resolve(mut tx, req, id, user)?
+        .Replay(id, page) => realm.parts.discord.member.duels.replay(mut tx, req, id, page)?
+    }
+}
+
+// By hand, from tools/carry/by_hand.
+
+// In place of Rattle's SETTINGS.
+
+/// What the owner of the server has set for the bot.
+shareable service Links {
+    fn set(new: Settings);
+    fn settings() -> Settings;
+}
+
+layer Links.Live: Links {
+    let kept: std.sync.Shared<std.sync.Mutex<Settings>> =
+        std.sync.Shared.new_mutex(Settings { secret: "", web: "", rankings: 0 })
+
+    fn set(new: Settings) { kept.with_mutex({ mut s => s = new.clone() }) }
+    fn settings() -> Settings { kept.with_mutex({ mut s => s.clone() }) }
+}
+
+fn settings() -> Settings needs { Links } { Links.settings() }
+
+fn configure(secret: Option<str>, web: str, rankings: u64, bot: bool, triage: Option<str>)
+    needs { Links, realm.online.triage.Triage, realm.shared.news.notices.Discord } {
+    Links.set(Settings { secret: secret.clone() ?? "", web: web.clone(), rankings })
+    if bot { realm.shared.news.notices.enable_discord() }
+    if triage is .Some(url) { realm.online.triage.configure(url) }
+}

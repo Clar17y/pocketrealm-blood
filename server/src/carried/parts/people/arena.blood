@@ -1,0 +1,203 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.people.arena
+
+fn rating(
+    mut tx: realm.works.Tx, player: str,
+) -> realm.rows.events.pvp_ratings.PvpRating
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let sql = "${realm.rows.events.pvp_ratings.TABLE.select()} WHERE player_id=$1::text"
+    if (tx.ask(sql, [.Some(player.clone())])?).get(0) is .Some(row) {
+        return realm.rows.events.pvp_ratings.PvpRating.read(row)?
+    }
+    realm.rows.common.create(
+        realm.rows.events.pvp_ratings.PvpRating {
+            player_id: player.clone(), ..realm.rows.events.pvp_ratings.PvpRating.default(),
+        },
+        mut tx, [],
+    )?
+}
+
+fn summary(r: realm.rows.events.pvp_ratings.PvpRating) -> realm.json.Json {
+    .Object([
+        ("rating", .Number(r.rating.to_f64())), ("wins", .Number(r.wins.to_f64())),
+        ("losses", .Number(r.losses.to_f64())), ("draws", .Number(r.draws.to_f64())),
+        ("winStreak", .Number(r.win_streak.to_f64())), ("bestRating", .Number(r.best_rating.to_f64())),
+    ])
+}
+
+fn string(row: realm.sql.Row, index: u64) -> str fails { realm.works.Fault } { realm.rows.common.text(row, index)? ?? fail .BadRow }
+
+fn number(row: realm.sql.Row, index: u64) -> i32 fails { realm.works.Fault } { realm.rows.common.int(row, index)? ?? fail .BadRow }
+
+fn time(row: realm.sql.Row, index: u64) -> str fails { realm.works.Fault } {
+    let ms = realm.rows.common.ms(row, index)? ?? fail .BadRow
+    realm.online.turns.iso(realm.carry.i64_to_u64(ms) ?? fail .BadRow)
+}
+
+fn standings(
+    mut tx: realm.works.Tx, player: str, ladder: bool,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let r = rating(mut tx, player)?
+    if !ladder { return realm.parts.json(200, summary(r)) }
+    let now = tx.now
+    let own = realm.carry.i32_to_u32(r.rating) ?? fail .BadRow
+    // Ten expansions of 50 points are the most the ladder can ever show.
+    let lower = realm.shared.hand.pvp.lower(own).saturating_sub(500).to_i64()
+    let upper = realm.carry.u64_to_i64(realm.shared.hand.pvp.upper(own).saturating_add(500)) ?? fail .BadRow
+    let rows = tx.ask(
+        "SELECT p.id,p.username,r.rating,p.character_level,a.role='admin',p.active_title\n        FROM pvp_ratings r JOIN players p ON p.id=r.player_id JOIN accounts a ON a.id=p.account_id\n        WHERE p.id<>$1::text AND p.character_level >= $2::integer\n        AND r.rating BETWEEN $4::bigint AND $5::bigint\n        AND NOT EXISTS (SELECT 1 FROM pvp_cooldowns c JOIN players me ON me.id=c.attacker_id\n            JOIN accounts own ON own.id=me.account_id WHERE c.attacker_id=$1 AND c.defender_id=p.id\n            AND own.role<>'admin' AND c.expires_at > TIMESTAMP 'epoch' + $3::bigint * INTERVAL '1 ms')\n        ORDER BY r.rating DESC",
+        [
+            .Some(player.clone()), .Some("${realm.shared.hand.pvp.LEVEL.to_i32()}"), .Some("$now"), .Some("$lower"),
+            .Some("$upper"),
+        ],
+    )?
+    let ratings: Vec<u32> = []
+    for row in rows.list { ratings.push((number(row, 2)?).to_u32()) }
+    // The kernel counts at most 64 opponents. A full server can have more.
+    let widen: u32 = if ratings.len() <= 64 {
+        realm.shared.hand.pvp.widening(own, ratings)
+    } else {
+        let found: Option<u32> = for step in 0u32..10 {
+            let items: Vec<u32> = [v for v in ratings if realm.shared.hand.pvp.close(own, step, v)]
+            let some: u64 = 10
+            if (realm.carry.part(items, some).len()) == 10 { break .Some(step) }
+        } else { .None }
+        found ?? 10
+    }
+    let opponents: Vec<realm.json.Json> = []
+    for row in rows.list {
+        let value = number(row, 2)?
+        if !realm.shared.hand.pvp.close(own, widen, value.to_u32()) { continue }
+        let opponent: realm.json.Json = .Object([
+            ("playerId", .Text(string(row, 0)?)), ("username", .Text(string(row, 1)?)),
+            ("rating", .Number(value.to_f64())), ("characterLevel", .Number((number(row, 3)?).to_f64())),
+            ("isAdmin", .Flag(realm.rows.common.flag(row, 4)? ?? fail .BadRow)),
+        ])
+        if opponent is .Object(_) {
+            let .Object(fields) = std.mem.replace(mut opponent, .Null) else { assert false }
+            realm.shared.news.push_title_fields(mut fields, realm.rows.common.text(row, 5)?)
+            opponent = .Object(move fields)
+        }
+        opponents.push(move opponent)
+    }
+    realm.parts.json(200, .Object([("myRating", summary(r)), ("opponents", .List(move opponents))]))
+}
+
+fn count(mut tx: realm.works.Tx, sql: str, player: str) -> i32
+    needs { realm.sql.Database } fails { realm.works.Fault } { number((tx.ask(sql, [.Some(player.clone())])?).get(0) ?? fail .BadRow, 0)? }
+
+const MATCH: str = "SELECT m.id,m.attacker_id,a.username,m.defender_id,b.username,m.winner_id,\n    m.attacker_rating,m.defender_rating,m.attacker_rating_change,m.defender_rating_change,\n    m.attacker_style,m.defender_style,m.is_revenge,m.turns_spent,(extract(epoch from m.created_at)*1000)::bigint,\n    CASE WHEN $1::boolean THEN m.combat_log::text END\n    FROM pvp_matches m JOIN players a ON a.id=m.attacker_id JOIN players b ON b.id=m.defender_id"
+
+fn entry(row: realm.sql.Row) -> realm.json.Json fails { realm.works.Fault } {
+    let value: realm.json.Json = .Object([
+        ("matchId", .Text(string(row, 0)?)), ("attackerId", .Text(string(row, 1)?)),
+        ("attackerName", .Text(string(row, 2)?)), ("defenderId", .Text(string(row, 3)?)),
+        ("defenderName", .Text(string(row, 4)?)),
+        ("winnerId", match realm.rows.common.text(row, 5)? {
+            .Some(x) => .Text(move x)
+            .None => .Null
+        }),
+        ("attackerRating", .Number((number(row, 6)?).to_f64())),
+        ("defenderRating", .Number((number(row, 7)?).to_f64())),
+        ("attackerRatingChange", .Number((number(row, 8)?).to_f64())),
+        ("defenderRatingChange", .Number((number(row, 9)?).to_f64())),
+        ("attackerStyle", .Text(string(row, 10)?)), ("defenderStyle", .Text(string(row, 11)?)),
+        ("isRevenge", .Flag(realm.rows.common.flag(row, 12)? ?? fail .BadRow)),
+        ("turnsSpent", .Number((number(row, 13)?).to_f64())), ("createdAt", .Text(time(row, 14)?)),
+    ])
+    let items = realm.rows.common.text(row, 15)?
+    if items is .Some(log) && value is .Object(_) {
+        let .Object(fields) = std.mem.replace(mut value, .Null) else { assert false }
+        let combat = realm.json.read(realm.carry.bytes(log)) ?? fail .BadRow
+        fields.push(("combatLog", move combat))
+        value = .Object(move fields)
+    }
+    value
+}
+
+fn detail(
+    mut tx: realm.works.Tx, player: str, id: str, req: str,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let sql = "${MATCH} WHERE m.id=$2::text"
+    let rows = tx.ask(sql, [.Some(if true { "t" } else { "f" }), .Some(id.clone())])?
+    let .Some(row) = rows.get(0) else { return realm.parts.people.err_done(req, 404, "NOT_FOUND", "Match not found") }
+    if string(row, 1)? != player && string(row, 3)? != player {
+        return realm.parts.people.err_done(req, 403, "FORBIDDEN", "Not authorized to view this match")
+    }
+    realm.parts.json(200, entry(row)?)
+}
+
+fn history(
+    mut tx: realm.works.Tx, player: str, page: f64, size: f64,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let total = count(mut tx, "SELECT count(*)::integer FROM pvp_matches WHERE attacker_id=$1 OR defender_id=$1", player)?
+    let limit = std.num.max(size.to_i64(), 1)
+    let offset = page.to_i64().saturating_sub(1).saturating_mul(limit)
+    let pages = (total.to_f64() / size.max(1.0)).ceil().max(1.0)
+    let sql = "${MATCH} WHERE m.attacker_id=$2 OR m.defender_id=$2 ORDER BY m.created_at DESC,m.ctid LIMIT $3::bigint OFFSET $4::bigint"
+    let matches: Vec<realm.json.Json> = []
+    for row in (tx.ask(sql, [.Some(if false { "t" } else { "f" }), .Some(player.clone()), .Some("$limit"), .Some("$offset")])?).list { matches.push(entry(row)?) }
+    realm.parts.json(
+        200,
+        .Object([("matches", .List(move matches)), ("pagination", .Object([
+            ("page", .Number(page)), ("pageSize", .Number(size)), ("total", .Number(total.to_f64())),
+            ("totalPages", .Number(pages)), ("hasNext", .Flag(page < pages)), ("hasPrevious", .Flag(page > 1.0)),
+        ]))]),
+    )
+}
+
+fn unread(
+    mut tx: realm.works.Tx, player: str, scouts: bool, only_count: bool,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    if only_count {
+        let sql: str = if scouts {
+            "SELECT count(*)::integer FROM pvp_scout_logs WHERE target_id=$1 AND NOT is_read"
+        } else {
+            "SELECT count(*)::integer FROM pvp_matches WHERE defender_id=$1 AND NOT defender_read"
+        }
+        return realm.parts.json(200, .Object([("count", .Number((count(mut tx, sql, player)?).to_f64()))]))
+    }
+    let sql: str = if scouts {
+        "SELECT s.id,p.username,(extract(epoch from s.created_at)*1000)::bigint\n         FROM pvp_scout_logs s JOIN players p ON p.id=s.scouter_id\n         WHERE target_id=$1 AND NOT is_read ORDER BY s.created_at DESC,s.ctid LIMIT $2::integer"
+    } else {
+        "SELECT m.id,p.username,(extract(epoch from m.created_at)*1000)::bigint,m.winner_id,m.defender_rating_change,m.is_revenge\n         FROM pvp_matches m JOIN players p ON p.id=m.attacker_id\n         WHERE defender_id=$1 AND NOT defender_read ORDER BY m.created_at DESC,m.ctid LIMIT $2::integer"
+    }
+    let notices: Vec<realm.json.Json> = []
+    for row in (tx.ask(sql, [.Some(player.clone()), .Some("${realm.shared.hand.pvp.NOTICES.to_i32()}")])?).list {
+        notices.push(if scouts {
+            .Object([("id", .Text(string(row, 0)?)), ("scouterName", .Text(string(row, 1)?)), ("createdAt", .Text(time(row, 2)?))])
+        } else {
+            .Object([
+                ("matchId", .Text(string(row, 0)?)), ("attackerName", .Text(string(row, 1)?)),
+                ("winnerId", match realm.rows.common.text(row, 3)? {
+                    .Some(x) => .Text(move x)
+                    .None => .Null
+                }),
+                ("defenderRatingChange", .Number((number(row, 4)?).to_f64())),
+                ("isRevenge", .Flag(realm.rows.common.flag(row, 5)? ?? fail .BadRow)),
+                ("createdAt", .Text(time(row, 2)?)),
+            ])
+        })
+    }
+    realm.parts.json(200, .Object([("notifications", .List(move notices))]))
+}
+
+fn all_notices(scouts: bool, omitted: bool, empty: bool) -> bool { omitted || scouts && empty }
+
+fn acknowledge(
+    mut tx: realm.works.Tx, player: str, scouts: bool, ids: Option<Vec<str>>,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let sql: str = if scouts {
+        "UPDATE pvp_scout_logs SET is_read=true WHERE target_id=$1 AND NOT is_read AND ($2::boolean OR id=ANY($3::text[]))"
+    } else {
+        "UPDATE pvp_matches SET defender_read=true WHERE defender_id=$1 AND NOT defender_read AND ($2::boolean OR id=ANY($3::text[]))"
+    }
+    let empty: Vec<str> = []
+    let r#all = all_notices(scouts, ids.is_none(), ids is .Some(x) && x.is_empty())
+    let _ = tx.ask(sql, [
+        .Some(player.clone()), .Some(if r#all { "t" } else { "f" }),
+        .Some(realm.sql.array_of_text(ids.clone() ?? empty.clone())),
+    ])?
+    realm.parts.json(200, .Object([("success", .Flag(true))]))
+}

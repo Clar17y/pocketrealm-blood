@@ -1,0 +1,357 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.online.live.transport
+
+struct Link {
+    ticket: u64,
+    reader: realm.frames.Reader,
+    /// The longest message that the reader takes.
+    most: u64,
+    /// What it has got since the end of the last message, and what the door knows of it.
+    held: u64,
+    told: u64,
+    probe: bool,
+    deadline: u64,
+}
+
+fn Link.new(ticket: u64, most: u64, mut ctx: realm.online.live.Context) -> Link {
+    ctx.effects.push(.Accept(ticket))
+    Link {
+        ticket, reader: realm.frames.Reader.new(most), most, held: 0, told: 0, probe: false,
+        deadline: ctx.time.elapsed.saturating_add(realm.online.live.PROBE),
+    }
+}
+
+fn Link.send(me: Link, kind: u8, bytes: [u8], mut ctx: realm.online.live.Context) {
+    if realm.frames.encode(kind, bytes) is .Some(frame) {
+        ctx.effects.push(.Send(me.ticket, frame.clone()))
+    }
+}
+
+struct Session {
+    sid: str,
+    address: realm.carry.Wide,
+    refusals: u8,
+    socket: str,
+    rooms: realm.online.live.chat.Rooms,
+    link: Option<Link>,
+    done: bool,
+    polling: bool,
+    get: Option<u64>,
+    post: Option<u64>,
+    pending: Vec<Vec<u8>>,
+    queued: u64,
+    ping: u64,
+    awaiting: bool,
+    connect: u64,
+    closing: Option<u64>,
+    /// The player whose last packets still wait for a poll.
+    farewell: Option<str>,
+}
+
+fn delay(awaiting: bool) -> u64 { if awaiting { realm.online.live.TIMEOUT } else { realm.online.live.INTERVAL } }
+
+fn fits(used: u64, more: u64) -> bool {
+    if used > realm.online.live.MAX { return false }
+    more <= realm.online.live.MAX - used
+}
+
+fn Session.open(
+    ticket: u64, address: realm.carry.Wide, websocket: bool, move sid: str, move socket: str,
+    mut ctx: realm.online.live.Context,
+) -> Session {
+    let upgrades: Vec<str> = if websocket { [] } else { ["websocket"] }
+    let open: realm.packets.Packet = .Open(.Object([
+        ("sid", .Text(sid.clone())), ("upgrades", .List(realm.json.Json.list_of_text(upgrades))),
+        ("pingInterval", .Number(realm.online.live.INTERVAL.to_f64())),
+        ("pingTimeout", .Number(realm.online.live.TIMEOUT.to_f64())),
+        ("maxPayload", .Number(realm.online.live.MAX.to_f64())),
+    ]))
+    let session = Session {
+        sid: move sid, socket: move socket, address, refusals: 0, rooms: realm.online.live.chat.Rooms.new(),
+        done: false, polling: !websocket,
+        link: if websocket {
+            .Some(Link.new(ticket, realm.online.live.EARLY, mut ctx))
+        } else { .None },
+        get: if websocket { .None } else { .Some(ticket) }, post: .None, pending: [], queued: 0,
+        ping: ctx.time.elapsed.saturating_add(delay(false)), awaiting: false,
+        connect: ctx.time.elapsed.saturating_add(realm.online.live.CONNECT), closing: .None, farewell: .None,
+    }
+    session.queue(open, mut ctx)
+    session
+}
+
+/// Without a player it keeps nobody out, not even while its own last packets wait for a poll.
+fn Session.stranger(me: Session) -> bool { me.rooms.actor.is_none() && me.farewell.is_none() && !me.done }
+
+fn Session.leaves(me: Session, player: str) -> bool { !me.done && me.farewell == .Some(player.clone()) }
+
+fn Session.longest(me: Session) -> u64 { if me.rooms.actor.is_some() { realm.online.live.MAX } else { realm.online.live.EARLY } }
+
+fn Session.queue(mut me: Session, packet: realm.packets.Packet, mut ctx: realm.online.live.Context) {
+    let bytes: Vec<u8> = []
+    realm.packets.push_packet(mut bytes, packet)
+    me.deliver(bytes, mut ctx)
+}
+
+fn Session.deliver(mut me: Session, bytes: [u8], mut ctx: realm.online.live.Context) {
+    if me.done || me.closing.is_some() { return }
+    let cost: u64 = if me.pending.is_empty() { bytes.len() } else { bytes.len().saturating_add(1) }
+    if !fits(me.queued, cost) || me.pending.len() >= realm.online.live.BATCH { me.abort(1009, mut ctx) } else if me.polling {
+        me.pending.push(realm.carry.list(bytes))
+        me.queued = me.queued.saturating_add(cost)
+    } else if me.link is .Some(link) {
+        link.send(realm.frames.TEXT, bytes, mut ctx)
+    }
+}
+
+fn Session.drain_chat(mut me: Session, mut ctx: realm.online.live.Context) { for packet in move std.mem.take(mut me.rooms.out) { me.queue(packet, mut ctx) } }
+
+fn Session.flush(mut me: Session, mut ctx: realm.online.live.Context) {
+    me.drain_chat(mut ctx)
+    if me.done || me.pending.is_empty() { return }
+    if me.polling {
+        let .Some(ticket) = me.get.take() else { return }
+        let body: Vec<u8> = []
+        for bytes in move std.mem.take(mut me.pending) {
+            if !body.is_empty() { body.push(realm.packets.separator()) }
+            realm.carry.extend(mut body, bytes)
+        }
+        ctx.effects.push(.Reply(ticket, 200, move body))
+        me.done = me.closing.is_some()
+    } else if me.link is .Some(link) {
+        for bytes in move std.mem.take(mut me.pending) { link.send(realm.frames.TEXT, bytes, mut ctx) }
+    }
+    me.queued = 0
+}
+
+fn Session.end_link(mut me: Session, payload: [u8], mut ctx: realm.online.live.Context) {
+    if me.link.take() is .Some(link) {
+        link.send(realm.frames.CLOSE, payload, mut ctx)
+        ctx.effects.push(.Close(link.ticket))
+    }
+}
+
+fn Session.detach(mut me: Session, mut ctx: realm.online.live.Context) {
+    if me.rooms.actor.is_some() {
+        ctx.online_changed = true
+        ctx.changed()
+    }
+    me.rooms = realm.online.live.chat.Rooms.new()
+    if me.post.take() is .Some(ticket) { ctx.error(ticket, 3) }
+}
+
+fn Session.abort(mut me: Session, code: u16, mut ctx: realm.online.live.Context) {
+    me.detach(mut ctx)
+    me.end_link(realm.carry.to_be_bytes_u16(code), mut ctx)
+    if me.get.take() is .Some(ticket) { ctx.effects.push(.Reply(ticket, 200, ['1'])) }
+    me.done = true
+}
+
+fn Session.disconnect(mut me: Session, mut ctx: realm.online.live.Context) {
+    if me.done || me.closing.is_some() { return }
+    me.queue(.Disconnect, mut ctx)
+    me.finish(mut ctx)
+}
+
+fn Session.finish(mut me: Session, mut ctx: realm.online.live.Context) {
+    if me.polling {
+        me.queue(.Close, mut ctx)
+        me.farewell = match me.rooms.actor {
+            .Some(actor) => .Some(actor.player.clone())
+            .None => .None
+        }
+    }
+    me.detach(mut ctx)
+    me.end_link(realm.carry.to_be_bytes_u16(1000u16), mut ctx)
+    if me.polling {
+        me.closing = .Some(ctx.time.elapsed.saturating_add(realm.online.live.TIMEOUT))
+    } else { me.done = true }
+}
+
+fn Session.gone(mut me: Session, ticket: u64, mut ctx: realm.online.live.Context) {
+    if me.link is .Some(link) && link.ticket == ticket {
+        me.link = .None
+        if !me.polling { me.abort(1000, mut ctx) }
+    } else if me.get == .Some(ticket) || me.post == .Some(ticket) {
+        if me.get == .Some(ticket) { me.get = .None } else { me.post = .None }
+        me.abort(1000, mut ctx)
+    }
+}
+
+fn Session.tick(mut me: Session, mut ctx: realm.online.live.Context) {
+    let now = ctx.time.elapsed
+    if me.closing is .Some(deadline) {
+        if deadline <= now { me.done = true }
+        return
+    }
+    if me.polling && me.link is .Some(link) && link.deadline <= now {
+        me.end_link(realm.carry.to_be_bytes_u16(1000u16), mut ctx)
+    }
+    if me.rooms.actor.is_some() && me.rooms.expires <= now { me.disconnect(mut ctx) } else if me.rooms.actor.is_none() && me.connect <= now { me.abort(1000, mut ctx) } else if me.ping <= now {
+        if me.awaiting { me.abort(1000, mut ctx) } else {
+            me.awaiting = true
+            me.ping = now.saturating_add(delay(true))
+            me.queue(.Ping, mut ctx)
+        }
+    }
+}
+
+fn Session.packet(mut me: Session, move packet: realm.packets.Packet, mut ctx: realm.online.live.Context) {
+    match move packet {
+        .Pong if me.awaiting => {
+            me.awaiting = false
+            me.ping = ctx.time.elapsed.saturating_add(delay(false))
+        }
+        .Connect(auth) if me.rooms.actor.is_none() => {
+            me.rooms.connect(me.socket, move auth, mut ctx)
+            if me.rooms.actor.is_none() {
+                me.refusals = realm.carry.saturating_add_u8(me.refusals, 1)
+                if me.refusals >= 3 {
+                    me.drain_chat(mut ctx)
+                    me.finish(mut ctx)
+                    return
+                }
+            }
+        }
+        .Event(name, args) if me.rooms.actor.is_some() => me.rooms.event(me.socket, move name, move args, mut ctx)
+        .Close | .Disconnect => me.abort(1000, mut ctx)
+        _ => me.abort(1002, mut ctx)
+    }
+    me.drain_chat(mut ctx)
+}
+
+fn Session.release_poll(mut me: Session, mut ctx: realm.online.live.Context) { if me.get.take() is .Some(ticket) { ctx.effects.push(.Reply(ticket, 200, ['6'])) } }
+
+fn Session.request(
+    mut me: Session, ticket: u64, move request: realm.online.live.Request,
+    mut ctx: realm.online.live.Context,
+) {
+    if !me.polling || me.done || me.closing.is_some() && !(request is .Poll) {
+        ctx.error(ticket, 3)
+        return
+    }
+    match move request {
+        .Poll if me.get.is_none() => {
+            me.get = .Some(ticket)
+            if me.link is .Some(l) && l.probe && me.pending.is_empty() { me.release_poll(mut ctx) }
+        }
+        .Upgrade => if me.link.is_some() { ctx.error(ticket, 3) } else {
+            me.link = .Some(Link.new(ticket, me.longest(), mut ctx))
+        }
+        .Begin if me.post.is_none() => { me.post = .Some(ticket) }
+        .Post(body) if me.post.is_none() || me.post == .Some(ticket) => {
+            me.post = .None
+            if (body.len() > me.longest() || ({
+                let count: u64 = 0
+                for b in body { if b == realm.packets.separator() { count += 1 } }
+                count >= realm.online.live.BATCH
+            })) {
+                ctx.effects.push(.Reply(ticket, 413, []))
+                me.abort(1009, mut ctx)
+                return
+            }
+            let .Some(packets) = realm.packets.read_packets(body) else {
+                ctx.error(ticket, 3)
+                me.abort(1002, mut ctx)
+                return
+            }
+            ctx.effects.push(.Reply(ticket, 200, realm.carry.list(b"ok")))
+            for packet in move packets {
+                me.packet(move packet, mut ctx)
+                if me.done || me.closing.is_some() { break }
+            }
+        }
+        _ => {
+            ctx.error(ticket, 3)
+            me.abort(1002, mut ctx)
+        }
+    }
+}
+
+fn Session.websocket(
+    mut me: Session, move message: realm.frames.Message, mut ctx: realm.online.live.Context,
+) fails { realm.carry.Code } {
+    let .Some(link) = me.link else { fail realm.carry.Code { code: 1002 } }
+    match message.kind {
+        realm.frames.CLOSE => {
+            me.end_link(message.bytes, mut ctx)
+            if !me.polling { me.abort(1000, mut ctx) }
+        }
+        realm.frames.PING => link.send(realm.frames.PONG, message.bytes, mut ctx)
+        realm.frames.PONG => ()
+        realm.frames.TEXT => {
+            let packet = realm.packets.read_packet(message.bytes) ?? fail realm.carry.Code { code: 1002 }
+            if !me.polling { me.packet(move packet, mut ctx) } else if !link.probe && packet is .PingProbe {
+                link.send(realm.frames.TEXT, b"3probe", mut ctx)
+                if me.link is .Some(_) {
+                    let .Some(link) = me.link.take() else { assert false }
+                    link.probe = true
+                    me.link = .Some(move link)
+                }
+                me.release_poll(mut ctx)
+            } else if link.probe && packet is .Upgrade && me.post.is_none() {
+                me.release_poll(mut ctx)
+                me.polling = false
+                me.flush(mut ctx)
+            } else { fail realm.carry.Code { code: 1002 } }
+        }
+        _ => fail realm.carry.Code { code: 1003 }
+    }
+}
+
+fn Session.bytes(mut me: Session, bytes: [u8], mut ctx: realm.online.live.Context) {
+    let bytes = realm.carry.list(bytes)
+    let count: u64 = 0
+    while !bytes.is_empty() && !me.done {
+        let most = me.longest()
+        if !(me.link is .Some(_)) { break }
+        let .Some(link) = me.link.take() else { assert false }
+        // Only between two messages, because the reader has the parts of an unfinished one.
+        if link.most < most && link.held == 0 {
+            link.reader = realm.frames.Reader.new(most)
+            link.most = most
+        }
+        let read = try link.reader.read(bytes)
+        me.link = .Some(move link)
+        let result: Result<(), realm.carry.Code> = match move read {
+            .Ok((n, .Some(message))) if n > 0 && count < realm.online.live.BATCH => {
+                count = count.saturating_add(1)
+                bytes = realm.carry.between(bytes, n, bytes.len()) ?? []
+                // A control frame can stand between the parts of a message. It has six bytes before its own.
+                let control = message.kind is realm.frames.CLOSE | realm.frames.PING | realm.frames.PONG
+                if me.link is .Some(_) {
+                    let .Some(link) = me.link.take() else { assert false }
+                    link.held = if control {
+                        link.held.saturating_add(n).saturating_sub(message.bytes.len().saturating_add(6))
+                    } else { 0 }
+                    me.link = .Some(move link)
+                }
+                try me.websocket(move message, mut ctx)
+            }
+            .Ok((_, .None)) => {
+                if me.link is .Some(_) {
+                    let .Some(link) = me.link.take() else { assert false }
+                    link.held = link.held.saturating_add(bytes.len())
+                    me.link = .Some(move link)
+                }
+                break
+            }
+            .Ok(_) => .Err(realm.carry.Code { code: 1009 })
+            .Err(code) => .Err(realm.carry.Code { code: code.code })
+        }
+        if result.clone() is .Err(code) {
+            if me.polling {
+                me.end_link(realm.carry.to_be_bytes_u16(code.code), mut ctx)
+            } else { me.abort(code.code, mut ctx) }
+            break
+        }
+    }
+    if me.link is .Some(_) {
+        let .Some(link) = me.link.take() else { assert false }
+        if link.told != link.held {
+            link.told = link.held
+            ctx.effects.push(.Held(link.ticket, link.held))
+        }
+        me.link = .Some(move link)
+    }
+}

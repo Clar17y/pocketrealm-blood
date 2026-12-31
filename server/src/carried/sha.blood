@@ -1,0 +1,254 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.sha
+
+const INITIAL: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0]
+
+fn rotr(x: u32, n: u32) -> u32 { (x >> n) | (x << (32 - n)) }
+
+fn mix(k: u32, b: u32, c: u32, d: u32) -> u32 {
+    match k {
+        0x5a827999 => d ^ (b & (c ^ d))
+        0x8f1bbcdc => (b & c) ^ (c & d) ^ (d & b)
+        _ => b ^ c ^ d
+    }
+}
+
+fn round(state: [u32; 5], word: u32, k: u32) -> [u32; 5] {
+    let a = state[0]
+    let b = state[1]
+    let c = state[2]
+    let d = state[3]
+    let e = state[4]
+    let t = rotr(a, 27).wrapping_add(mix(k, b, c, d)).wrapping_add(e).wrapping_add(word).wrapping_add(k)
+    [t, a, rotr(b, 2), c, d]
+}
+
+fn four(state: [u32; 5], w: [u32; 16], k: u32) -> [u32; 5] {
+    let state = round(state, w[0], k)
+    let state = round(state, w[1], k)
+    let state = round(state, w[2], k)
+    round(state, w[3], k)
+}
+
+fn next(a: u32, b: u32, c: u32, d: u32) -> u32 { rotr(a ^ b ^ c ^ d, 31) }
+
+fn slide(w: [u32; 16]) -> [u32; 16] {
+    let a = next(w[13], w[8], w[2], w[0])
+    let b = next(w[14], w[9], w[3], w[1])
+    let c = next(w[15], w[10], w[4], w[2])
+    let d = next(a, w[11], w[5], w[3])
+    [w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15], a, b, c, d]
+}
+
+fn add(left: [u32; 5], right: [u32; 5]) -> [u32; 5] {
+    let a = left[0]
+    let b = left[1]
+    let c = left[2]
+    let d = left[3]
+    let e = left[4]
+    let f = right[0]
+    let g = right[1]
+    let h = right[2]
+    let i = right[3]
+    let j = right[4]
+    [a.wrapping_add(f), b.wrapping_add(g), c.wrapping_add(h), d.wrapping_add(i), e.wrapping_add(j)]
+}
+
+fn compress(state: [u32; 5], w: [u32; 16]) -> [u32; 5] {
+    let v = state
+    let v = four(v, w, 0x5a827999)
+    let w = slide(w)
+    let v = four(v, w, 0x5a827999)
+    let w = slide(w)
+    let v = four(v, w, 0x5a827999)
+    let w = slide(w)
+    let v = four(v, w, 0x5a827999)
+    let w = slide(w)
+    let v = four(v, w, 0x5a827999)
+    let w = slide(w)
+    let v = four(v, w, 0x6ed9eba1)
+    let w = slide(w)
+    let v = four(v, w, 0x6ed9eba1)
+    let w = slide(w)
+    let v = four(v, w, 0x6ed9eba1)
+    let w = slide(w)
+    let v = four(v, w, 0x6ed9eba1)
+    let w = slide(w)
+    let v = four(v, w, 0x6ed9eba1)
+    let w = slide(w)
+    let v = four(v, w, 0x8f1bbcdc)
+    let w = slide(w)
+    let v = four(v, w, 0x8f1bbcdc)
+    let w = slide(w)
+    let v = four(v, w, 0x8f1bbcdc)
+    let w = slide(w)
+    let v = four(v, w, 0x8f1bbcdc)
+    let w = slide(w)
+    let v = four(v, w, 0x8f1bbcdc)
+    let w = slide(w)
+    let v = four(v, w, 0xca62c1d6)
+    let w = slide(w)
+    let v = four(v, w, 0xca62c1d6)
+    let w = slide(w)
+    let v = four(v, w, 0xca62c1d6)
+    let w = slide(w)
+    let v = four(v, w, 0xca62c1d6)
+    let w = slide(w)
+    let v = four(v, w, 0xca62c1d6)
+    add(state, v)
+}
+
+fn words(block: [u8]) -> [u32; 16] {
+    if block.len() == 64 {
+        let a0 = block[0]
+        let a1 = block[1]
+        let a2 = block[2]
+        let a3 = block[3]
+        let b0 = block[4]
+        let b1 = block[5]
+        let b2 = block[6]
+        let b3 = block[7]
+        let c0 = block[8]
+        let c1 = block[9]
+        let c2 = block[10]
+        let c3 = block[11]
+        let d0 = block[12]
+        let d1 = block[13]
+        let d2 = block[14]
+        let d3 = block[15]
+        let e0 = block[16]
+        let e1 = block[17]
+        let e2 = block[18]
+        let e3 = block[19]
+        let f0 = block[20]
+        let f1 = block[21]
+        let f2 = block[22]
+        let f3 = block[23]
+        let g0 = block[24]
+        let g1 = block[25]
+        let g2 = block[26]
+        let g3 = block[27]
+        let h0 = block[28]
+        let h1 = block[29]
+        let h2 = block[30]
+        let h3 = block[31]
+        let i0 = block[32]
+        let i1 = block[33]
+        let i2 = block[34]
+        let i3 = block[35]
+        let j0 = block[36]
+        let j1 = block[37]
+        let j2 = block[38]
+        let j3 = block[39]
+        let k0 = block[40]
+        let k1 = block[41]
+        let k2 = block[42]
+        let k3 = block[43]
+        let l0 = block[44]
+        let l1 = block[45]
+        let l2 = block[46]
+        let l3 = block[47]
+        let m0 = block[48]
+        let m1 = block[49]
+        let m2 = block[50]
+        let m3 = block[51]
+        let n0 = block[52]
+        let n1 = block[53]
+        let n2 = block[54]
+        let n3 = block[55]
+        let o0 = block[56]
+        let o1 = block[57]
+        let o2 = block[58]
+        let o3 = block[59]
+        let p0 = block[60]
+        let p1 = block[61]
+        let p2 = block[62]
+        let p3 = block[63]
+        [
+            realm.carry.from_be_bytes_u32([a0, a1, a2, a3]), realm.carry.from_be_bytes_u32([b0, b1, b2, b3]),
+            realm.carry.from_be_bytes_u32([c0, c1, c2, c3]), realm.carry.from_be_bytes_u32([d0, d1, d2, d3]),
+            realm.carry.from_be_bytes_u32([e0, e1, e2, e3]), realm.carry.from_be_bytes_u32([f0, f1, f2, f3]),
+            realm.carry.from_be_bytes_u32([g0, g1, g2, g3]), realm.carry.from_be_bytes_u32([h0, h1, h2, h3]),
+            realm.carry.from_be_bytes_u32([i0, i1, i2, i3]), realm.carry.from_be_bytes_u32([j0, j1, j2, j3]),
+            realm.carry.from_be_bytes_u32([k0, k1, k2, k3]), realm.carry.from_be_bytes_u32([l0, l1, l2, l3]),
+            realm.carry.from_be_bytes_u32([m0, m1, m2, m3]), realm.carry.from_be_bytes_u32([n0, n1, n2, n3]),
+            realm.carry.from_be_bytes_u32([o0, o1, o2, o3]), realm.carry.from_be_bytes_u32([p0, p1, p2, p3]),
+        ]
+    } else { [0; 16] }
+}
+
+fn bytes(state: [u32; 5]) -> [u8; 20] {
+    let a = state[0]
+    let b = state[1]
+    let c = state[2]
+    let d = state[3]
+    let e = state[4]
+    let list = realm.carry.to_be_bytes_u32(a)
+    let a0 = list[0]
+    let a1 = list[1]
+    let a2 = list[2]
+    let a3 = list[3]
+    let items = realm.carry.to_be_bytes_u32(b)
+    let b0 = items[0]
+    let b1 = items[1]
+    let b2 = items[2]
+    let b3 = items[3]
+    let list2 = realm.carry.to_be_bytes_u32(c)
+    let c0 = list2[0]
+    let c1 = list2[1]
+    let c2 = list2[2]
+    let c3 = list2[3]
+    let list3 = realm.carry.to_be_bytes_u32(d)
+    let d0 = list3[0]
+    let d1 = list3[1]
+    let d2 = list3[2]
+    let d3 = list3[3]
+    let list4 = realm.carry.to_be_bytes_u32(e)
+    let e0 = list4[0]
+    let e1 = list4[1]
+    let e2 = list4[2]
+    let e3 = list4[3]
+    [a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3, e0, e1, e2, e3]
+}
+
+fn absorb(state: [u32; 5], message: [u8]) -> [u32; 5] {
+    let state = state
+    let rest = realm.carry.list(message)
+    while rest.len() >= 64 {
+        let at: u64 = 64
+        let block = rest[..at]
+        let later = rest[at..]
+        state = compress(state, words(block))
+        rest = realm.carry.list(later)
+    }
+    state
+}
+
+/// Hash the rest of a message whose first `before` bytes led to `state`.
+fn resume(state: [u32; 5], before: u64, message: [u8]) -> [u32; 5] {
+    let size = before + message.len()
+    let whole: Vec<u8> = []
+    realm.carry.extend(mut whole, message)
+    whole.push(128)
+    realm.carry.resize(mut whole, message.len() + 1 + (119 - size % 64) % 64, 0)
+    realm.carry.extend(mut whole, realm.carry.to_be_bytes_u64(8 * size))
+    absorb(state, whole)
+}
+
+fn sha1(message: [u8]) -> [u8; 20] { bytes(resume(INITIAL, 0, message)) }
+
+/// Validate a canonical padded nonce of 16 bytes, then hash its original text.
+fn accept(key: [u8]) -> Option<Vec<u8>> {
+    if key.len() != 24 || !realm.carry.same(realm.carry.between(key, 22, key.len())?, b"==") {
+        return .None
+    }
+    let nonce = realm.base64.read_base64(realm.carry.between(key, 0, 22)?, realm.base64.STANDARD)?
+    if nonce.len() != 16 { return .None }
+    let input: Vec<u8> = []
+    realm.carry.extend(mut input, key)
+    realm.carry.extend(mut input, b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    let out: Vec<u8> = []
+    realm.base64.push_base64(mut out, sha1(input), realm.base64.STANDARD)
+    out.push('=')
+    .Some(move out)
+}

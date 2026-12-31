@@ -1,0 +1,119 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.online.words.json
+
+
+// By hand, from tools/carry/by_hand.
+
+// In place of Rattle's space, digits, number, unit, string, value.
+// Rattle keeps the rest of the text as a slice. Here a place in the text stands for it, so nothing is copied.
+
+/// The byte at a place, and zero behind the end. A zero is wrong everywhere in JSON.
+fn byte(text: [u8], at: u64) -> u8 { if at < text.len() { text[at] } else { 0 } }
+
+fn blank(text: [u8], at: u64) -> u64 {
+    let i = at
+    while byte(text, i) is ' ' | '\t' | '\r' | '\n' { i += 1 }
+    i
+}
+
+fn digits(text: [u8], at: u64) -> Option<u64> {
+    let i = at
+    while byte(text, i) >= '0' && byte(text, i) <= '9' { i += 1 }
+    if i > at { .Some(i) } else { .None }
+}
+
+fn number(text: [u8], at: u64) -> Option<u64> {
+    let i = if byte(text, at) == '-' { at + 1 } else { at }
+    i = if byte(text, i) == '0' { i + 1 } else { digits(text, i)? }
+    if byte(text, i) == '.' { i = digits(text, i + 1)? }
+    if byte(text, i) is 'e' | 'E' {
+        i += 1
+        if byte(text, i) is '+' | '-' { i += 1 }
+        i = digits(text, i)?
+    }
+    .Some(i)
+}
+
+/// The four hexadecimal digits of an escape.
+fn unit(text: [u8], at: u64) -> Option<u32> {
+    let code: u32 = 0
+    for i in at..at + 4 {
+        let c = byte(text, i)
+        let digit: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' {
+            c - 'A' + 10
+        } else { return .None }
+        code = code * 16 + digit.to_u32()
+    }
+    .Some(code)
+}
+
+/// The place behind a text that begins here with a quotation mark.
+fn string(text: [u8], at: u64) -> Option<u64> {
+    if byte(text, at) != '"' { return .None }
+    let i = at + 1
+    loop {
+        let c = byte(text, i)
+        if c == '"' { return .Some(i + 1) }
+        if c < 32 { return .None }
+        if c != '\\' {
+            i += 1
+            continue
+        }
+        let kind = byte(text, i + 1)
+        if kind is '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' {
+            i += 2
+            continue
+        }
+        if kind != 'u' { return .None }
+        let code = unit(text, i + 2)?
+        i += 6
+        if code >= 0xdc00 && code <= 0xdfff { return .None }
+        if code >= 0xd800 && code <= 0xdbff {
+            if byte(text, i) != '\\' || byte(text, i + 1) != 'u' { return .None }
+            let low = unit(text, i + 2)?
+            if low < 0xdc00 || low > 0xdfff { return .None }
+            i += 6
+        }
+    }
+}
+
+fn word(text: [u8], at: u64, word: [u8]) -> Option<u64> {
+    let end = at + word.len()
+    if end <= text.len() && text[at..end] == word { .Some(end) } else { .None }
+}
+
+fn value(text: [u8], start: u64, depth: u8) -> Option<u64> {
+    let at = blank(text, start)
+    let first = byte(text, at)
+    if first == 't' { return word(text, at, b"true") }
+    if first == 'n' { return word(text, at, b"null") }
+    if first == 'f' { return word(text, at, b"false") }
+    if first == '"' { return string(text, at) }
+    if !(first is '{' | '[') { return number(text, at) }
+    if depth == 0 { return .None }
+    let end: u8 = if first == '{' { '}' } else { ']' }
+    let next = blank(text, at + 1)
+    if byte(text, next) == end { return .Some(next + 1) }
+    loop {
+        if end == '}' {
+            next = blank(text, string(text, next)?)
+            if byte(text, next) != ':' { return .None }
+            next += 1
+        }
+        next = blank(text, value(text, next, depth - 1)?)
+        let c = byte(text, next)
+        if c == end { return .Some(next + 1) }
+        if c != ',' { return .None }
+        next = blank(text, next + 1)
+    }
+}
+
+/// express.json in strict mode accepts only an object or array. An empty body is handled separately.
+fn valid_json(bytes: [u8]) -> bool {
+    let at = blank(bytes, 0)
+    if !(byte(bytes, at) is '{' | '[') || (try std.text.from_utf8_slice(bytes[at..])).is_err() { return false }
+    match value(bytes, at, 32) {
+        .Some(end) => blank(bytes, end) == bytes.len()
+        .None => false
+    }
+}

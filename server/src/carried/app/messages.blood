@@ -1,0 +1,422 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.app.messages
+
+/// What other servers have said may wait here, in bytes. Each message counts at least as `LEAST`. The longest answer needs half of it.
+const MOST: u64 = 16 << 20
+
+const LEAST: u64 = 1 << 10
+
+/// So many of them have their turn before the door is looked at again.
+const ROUND: u64 = 256
+
+/// Where a player is, or who of these is still in the zone or the guild.
+enum Read { Player(str), Zone(str, Vec<str>), Guild(str, Vec<str>) }
+
+fn Read.room(room: str, move players: Vec<str>) -> Read {
+    match (try room.strip_prefix(realm.online.live.chat.ZONE)).ok() {
+        .Some(id) => .Zone(id.clone(), move players)
+        .None => .Guild(room.strip_prefix(realm.online.live.chat.GUILD) ?? "", move players)
+    }
+}
+
+fn Read.players(me: Read) -> Vec<str> { [] }
+
+fn Read.mode(me: Read) -> realm.works.Mode { .One }
+
+fn Read.seed(me: Read) -> u32 { 0 }
+
+fn Read.run(me: Read, mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows: realm.sql.Rows = match me {
+        .Player(id) => {
+            let rows = tx.ask(
+                "SELECT p.current_zone_id, gm.guild_id FROM players p LEFT JOIN guild_members gm ON gm.player_id = p.id WHERE p.id = $1",
+                [.Some(id.clone())],
+            )?
+            // The end of a season removes heroes. Their open pages stay in the rooms that are for everybody.
+            return realm.parts.json(
+                200,
+                .Object([
+                    ("zone", match ({
+                        let i: u64 = 0
+                        match (try {
+                            match rows.get(0) {
+                                .Some(r) => Option<Option<str>>.Some(r.get_text(i)?.cloned())
+                                .None => Option<Option<str>>.None
+                            }
+                        } catch { _ => fail .BadRow }) {
+                            .Some(x) => x.clone()
+                            .None => Option<str>.None
+                        }
+                    }) {
+                        .Some(it) => .Text(it.clone())
+                        .None => .Null
+                    }),
+                    ("guild", match ({
+                        let i: u64 = 1
+                        match (try {
+                            match rows.get(0) {
+                                .Some(r) => Option<Option<str>>.Some(r.get_text(i)?.cloned())
+                                .None => Option<Option<str>>.None
+                            }
+                        } catch { _ => fail .BadRow }) {
+                            .Some(item) => item.clone()
+                            .None => Option<str>.None
+                        }
+                    }) {
+                        .Some(x2) => .Text(x2.clone())
+                        .None => .Null
+                    }),
+                ]),
+            )
+        }
+        .Zone(id, players) => tx.ask(
+            "SELECT id FROM players WHERE current_zone_id = $1 AND id = ANY($2::text[])",
+            [.Some(id.clone()), .Some(realm.sql.array_of_text(players))],
+        )?
+        .Guild(id, players) => tx.ask(
+            "SELECT player_id FROM guild_members WHERE guild_id = $1 AND player_id = ANY($2::text[])",
+            [.Some(id.clone()), .Some(realm.sql.array_of_text(players))],
+        )?
+    }
+    let ids: Vec<realm.json.Json> = []
+    for row in rows.list {
+        ids.push(.Text((((try row.get_text(0)).ok() ?? .None) ?? fail .BadRow).to_owned()))
+    }
+    realm.parts.json(200, .List(move ids))
+}
+
+fn field(value: realm.json.Json, name: str) -> Option<str> { if value.get(name) is .Some(.Text(s)) { .Some(s.clone()) } else { .None } }
+
+fn reason(move value: Option<realm.json.Json>) -> str {
+    match move value {
+        .Some(v) => match field(v, "reason") {
+            .Some(x) => x
+            .None => "session_revoked"
+        }
+        .None => "session_revoked"
+    }
+}
+
+fn delivery(move event: realm.works.Live) -> Option<realm.online.live.Input> {
+    let value = realm.json.read(realm.carry.bytes(event.json))
+    .Some(match move event.to {
+        .Socket(id) => .Direct(move id, move event.event, value.clone()?)
+        .Revoke(id) => .Revoke(move id, reason(move value))
+        .Room(room) => .Publish {
+            to: realm.online.live.To.room(room), name: move event.event, values: [value.clone()?],
+            members: realm.carry.TreeMap.new(),
+        }
+    })
+}
+
+// Nobody waits for these reads, so a failure shows only in the log.
+fn body(what: str, move result: Result<realm.works.Done, realm.works.Failure>) -> Option<realm.json.Json>
+    needs { realm.works.Log, std.sys.Clock, std.sys.Stdio } {
+    match move result {
+        .Ok(done) => realm.json.read(realm.carry.bytes(done.body))
+        .Err(failure) => {
+            realm.app.log.Trace.background("-", what).failed(failure)
+            .None
+        }
+    }
+}
+
+// Whoever was asked about and is not in the answer has left.
+fn members(move players: Vec<str>, move answer: realm.json.Json) -> Option<realm.carry.TreeMap<str, bool>> {
+    let .List(ids) = move answer else { return .None }
+    let members: realm.carry.TreeMap<str, bool> = realm.carry.TreeMap.new()
+    for id in move players { let _ = members.insert(move id, false) }
+    for id in move ids { if id is .Text(id) { let _ = members.insert(id.clone(), true) } }
+    .Some(move members)
+}
+
+enum Answer {
+    Give(realm.online.live.Input),
+    Revoked(realm.online.live.Input),
+    Posted,
+    Members(str, Option<realm.carry.TreeMap<str, bool>>),
+    /// How many servers have heard this question, and which channels have a listener.
+    Counted(str, Option<u64>),
+    Listening(Option<Vec<str>>),
+    /// The first word of a new connection to the others, and what they say.
+    Joined,
+    Heard(u64, realm.online.live.others.Heard),
+}
+
+/// Something is so now and was not a moment ago. Only then is it worth a line in the log.
+fn begins(mut state: bool, now: bool) -> bool { !std.mem.replace(mut state, now) && now }
+
+/// What has to wait for Redis.
+enum Question {
+    Ask { id: str, channel: str, body: Vec<u8>, until: realm.carry.Instant },
+    Look(str),
+}
+
+fn Messages.now(me: Messages) -> u64
+    needs { std.sys.Clock } { realm.carry.u128_to_u64(me.start.elapsed().as_millis()) ?? std.u64.MAX }
+
+fn Messages.pending(me: Messages) -> bool { me.shared.is_some() && (me.posting > 0 || me.others.pending()) }
+
+fn Messages.publish(me: Messages, move channel: str, move body: Vec<u8>) needs { realm.link.Redis } {
+    if me.shared is .Some(shared) {
+        shared.store.send([realm.carry.list(b"PUBLISH"), std.bytes.of_str(channel), move body])
+    }
+}
+
+// By hand, from tools/carry/by_hand.
+
+// In place of Rattle's Shared.revoke, helpers, Messages.question.
+
+/// Sends the live messages of an action on their way, those for devices and those for open pages.
+fn send(move batch: Vec<realm.works.Live>)
+    needs { realm.app.inbox.Inbox, realm.door.Bell, realm.push.Push, std.sys.Clock } {
+    let rest: Vec<realm.works.Live> = []
+    for event in move batch { if !realm.push.take(event) { rest.push(move event) } }
+    if rest.is_empty() { return }
+    realm.app.inbox.Inbox.publish(move rest)
+    realm.door.Bell.ring()
+}
+
+/// The ear of the listening task. It never waits. If too much waits already, a message is lost, as in a break of the connection.
+struct Ear { name: str, lost: bool }
+
+fn Ear.joined(me: Ear) needs { realm.app.inbox.Inbox, realm.door.Bell } {
+    realm.app.inbox.Inbox.answer(.Joined)
+    realm.door.Bell.ring()
+}
+
+fn Ear.heard(mut me: Ear, channel: str, body: [u8])
+    needs { realm.app.inbox.Inbox, realm.door.Bell, realm.works.Log, std.sys.Clock, std.sys.Stdio } {
+    match move realm.online.live.others.heard(me.name, channel, body) {
+        .Some(heard) => {
+            let size = std.num.max(body.len(), LEAST)
+            let is_full = realm.app.inbox.Inbox.held() + size > MOST
+            if begins(mut me.lost, is_full) { realm.app.log.Trace.background("-", "others").crowded() }
+            if is_full { return }
+            realm.app.inbox.Inbox.hold(size)
+            realm.app.inbox.Inbox.answer(.Heard(size, move heard))
+            realm.door.Bell.ring()
+        }
+        .None => ()
+    }
+}
+
+/// Asks Redis one question. Only the asking task waits for that.
+fn ask(move question: Question) -> Answer needs { realm.link.Redis, std.sys.Clock } {
+    match move question {
+        .Ask { id, channel, body, until } => {
+            let left = until.saturating_duration_since(realm.carry.Instant.now()).ns
+            let words: Vec<Vec<u8>> = [std.bytes.of_str("PUBLISH"), std.bytes.of_str(channel), move body]
+            let count: Option<u64> = match try realm.link.Redis.ask(words, std.num.min(left, realm.link.PATIENCE)) {
+                .Ok(.Number(count)) if count >= 0 => .Some(count.to_u64())
+                _ => .None
+            }
+            .Counted(move id, count)
+        }
+        .Look(pattern) => {
+            let answer = try realm.link.Redis.ask(realm.link.command(["PUBSUB", "CHANNELS", move pattern]), realm.link.PATIENCE)
+            match move answer {
+                .Ok(.List(names)) => {
+                    let found: Vec<str> = []
+                    for name in names { if name is .Text(name) && (try std.text.from_utf8_slice(name)) is .Ok(name) { found.push(name.clone()) } }
+                    .Listening(.Some(move found))
+                }
+                _ => .Listening(.None)
+            }
+        }
+    }
+}
+
+/// The task that asks. It ends with the program.
+fn asking() needs { realm.app.inbox.Inbox, realm.door.Bell, realm.link.Redis, std.sys.Clock } {
+    loop {
+        match move realm.app.inbox.Inbox.next_question() {
+            .Some(question) => {
+                realm.app.inbox.Inbox.answer(ask(move question))
+                realm.door.Bell.ring()
+            }
+            .None => return
+        }
+    }
+}
+
+/// The other servers of the world.
+struct Shared { store: realm.link.Store, name: str }
+
+/// Ends sessions here and on the other servers. It runs after commit on the worker, before HTTP success, and never
+/// repeats a possible disconnect.
+fn revoke(mut done: realm.works.Done) needs { realm.app.inbox.Inbox, realm.door.Bell, realm.link.Redis } {
+    let name = realm.app.inbox.Inbox.name()
+    let rest: Vec<realm.works.Live> = []
+    for event in move std.mem.take(mut done.live) {
+        if !(event.to is .Revoke(_)) {
+            rest.push(move event)
+            continue
+        }
+        let .Revoke(room) = event.to else { continue }
+        let why = reason(realm.json.read(realm.carry.bytes(event.json)))
+        let notices = realm.online.live.others.Others.revocation(name, room, why)
+        realm.app.inbox.Inbox.answer(.Revoked(.Revoke(room.clone(), move why)))
+        realm.door.Bell.ring()
+        for (channel, body) in notices { realm.link.Redis.publish_now(channel, body) }
+    }
+    done.live = move rest
+}
+
+/// Only the main loop has this.
+struct Messages {
+    others: realm.online.live.others.Others,
+    start: realm.carry.Instant,
+    rates: realm.app.chat.Rates,
+    /// Chat messages that the workers have now.
+    posting: u64,
+    shared: Option<Shared>,
+    /// The last answer for another server was too long, so people are missing in it.
+    cut: bool,
+}
+
+fn Messages.new() -> Messages needs { std.sys.Clock } {
+    Messages {
+        others: realm.online.live.others.Others.new(.None), start: realm.carry.Instant.now(), rates: realm.app.chat.Rates.default(),
+        posting: 0, shared: .None, cut: false,
+    }
+}
+
+/// From now on the hub counts with the other servers of the world.
+fn Messages.join(mut me: Messages, mut live: realm.online.live.bridge.Bridge) needs { realm.app.inbox.Inbox } {
+    let name = realm.app.inbox.Inbox.name()
+    live.share()
+    me.others = realm.online.live.others.Others.new(.Some(name.clone()))
+    me.shared = .Some(Shared { store: realm.link.Store {}, name: move name })
+}
+
+fn Messages.post(mut me: Messages, move socket: str, move actor: realm.jwt.Claims, move event: str, move value: realm.json.Json)
+    needs { realm.board.Board, realm.memory.Memory, std.sys.Clock, std.sys.Stdio } {
+    let trace = realm.app.log.Trace.background("-", "chat")
+    let placed = if event == "chat:send" {
+        match move realm.parts.people.chat(move socket, move actor, move event, move value, 0) {
+            .Some(job) => realm.board.put(move job, .Chat(trace.clone()))
+            .None => return
+        }
+    } else {
+        let job: realm.acts.Act = .Lookup(.Admin(actor.account.clone()))
+        realm.board.put(
+            move job, .Pin { trace: trace.clone(), socket: move socket, actor: move actor, event: move event, value: move value },
+        )
+    }
+    if placed { me.posting += 1 } else { trace.crowded() }
+}
+
+fn Messages.lookup(me: Messages, move socket: str, serial: u64, move player: str)
+    needs { realm.app.inbox.Inbox, realm.board.Board, realm.memory.Memory, std.sys.Clock, std.sys.Stdio } {
+    if realm.board.put(.Read(.Player(move player)), .Member { socket: socket.clone(), serial }) { return }
+    realm.app.log.Trace.background("-", "membership").crowded()
+    realm.app.inbox.Inbox.answer(.Give(.Membership(move socket, serial, .None)))
+}
+
+fn Messages.read(mut me: Messages, move room: str, move players: Vec<str>)
+    needs { realm.board.Board, realm.memory.Memory, std.sys.Clock, std.sys.Stdio } {
+    let job: realm.acts.Act = .Read(Read.room(room, players.clone()))
+    if realm.board.put(move job, .Members { room: room.clone(), players: move players }) { return }
+    if me.others.members(me.now(), room, .None) { realm.app.log.Trace.background("-", "delivery").crowded() }
+}
+
+/// None if there is no answer, or if the others have had their turn. `heard` counts what they said in this round.
+fn Messages.next(me: Messages, mut heard: u64) -> Option<Answer> needs { realm.app.inbox.Inbox } {
+    if heard >= ROUND { return .None }
+    let answer = realm.app.inbox.Inbox.next_answer()
+    if answer is .Some(.Heard(size, _)) {
+        heard += 1
+        realm.app.inbox.Inbox.release(size)
+    }
+    answer
+}
+
+fn Messages.drain(
+    mut me: Messages, mut live: realm.online.live.bridge.Bridge, mut door: realm.door.Door,
+    mut requests: std.VecDeque<(realm.door.Ticket, realm.online.words.Request)>,
+)
+    needs { realm.app.inbox.Inbox, realm.board.Board, realm.memory.Memory, realm.link.Redis, realm.door.System, realm.door.Bell,
+        realm.app.schedule.Notes, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let heard_now: u64 = 0
+    loop {
+        for job in move std.mem.take(mut live.jobs) {
+            match move job {
+                .Lookup { socket, serial, player } => me.lookup(move socket, serial, move player)
+                .Chat { socket, actor, event, value } => {
+                    let kind = realm.app.chat.text(value, "channelType") ?? ""
+                    if event != "chat:send" || me.rates.admits(actor.player, kind, realm.works.clock()) {
+                        me.post(move socket, move actor, move event, move value)
+                    } else { live.apply(mut door, mut requests, realm.works.clock(), realm.app.chat.early(move socket)) }
+                }
+                .Presence => me.others.due()
+                _ => ()
+            }
+        }
+        let now = me.now()
+        loop {
+            match move me.next(mut heard_now) {
+                .Some(.Give(input)) => me.others.own(now, move input)
+                .Some(.Revoked(input)) => live.apply(mut door, mut requests, realm.works.clock(), move input)
+                .Some(.Posted) => { me.posting = me.posting.saturating_sub(1) }
+                .Some(.Members(room, members)) => { let _ = me.others.members(now, room, move members) }
+                .Some(.Counted(id, count)) => me.others.counted(id, count)
+                .Some(.Listening(channels)) => me.others.listening(now, move channels)
+                .Some(.Joined) => me.others.joined(now)
+                .Some(.Heard(_, heard)) => me.others.heard(now, move heard)
+                .None => break
+            }
+        }
+        loop {
+            match move realm.app.inbox.Inbox.next_batch() {
+                .Some(batch) => for event in move batch {
+                    if event.event == realm.shared.events.schedule.CHECK_BOSSES {
+                        if (try realm.carry.parse_u32(event.json)) is .Ok(seed) { realm.app.schedule.rounds(true, seed) }
+                        continue
+                    }
+                    match move delivery(move event) {
+                        .Some(input) => me.others.own(now, move input)
+                        .None => ()
+                    }
+                }
+                .None => break
+            }
+        }
+        let next = me.others.step(now, live.hub)
+        if next.is_empty() && live.jobs.is_empty() { break }
+        for it in move next {
+            match move it {
+                .Give(input) => live.apply(mut door, mut requests, realm.works.clock(), move input)
+                .Read(room, players) => me.read(move room, move players)
+                .Full => realm.app.log.Trace.background("-", "delivery").crowded()
+                .Late => realm.app.log.Trace.background("-", "delivery").failed(realm.app.late())
+                .Say(channel, body) => me.publish(move channel, move body)
+                .Answer(request) => {
+                    match move realm.online.live.others.answer(live.hub, move request) {
+                        .Some((channel, body, whole)) => {
+                            if begins(mut me.cut, !whole) { realm.app.log.Trace.background("-", "answer").crowded() }
+                            me.publish(move channel, move body)
+                        }
+                        .None => ()
+                    }
+                }
+                .Ask { id, channel, body, until } => {
+                    let left = until.saturating_sub(now).saturating_mul(1_000_000)
+                    let until = realm.carry.Instant { ns: std.sys.Clock.now().saturating_add(left) }
+                    realm.app.inbox.Inbox.ask(.Ask { id: move id, channel: move channel, body: move body, until })
+                }
+                .Look(pattern) => realm.app.inbox.Inbox.ask(.Look(move pattern))
+            }
+        }
+    }
+    // The rest comes right after the next look at the door.
+    if heard_now >= ROUND { realm.door.Bell.ring() }
+    match move live.take_online() {
+        .Some((sessions, players)) => {
+            realm.app.schedule.presence(sessions, players.len())
+            realm.shared.news.set_online_players(players)
+        }
+        .None => ()
+    }
+}

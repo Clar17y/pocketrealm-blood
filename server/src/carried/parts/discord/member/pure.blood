@@ -1,0 +1,118 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.discord.member.pure
+
+const ATTEMPTS: u64 = 5
+const TITLE: str = "discord_linked"
+
+fn expiry(now: u64, duel: bool) -> u64 { now.saturating_add(if duel { 120_000 } else { 900_000 }) }
+
+fn refusal(status: str, expired: bool, target: bool) -> Option<(u16, str, str)> {
+    if status != "pending" {
+        .Some((409, "DISCORD_DUEL_NOT_PENDING", "Discord duel is no longer pending"))
+    } else if expired {
+        .Some((410, "DISCORD_DUEL_EXPIRED", "Discord duel challenge has expired"))
+    } else if !target {
+        .Some((403, "DISCORD_DUEL_NOT_TARGET", "Only the challenged Discord user can accept this duel"))
+    } else { .None }
+}
+
+fn offset(page: u32) -> u32 { std.num.min(page, 100).saturating_sub(1).saturating_mul(10) }
+
+fn fresh(at: u64, now: u64, seconds: u64) -> bool { now >= at && now.saturating_sub(at) < std.num.min(seconds, 900).saturating_mul(1000) }
+
+fn replay(
+    id: str, status: str, page: u32, move summary: realm.json.Json, move log: realm.json.Json, a: str,
+    b: str,
+) -> realm.json.Json {
+    let fields: Vec<(str, realm.json.Json)> = []
+    if summary is .Object(items) {
+        for (key, value) in items[..] {
+            if key != "challengerUsername" && key != "targetUsername" {
+                fields.push((key.clone(), value.clone()))
+            }
+        }
+    }
+    fields.push(("challengerUsername", .Text(a.clone())))
+    fields.push(("targetUsername", .Text(b.clone())))
+    let start = offset(page).to_u64()
+    let entries: Vec<realm.json.Json> = []
+    let more = false
+    if log is .List(list) {
+        more = list.len() > start.saturating_add(10)
+        let some: u64 = 10
+        for value in realm.carry.part(realm.carry.rest(list, start), some) { entries.push(value.clone()) }
+    }
+    .Object([
+        ("id", .Text(id.clone())), ("status", .Text(status.clone())), ("page", .Number(page.to_f64())),
+        ("pageSize", .Number(10.0)), ("hasMore", .Flag(more)), ("summary", .Object(move fields)),
+        ("entries", .List(move entries)),
+    ])
+}
+
+fn normalize(text: str) -> str {
+    let result: str = ""
+    let space = false
+    for c in realm.carry.lower(text).chars() {
+        if c == '﻿' || c != '' && std.text.is_whitespace(c) { space = !result.is_empty() } else {
+            if space { result.push(" ") }
+            space = false
+            result.push_char(c)
+        }
+    }
+    result
+}
+
+// Compare UTF-16 units, as the original does. Keep one row, as wide as the query.
+fn distance(query: str, name: str) -> u64 {
+    let row: Vec<u64> = [0]
+    for _unit in realm.carry.utf16(query) { row.push(row.len()) }
+    let first: u64 = 0
+    for letter in realm.carry.utf16(name) {
+        let diagonal = first
+        first = first.saturating_add(1)
+        let left = first
+        let some: u64 = 1
+        let items = realm.carry.utf16(query)
+        for i in 0..std.num.min(row.len().saturating_sub(some), items.len()) {
+            let other = items[i]
+            let change: u64 = if letter == other { diagonal } else { diagonal.saturating_add(1) }
+            diagonal = row[i + some]
+            left = std.num.min(change, std.num.min(left, row[i + some]).saturating_add(1))
+            row[i + some] = left
+        }
+    }
+    if query.is_empty() { first } else { realm.carry.last(row).cloned() ?? 0 }
+}
+
+// Lower values come first. A substring is a match only for a resource.
+fn priority(query: str, name: str) -> Option<u64> {
+    if query.is_empty() { return .None }
+    if query == name { return .Some(0) }
+    if name.starts_with(query) { return .Some(1) }
+    if name.contains(query) { return .Some(2) }
+    let edits = distance(query, name)
+    if edits <= 3 { .Some(edits.saturating_add(2)) } else { .None }
+}
+
+fn stats(values: realm.json.Json) -> realm.json.Json {
+    let list: Vec<realm.json.Json> = []
+    for key in [
+        "attack", "magicPower", "rangedPower", "accuracy", "dodge", "armor", "magicDefence", "health", "luck",
+        "critChance", "critDamage", "inventorySlots",
+    ] {
+        if values.get(key) is .Some(.Number(value)) {
+            if value != 0.0 { list.push(.Object([("key", .Text(key.clone())), ("value", .Number(value))])) }
+        }
+    }
+    .List(move list)
+}
+
+// By hand, from tools/carry/by_hand.
+
+const LETTERS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+/// Eight letters and digits to type.
+fn code(bytes: [u8; 8]) -> str {
+    let out: Vec<u8> = [LETTERS.byte((b % 36).to_u64()) for b in bytes]
+    std.text.from_utf8_lossy(out)
+}

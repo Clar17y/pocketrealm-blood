@@ -1,0 +1,43 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.online.live.handshake
+
+@derive(Copy, Eq)
+enum Method { Get, Post, Other }
+
+fn field(query: str, key: str) -> Option<str> fails { realm.carry.Reason } {
+    let found: Option<str> = .None
+    for pair in std.text.split(query, "&") {
+        let (name, value) = realm.carry.split_once(pair, "=") ?? (pair.clone(), "")
+        if name == key {
+            if found.is_some() { fail realm.carry.Reason { reason: 3 } }
+            found = .Some(value.clone())
+        }
+    }
+    found.clone()
+}
+
+/// Only the two clients' literal query keys and URL-safe session IDs are needed.
+fn handshake(
+    ticket: u64, address: realm.carry.Wide, method: Method, query: str, upgrade: bool, move body: Vec<u8>,
+    move fresh: Option<(str, str)>,
+) -> realm.online.live.Input fails { realm.carry.Reason } {
+    let websocket: bool = match field(query, "transport")? {
+        .Some("websocket") => true
+        .Some("polling") => false
+        _ => fail realm.carry.Reason { reason: 0 }
+    }
+    if upgrade != websocket { fail realm.carry.Reason { reason: 3 } }
+    if field(query, "sid")? is .Some(sid) {
+        if sid.is_empty() { fail realm.carry.Reason { reason: 1 } }
+        return match (websocket, method) {
+            (true, .Get) => .Upgrade(ticket, sid.clone())
+            (false, .Get) => .Poll(ticket, sid.clone())
+            (false, .Post) => .Post(ticket, sid.clone(), move body)
+            _ => fail realm.carry.Reason { reason: 3 }
+        }
+    }
+    if method != .Get { fail realm.carry.Reason { reason: 2 } }
+    if field(query, "EIO")? != .Some("4") { fail realm.carry.Reason { reason: 5 } }
+    let .Some((sid, socket)) = move fresh else { fail realm.carry.Reason { reason: 3 } }
+    .Open { ticket, address, websocket, sid: move sid, socket: move socket }
+}

@@ -1,0 +1,317 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.app.schedule
+
+@derive(Copy, Eq)
+enum Slot {
+    BossRounds,
+    ExpeditionRounds,
+    Roulette,
+    Spawns,
+    Weekly,
+    Latency,
+    Cleanup,
+    Retention,
+    Discord,
+}
+
+// Each deletion is an independent, idempotent statement. Lock only expired versions.
+// A concurrent renewal either wins the lock or recreates the row after the delete.
+const RECEIPTS: str = "DELETE FROM rattle.receipts WHERE action IN (SELECT action FROM rattle.receipts\n    WHERE made < now() - INTERVAL '1 hour' ORDER BY made LIMIT 10000 FOR UPDATE SKIP LOCKED)"
+
+const SAMPLES: str = "DELETE FROM api_latency_snapshots WHERE ctid IN (SELECT ctid FROM api_latency_snapshots\n    WHERE bucket_start < now() AT TIME ZONE 'UTC' - INTERVAL '30 days' LIMIT 10000 FOR UPDATE SKIP LOCKED)"
+
+const EXPIRED: [str; 5] = [
+    "DELETE FROM rattle.room_fights WHERE ctid IN\n        (SELECT ctid FROM rattle.room_fights WHERE expires_ms <= $1::bigint LIMIT 10000 FOR UPDATE SKIP LOCKED)",
+    "DELETE FROM rattle.expedition_fights WHERE ctid IN\n        (SELECT ctid FROM rattle.expedition_fights WHERE expires_ms <= $1::bigint LIMIT 10000 FOR UPDATE SKIP LOCKED)",
+    "DELETE FROM rattle.pending_loot WHERE ctid IN\n        (SELECT ctid FROM rattle.pending_loot WHERE expires_at <= $1::bigint LIMIT 10000 FOR UPDATE SKIP LOCKED)",
+    "DELETE FROM rattle.attempts WHERE ctid IN\n        (SELECT ctid FROM rattle.attempts WHERE until_ms <= $1::bigint LIMIT 10000 FOR UPDATE SKIP LOCKED)",
+    "DELETE FROM rattle.cooldowns WHERE ctid IN\n        (SELECT ctid FROM rattle.cooldowns WHERE until_ms <= $1::bigint LIMIT 10000 FOR UPDATE SKIP LOCKED)",
+]
+
+@derive(Copy)
+enum Cleanup { Receipts, Sessions, Samples }
+
+fn Cleanup.players(me: Cleanup) -> Vec<str> { [] }
+
+fn Cleanup.mode(me: Cleanup) -> realm.works.Mode { .One }
+
+fn Cleanup.seed(me: Cleanup) -> u32 { 0 }
+
+fn Cleanup.run(me: Cleanup, mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let full: bool = match me {
+        .Receipts => (tx.ask(RECEIPTS, [])?).rows_affected() == .Some(10_000)
+        .Samples => (tx.ask(SAMPLES, [])?).rows_affected() == .Some(10_000)
+        .Sessions => {
+            let more = false
+            let now = tx.now
+            for statement in EXPIRED {
+                if (tx.ask(statement, [.Some("$now")])?).rows_affected() == .Some(10_000) { more = true }
+            }
+            more
+        }
+    }
+    realm.works.Done { status: if full { 200 } else { 204 }, ..realm.works.Done.default() }
+}
+
+fn reached(mut last: Option<u64>, slot: u64) -> bool {
+    if last is .Some(seen) && slot <= seen { return false }
+    last = .Some(slot)
+    true
+}
+
+fn Schedule.notices_due(mut me: Schedule, now: u64, enabled: bool) -> bool {
+    if !enabled { return false }
+    let interval = realm.parts.discord.sweep.interval()
+    if me.discord is .Some(last) {
+        let elapsed = now.saturating_sub(last)
+        if elapsed < interval { return false }
+        me.discord = .Some(now.saturating_sub(elapsed % interval))
+    } else { me.discord = .Some(now) }
+    true
+}
+
+fn Schedule.due(mut me: Schedule, now: u64, run: (Slot) -> ()) {
+    if reached(mut me.second, now / 1000) {
+        run(.BossRounds)
+        run(.ExpeditionRounds)
+        run(.Roulette)
+    }
+    if reached(mut me.minute, now / 60_000) {
+        run(.Weekly)
+        run(.Latency)
+        run(.Spawns)
+    }
+    if reached(mut me.hour, now / 3_600_000) { run(.Cleanup) }
+    if reached(mut me.day, now / 86_400_000) { run(.Retention) }
+}
+
+// Linux x86-64 uses 4 KiB pages. The second statm field counts resident pages.
+fn resident_mb(statm: str) -> f64 {
+    let pages: u64 = match realm.carry.at(realm.carry.words(statm), 1) {
+        .Some(v) => match (try realm.carry.parse_u64(v)).ok() {
+            .Some(x) => x
+            .None => 0
+        }
+        .None => 0
+    }
+    (pages.to_f64() * 100.0 / 256.0).round() / 100.0
+}
+
+@derive(Default)
+struct Summary { checked: u64, fired: u64, rearmed: u64, skipped: u64 }
+
+// By hand, from tools/carry/by_hand.
+
+// In place of Rattle's Sweep, Sweep.start, Sweep.step, ONLINE.
+
+/// When each kind of slot had its last turn.
+@derive(Default)
+struct Schedule {
+    second: Option<u64>,
+    minute: Option<u64>,
+    discord: Option<u64>,
+    hour: Option<u64>,
+    day: Option<u64>,
+}
+
+@derive(Default)
+struct Remembered { sessions: u64, players: u64, receipts: bool, old_sessions: bool, samples: bool }
+
+fn Remembered.mark(mut me: Remembered, job: Cleanup, on: bool) -> bool {
+    match job {
+        .Receipts => std.mem.replace(mut me.receipts, on)
+        .Sessions => std.mem.replace(mut me.old_sessions, on)
+        .Samples => std.mem.replace(mut me.samples, on)
+    }
+}
+
+/// What the jobs of the server itself share with the other tasks.
+shareable service Notes {
+    /// How many connections and how many players are here. The main loop says so when it changes.
+    fn set_online(sessions: u64, players: u64)
+    fn online() -> (u64, u64)
+    /// This clean-up has more to do.
+    fn need(job: Cleanup)
+    /// Whether it has, only for the first who asks.
+    fn take(job: Cleanup) -> bool
+}
+
+fn blank() -> std.sync.Shared<std.sync.Mutex<Remembered>> { std.sync.Shared.new_mutex(Remembered.default()) }
+
+layer Notes.Live: Notes {
+    let notes: std.sync.Shared<std.sync.Mutex<Remembered>> = blank()
+    fn set_online(sessions: u64, players: u64) {
+        notes.with_mutex({ mut it =>
+            it.sessions = sessions
+            it.players = players
+        })
+    }
+    fn online() -> (u64, u64) { notes.with_mutex({ mut it => (it.sessions, it.players) }) }
+    fn need(job: Cleanup) { let _ = notes.with_mutex({ mut it => it.mark(job, true) }) }
+    fn take(job: Cleanup) -> bool { notes.with_mutex({ mut it => it.mark(job, false) }) }
+}
+
+fn presence(sessions: u64, players: u64) needs { Notes } { Notes.set_online(sessions, players) }
+
+/// The next portion of a clean-up, if there is one.
+fn sweep(job: Cleanup, name: str) needs { Notes, realm.board.Board, realm.memory.Memory, std.sys.Clock, std.sys.Stdio } {
+    if !Notes.take(job) { return }
+    let trace = realm.app.log.Trace.background("-", name)
+    if !realm.board.put(.Cleanup(job), .Sweep { trace: trace.clone(), job }) {
+        trace.crowded()
+        Notes.need(job)
+    }
+}
+
+/// How a portion ended.
+fn swept(job: Cleanup, trace: realm.app.log.Trace, result: Result<realm.works.Done, realm.works.Failure>)
+    needs { Notes, realm.memory.Memory, std.sys.Clock, std.sys.Stdio } {
+    match result {
+        .Ok(done) => {
+            trace.answered(done.status, done.body, .None)
+            if done.status == 200 || done.status >= 500 { Notes.need(job) }
+        }
+        .Err(failure) => {
+            trace.failed(failure)
+            Notes.need(job)
+        }
+    }
+}
+
+/// Everything that is due now. Outside of a real world only the receipts are cleaned up.
+fn Schedule.tick(mut me: Schedule, now: u64, production: bool)
+    needs { Notes, realm.board.Board, realm.memory.Memory, realm.app.inbox.Inbox, realm.door.Bell, realm.push.Push, std.sys.Clock,
+        std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let slots: Vec<Slot> = []
+    me.due(now, { slot => slots.push(slot) })
+    let hourly = slots.contains(.Cleanup)
+    let daily = slots.contains(.Retention)
+    if production { for slot in slots { if !(slot is .Cleanup | .Retention) { periodic(slot, now) } } }
+    if hourly { Notes.need(.Receipts) }
+    sweep(.Receipts, "receipts")
+    if !production { return }
+    if me.notices_due(now, realm.parts.discord.sweep.enabled()) { periodic(.Discord, now) }
+    if hourly { Notes.need(.Sessions) }
+    if daily { Notes.need(.Samples) }
+    sweep(.Sessions, "sessions")
+    sweep(.Samples, "retention")
+}
+
+// A worker puts only the next piece on the board, without waiting for another worker.
+// A later scan finds pending weekly work and enabled Discord preferences again.
+struct Batch {
+    slot: Slot,
+    at: u64,
+    /// Whether the action that runs now makes the plan, or is a piece of it.
+    plan: bool,
+    summary: Summary,
+    pieces: std.VecDeque<realm.acts.Act>,
+}
+
+fn Batch.enqueue(move me: Batch, move job: realm.acts.Act, plan: bool)
+    needs { realm.board.Board, realm.memory.Memory, std.sys.Clock, std.sys.Stdio } {
+    let name: str = match (me.slot, plan) {
+        (.Discord, true) => "discord-scan"
+        (.Discord, false) => "discord-turns"
+        (_, true) => "weekly"
+        (_, false) => "weekly-piece"
+    }
+    let trace = realm.app.log.Trace.background("-", name)
+    me.plan = plan
+    if !realm.board.put(move job, .Batch { batch: move me, trace: trace.clone() }) { trace.crowded() }
+}
+
+/// A step is over. Puts the next one on the board, or says what all of them have done.
+fn Batch.finished(move me: Batch, trace: realm.app.log.Trace, move result: Result<realm.works.Done, realm.works.Failure>)
+    needs { realm.board.Board, realm.memory.Memory, realm.app.inbox.Inbox, realm.door.Bell, realm.push.Push, std.sys.Clock,
+        std.sys.Stdio } {
+    if me.slot == .Discord && !me.plan {
+        let word: str = match result {
+            .Ok(done) => done.body.clone()
+            .Err(_) => ""
+        }
+        me.summary.checked += 1
+        match word {
+            "fired" => { me.summary.fired += 1 }
+            "rearmed" => { me.summary.rearmed += 1 }
+            "unchanged" => ()
+            _ => { me.summary.skipped += 1 }
+        }
+    }
+    match move result {
+        .Ok(done) => {
+            trace.answered(done.status, done.body, .None)
+            if me.plan {
+                let pieces: Vec<realm.acts.Act> = if me.slot == .Discord { realm.parts.discord.sweep.pieces(done, me.at) } else {
+                    realm.parts.awards.weekly.weekly_pieces(done)
+                }
+                me.pieces = realm.carry.queue(move pieces)
+            }
+            realm.app.messages.send(move done.live)
+        }
+        .Err(failure) => trace.failed(failure)
+    }
+    match move me.pieces.pop_front() {
+        .Some(next) => {
+            me.enqueue(move next, false)
+            return
+        }
+        .None => ()
+    }
+    let sum = me.summary
+    if (sum.fired > 0 || sum.rearmed > 0) && realm.works.enabled(realm.works.INFO) {
+        realm.app.log.say("discord-turns checked ${sum.checked} fired ${sum.fired} rearmed ${sum.rearmed} skipped ${sum.skipped}")
+    }
+}
+
+/// Looks for due rounds of the bosses or of the raids, unless the last look isn't over.
+fn rounds(bosses: bool, seed: u32) needs { realm.board.Board, realm.memory.Memory, std.sys.Clock, std.sys.Stdio } {
+    match move realm.parts.rounds.clock.scan(bosses) {
+        .Some(act) => if !realm.board.put(move act, .Scan { bosses, seed }) { realm.parts.rounds.clock.turned_away(bosses) }
+        .None => ()
+    }
+}
+
+fn periodic(slot: Slot, now: u64)
+    needs { Notes, realm.board.Board, realm.memory.Memory, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let name: str = match slot {
+        .BossRounds => "boss"
+        .ExpeditionRounds => "expedition"
+        .Roulette => "roulette"
+        .Spawns => "events"
+        .Weekly | .Discord => {
+            let batch = Batch { slot, at: now, plan: true, summary: Summary.default(), pieces: std.VecDeque.new<realm.acts.Act>() }
+            let plan = if slot == .Discord { realm.parts.discord.sweep.scan(now) } else { realm.parts.awards.weekly.weekly_tick(now) }
+            batch.enqueue(move plan, true)
+            return
+        }
+        .Latency => {
+            let (sessions, players) = Notes.online()
+            let memory = resident_mb((try std.sys.Fs.read_text("/proc/self/statm")).ok() ?? "")
+            match move realm.parts.office.admin.flush_latency(now, sessions, players, memory) {
+                .Some(flush) => submit(realm.app.log.Trace.background("-", "latency"), move flush)
+                .None => ()
+            }
+            return
+        }
+        .Cleanup | .Retention => return
+    }
+    let trace = realm.app.log.Trace.background("-", name)
+    let .Some(seed) = realm.app.entry.seed("", false) else {
+        trace.failed(realm.works.Failure.new(.Broken, "random", ""))
+        return
+    }
+    match slot {
+        .BossRounds => rounds(true, seed)
+        .ExpeditionRounds => rounds(false, seed)
+        .Roulette => submit(trace, realm.parts.office.casino.due_roulette(seed))
+        _ => submit(trace, realm.parts.rounds.spawn_job(seed))
+    }
+}
+
+/// An action that nobody waits for. Its live messages still go out.
+fn submit(trace: realm.app.log.Trace, move job: realm.acts.Act)
+    needs { realm.board.Board, realm.memory.Memory, std.sys.Clock, std.sys.Stdio } {
+    if !realm.board.put(move job, .Job(trace.clone())) { trace.crowded() }
+}

@@ -1,0 +1,502 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.people.duel
+
+struct Player { name: str, level: u32, town: bool, admin: bool, bot: bool }
+
+fn player(mut tx: realm.works.Tx, id: str) -> Option<Player>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT p.username,p.character_level,z.zone_type='town',a.role='admin',p.is_bot\n        FROM players p JOIN accounts a ON a.id=p.account_id LEFT JOIN zones z ON z.id=p.current_zone_id\n        WHERE p.id=$1::text",
+        [.Some(id.clone())],
+    )?
+    let .Some(row) = rows.get(0) else { return .None }
+    .Some(Player {
+        name: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+        level: std.num.max(realm.rows.common.int(row, 1)? ?? fail .BadRow, 0).to_u32(),
+        town: realm.rows.common.flag(row, 2)? ?? false, admin: realm.rows.common.flag(row, 3)? ?? fail .BadRow,
+        bot: realm.rows.common.flag(row, 4)? ?? fail .BadRow,
+    })
+}
+
+struct Bout {
+    actor: str,
+    target: str,
+    name: str,
+    other: str,
+    left: realm.shared.hand.pvp.fight.Loadout,
+    right: realm.shared.hand.pvp.fight.Loadout,
+    style: str,
+    weapon_skill: str,
+    other_style: str,
+    start: [u32; 3],
+}
+
+fn Bout.prepare(
+    mut tx: realm.works.Tx, actor: str, target: str, name: str, other: str, hp: u32,
+) -> Bout
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let a = realm.shared.fighters.practice(mut tx, actor)?
+    let b = realm.shared.fighters.practice(mut tx, target)?
+    let left = realm.parts.people.load.kit(a)?
+    let right = realm.parts.people.load.kit(b)?
+    // An empty hand displays melee, but direct combat uses the strongest skill.
+    let weapon_skill: str = match move a.scaling.required_skill {
+        .Some(skill) => skill
+        .None => match realm.styles.scaling(3, left.melee, left.form.ranged, left.form.magic, false) {
+            1 => "ranged"
+            2 => "magic"
+            _ => "melee"
+        }
+    }
+    Bout {
+        actor: actor.clone(), target: target.clone(), name: name.clone(), other: other.clone(), left: move left,
+        right: move right, style: move a.attack_skill, weapon_skill: move weapon_skill,
+        other_style: move b.attack_skill, start: [hp, a.resources.stamina.current, a.resources.mana.current],
+    }
+}
+
+fn Bout.play(
+    me: Bout, mut tx: realm.works.Tx, spar: bool,
+) -> (realm.shared.hand.pvp.fight.Fight, realm.json.Json, Option<str>) fails { realm.works.Fault } {
+    let a = realm.shared.hand.pvp.fight.fighter(me.left) ?? fail .BadRow
+    let b = realm.shared.hand.pvp.fight.fighter(me.right) ?? fail .BadRow
+    let f = realm.shared.hand.pvp.fight.fight(a, me.start, b, tx.rng.x) ?? fail .BadRow
+    tx.rng.x = f.seed
+    let winner: Option<str> = match f.outcome {
+        realm.shared.hand.pvp.WIN => .Some(me.actor.clone())
+        realm.shared.hand.pvp.LOSS => .Some(me.target.clone())
+        _ => .None
+    }
+    let combat = realm.parts.people.journal.render(
+        f, a, b, me.name, me.other, me.weapon_skill, if spar { .Some(me.start) } else { .None },
+    )?
+    (move f, move combat, winner.clone())
+}
+
+fn spar(
+    mut tx: realm.works.Tx, actor: str, name: str, id: str, req: str,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    // This older endpoint compares the *player* ID directly with the friendship's account IDs.
+    let rows = tx.ask(
+        "SELECT CASE WHEN sender_id=$2 THEN receiver_id ELSE sender_id END FROM friendships\n        WHERE id=$1 AND status='accepted' AND (sender_id=$2 OR receiver_id=$2)",
+        [.Some(id.clone()), .Some(actor.clone())],
+    )?
+    let .Some(row) = rows.get(0) else {
+        return realm.parts.people.err_done(req, 404, "NOT_FOUND", "Friendship not found")
+    }
+    let target = realm.rows.common.text(row, 0)? ?? fail .BadRow
+    let .Some(hp) = realm.shared.pools.hp(mut tx, actor)? else { return realm.parts.people.missing_player(req) }
+    if hp.recovering {
+        return realm.parts.people.err_done(req, 400, "IS_RECOVERING", "Cannot spar while recovering")
+    }
+    if realm.shared.news.is_blocked(mut tx, target, actor)? {
+        return realm.parts.people.err_done(req, 400, "BLOCKED", "Cannot spar with this player")
+    }
+    let other = player(mut tx, target)? ?? fail .BadRow
+    if !tx.players.contains(target) { fail .Replan }
+    if realm.shared.pools.debit(mut tx, actor, realm.shared.hand.pvp.SPAR)? is .Err(r) {
+        return realm.parts.refused(r, req)
+    }
+    let bout = Bout.prepare(mut tx, actor, target, name, other.name, hp.current)?
+    let (fight, combat, winner) = bout.play(mut tx, true)?
+    let left = fight.hp[0]
+    let right = fight.hp[1]
+    let body: str = if fight.outcome == realm.shared.hand.pvp.WIN {
+        "$name beat you in a friendly spar! They ended on $left HP."
+    } else {
+        "$name lost to you in a friendly spar! You showed them who's boss."
+    }
+    let (sender_id, recipient_id) = realm.parts.people.friends.accounts(mut tx, actor, target)? ?? fail .BadRow
+    let _ = realm.rows.common.create(
+        realm.rows.support.friend_mails.FriendMail {
+            sender_id: move sender_id, recipient_id: move recipient_id, subject: "Friendly Spar Result",
+            body: realm.shared.news.pure.sanitize_user_text(body), is_system: true,
+            ..realm.rows.support.friend_mails.FriendMail.default(),
+        },
+        mut tx, [realm.rows.support.friend_mails.IS_SYSTEM.clone()],
+    )?
+    realm.parts.json(
+        200,
+        .Object([
+            ("winnerId", match winner {
+                .Some(x) => .Text(x.clone())
+                .None => .Null
+            }),
+            ("isDraw", .Flag(winner.is_none())), ("attackerName", .Text(name.clone())),
+            ("defenderName", .Text(other.name.clone())), ("attackerHpRemaining", .Number(left.to_f64())),
+            ("defenderHpRemaining", .Number(right.to_f64())), ("combat", combat),
+        ]),
+    )
+}
+
+fn power(mut tx: realm.works.Tx, player: str) -> f64
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let g = realm.shared.gear.stats(mut tx, player)?
+    let a = (realm.shared.growth.progression(mut tx, player)? ?? fail .BadRow).attributes
+    let skill = tx.ask(
+        "SELECT COALESCE(sum(level),0)::bigint FROM player_skills\n        WHERE player_id=$1 AND skill_type IN ('melee','ranged','magic')",
+        [.Some(player.clone())],
+    )?
+    let levels = realm.rows.common.big(skill.get(0) ?? fail .BadRow, 0)? ?? fail .BadRow
+    let base: [u32; 6] = [a.vitality, a.strength, a.dexterity, a.intelligence, a.luck, a.evasion]
+    let sum: f64 = 0.0
+    for x in base { sum += x.to_f64() }
+    let value = g.attack + g.ranged_power + g.magic_power + g.armor + g.magic_defence + g.health + g.dodge + g.accuracy + sum + levels.to_f64()
+    if !value.is_finite() { fail .BadRow }
+    value
+}
+
+fn scout(
+    mut tx: realm.works.Tx, actor: str, name: str, target: str, level: u32, req: str,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    if realm.shared.pools.debit(mut tx, actor, realm.shared.hand.pvp.SCOUT)? is .Err(r) {
+        return realm.parts.refused(r, req)
+    }
+    let gear = tx.ask(
+        "SELECT max(t.weight_class) FILTER (WHERE e.slot='chest'),\n        max(t.required_skill) FILTER (WHERE e.slot='main_hand' AND t.required_skill IN ('melee','ranged','magic'))\n        FROM player_equipment e JOIN items i ON e.item_id=i.id JOIN item_templates t ON t.id=i.template_id\n        WHERE e.player_id=$1::text AND e.slot IN ('chest','main_hand')",
+        [.Some(target.clone())],
+    )?
+    let row = gear.get(0) ?? fail .BadRow
+    let armor = realm.rows.common.text(row, 0)?
+    let style = realm.rows.common.text(row, 1)?
+    let template = realm.shared.fighters.active_template(mut tx, target)?
+    let plan: Vec<realm.rotations.Slot> = [realm.rotations.plain(realm.rotations.data.lookup(s.action_id)) for s in template]
+    let list = realm.shared.hand.pvp.breakdown(plan)
+    let offensive = list[0]
+    let defensive = list[1]
+    let supportive = list[2]
+    let resources = realm.shared.pools.resources(mut tx, target, .None)? ?? fail .BadRow
+    let trees: [u32; 4] = [0; 4]
+    if (realm.shared.growth.skill_points(mut tx, target)?).allocations is .Object(fields) {
+        for (key, _) in fields {
+            if realm.shared.growth.talent(key) is .Some((_, node)) {
+                let at: u64 = node.tree.to_u64()
+                if !(at < trees.len()) { fail .BadRow }
+                trees[at] = std.num.max(trees[at], node.tier)
+            }
+        }
+    }
+    let melee = trees[0]
+    let ranged = trees[1]
+    let magic = trees[2]
+    let survival = trees[3]
+    let info: realm.json.Json = .Object([
+        ("templateLength", .Number(template.len().to_f64())), ("offensiveCount", .Number(offensive.to_f64())),
+        ("defensiveCount", .Number(defensive.to_f64())), ("supportiveCount", .Number(supportive.to_f64())),
+        ("maxStamina", .Number(resources.stamina.max.to_f64())),
+        ("maxMana", .Number(resources.mana.max.to_f64())),
+        ("talentInvestment", .Object([
+            ("melee", .Number(melee.to_f64())), ("ranged", .Number(ranged.to_f64())),
+            ("magic", .Number(magic.to_f64())), ("survival", .Number(survival.to_f64())),
+        ])),
+    ])
+    let _ = realm.rows.common.create(
+        realm.rows.quests.pvp_scout_logs.PvpScoutLog {
+            scouter_id: actor.clone(), target_id: target.clone(),
+            ..realm.rows.quests.pvp_scout_logs.PvpScoutLog.default(),
+        },
+        mut tx, [],
+    )?
+    realm.push.player(mut tx, .Scout(name.clone()), target)
+    realm.shared.news.notices.notify_player(mut tx, target, .Scout(name.clone()))?
+    realm.parts.json(
+        200,
+        .Object([
+            ("combatLevel", .Number(level.to_f64())), ("attackStyle", .Text(style.clone() ?? "melee")),
+            ("armorClass", .Text(armor.clone() ?? "none")), ("powerRating", .Number(power(mut tx, target)?)),
+            ("myPowerRating", .Number(power(mut tx, actor)?)), ("templateInfo", info),
+            ("stateUpdates", realm.shared.bag.updates(mut tx, actor, [.Resources])?),
+        ]),
+    )
+}
+
+// A tentative read distinguishes an opponent who moved while we waited for the bank.
+// The roster never writes. Only the locked ratings can authorize or settle a fight.
+fn eligible(mut db: realm.works.Tx, actor: str, target: str) -> bool
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let data = db.ask(
+        "SELECT COALESCE((SELECT rating FROM pvp_ratings WHERE player_id=$1),1000),\n        COALESCE((SELECT rating FROM pvp_ratings WHERE player_id=$2),1000)",
+        [.Some(actor.clone()), .Some(target.clone())],
+    )?
+    let row = data.get(0) ?? fail .BadRow
+    realm.shared.hand.pvp.close(
+        (realm.rows.common.int(row, 0)? ?? fail .BadRow).to_u32(), 0,
+        (realm.rows.common.int(row, 1)? ?? fail .BadRow).to_u32(),
+    )
+}
+
+fn contest(
+    mut tx: realm.works.Tx, actor: str, name: str, scout_only: bool, target: Result<str, realm.api.Refusal>,
+    was_close: bool, req: str,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let lock = realm.shared.events.check_activity(mut tx, actor)?
+    let done: realm.works.Done = match (move lock.refusal, target.clone()) {
+        (.Some(error), _) => realm.parts.refused(error, req)
+        (.None, .Err(error)) => realm.parts.refused(error, req)
+        (.None, .Ok(id)) => attempt(mut tx, actor, name, scout_only, id, was_close, req)?
+    }
+    if done.status >= 300 && lock.cleared_stale_site { done.save_refusal = true }
+    done
+}
+
+fn keep(move stop: realm.works.Done) -> realm.works.Done {
+    stop.save_refusal = true
+    stop
+}
+
+fn attempt(
+    mut tx: realm.works.Tx, actor: str, name: str, scout_only: bool, target: str, was_close: bool, req: str,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    if !scout_only && actor == target {
+        return {
+            let code = "SELF_CHALLENGE"
+            let message = "Cannot challenge yourself"
+            realm.parts.people.err_done(req, 400, code, message)
+        }
+    }
+    let .Some(hp) = realm.shared.pools.hp(mut tx, actor)? else { return realm.parts.people.missing_player(req) }
+    if hp.recovering {
+        return {
+            let code = "IS_RECOVERING"
+            let message: str = if scout_only { "Cannot scout while recovering" } else { "Cannot challenge while recovering" }
+            realm.parts.people.err_done(req, 400, code, message)
+        }
+    }
+    if !scout_only && hp.current == 0 {
+        return {
+            let code = "NO_HP"
+            let message = "Cannot challenge with 0 HP"
+            realm.parts.people.err_done(req, 400, code, message)
+        }
+    }
+    let .Some(me) = player(mut tx, actor)? else { return realm.parts.people.missing_player(req) }
+    if !me.town {
+        return {
+            let code = "NOT_IN_TOWN"
+            let message: str = if scout_only { "Must be in a town to scout" } else { "Must be in a town to challenge" }
+            realm.parts.people.err_done(req, 400, code, message)
+        }
+    }
+    if scout_only {
+        let .Some(other) = player(mut tx, target)? else {
+            return realm.parts.people.err_done(req, 404, "NOT_FOUND", "Target player not found")
+        }
+        return scout(mut tx, actor, name, target, other.level, req)?
+    }
+    if me.level < realm.shared.hand.pvp.LEVEL {
+        return {
+            let code = "INSUFFICIENT_LEVEL"
+            let message = "Must be character level 10+"
+            realm.parts.people.err_done(req, 400, code, message)
+        }
+    }
+    let now = tx.now
+    if !me.admin && !(tx.ask(
+        "SELECT 1 FROM pvp_cooldowns WHERE attacker_id=$1 AND defender_id=$2\n        AND expires_at>TIMESTAMP 'epoch'+$3::bigint*INTERVAL '1 ms'",
+        [.Some(actor.clone()), .Some(target.clone()), .Some("$now")],
+    )?).is_empty() {
+        return {
+            let code = "ON_COOLDOWN"
+            let message = "Opponent is on cooldown"
+            realm.parts.people.err_done(req, 400, code, message)
+        }
+    }
+    let .Some(other) = player(mut tx, target)? else {
+        return realm.parts.people.err_done(req, 404, "NOT_FOUND", "Target not found")
+    }
+    if other.level < realm.shared.hand.pvp.LEVEL {
+        return {
+            let code = "TARGET_INSUFFICIENT_LEVEL"
+            let message = "Target below minimum level"
+            realm.parts.people.err_done(req, 400, code, message)
+        }
+    }
+    let a = realm.parts.people.arena.rating(mut tx, actor)?
+    let b = realm.parts.people.arena.rating(mut tx, target)?
+    let close = realm.shared.hand.pvp.close(a.rating.to_u32(), 0, b.rating.to_u32())
+    if !close && !was_close {
+        return keep({
+            let code = "OUT_OF_BRACKET"
+            let message = "Target is outside your rating bracket"
+            realm.parts.people.err_done(req, 400, code, message)
+        })
+    }
+    let since = now.saturating_sub(604_800_000)
+    let revenge = !(tx.ask(
+        "SELECT 1 FROM pvp_matches WHERE attacker_id=$1 AND defender_id=$2\n        AND created_at>=TIMESTAMP 'epoch'+$3::bigint*INTERVAL '1 ms' LIMIT 1",
+        [.Some(target.clone()), .Some(actor.clone()), .Some("$since")],
+    )?).is_empty()
+    let bout = Bout.prepare(mut tx, actor, target, name, other.name, hp.current)?
+    if !close {
+        return keep(realm.parts.people.err_done(req, 409, "OUT_OF_BRACKET", "Target moved outside your rating bracket"))
+    }
+    let price = realm.shared.hand.pvp.price(revenge)
+    if realm.shared.pools.debit(mut tx, actor, price)? is .Err(r) {
+        return keep(realm.parts.refused(r, req))
+    }
+    challenge(mut tx, bout, a, b, me.admin, other, revenge)?
+}
+
+fn update(
+    mut tx: realm.works.Tx, old: realm.rows.events.pvp_ratings.PvpRating, outcome: u32, rating: u32,
+) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let next = realm.shared.hand.pvp.enter(
+        realm.shared.hand.pvp.Standing {
+            rating: old.rating.to_u32(), wins: old.wins.to_u32(), losses: old.losses.to_u32(),
+            draws: old.draws.to_u32(), streak: old.win_streak.to_u32(), best_streak: old.best_win_streak.to_u32(),
+            best_rating: old.best_rating.to_u32(),
+        },
+        outcome, rating,
+    )
+    let row = old.clone()
+    row.rating = {
+        let v = next.rating
+        realm.carry.u32_to_i32(v) ?? fail .BadRow
+    }
+    row.wins = {
+        let v = next.wins
+        realm.carry.u32_to_i32(v) ?? fail .BadRow
+    }
+    row.losses = {
+        let v = next.losses
+        realm.carry.u32_to_i32(v) ?? fail .BadRow
+    }
+    row.draws = {
+        let v = next.draws
+        realm.carry.u32_to_i32(v) ?? fail .BadRow
+    }
+    row.win_streak = {
+        let v = next.streak
+        realm.carry.u32_to_i32(v) ?? fail .BadRow
+    }
+    row.best_win_streak = {
+        let v = next.best_streak
+        realm.carry.u32_to_i32(v) ?? fail .BadRow
+    }
+    row.best_rating = {
+        let v = next.best_rating
+        realm.carry.u32_to_i32(v) ?? fail .BadRow
+    }
+    row.last_fought_at = .Some(realm.carry.u64_to_i64(tx.now) ?? fail .BadRow)
+    realm.rows.common.patch(
+        old, mut tx, row,
+        ["rating", "wins", "losses", "draws", "win_streak", "best_win_streak", "best_rating", "last_fought_at"],
+        false,
+    )?
+}
+
+fn wear(
+    mut tx: realm.works.Tx, player: str, hits: (u32, u32),
+) -> Vec<realm.json.Json> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let out: Vec<realm.json.Json> = []
+    for x in realm.shared.gear.degrade(mut tx, player, hits.0, hits.1, 1.0)? { out.push(realm.shared.gear.loss(x)) }
+    out
+}
+
+fn challenge(
+    mut tx: realm.works.Tx, bout: Bout, a: realm.rows.events.pvp_ratings.PvpRating,
+    b: realm.rows.events.pvp_ratings.PvpRating, admin: bool, other: Player, revenge: bool,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let (fight, combat, winner) = bout.play(mut tx, false)?
+    let x = a.rating.to_u32()
+    let y = b.rating.to_u32()
+    let (up, down): (u32, u32) = if admin || other.admin { (0, 0) } else {
+        realm.shared.hand.pvp.points(fight.outcome, x, y)
+    }
+    let (new_a, new_b) = realm.shared.hand.pvp.ratings(x, y, up, down)
+    let delta = up.to_i32().saturating_sub(down.to_i32())
+    let opposite = std.num.max(realm.carry.saturating_neg_i32(delta), realm.carry.saturating_neg_i32(b.rating))
+    update(mut tx, a, fight.outcome, new_a)?
+    update(mut tx, b, realm.shared.hand.pvp.mirrored(fight.outcome), new_b)?
+    let price = realm.shared.hand.pvp.price(revenge)
+    let saved = realm.rows.common.create(
+        realm.rows.events.pvp_matches.PvpMatch {
+            attacker_id: bout.actor.clone(), defender_id: bout.target.clone(), attacker_rating: a.rating,
+            defender_rating: b.rating, attacker_rating_change: delta, defender_rating_change: opposite,
+            winner_id: match winner {
+                .Some(it) => .Some(it.clone())
+                .None => .None
+            },
+            combat_log: realm.shared.progress.stored(combat)?, attacker_style: bout.style.clone(),
+            defender_style: bout.other_style.clone(), turns_spent: price.to_i32(), is_revenge: revenge,
+            ..realm.rows.events.pvp_matches.PvpMatch.default(),
+        },
+        mut tx, [realm.rows.events.pvp_matches.IS_REVENGE.clone()],
+    )?
+    if !admin {
+        let until = tx.now.saturating_add(21_600_000)
+        let _ = tx.ask(
+            "INSERT INTO pvp_cooldowns (id,attacker_id,defender_id,expires_at)\n            VALUES ($1,$2,$3,TIMESTAMP 'epoch'+$4::bigint*INTERVAL '1 ms')\n            ON CONFLICT (attacker_id,defender_id) DO UPDATE SET expires_at=EXCLUDED.expires_at",
+            [.Some(realm.shared.news.fresh_uuid()?), .Some(bout.actor.clone()), .Some(bout.target.clone()), .Some("$until")],
+        )?
+    }
+    let after = realm.shared.hand.pvp.aftermath(fight, bout.left, other.level) ?? fail .BadRow
+    tx.rng.x = after.seed
+    let mine = after.hits[0]
+    let theirs = after.hits[1]
+    let left = wear(mut tx, bout.actor, mine)?
+    let right: Vec<realm.json.Json> = if other.bot { [] } else { wear(mut tx, bout.target, theirs)? }
+    let hp = after.pools[0]
+    let stamina = after.pools[1]
+    let mana = after.pools[2]
+    realm.shared.pools.set_all(mut tx, bout.actor, hp.to_f64(), stamina.to_f64(), mana.to_f64())?
+    let escape: Option<str> = match after.clean {
+        .Some(clean) => .Some(if clean { "clean_escape" } else { "wounded_escape" })
+        .None => .None
+    }
+    let start = bout.start[0]
+    let energy = bout.start[1]
+    let magic = bout.start[2]
+    let fields: [realm.shared.bag.Field; 4] = [.Hp, .Resources, .Skills, .CharacterProgression]
+    let done = realm.parts.json(
+        200,
+        .Object([
+            ("matchId", .Text(saved.id.clone())), ("attackerId", .Text(bout.actor.clone())),
+            ("defenderId", .Text(bout.target.clone())), ("attackerName", .Text(bout.name.clone())),
+            ("defenderName", .Text(bout.other.clone())),
+            ("winnerId", match winner {
+                .Some(item) => .Text(item.clone())
+                .None => .Null
+            }),
+            ("isDraw", .Flag(winner.is_none())), ("isRevenge", .Flag(revenge)),
+            ("turnsSpent", .Number(price.to_f64())), ("attackerRating", .Number(x.to_f64())),
+            ("defenderRating", .Number(y.to_f64())), ("attackerRatingChange", .Number(delta.to_f64())),
+            ("defenderRatingChange", .Number(opposite.to_f64())), ("attackerStyle", .Text(bout.style.clone())),
+            ("defenderStyle", .Text(bout.other_style.clone())), ("combat", combat),
+            ("attackerStartHp", .Number(start.to_f64())), ("attackerStartStamina", .Number(energy.to_f64())),
+            ("attackerStartMana", .Number(magic.to_f64())), ("attackerKnockedOut", .Flag(false)),
+            ("fleeOutcome", match escape {
+                .Some(x2) => .Text(x2.clone())
+                .None => .Null
+            }),
+            ("durability", .Object([("attacker", .List(move left)), ("defender", .List(move right))])),
+            ("stateUpdates", realm.shared.bag.updates(mut tx, bout.actor, fields)?),
+        ]),
+    )
+    // challenge.ts:257 fails after a human opponent loses, before either side earns route credit.
+    if !other.bot && !realm.shared.hand.pvp.credited(fight.outcome) { return done }
+    let dealt = fight.damage[0]
+    let received = fight.damage[1]
+    let dues: realm.shared.settle.Dues = realm.shared.settle.Dues.default()
+    if winner is .Some(id) {
+        // Arena wins and streaks are derived from the rating. There is no player_stats win counter.
+        realm.shared.progress.achieve(mut tx, id, [], .Some(["totalPvpWins", "bestPvpWinStreak"]), [], mut done.live)?
+        let _ = realm.shared.progress.track(mut tx, id, "pvp_wins", 1, realm.shared.progress.Metadata.default())?
+        dues.contracts.push(("pvp_wins", 1))
+    }
+    // Damage advances daily quests only. The guild has a contract for wins.
+    for (id, amount) in [(bout.actor.clone(), dealt), (bout.target.clone(), received)] {
+        if amount > 0 {
+            let _ = realm.shared.progress.track(mut tx, id, "pvp_damage", amount, realm.shared.progress.Metadata.default())?
+        }
+    }
+    realm.push.player(mut tx, .Attack(bout.name.clone(), saved.id.clone()), bout.target)
+    realm.shared.news.notices.notify_player(mut tx, bout.target, .Attack(bout.name.clone()))?
+    if winner is .Some(id) { realm.shared.settle.settle(mut tx, id, dues, mut done.live)? }
+    done
+}

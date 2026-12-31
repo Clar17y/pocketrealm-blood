@@ -1,0 +1,263 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.api.heads.discord
+
+const NOTICES: Vec<str> = [
+    "turns_capped", "pvp_attack", "pvp_scout", "boss_appeared", "boss_defeated", "expedition_recruiting",
+    "expedition_finished",
+]
+
+const STATUSES: Vec<str> = ["needs_info", "accepted", "rejected", "security", "closed"]
+
+fn snow(mut fields: realm.api.check.Fields, key: str) -> str {
+    fields.at(key).text(mut fields).like(
+        mut fields,
+        { s =>
+            s.len() >= 17 && s.len() <= 20 && std.slice.all(realm.carry.bytes(s), { b => std.text.is_ascii_digit(b) })
+        },
+        "Invalid",
+    ).get()
+}
+
+fn fingerprint(s: str) -> bool {
+    s.len() == 64 && std.slice.all(realm.carry.bytes(s), { b => std.text.is_ascii_digit(b) || b >= 'a' && b <= 'f' })
+}
+
+fn category(s: str) -> bool {
+    !s.is_empty() && s.len() <= 64 && std.slice.all(realm.carry.bytes(s), { b => std.text.is_ascii_digit(b) || std.text.is_ascii_lower(b) || b == '_' })
+}
+
+fn strict(move fields: realm.api.check.Fields) fails { realm.api.Refusal } {
+    fields.nothing_else()
+    fields.end()?
+}
+
+fn guild(call: realm.api.Call) -> str fails { realm.api.Refusal } {
+    let query = realm.api.check.Fields.new(call.query)
+    let guild_id = snow(mut query, "guildId")
+    strict(move query)?
+    guild_id
+}
+
+fn unsynced(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } { .DiscordGuild { guild_id: guild(call)? } }
+
+fn user(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let address = realm.api.check.Fields.new(call.address)
+    let discord_user_id = snow(mut address, "discordUserId")
+    strict(move address)?
+    .DiscordUser { guild_id: guild(call)?, discord_user_id: move discord_user_id }
+}
+
+fn user_rank(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let address = realm.api.check.Fields.new(call.address)
+    let discord_user_id = snow(mut address, "discordUserId")
+    let category = address.at("category").text(mut address).like(mut address, realm.api.heads.discord.category, "Invalid").get()
+    strict(move address)?
+    .DiscordRank { guild_id: guild(call)?, discord_user_id: move discord_user_id, category: move category }
+}
+
+fn search(call: realm.api.Call, maximum: u64) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let query = realm.api.check.Fields.new(call.query)
+    let q = query.at("q").text(mut query).trim().least(mut query, 1).most(mut query, maximum).get()
+    strict(move query)?
+    .DiscordSearch { q: move q }
+}
+
+fn wiki_search(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } { search(call, 120)? }
+
+fn lookup(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } { search(call, 64)? }
+
+fn limited(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let query = realm.api.check.Fields.new(call.query)
+    let limit: Option<f64> = match query.at("limit").given() {
+        .Some(v) => .Some(v.coerced(mut query).least(mut query, 1).most(mut query, 50).get())
+        .None => .None
+    }
+    strict(move query)?
+    .DiscordLimit { limit }
+}
+
+fn uuid(call: realm.api.Call, key: str) -> str fails { realm.api.Refusal } {
+    let address = realm.api.check.Fields.new(call.address)
+    let id = address.at(key).text(mut address).uuid(mut address).get()
+    strict(move address)?
+    id
+}
+
+fn synced(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } { .Id { id: uuid(call, "id")? } }
+
+fn ticket_context(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } { .Id { id: realm.api.heads.support.public_id(call)? } }
+
+fn duel_replay(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let duel_id = uuid(call, "duelId")?
+    let query = realm.api.check.Fields.new(call.query)
+    let page: f64 = match query.at("page").given() {
+        .Some(v) => v.coerced(mut query).least(mut query, 1).most(mut query, 100).get()
+        .None => 1.0
+    }
+    strict(move query)?
+    .DiscordReplay { duel_id: move duel_id, page }
+}
+
+fn get_preferences(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let query = realm.api.check.Fields.new(call.query)
+    let guild_id = snow(mut query, "guildId")
+    let discord_user_id = snow(mut query, "discordUserId")
+    strict(move query)?
+    .DiscordUser { guild_id: move guild_id, discord_user_id: move discord_user_id }
+}
+
+fn ack_notes(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let delivered_ids = body.at("deliveredIds").list(
+        mut body, 0, 100, { mut fields, move it => it.text(mut fields).uuid(mut fields).get() },
+    )
+    let failed_ids = body.at("failedIds").list(
+        mut body, 0, 100, { mut fields2, move it => it.text(mut fields2).uuid(mut fields2).get() },
+    )
+    body.nothing_else()
+    let overlap = std.slice.any(delivered_ids, { id => failed_ids.contains(id) })
+    body.refuse_if(overlap, "", "deliveredIds and failedIds must not overlap")
+    body.end()?
+    .DiscordAck { delivered_ids: move delivered_ids, failed_ids: move failed_ids }
+}
+
+fn link_codes(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let discord_user_id = snow(mut body, "discordUserId")
+    let discord_guild_id = snow(mut body, "discordGuildId")
+    strict(move body)?
+    .DiscordLink { discord_user_id: move discord_user_id, discord_guild_id: move discord_guild_id }
+}
+
+fn new_duel(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let guild_id = snow(mut body, "guildId")
+    let channel_id = snow(mut body, "channelId")
+    let challenger_discord_user_id = snow(mut body, "challengerDiscordUserId")
+    let target_discord_user_id = snow(mut body, "targetDiscordUserId")
+    strict(move body)?
+    .DiscordDuel {
+        guild_id: move guild_id, channel_id: move channel_id,
+        challenger_discord_user_id: move challenger_discord_user_id,
+        target_discord_user_id: move target_discord_user_id,
+    }
+}
+
+fn duel_message(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let duel_id = uuid(call, "duelId")?
+    let body = realm.api.check.Fields.new(call.body)
+    let message_id = snow(mut body, "messageId")
+    strict(move body)?
+    .DiscordMessage { duel_id: move duel_id, message_id: move message_id }
+}
+
+fn duel_resolve(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let duel_id = uuid(call, "duelId")?
+    let body = realm.api.check.Fields.new(call.body)
+    let accepted_by_discord_user_id = snow(mut body, "acceptedByDiscordUserId")
+    strict(move body)?
+    .DiscordResolve { duel_id: move duel_id, accepted_by_discord_user_id: move accepted_by_discord_user_id }
+}
+
+fn xp_message(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let discord_guild_id = snow(mut body, "discordGuildId")
+    let discord_user_id = snow(mut body, "discordUserId")
+    let channel_id = snow(mut body, "channelId")
+    let message_id = snow(mut body, "messageId")
+    let message_fingerprint = body.at("messageFingerprint").text(mut body).like(mut body, fingerprint, "Invalid").get()
+    strict(move body)?
+    .DiscordXp {
+        discord_guild_id: move discord_guild_id, discord_user_id: move discord_user_id,
+        channel_id: move channel_id, message_id: move message_id, message_fingerprint: move message_fingerprint,
+    }
+}
+
+fn xp_adjustment(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let discord_guild_id = snow(mut body, "discordGuildId")
+    let actor_discord_user_id = snow(mut body, "actorDiscordUserId")
+    let target_discord_user_id = snow(mut body, "targetDiscordUserId")
+    let amount = body.at("amount").whole(mut body).get()
+    let reason = body.at("reason").text(mut body).trim().least(mut body, 1).most(mut body, 500).get()
+    strict(move body)?
+    .DiscordAdjustment {
+        discord_guild_id: move discord_guild_id, actor_discord_user_id: move actor_discord_user_id,
+        target_discord_user_id: move target_discord_user_id, amount, reason: move reason,
+    }
+}
+
+fn xp_role(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let profile_id = body.at("profileId").text(mut body).uuid(mut body).get()
+    let discord_guild_id = snow(mut body, "discordGuildId")
+    let discord_user_id = snow(mut body, "discordUserId")
+    let role_id = snow(mut body, "roleId")
+    let level = body.at("level").whole(mut body).least(mut body, 1).get()
+    let synced_at: Option<str> = match body.at("syncedAt").given() {
+        .Some(it) => .Some(it.text(mut body).date_time(mut body).get())
+        .None => .None
+    }
+    strict(move body)?
+    .DiscordRole {
+        profile_id: move profile_id, discord_guild_id: move discord_guild_id,
+        discord_user_id: move discord_user_id, role_id: move role_id, level, synced_at: move synced_at,
+    }
+}
+
+fn triage_message(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let public_id = realm.api.heads.support.public_id(call)?
+    let body = realm.api.check.Fields.new(call.body)
+    let guild_id = snow(mut body, "guildId")
+    let triage_channel_id = snow(mut body, "triageChannelId")
+    let triage_message_id = snow(mut body, "triageMessageId")
+    strict(move body)?
+    .DiscordTriage {
+        public_id: move public_id, guild_id: move guild_id, triage_channel_id: move triage_channel_id,
+        triage_message_id: move triage_message_id,
+    }
+}
+
+fn ticket_thread(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let public_id = realm.api.heads.support.public_id(call)?
+    let body = realm.api.check.Fields.new(call.body)
+    let thread_id = snow(mut body, "threadId")
+    let created_by_discord_user_id = snow(mut body, "createdByDiscordUserId")
+    strict(move body)?
+    .DiscordThread {
+        public_id: move public_id, thread_id: move thread_id,
+        created_by_discord_user_id: move created_by_discord_user_id,
+    }
+}
+
+fn archive_thread(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let public_id = realm.api.heads.support.public_id(call)?
+    let body = realm.api.check.Fields.new(call.body)
+    let actor_discord_user_id = snow(mut body, "actorDiscordUserId")
+    strict(move body)?
+    .DiscordArchive { public_id: move public_id, actor_discord_user_id: move actor_discord_user_id }
+}
+
+fn ticket_status(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let public_id = realm.api.heads.support.public_id(call)?
+    let body = realm.api.check.Fields.new(call.body)
+    let status = body.at("status").one_of(mut body, STATUSES)
+    let actor_discord_user_id = snow(mut body, "actorDiscordUserId")
+    strict(move body)?
+    .DiscordStatus {
+        public_id: move public_id, status: move status, actor_discord_user_id: move actor_discord_user_id,
+    }
+}
+
+fn put_preference(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let discord_guild_id = snow(mut body, "discordGuildId")
+    let discord_user_id = snow(mut body, "discordUserId")
+    let kind = body.at("type").one_of(mut body, NOTICES)
+    let enabled = body.at("enabled").flag(mut body)
+    strict(move body)?
+    .DiscordPreference {
+        discord_guild_id: move discord_guild_id, discord_user_id: move discord_user_id, kind: move kind,
+        enabled,
+    }
+}

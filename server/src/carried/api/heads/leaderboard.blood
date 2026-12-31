@@ -1,0 +1,45 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.api.heads.leaderboard
+
+const CATEGORIES: Vec<str> = [
+    "pvp_rating", "pvp_wins", "pvp_best_rating", "pvp_win_streak", "character_level", "character_xp",
+    "total_skill_level", "total_kills", "boss_damage", "guild_level", "guild_renown", "guild_members",
+    "casino_profit", "casino_wagered", "skill_melee", "skill_ranged", "skill_magic", "skill_mining",
+    "skill_foraging", "skill_woodcutting", "skill_refining", "skill_tanning", "skill_weaving",
+    "skill_weaponsmithing", "skill_armorsmithing", "skill_leatherworking", "skill_tailoring",
+    "skill_alchemy",
+]
+
+fn get_crowns(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let around_me = realm.api.heads.string(call.query, "around_me") == .Some("true")
+    let limit: Option<f64> = match realm.api.heads.string(call.query, "limit") {
+        .Some(text) => match positive_limit(text) {
+            .Some(x) => .Some(x)
+            .None => .None
+        }
+        .None => .None
+    }
+    .Crowns { around_me, limit }
+}
+
+fn get_category(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let category = realm.api.heads.address(call, "category")
+    let around_me = realm.api.heads.string(call.query, "around_me") == .Some("true")
+    let weekly = realm.api.heads.string(call.query, "period") == .Some("weekly")
+    let period: str = if weekly { "weekly" } else { "alltime" }
+    let season_id = realm.api.heads.string(call.query, "seasonId")
+    if !realm.carry.contains(CATEGORIES, category) {
+        let message = "Invalid leaderboard category: $category"
+        fail realm.api.refusal(400, "INVALID_CATEGORY", message)
+    }
+    .Ranking { category: move category, around_me, period: move period, season_id: move season_id }
+}
+
+fn positive_limit(text: str) -> Option<f64> {
+    if (std.slice.all(realm.carry.bytes(text), { b => std.text.is_ascii_digit(b) })) {
+        match (try realm.carry.parse_f64(text)).ok() {
+            .Some(v) => if v > 0.0 { .Some(v) } else { .None }
+            .None => .None
+        }
+    } else { .None }
+}

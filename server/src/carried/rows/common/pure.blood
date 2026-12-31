@@ -1,0 +1,51 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.common.pure
+
+// Bounds shared by the database reader and writer, and spelling of generated IDs.
+fn in_range(magnitude: u64) -> bool { magnitude <= 8_640_000_000_000_000 }
+
+fn digit(n: u64) -> std.text.Char {
+    let d = (n % 36).to_u8()
+    realm.carry.char(if d < 10 { '0' + d } else { 'a' - 10 + d })
+}
+
+fn digits(n: u64, width: u64) -> str {
+    let n = n
+    let chars: Vec<std.text.Char> = []
+    for x in 0..width {
+        chars.push(digit(n))
+        n /= 36
+    }
+    let out: str = ""
+    for i in 0..chars.len() { out.push_char(chars[chars.len() - 1 - i]) }
+    out
+}
+
+// UUIDv4, isolated from token signing so database rows can be verified on their own.
+fn uuid(bytes: [u8; 16]) -> str {
+    let out: str = ""
+    for i in 0..bytes.len() {
+        let byte = bytes[i]
+        if i is 4 | 6 | 8 | 10 { out.push("-") }
+        let bits: u8 = match i {
+            6 => (byte & 15) | 64
+            8 => (byte & 63) | 128
+            _ => byte
+        }
+        out.push_char(digit((bits / 16).to_u64()))
+        out.push_char(digit((bits % 16).to_u64()))
+    }
+    out
+}
+
+// By hand, from tools/carry/by_hand.
+
+/// One digit, a point and four digits, as the database writes what it keeps with four places.
+fn valid_decimal(value: str) -> bool {
+    let bytes: [u8] = if value.len() == 7 && value.byte(0) == '-' { value[1..] } else { value }
+    if bytes.len() != 6 || bytes[1] != '.' { return false }
+    for i in 0u64..6 {
+        if i != 1 && !std.text.is_ascii_digit(bytes[i]) { return false }
+    }
+    true
+}

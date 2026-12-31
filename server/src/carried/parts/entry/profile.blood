@@ -1,0 +1,53 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.entry.profile
+
+const PROFILE: str = "SELECT json_build_object( 'id', p.id, 'username', p.username, 'accountId', p.account_id, 'seasonId', p.season_id, 'createdAt', to_char(p.created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), 'lastActiveAt', to_char(p.last_active_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), 'characterXp', p.character_xp, 'characterLevel', p.character_level, 'attributePoints', p.attribute_points, 'attributes', p.attributes, 'tutorialStep', p.tutorial_step, 'combatLogSpeedMs', p.combat_log_speed_ms, 'explorationSpeedMs', p.exploration_speed_ms, 'autoSkipKnownCombat', p.auto_skip_known_combat, 'defaultExploreTurns', p.default_explore_turns, 'quickRestHealPercent', p.quick_rest_heal_percent, 'defaultRefiningMax', p.default_refining_max, 'lowHpWarning', p.low_hp_warning, 'confirmRarity', p.confirm_rarity, 'lootRevealRarity', p.loot_reveal_rarity, 'forgeConfirmRarity', p.forge_confirm_rarity, 'showNpcDialogue', p.show_npc_dialogue, 'showItemFlavourText', p.show_item_flavour_text, 'showBestiaryLore', p.show_bestiary_lore, 'gold', p.gold, 'homeTownId', p.home_town_id, 'activeEncounterSiteId', p.active_encounter_site_id, 'notifyPvpAttack', p.notify_pvp_attack, 'notifyPvpScout', p.notify_pvp_scout, 'notifyBossAppeared', p.notify_boss_appeared, 'notifyBossKilled', p.notify_boss_killed, 'notifyTurnBankFull', p.notify_turn_bank_full, 'notifyExpeditionStarted', p.notify_expedition_started, 'notifyExpeditionFinished', p.notify_expedition_finished)::text, json_build_object('email', a.email, 'role', a.role, 'emailVerified', a.email_verified, 'isPremium', a.is_premium, 'premiumExpiresAt', to_char(a.premium_expires_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'))::text, p.active_title FROM players p JOIN accounts a ON a.id = p.account_id WHERE p.id = $1"
+
+fn profile(mut tx: realm.works.Tx, id: str) -> Option<realm.json.Json>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(PROFILE, [.Some(id.clone())])?
+    let .Some(row) = rows.get(0) else { return .None }
+    let .Object(fields) = realm.parts.entry.views.value(row, 0)? else { fail .BadRow }
+    let fields = move fields
+    for (key, raw) in mut fields {
+        if key == "activeEncounterSiteId" && !(raw is .Null) && realm.shared.events.manage.clear_stale_site(mut tx, id)? { raw = .Null } else if key == "attributes" {
+            let a = realm.shared.growth.normalize(raw)?
+            raw = .Object([
+                ("vitality", .Number(a.vitality.to_f64())), ("strength", .Number(a.strength.to_f64())),
+                ("dexterity", .Number(a.dexterity.to_f64())), ("intelligence", .Number(a.intelligence.to_f64())),
+                ("luck", .Number(a.luck.to_f64())), ("evasion", .Number(a.evasion.to_f64())),
+            ])
+        }
+    }
+    let account = realm.parts.entry.views.value(row, 1)?
+    fields.push(("account", account.clone()))
+    if account is .Object(extra) { realm.carry.extend(mut fields, extra) }
+    let title: Option<realm.badges.Definition> = match row.get_text(2) ?? fail .BadRow {
+        .Some(name) => {
+            let found: Option<realm.badges.Definition> = for x in 0..realm.badges.data.COUNT {
+                if realm.badges.data.definition(x) is .Some(b) { if b.id == name && !b.honor.is_empty() { break .Some(b.clone()) } }
+            } else { .None }
+            match found {
+                .Some(it) => .Some(it.clone())
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+    let gold = std.slice.find_index(fields, { item => item.0 == "gold" }) ?? fail .BadRow
+    realm.carry.insert(mut fields, gold, ("activeTitle", match (match title {
+        .Some(b) => Option<str>.Some(b.honor.clone())
+        .None => Option<str>.None
+    }) {
+        .Some(x2) => .Text(x2.clone())
+        .None => .Null
+    }))
+    fields.push(("activeTitleStyle", match (match title {
+        .Some(b) => if !b.style.is_empty() { Option<str>.Some(b.style.clone()) } else { Option<str>.None }
+        .None => Option<str>.None
+    }) {
+        .Some(x3) => .Text(x3.clone())
+        .None => .Null
+    }))
+    .Some(.Object([("player", .Object(move fields))]))
+}

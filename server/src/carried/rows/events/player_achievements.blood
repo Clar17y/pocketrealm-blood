@@ -1,0 +1,56 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.events.player_achievements
+
+const PLAYER_ID: str = "player_id"
+const ACHIEVEMENT_ID: str = "achievement_id"
+const UNLOCKED_AT: str = "unlocked_at"
+const REWARD_CLAIMED: str = "reward_claimed"
+const COLUMNS: str = "player_id,achievement_id,(extract(epoch from unlocked_at)*1000)::bigint AS rattle_unlocked_at,reward_claimed"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "player_achievements", projection: COLUMNS.clone(), unique: [],
+    columns: [
+        realm.rows.common.Column {
+            name: "player_id", cast: "text", key: 1, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "achievement_id", cast: "text", key: 2, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "unlocked_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+        realm.rows.common.Column {
+            name: "reward_claimed", cast: "boolean", key: 0, fill: .Database, definition: "boolean NOT NULL false",
+        },
+    ],
+}
+
+@derive(Default)
+struct PlayerAchievement {
+    player_id: str,
+    achievement_id: str,
+    unlocked_at: i64,
+    reward_claimed: bool,
+}
+
+impl realm.rows.common.Record for PlayerAchievement {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> PlayerAchievement fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        PlayerAchievement {
+            player_id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            achievement_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            unlocked_at: realm.rows.common.ms(row, 2)? ?? fail .BadRow,
+            reward_claimed: realm.rows.common.flag(row, 3)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: PlayerAchievement) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.player_id.clone()))
+        values.push(.Some(me.achievement_id.clone()))
+        values.push(.Some("${me.unlocked_at}"))
+        values.push(.Some(if me.reward_claimed { "t" } else { "f" }))
+        values
+    }
+}

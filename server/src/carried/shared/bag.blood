@@ -1,0 +1,821 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.bag
+
+struct Inventory { used_slots: u32, capacity: u32, available_slots: u32 }
+
+struct Stack { item_id: str, quantity: i32, created: bool }
+
+@derive(Default)
+struct Consumed { fully_consumed_ids: Vec<str>, partially_consumed_ids: Vec<str> }
+
+@derive(Default)
+struct Granted { new_item_ids: Vec<str>, updated_item_ids: Vec<str> }
+
+struct Pending {
+    template_id: str,
+    template_name: str,
+    rarity: str,
+    quantity: i32,
+    bonus_stats: Option<realm.json.Json>,
+    current_durability: Option<f64>,
+    max_durability: Option<f64>,
+}
+
+@derive(Copy, Eq)
+enum Field {
+    Skills,
+    Hp,
+    Resources,
+    CharacterProgression,
+    Gold,
+    Buffs,
+    InventoryUsedSlots,
+    InventoryCapacity,
+    MaterialTotals,
+}
+
+const PENDING_LOOT_TTL_MS: u64 = 600_000
+const JOINED_ITEM_COLS: str = "i.id,i.template_id,i.owner_id,i.rarity,i.current_durability,i.max_durability,i.quantity,i.bonus_stats::text,(extract(epoch from i.created_at)*1000)::bigint,i.in_stash,i.is_soulbound,t.id,t.name,t.season_id,t.item_type,t.weight_class,t.set_id,t.slot,t.tier,t.base_stats::text,t.required_skill,t.required_level,t.max_durability,t.stackable,t.consumable_effect::text,t.sell_price,t.flavor_text"
+
+fn read_joined(
+    row: realm.sql.Row, offset: u64,
+) -> (realm.rows.items.items.Item, realm.rows.items.item_templates.ItemTemplate) fails { realm.works.Fault } {
+    let item = realm.rows.items.items.Item {
+        id: realm.rows.common.text(row, offset)? ?? fail .BadRow,
+        template_id: realm.rows.common.text(row, offset.saturating_add(1))? ?? fail .BadRow,
+        owner_id: realm.rows.common.text(row, offset.saturating_add(2))? ?? fail .BadRow,
+        rarity: realm.rows.common.text(row, offset.saturating_add(3))? ?? fail .BadRow,
+        current_durability: realm.rows.common.real(row, offset.saturating_add(4))?,
+        max_durability: realm.rows.common.int(row, offset.saturating_add(5))?,
+        quantity: realm.rows.common.int(row, offset.saturating_add(6))? ?? fail .BadRow,
+        bonus_stats: realm.rows.common.text(row, offset.saturating_add(7))?,
+        created_at: realm.rows.common.ms(row, offset.saturating_add(8))? ?? fail .BadRow,
+        in_stash: realm.rows.common.flag(row, offset.saturating_add(9))? ?? fail .BadRow,
+        is_soulbound: realm.rows.common.flag(row, offset.saturating_add(10))? ?? fail .BadRow,
+    }
+    (move item, read_template(row, offset.saturating_add(11))?)
+}
+
+fn read_template(
+    row: realm.sql.Row, offset: u64,
+) -> realm.rows.items.item_templates.ItemTemplate fails { realm.works.Fault } {
+    realm.rows.items.item_templates.ItemTemplate {
+        id: realm.rows.common.text(row, offset)? ?? fail .BadRow,
+        name: realm.rows.common.text(row, offset.saturating_add(1))? ?? fail .BadRow,
+        season_id: realm.rows.common.text(row, offset.saturating_add(2))?,
+        item_type: realm.rows.common.text(row, offset.saturating_add(3))? ?? fail .BadRow,
+        weight_class: realm.rows.common.text(row, offset.saturating_add(4))?,
+        set_id: realm.rows.common.text(row, offset.saturating_add(5))?,
+        slot: realm.rows.common.text(row, offset.saturating_add(6))?,
+        tier: realm.rows.common.int(row, offset.saturating_add(7))? ?? fail .BadRow,
+        base_stats: realm.rows.common.text(row, offset.saturating_add(8))? ?? fail .BadRow,
+        required_skill: realm.rows.common.text(row, offset.saturating_add(9))?,
+        required_level: realm.rows.common.int(row, offset.saturating_add(10))? ?? fail .BadRow,
+        max_durability: realm.rows.common.int(row, offset.saturating_add(11))? ?? fail .BadRow,
+        stackable: realm.rows.common.flag(row, offset.saturating_add(12))? ?? fail .BadRow,
+        consumable_effect: realm.rows.common.text(row, offset.saturating_add(13))?,
+        sell_price: realm.rows.common.int(row, offset.saturating_add(14))?,
+        flavor_text: realm.rows.common.text(row, offset.saturating_add(15))?,
+    }
+}
+
+fn set_field(
+    mut target: realm.json.Json, key: str, move value: realm.json.Json,
+) fails { realm.works.Fault } {
+    if !(target is .Object(_)) { fail .BadRow }
+    let .Object(fields) = std.mem.replace(mut target, .Null) else { assert false }
+    if fields.find_index({ it => it.0 == key }) is .Some(at) {
+        fields[at].1 = move value
+    } else {
+        fields.push((key.clone(), move value))
+    }
+    target = .Object(move fields)
+}
+
+/// inventoryService.ts:194
+fn used_slots(mut tx: realm.works.Tx, player: str) -> u32
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let used_rows = tx.ask(
+        "SELECT COUNT(*) FILTER (WHERE NOT t.stackable) + COUNT(DISTINCT i.template_id) FILTER (WHERE t.stackable)\n         FROM items i JOIN item_templates t ON t.id=i.template_id\n         WHERE i.owner_id=$1::text AND NOT i.in_stash\n           AND NOT EXISTS (SELECT 1 FROM player_equipment e WHERE e.item_id=i.id)",
+        [.Some(player.clone())],
+    )?
+    let used = realm.rows.common.big(used_rows.get(0) ?? fail .BadRow, 0)? ?? fail .BadRow
+    realm.carry.i64_to_u32(used) ?? fail .BadRow
+}
+
+fn state(mut tx: realm.works.Tx, player: str) -> Inventory
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let used_slots = realm.shared.bag.used_slots(mut tx, player)?
+    let is_champion = realm.shared.growth.premium(mut tx, player)?
+    let eq_rows = tx.ask(
+        "SELECT e.slot, i.rarity, i.bonus_stats::text, t.tier FROM public.player_equipment e JOIN public.items i ON i.id = e.item_id JOIN public.item_templates t ON t.id = i.template_id WHERE e.player_id = $1::text AND e.slot IN ('backpack', 'belt') AND e.item_id IS NOT NULL",
+        [.Some(player.clone())],
+    )?
+    let backpack_tier: i64 = 0
+    let backpack_rarity: u32 = 0
+    let belt_slot_bonus: i64 = 0
+    for row in eq_rows.list {
+        let slot = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        if slot == "backpack" {
+            let rarity = realm.rows.common.text(row, 1)? ?? fail .BadRow
+            let tier = realm.rows.common.int(row, 3)? ?? fail .BadRow
+            backpack_tier = tier.to_i64()
+            backpack_rarity = realm.shared.news.pure.rarity_rank(rarity) ?? 0
+        } else if slot == "belt" {
+            if realm.rows.common.text(row, 2)? is .Some(raw) {
+                let parsed = realm.json.read(realm.carry.bytes(raw)) ?? fail .BadRow
+                if parsed.get("inventorySlots") is .Some(.Number(n)) {
+                    if !n.is_finite() { fail .BadRow }
+                    belt_slot_bonus = n.to_i64()
+                }
+            }
+        }
+    }
+    // A belt can acquire several slot rolls. Keep any excess outside the kernel's eight-slot input.
+    let tier = realm.carry.i64_to_u32(std.num.max(backpack_tier, 0)) ?? fail .BadRow
+    let belt = realm.carry.i64_to_u32(belt_slot_bonus) ?? fail .BadRow
+    let champion: u32 = if is_champion { 1 } else { 0 }
+    let bounded = realm.inventory.capacity(
+        std.num.min(tier, 65535), std.num.min(backpack_rarity, 4), std.num.min(belt, 8), champion, used_slots,
+    )
+    let extra = tier.saturating_sub(65535).checked_mul(8) ?? fail .BadRow
+    let capacity: u32 = match (try bounded.slots.checked_add(extra)).ok() {
+        .Some(n) => match (try n.checked_add(belt.saturating_sub(8))).ok() {
+            .Some(x) => x
+            .None => fail .BadRow
+        }
+        .None => fail .BadRow
+    }
+    let available_slots = realm.shared.bag.rules.available(capacity, used_slots)
+    Inventory { used_slots, capacity, available_slots }
+}
+
+/// inventoryService.ts:203
+fn assert_not_over_encumbered(
+    mut tx: realm.works.Tx, player: str,
+) -> Result<(), realm.api.Refusal> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let inv = state(mut tx, player)?
+    if inv.used_slots > inv.capacity {
+        return .Err(realm.api.refusal(400, "OVER_ENCUMBERED", "Over-encumbered! Drop, sell, stash, or salvage items to make space."))
+    }
+    .Ok(())
+}
+
+/// inventoryService.ts:82
+fn add_stackable(
+    mut tx: realm.works.Tx, player: str, template: str, quantity: i32, stash: bool,
+) -> Result<Stack, realm.api.Refusal>
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    if quantity <= 0 {
+        return .Err(realm.api.refusal(400, "INVALID_QUANTITY", "Quantity must be a positive integer"))
+    }
+    let tpl_rows = tx.ask("SELECT stackable FROM public.item_templates WHERE id=$1::text", [.Some(template.clone())])?
+    let .Some(tpl_row) = tpl_rows.get(0) else { return .Err(realm.api.refusal(404, "NOT_FOUND", "Item template not found")) }
+    let stackable = realm.rows.common.flag(tpl_row, 0)? ?? fail .BadRow
+    if !stackable { return .Err(realm.api.refusal(400, "NOT_STACKABLE", "Template is not stackable")) }
+    let existing = tx.ask(
+        "SELECT id, quantity FROM public.items WHERE owner_id=$1::text AND template_id=$2::text AND in_stash=$3::boolean LIMIT 1",
+        [.Some(player.clone()), .Some(template.clone()), .Some(if stash { "t" } else { "f" })],
+    )?
+    if existing.get(0) is .Some(row) {
+        let id = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        let current = realm.rows.common.int(row, 1)? ?? fail .BadRow
+        let next = current.checked_add(quantity) ?? fail .BadRow
+        let updated = tx.ask("UPDATE public.items SET quantity=$2::integer WHERE id=$1::text", [.Some(id.clone()), .Some("$next")])?
+        if updated.rows_affected() != .Some(1) { fail .BadRow }
+        return .Ok(Stack { item_id: move id, quantity: next, created: false })
+    }
+    let created = realm.rows.common.create(
+        realm.rows.items.items.Item {
+            owner_id: player.clone(), template_id: template.clone(), rarity: "common", quantity,
+            max_durability: .None, current_durability: .None, in_stash: stash,
+            ..realm.rows.items.items.Item.default(),
+        },
+        mut tx,
+        [
+            realm.rows.items.items.RARITY.clone(), realm.rows.items.items.QUANTITY.clone(),
+            realm.rows.items.items.IN_STASH.clone(),
+        ],
+    )?
+    .Ok(Stack { item_id: move created.id, quantity: created.quantity, created: true })
+}
+
+/// inventoryService.ts:184 Include stash in created_at,id order.
+fn consume(
+    mut tx: realm.works.Tx, player: str, template: str, quantity: i32,
+) -> Result<Consumed, realm.api.Refusal> needs { realm.sql.Database } fails { realm.works.Fault } {
+    if quantity <= 0 {
+        return .Err(realm.api.refusal(400, "INVALID_QUANTITY", "Quantity must be a positive integer"))
+    }
+    let rows = tx.ask(
+        "SELECT id, quantity FROM public.items WHERE owner_id=$1::text AND template_id=$2::text ORDER BY created_at ASC, id COLLATE \"C\" ASC FOR UPDATE",
+        [.Some(player.clone()), .Some(template.clone())],
+    )?
+    let result: Consumed = Consumed.default()
+    let out = realm.carry.list(rows.list)
+    if !deduct(mut tx, move out, quantity.to_u32(), true, mut result)? {
+        return .Err(realm.api.refusal(400, "INSUFFICIENT_ITEMS", "Insufficient materials"))
+    }
+    .Ok(move result)
+}
+
+// A missing ingredient cancels the whole recipe. Combat deducts the available doses even after a shortfall.
+fn deduct(
+    mut tx: realm.works.Tx, move rows: Vec<realm.sql.Row>, quantity: u32, require_all: bool,
+    mut result: Consumed,
+) -> bool needs { realm.sql.Database } fails { realm.works.Fault } {
+    let sizes: Vec<u32> = []
+    for row in rows {
+        let qty = realm.rows.common.int(row, 1)? ?? fail .BadRow
+        sizes.push(realm.carry.i32_to_u32(qty) ?? fail .BadRow)
+    }
+    let plan = realm.inventory.plan(sizes, quantity, if require_all { 1 } else { 0 })
+    if require_all && plan.missing > 0 { return false }
+    for index in 0..plan.committed_deletes {
+        let id = realm.rows.common.text(rows.get_view(index) ?? fail .BadRow, 0)? ?? fail .BadRow
+        if (tx.ask("DELETE FROM items WHERE id=$1::text", [.Some(id.clone())])?).rows_affected() != .Some(1) {
+            fail .BadRow
+        }
+        result.fully_consumed_ids.push(move id)
+    }
+    if plan.partial_left > 0 {
+        let id = realm.rows.common.text(rows.get_view(plan.deleted) ?? fail .BadRow, 0)? ?? fail .BadRow
+        let left = realm.carry.u32_to_i32(plan.partial_left) ?? fail .BadRow
+        let changed = tx.ask("UPDATE items SET quantity=$2::integer WHERE id=$1::text", [.Some(id.clone()), .Some("$left")])?
+        if changed.rows_affected() != .Some(1) { fail .BadRow }
+        result.partially_consumed_ids.push(move id)
+    }
+    true
+}
+
+/// potionService.ts:81 One ID per dose. Exclude stash.
+fn deduct_potions(
+    mut tx: realm.works.Tx, player: str, template_ids: [str],
+) -> Consumed needs { realm.sql.Database } fails { realm.works.Fault } {
+    let result: Consumed = Consumed.default()
+    if template_ids.is_empty() { return result }
+    let counts: Vec<(str, i32)> = []
+    for tid in template_ids {
+        if counts.find_index({ it => it.0 == tid }) is .Some(at) {
+            counts[at].1 = counts[at].1.checked_add(1) ?? fail .BadRow
+        } else { counts.push((tid.clone(), 1)) }
+    }
+    let ids: Vec<str> = [key.clone() for (key, _) in counts]
+    let rows = tx.ask(
+        "SELECT id,quantity,template_id FROM public.items\n         WHERE owner_id=$1::text AND template_id=ANY($2::text[]) AND NOT in_stash\n         ORDER BY created_at ASC,id COLLATE \"C\" ASC",
+        [.Some(player.clone()), .Some(realm.sql.array_of_text(ids))],
+    )?
+    let stacks: realm.carry.TreeMap<str, Vec<realm.sql.Row>> = realm.carry.TreeMap.new()
+    for row in rows.list {
+        let key = realm.rows.common.text(row, 2)? ?? fail .BadRow
+        let place = stacks.slot(move key, [])
+        stacks.vals[place].push(row.clone())
+    }
+    for (key, count) in counts {
+        if stacks.remove(key) is .Some(group) {
+            let _ = deduct(mut tx, group.clone(), count.to_u32(), false, mut result)?
+        }
+    }
+    result
+}
+
+fn aggregate_pending(items: [Pending]) -> Vec<Pending> fails { realm.works.Fault } {
+    let result: Vec<Pending> = []
+    let stack_index: Vec<(str, str, u64)> = []
+    for item in items[..] {
+        let is_stackable = item.bonus_stats.is_none() && item.max_durability.is_none()
+        if is_stackable {
+            let found: Option<(str, str, u64)> = for (t, r, other) in stack_index {
+                if t == item.template_id && r == item.rarity { break .Some((t.clone(), r.clone(), other)) }
+            } else { .None }
+            if found is .Some((_, _, idx)) {
+                if !(idx < result.len()) { fail .BadRow }
+                result[idx].quantity = result[idx].quantity.checked_add(item.quantity) ?? fail .BadRow
+                continue
+            }
+            let idx = result.len()
+            stack_index.push((item.template_id.clone(), item.rarity.clone(), idx))
+            result.push(item.clone())
+        } else { result.push(item.clone()) }
+    }
+    result
+}
+
+fn pending_to_json(items: [Pending]) -> realm.json.Json {
+    let out: Vec<realm.json.Json> = []
+    for item in items[..] {
+        out.push(.Object([
+            ("templateId", .Text(item.template_id.clone())), ("templateName", .Text(item.template_name.clone())),
+            ("rarity", .Text(item.rarity.clone())), ("quantity", .Number(item.quantity.to_f64())),
+            ("bonusStats", item.bonus_stats.clone() ?? realm.json.Json.Null),
+            ("currentDurability", match item.current_durability {
+                .Some(x) => .Number(x)
+                .None => .Null
+            }),
+            ("maxDurability", match item.max_durability {
+                .Some(it) => .Number(it)
+                .None => .Null
+            }),
+        ]))
+    }
+    .List(move out)
+}
+
+fn parse_pending_json(raw: str) -> Vec<Pending> fails { realm.works.Fault } {
+    let .Some(.List(entries)) = realm.json.read(realm.carry.bytes(raw)) else { fail .BadRow }
+    let out: Vec<Pending> = []
+    for entry in move entries {
+        let .Some(.Text(template_id)) = entry.get("templateId") else { fail .BadRow }
+        let .Some(.Text(template_name)) = entry.get("templateName") else { fail .BadRow }
+        let .Some(.Text(rarity)) = entry.get("rarity") else { fail .BadRow }
+        let .Some(.Number(qty)) = entry.get("quantity") else { fail .BadRow }
+        if !qty.is_finite() || qty.fract() != 0.0 || qty < 0.0 || qty > std.i32.MAX.to_f64() {
+            fail .BadRow
+        }
+        let bonus_stats: Option<realm.json.Json> = match entry.get("bonusStats") {
+            .Some(.Null) | .None => .None
+            .Some(other) => .Some(other.to_owned())
+        }
+        let current_durability: Option<f64> = match entry.get("currentDurability") {
+            .Some(.Number(n)) if n.is_finite() => .Some(n)
+            .Some(.Null) | .None => .None
+            _ => fail .BadRow
+        }
+        let max_durability: Option<f64> = match entry.get("maxDurability") {
+            .Some(.Number(n)) if n.is_finite() => .Some(n)
+            .Some(.Null) | .None => .None
+            _ => fail .BadRow
+        }
+        out.push(Pending {
+            template_id: template_id.clone(), template_name: template_name.clone(), rarity: rarity.clone(),
+            quantity: qty.to_i32(), bonus_stats: move bonus_stats, current_durability, max_durability,
+        })
+    }
+    out
+}
+
+/// Turn a rolled drop into an item of the player. Sums of fractions are stored as the original's driver writes them.
+fn keep(mut tx: realm.works.Tx, player: str, loot: Pending) -> str
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let item = realm.rows.items.items.Item {
+        owner_id: player.clone(), template_id: loot.template_id.clone(), rarity: loot.rarity.clone(),
+        quantity: loot.quantity,
+        bonus_stats: match loot.bonus_stats {
+            .Some(x) => .Some(realm.shared.progress.stored(x)?)
+            .None => .None
+        },
+        current_durability: loot.current_durability,
+        max_durability: match loot.max_durability {
+            .Some(n) => .Some(n.to_i32())
+            .None => .None
+        },
+        ..realm.rows.items.items.Item.default(),
+    }
+    (realm.rows.common.create(
+        item, mut tx, [realm.rows.items.items.RARITY.clone(), realm.rows.items.items.QUANTITY.clone()],
+    )?).id.clone()
+}
+
+/// pendingLootService.ts:47 Aggregate stackable overflow. Return the opaque session ID.
+fn store_pending(mut tx: realm.works.Tx, player: str, items: [Pending]) -> str
+    needs { realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let aggregated = aggregate_pending(items)?
+    let payload = realm.parts.encode(pending_to_json(aggregated))
+    let session_id = realm.shared.news.fresh_uuid()?
+    let expires_at = realm.carry.u64_to_i64(tx.now.saturating_add(PENDING_LOOT_TTL_MS)) ?? fail .BadRow
+    let res = tx.ask(
+        "INSERT INTO rattle.pending_loot (player_id, session_id, items, expires_at) VALUES ($1::text, $2::text, $3::jsonb, $4::bigint)",
+        [.Some(player.clone()), .Some(session_id.clone()), .Some(payload.clone()), .Some("$expires_at")],
+    )?
+    if res.rows_affected() != .Some(1) { fail .BadRow }
+    session_id
+}
+
+/// pendingLootService.ts:55 Read active pending loot without deleting it.
+fn get_pending(
+    mut tx: realm.works.Tx, player: str, session_id: str,
+) -> Option<Vec<Pending>> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let now = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
+    let rows = tx.ask(
+        "SELECT items::text FROM rattle.pending_loot WHERE player_id=$1::text AND session_id=$2::text AND expires_at > $3::bigint",
+        [.Some(player.clone()), .Some(session_id.clone()), .Some("$now")],
+    )?
+    let .Some(row) = rows.get(0) else { return .None }
+    let raw = realm.rows.common.text(row, 0)? ?? fail .BadRow
+    .Some(parse_pending_json(raw)?)
+}
+
+/// pendingLootService.ts:61 Atomically read and remove active pending loot for claim.
+fn take_pending(
+    mut tx: realm.works.Tx, player: str, session_id: str,
+) -> Option<Vec<Pending>> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let now = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
+    let rows = tx.ask(
+        "DELETE FROM rattle.pending_loot WHERE player_id=$1::text AND session_id=$2::text AND expires_at > $3::bigint RETURNING items::text",
+        [.Some(player.clone()), .Some(session_id.clone()), .Some("$now")],
+    )?
+    let .Some(row) = rows.get(0) else { return .None }
+    let raw = realm.rows.common.text(row, 0)? ?? fail .BadRow
+    .Some(parse_pending_json(raw)?)
+}
+
+/// stateUpdateHelpers.ts:43
+fn item_dto(
+    item: realm.rows.items.items.Item, template: realm.rows.items.item_templates.ItemTemplate,
+    slot: Option<str>,
+) -> realm.json.Json fails { realm.works.Fault } {
+    let bonus_stats: realm.json.Json = match item.bonus_stats {
+        .Some(raw) => realm.json.read(realm.carry.bytes(raw)) ?? fail .BadRow
+        .None => .Null
+    }
+    let base_stats = realm.json.read(realm.carry.bytes(template.base_stats)) ?? fail .BadRow
+    .Object([
+        ("id", .Text(item.id.clone())), ("templateId", .Text(item.template_id.clone())),
+        ("ownerId", .Text(item.owner_id.clone())), ("rarity", .Text(item.rarity.clone())),
+        ("currentDurability", match item.current_durability {
+            .Some(x) => .Number(x)
+            .None => .Null
+        }),
+        ("maxDurability", match item.max_durability {
+            .Some(it) => .Number(it.to_f64())
+            .None => .Null
+        }),
+        ("quantity", .Number(item.quantity.to_f64())), ("bonusStats", bonus_stats),
+        ("createdAt", .Text(realm.online.turns.iso_ms(item.created_at)?)),
+        ("template", .Object([
+            ("id", .Text(template.id.clone())), ("name", .Text(template.name.clone())),
+            ("itemType", .Text(template.item_type.clone())),
+            ("weightClass", match template.weight_class.clone() {
+                .Some(x2) => .Text(move x2)
+                .None => .Null
+            }),
+            ("slot", match template.slot.clone() {
+                .Some(x3) => .Text(move x3)
+                .None => .Null
+            }),
+            ("tier", .Number(template.tier.to_f64())), ("baseStats", base_stats),
+            ("requiredSkill", match template.required_skill.clone() {
+                .Some(x4) => .Text(move x4)
+                .None => .Null
+            }),
+            ("requiredLevel", .Number(template.required_level.to_f64())),
+            ("maxDurability", .Number(template.max_durability.to_f64())), ("stackable", .Flag(template.stackable)),
+            ("sellPrice", match template.sell_price {
+                .Some(x5) => .Number(x5.to_f64())
+                .None => .Null
+            }),
+            ("flavorText", match template.flavor_text.clone() {
+                .Some(x6) => .Text(move x6)
+                .None => .Null
+            }),
+        ])),
+        ("equippedSlot", match slot {
+            .Some(x7) => .Text(x7.clone())
+            .None => .Null
+        }),
+    ])
+}
+
+/// stateUpdateHelpers.ts:114 Slot pairs are item ID then slot.
+fn items(
+    mut tx: realm.works.Tx, ids: [str], slots: Option<Vec<(str, str)>>,
+) -> Vec<realm.json.Json> needs { realm.sql.Database } fails { realm.works.Fault } {
+    if ids.is_empty() { return [] }
+    let id_vec = realm.carry.list(ids)
+    // The original reads the items alone, so they come in the order of their own table.
+    let sql = "${realm.rows.items.items.TABLE.select()} WHERE id = ANY($1::text[])"
+    let owned: Vec<realm.rows.items.items.Item> = []
+    for x in (tx.ask(sql, [.Some(realm.sql.array_of_text(id_vec))])?).list { owned.push(realm.rows.items.items.Item.read(x)?) }
+    let keys: Vec<str> = [item.template_id.clone() for item in owned]
+    let sql = "${realm.rows.items.item_templates.TABLE.select()} WHERE id = ANY($1::text[])"
+    let templates: Vec<realm.rows.items.item_templates.ItemTemplate> = []
+    for it in (tx.ask(sql, [.Some(realm.sql.array_of_text(keys))])?).list { templates.push(realm.rows.items.item_templates.ItemTemplate.read(it)?) }
+    let owned_slots: Vec<(str, str)> = []
+    let slot_pairs: Vec<(str, str)> = if slots is .Some(pairs) { realm.carry.list(pairs) } else {
+        let eq_rows = tx.ask(
+            "SELECT item_id, slot FROM public.player_equipment WHERE item_id = ANY($1::text[])",
+            [.Some(realm.sql.array_of_text(id_vec))],
+        )?
+        let pairs: Vec<(str, str)> = []
+        for row in eq_rows.list {
+            let items = realm.rows.common.text(row, 0)?
+            let list = realm.rows.common.text(row, 1)?
+            if items is .Some(iid) && list is .Some(slot) { pairs.push((iid.clone(), slot.clone())) }
+        }
+        owned_slots = move pairs
+        owned_slots.clone()
+    }
+    let out: Vec<realm.json.Json> = []
+    for item in owned {
+        let found: Option<view realm.rows.items.item_templates.ItemTemplate> = for t in templates { if t.id == item.template_id { break .Some(t) } } else { .None }
+        let .Some(template) = found else { fail .BadRow }
+        let hit: Option<(str, str)> = for (iid, other) in slot_pairs { if iid == item.id { break .Some((iid.clone(), other.clone())) } } else { .None }
+        let slot: Option<str> = match hit {
+            .Some((_, s)) => .Some(s.clone())
+            .None => .None
+        }
+        out.push(item_dto(item, template, slot)?)
+    }
+    out
+}
+
+/// stateUpdateHelpers.ts:248
+fn inventory_meta(mut tx: realm.works.Tx, player: str) -> realm.json.Json
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let inv = state(mut tx, player)?
+    .Object([
+        ("inventoryCapacity", .Number(inv.capacity.to_f64())),
+        ("inventoryUsedSlots", .Number(inv.used_slots.to_f64())),
+    ])
+}
+
+/// stateUpdateHelpers.ts:278
+fn equipment_map(mut tx: realm.works.Tx, player: str) -> realm.json.Json
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let sql = "SELECT e.slot, ${JOINED_ITEM_COLS} FROM public.player_equipment e LEFT JOIN public.items i ON i.id = e.item_id LEFT JOIN public.item_templates t ON t.id = i.template_id WHERE e.player_id = $1::text ORDER BY e.slot COLLATE \"C\""
+    let rows = tx.ask(sql, [.Some(player.clone())])?
+    let map: Vec<(str, realm.json.Json)> = []
+    for row in rows.list {
+        let slot = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        let val: realm.json.Json = if (realm.rows.common.text(row, 1)?).is_some() {
+            let (item, template) = read_joined(row, 1)?
+            item_dto(item, template, .Some(slot.clone()))?
+        } else { .Null }
+        map.push((move slot, move val))
+    }
+    .Object(move map)
+}
+
+/// stateUpdateHelpers.ts:325
+fn material_totals(mut tx: realm.works.Tx, player: str) -> realm.json.Json
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT template_id, SUM(quantity)::bigint FROM public.items WHERE owner_id=$1::text GROUP BY template_id",
+        [.Some(player.clone())],
+    )?
+    let totals: Vec<(str, realm.json.Json)> = []
+    for row in rows.list {
+        let tid = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        let sum = realm.rows.common.big(row, 1)? ?? 0
+        totals.push((move tid, .Number(sum.to_f64())))
+    }
+    .Object(move totals)
+}
+
+fn fetch_skills(
+    mut tx: realm.works.Tx, player: str,
+) -> (realm.json.Json, realm.shared.pools.Levels) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let query = "${realm.rows.items.player_skills.TABLE.select()} WHERE player_id=$1::text"
+    let skills: Vec<realm.json.Json> = []
+    let levels = realm.shared.pools.Levels { melee: 1, ranged: 1, magic: 1, evasion: 1 }
+    for row in (tx.ask(query, [.Some(player.clone())])?).list {
+        let s = realm.rows.items.player_skills.PlayerSkill.read(row)?
+        match s.skill_type {
+            "melee" => { levels.melee = s.level }
+            "ranged" => { levels.ranged = s.level }
+            "magic" => { levels.magic = s.level }
+            "evasion" => { levels.evasion = s.level }
+            _ => ()
+        }
+        let stale = realm.progression.compute_reset(0, realm.shared.growth.age(tx.now, s.last_xp_reset_at)) != 0
+        skills.push(.Object([
+            ("id", .Text(move s.id)), ("skillType", .Text(move s.skill_type)), ("level", .Number(s.level.to_f64())),
+            ("xp", .Number(s.xp.to_f64())),
+            ("dailyXpGained", .Number(if stale { 0.0 } else { s.daily_xp_gained.to_f64() })),
+        ]))
+    }
+    (.List(move skills), levels)
+}
+
+/// stateUpdateHelpers.ts:372 (154,178,204,218,302) Only requested fields.
+fn updates(
+    mut tx: realm.works.Tx, player: str, fields: [Field],
+) -> realm.json.Json needs { realm.sql.Database } fails { realm.works.Fault } {
+    let result: realm.json.Json = .Object([])
+    let preloaded_levels: Option<realm.shared.pools.Levels> = .None
+
+    if ({
+        let f: Field = .Skills
+        realm.carry.contains(fields, f)
+    }) {
+        let (skill_list, levels) = fetch_skills(mut tx, player)?
+        preloaded_levels = .Some(levels)
+        set_field(mut result, "skills", move skill_list)?
+    }
+    if ({
+        let f: Field = .Hp
+        realm.carry.contains(fields, f)
+    }) || ({
+        let f: Field = .Resources
+        realm.carry.contains(fields, f)
+    }) || ({
+        let f: Field = .CharacterProgression
+        realm.carry.contains(fields, f)
+    }) || ({
+        let f: Field = .Gold
+        realm.carry.contains(fields, f)
+    }) {
+        let p = realm.shared.pools.load(mut tx, player)? ?? fail .BadRow
+        if ({
+            let f: Field = .Hp
+            realm.carry.contains(fields, f)
+        }) {
+            let h = realm.shared.pools.hp_from(mut tx, p)?
+            set_field(
+                mut result, "hp",
+                .Object([
+                    ("currentHp", .Number(h.current.to_f64())), ("maxHp", .Number(h.max.to_f64())),
+                    ("regenPerSecond", .Number(h.regen_per_second)),
+                    ("lastHpRegenAt", .Text(realm.online.turns.iso_ms(h.last)?)), ("isRecovering", .Flag(h.recovering)),
+                    ("recoveryCost", match h.recovery_cost {
+                        .Some(x) => .Number(x.to_f64())
+                        .None => .Null
+                    }),
+                ]),
+            )?
+        }
+        if ({
+            let f: Field = .Resources
+            realm.carry.contains(fields, f)
+        }) {
+            let r = realm.shared.pools.resources_from(mut tx, p, preloaded_levels)?
+            set_field(
+                mut result, "resources",
+                .Object([
+                    ("stamina", .Object([
+                        ("current", .Number(r.stamina.current.to_f64())), ("max", .Number(r.stamina.max.to_f64())),
+                        ("regenPerSecond", .Number(r.stamina.regen_per_second)),
+                        ("lastRegenAt", .Text(realm.online.turns.iso_ms(r.stamina.last)?)),
+                    ])),
+                    ("mana", .Object([
+                        ("current", .Number(r.mana.current.to_f64())), ("max", .Number(r.mana.max.to_f64())),
+                        ("regenPerSecond", .Number(r.mana.regen_per_second)),
+                        ("lastRegenAt", .Text(realm.online.turns.iso_ms(r.mana.last)?)),
+                    ])),
+                ]),
+            )?
+        }
+        if ({
+            let f: Field = .CharacterProgression
+            realm.carry.contains(fields, f)
+        }) {
+            set_field(
+                mut result, "characterProgression",
+                .Object([
+                    ("characterXp", .Number(p.character_xp.to_f64())),
+                    ("characterLevel", .Number(p.character_level.to_f64())),
+                    ("attributePoints", .Number(p.attribute_points.to_f64())),
+                ]),
+            )?
+        }
+        if ({
+            let f: Field = .Gold
+            realm.carry.contains(fields, f)
+        }) { set_field(mut result, "gold", .Number(p.gold.to_f64()))? }
+    }
+    if ({
+        let f: Field = .Buffs
+        realm.carry.contains(fields, f)
+    }) {
+        let buff_list: Vec<realm.json.Json> = []
+        for b in move realm.shared.growth.buffs(mut tx, player)? {
+            buff_list.push(.Object([
+                ("id", .Text(move b.id)), ("buffType", .Text(move b.kind)),
+                ("remainingUses", .Number(b.remaining_uses.to_f64())), ("bonusValue", .Number(b.bonus_value)),
+                ("shopItemName", .Text(move b.shop_item_name)),
+                ("createdAt", .Text(realm.online.turns.iso_ms(b.created_at)?)),
+            ]))
+        }
+        set_field(mut result, "buffs", .List(move buff_list))?
+    }
+    if ({
+        let f: Field = .InventoryCapacity
+        realm.carry.contains(fields, f)
+    }) {
+        let inv = state(mut tx, player)?
+        set_field(mut result, "inventoryCapacity", .Number(inv.capacity.to_f64()))?
+        if ({
+            let f: Field = .InventoryUsedSlots
+            realm.carry.contains(fields, f)
+        }) { set_field(mut result, "inventoryUsedSlots", .Number(inv.used_slots.to_f64()))? }
+    } else if ({
+        let f: Field = .InventoryUsedSlots
+        realm.carry.contains(fields, f)
+    }) {
+        set_field(mut result, "inventoryUsedSlots", .Number((used_slots(mut tx, player)?).to_f64()))?
+    }
+    if ({
+        let f: Field = .MaterialTotals
+        realm.carry.contains(fields, f)
+    }) { set_field(mut result, "materialTotals", material_totals(mut tx, player)?)? }
+    result
+}
+
+/// stateUpdateHelpers.ts:442 New IDs take precedence over updated IDs.
+fn merge_loot(
+    mut tx: realm.works.Tx, player: str, granted: Granted, mut updates: realm.json.Json,
+) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let unique_new: Vec<str> = []
+    for id in granted.new_item_ids {
+        if (!std.slice.any(unique_new, { x => x == id })) { unique_new.push(id.clone()) }
+    }
+    let unique_updated: Vec<str> = []
+    for id in granted.updated_item_ids {
+        if (!std.slice.any(unique_new, { x => x == id }) && !std.slice.any(unique_updated, { x => x == id })) {
+            unique_updated.push(id.clone())
+        }
+    }
+    if unique_new.is_empty() && unique_updated.is_empty() { return }
+    let all_ids: Vec<str> = []
+    realm.carry.extend(mut all_ids, unique_new)
+    realm.carry.extend(mut all_ids, unique_updated)
+
+    let all_dtos = items(mut tx, all_ids, .None)?
+    let used = used_slots(mut tx, player)?
+    let totals = material_totals(mut tx, player)?
+
+    let new_dtos: Vec<realm.json.Json> = []
+    let updated_dtos: Vec<realm.json.Json> = []
+    for dto in move all_dtos {
+        let is_new: bool = match dto.get("id") {
+            .Some(.Text(id)) => std.slice.any(unique_new, { x => x == id })
+            _ => false
+        }
+        if is_new { new_dtos.push(move dto) } else { updated_dtos.push(move dto) }
+    }
+    if !new_dtos.is_empty() { set_field(mut updates, "inventoryAdded", .List(move new_dtos))? }
+    if !updated_dtos.is_empty() {
+        set_field(mut updates, "inventoryUpdated", .List(move updated_dtos))?
+    }
+    set_field(mut updates, "inventoryUsedSlots", .Number(used.to_f64()))?
+    set_field(mut updates, "materialTotals", move totals)?
+}
+
+/// stateUpdateHelpers.ts:477
+fn inventory_updates(
+    removed: [str], added: [realm.json.Json], updated: [realm.json.Json], used: u32,
+    totals: Option<realm.json.Json>,
+) -> realm.json.Json fails { realm.works.Fault } {
+    let result: realm.json.Json = .Object([("inventoryUsedSlots", .Number(used.to_f64()))])
+    if !removed.is_empty() {
+        let out: Vec<realm.json.Json> = [.Text(x.clone()) for x in removed]
+        set_field(mut result, "inventoryRemoved", .List(move out))?
+    }
+    if !added.is_empty() { set_field(mut result, "inventoryAdded", .List(realm.carry.list(added)))? }
+    if !updated.is_empty() {
+        set_field(mut result, "inventoryUpdated", .List(realm.carry.list(updated)))?
+    }
+    if totals is .Some(t) { set_field(mut result, "materialTotals", t.clone())? }
+    result
+}
+
+fn template_names(
+    mut tx: realm.works.Tx, ids: Vec<str>,
+) -> realm.carry.TreeMap<str, str> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let names: realm.carry.TreeMap<str, str> = realm.carry.TreeMap.new()
+    if !ids.is_empty() {
+        for row in (tx.ask("SELECT id,name FROM item_templates WHERE id=ANY($1::text[])", [.Some(realm.sql.array_of_text(ids))])?).list {
+            let _ = names.insert(realm.rows.common.text(row, 0)? ?? fail .BadRow, realm.rows.common.text(row, 1)? ?? fail .BadRow)
+        }
+    }
+    names
+}
+
+fn learned(mut tx: realm.works.Tx, player: str) -> Vec<str>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask("SELECT recipe_id FROM player_recipes WHERE player_id=$1::text", [.Some(player.clone())])?
+    let out: Vec<str> = []
+    for r in rows.list { out.push(realm.rows.common.text(r, 0)? ?? fail .BadRow) }
+    out
+}
+
+fn singular_family(name: str) -> str {
+    let trimmed = realm.carry.trim(name)
+    if (try trimmed.strip_suffix("ies")).ok() is .Some(stem) { "${stem}y" } else if trimmed.ends_with("s") && !trimmed.ends_with("ss") {
+        trimmed.strip_suffix("s") ?? trimmed.clone()
+    } else { trimmed.clone() }
+}
+
+// By hand, from tools/carry/by_hand.
+
+/// Writes the name of its template into every drop that has none.
+fn names(mut tx: realm.works.Tx, mut drops: [realm.json.Json])
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let ids: Vec<str> = []
+    let missing: Vec<u64> = []
+    for i in 0..drops.len() {
+        if drops[i].get("itemName") is .Some(.Text(name)) && !name.is_empty() { continue }
+        let .Some(.Text(id)) = drops[i].get("itemTemplateId") else { fail .BadRow }
+        ids.push(id.clone())
+        missing.push(i)
+    }
+    if ids.is_empty() { return }
+    let names = template_names(mut tx, ids)?
+    for k in 0..missing.len() {
+        let name: realm.json.Json = match names.get(ids[k]) {
+            .Some(name) => .Text(name.to_owned())
+            .None => .Null
+        }
+        set_field(mut drops[missing[k]], "itemName", move name)?
+    }
+}

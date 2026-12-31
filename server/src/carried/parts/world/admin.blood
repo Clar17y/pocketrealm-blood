@@ -1,0 +1,311 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.world.admin
+
+enum Command {
+    Mobs,
+    Zones,
+    Families(Option<str>),
+    Nodes(Option<str>),
+    Discover,
+    Teleport(str),
+    Node(str, Option<f64>),
+    Encounter(str, str, str),
+}
+
+fn Command.read(
+    method: realm.api.routes.Method, path: str, input: realm.api.input.Input,
+) -> Option<Command> {
+    .Some(match (method, path.clone(), input.clone()) {
+        (.Get, "/api/v1/admin/mobs", .Empty) => .Mobs
+        (.Get, "/api/v1/admin/zones", .Empty) => .Zones
+        (.Get, "/api/v1/admin/mob-families", .ZoneFilter { zone_id }) => .Families(zone_id.clone())
+        (.Get, "/api/v1/admin/resource-nodes", .ZoneFilter { zone_id }) => .Nodes(zone_id.clone())
+        (.Post, "/api/v1/admin/zones/discover-all", .Empty) => .Discover
+        (.Post, "/api/v1/admin/zones/teleport", .Zone { zone_id }) => .Teleport(zone_id.clone())
+        (.Post, "/api/v1/admin/resource-nodes/spawn", .SpawnNode { resource_node_id, capacity }) => { .Node(resource_node_id.clone(), capacity) }
+        (.Post, "/api/v1/admin/encounter/spawn", .SpawnEncounter { mob_family_id, zone_id, size }) => { .Encounter(mob_family_id.clone(), zone_id.clone(), size.clone()) }
+        _ => return .None
+    })
+}
+
+fn Command.snapshot(me: Command) -> bool { me is .Mobs | .Zones | .Families(_) | .Nodes(_) }
+
+fn Command.run(
+    me: Command, mut tx: realm.works.Tx, player: str,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let data: realm.json.Json = match me {
+        .Mobs => {
+            let mobs: Vec<realm.json.Json> = []
+            for r in (tx.ask("SELECT id,name,level,hp,boss_base_hp FROM mob_templates ORDER BY level,name", [])?).list {
+                mobs.push(.Object([
+                    ("id", .Text(realm.parts.world.string(r, 0)?)), ("name", .Text(realm.parts.world.string(r, 1)?)),
+                    ("level", .Number((realm.parts.world.integer(r, 2)?).to_f64())),
+                    ("hp", .Number((realm.parts.world.integer(r, 3)?).to_f64())),
+                    ("bossBaseHp", match realm.rows.common.int(r, 4)? {
+                        .Some(x) => .Number(x.to_f64())
+                        .None => .Null
+                    }),
+                ]))
+            }
+            .Object([("mobs", .List(move mobs))])
+        }
+        .Zones => zones(mut tx)?
+        .Families(filter) => {
+            let data: realm.sql.Rows = match (match filter {
+                .Some(s) => if !s.is_empty() { Option<str>.Some(s.clone()) } else { Option<str>.None }
+                .None => Option<str>.None
+            }) {
+                .Some(id) => tx.ask(
+                    "SELECT f.id,f.name FROM zone_mob_families z JOIN mob_families f ON f.id=z.mob_family_id\n                        WHERE z.zone_id=$1::text",
+                    [.Some(id.clone())],
+                )?
+                .None => tx.ask("SELECT id,name FROM mob_families ORDER BY name", [])?
+            }
+            let families: Vec<realm.json.Json> = []
+            for r in data.list {
+                families.push(.Object([("id", .Text(realm.parts.world.string(r, 0)?)), ("name", .Text(realm.parts.world.string(r, 1)?))]))
+            }
+            .Object([("families", .List(move families))])
+        }
+        .Nodes(filter) => nodes(
+            mut tx,
+            match filter {
+                .Some(s) => if !s.is_empty() { .Some(s.clone()) } else { .None }
+                .None => .None
+            },
+        )?
+        .Discover => {
+            let rows = tx.ask("SELECT id FROM zones", [])?
+            for r in rows.list {
+                let _ = tx.ask(
+                    "INSERT INTO player_zone_discoveries(id,player_id,zone_id,discovered_at)\n                        VALUES(gen_random_uuid()::text,$1::text,$2::text,timestamp 'epoch'+$3::bigint*interval '1 ms')\n                        ON CONFLICT DO NOTHING",
+                    [.Some(player.clone()), .Some(realm.parts.world.string(r, 0)?), .Some("${tx.now}")],
+                )?
+            }
+            let count = rows.len()
+            realm.shared.progress.admin_audit(
+                mut tx, player, "discover_all_zones", .Object([("discoveredCount", .Number(count.to_f64()))]),
+            )?
+            .Object([("success", .Flag(true)), ("discoveredCount", .Number(count.to_f64()))])
+        }
+        .Teleport(id) => {
+            let _ = realm.shared.ground.zone(mut tx, .Id(id.clone()))? ?? fail .BadRow
+            let _ = tx.ask(
+                "UPDATE players SET current_zone_id=$2::text WHERE id=$1::text",
+                [.Some(player.clone()), .Some(id.clone())],
+            )?
+            realm.shared.progress.admin_audit(mut tx, player, "teleport", .Object([("zoneId", .Text(id.clone()))]))?
+            .Object([
+                ("success", .Flag(true)), ("zoneId", .Text(id.clone())),
+                ("stateUpdates", .Object([("currentZoneId", .Text(id.clone()))])),
+            ])
+        }
+        .Node(id, capacity) => spawn_node(mut tx, player, id, capacity)?
+        .Encounter(family, id, size) => return encounter(mut tx, player, family, id, size)?
+    }
+    realm.parts.json(200, data)
+}
+
+fn zones(mut tx: realm.works.Tx) -> realm.json.Json needs { realm.sql.Database } fails { realm.works.Fault } {
+    let zones: Vec<realm.json.Json> = []
+    let edges = tx.ask("SELECT from_zone_id,to_zone_id,exploration_threshold FROM zone_connections", [])?
+    for row in (tx.ask("${realm.rows.items.zones.TABLE.select()} ORDER BY difficulty", [])?).list {
+        let z = realm.rows.items.zones.Zone.read(row)?
+        let connections: Vec<realm.json.Json> = []
+        for edge in edges.list {
+            if realm.parts.world.string(edge, 0)? == z.id {
+                connections.push(.Object([("toId", .Text(realm.parts.world.string(edge, 1)?)), ("explorationThreshold", match realm.rows.common.real(edge, 2)? {
+                    .Some(x) => .Number(x)
+                    .None => .Null
+                })]))
+            }
+        }
+        zones.push(.Object([
+            ("id", .Text(move z.id)), ("name", .Text(move z.name)),
+            ("seasonId", match move z.season_id {
+                .Some(it) => .Text(move it)
+                .None => .Null
+            }),
+            ("description", match move z.description {
+                .Some(item) => .Text(move item)
+                .None => .Null
+            }),
+            ("arrivalText", match move z.arrival_text {
+                .Some(x2) => .Text(move x2)
+                .None => .Null
+            }),
+            ("ambientTexts", realm.parts.world.raw(z.ambient_texts)?),
+            ("environmentalTexts", realm.parts.world.raw(z.environmental_texts)?),
+            ("difficulty", .Number(z.difficulty.to_f64())), ("travelCost", .Number(z.travel_cost.to_f64())),
+            ("isStarter", .Flag(z.is_starter)), ("zoneType", .Text(move z.zone_type)),
+            ("zoneExitChance", match z.zone_exit_chance {
+                .Some(x3) => .Number(x3)
+                .None => .Null
+            }),
+            ("maxCraftingLevel", match z.max_crafting_level {
+                .Some(x4) => .Number(x4.to_f64())
+                .None => .Null
+            }),
+            ("turnsToExplore", match z.turns_to_explore {
+                .Some(x5) => .Number(x5.to_f64())
+                .None => .Null
+            }),
+            ("explorationTiers", realm.parts.world.raw(z.exploration_tiers)?),
+            ("connectionsFrom", .List(move connections)),
+        ]))
+    }
+    .Object([("zones", .List(move zones))])
+}
+
+// The original sends a decimal as text without the zeros at its end.
+fn decimal(digits: str) -> str {
+    if digits.contains(".") {
+        realm.carry.trim_end_text(realm.carry.trim_end_text(digits, "0"), ".")
+    } else { digits.clone() }
+}
+
+fn nodes(mut tx: realm.works.Tx, filter: Option<str>) -> realm.json.Json
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let nodes: Vec<realm.json.Json> = []
+    let query = "${realm.rows.world.resource_nodes.TABLE.select()} WHERE $1::text IS NULL OR zone_id=$1\n        ORDER BY (SELECT z.name FROM zones z WHERE z.id=resource_nodes.zone_id),resource_type"
+    let names: realm.carry.TreeMap<str, str> = realm.carry.TreeMap.new()
+    for r in (tx.ask("SELECT id,name FROM zones", [])?).list {
+        let _ = names.insert(realm.parts.world.string(r, 0)?, realm.parts.world.string(r, 1)?)
+    }
+    for r in (tx.ask(query, [filter.clone()])?).list {
+        let n = realm.rows.world.resource_nodes.ResourceNode.read(r)?
+        let name = (names.get(n.zone_id) ?? fail .BadRow).to_owned()
+        nodes.push(.Object([
+            ("id", .Text(move n.id)), ("zoneId", .Text(move n.zone_id)),
+            ("resourceType", .Text(move n.resource_type)), ("skillRequired", .Text(move n.skill_required)),
+            ("levelRequired", .Number(n.level_required.to_f64())), ("baseYield", .Number(n.base_yield.to_f64())),
+            ("discoveryChance", .Text(decimal(n.discovery_chance))),
+            ("minCapacity", .Number(n.min_capacity.to_f64())), ("maxCapacity", .Number(n.max_capacity.to_f64())),
+            ("discoveryWeight", .Number(n.discovery_weight.to_f64())),
+            ("zone", .Object([("name", .Text(name.clone()))])),
+        ]))
+    }
+    .Object([("nodes", .List(move nodes))])
+}
+
+fn spawn_node(
+    mut tx: realm.works.Tx, player: str, id: str, amount: Option<f64>,
+) -> realm.json.Json
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT resource_type,min_capacity,max_capacity FROM resource_nodes WHERE id=$1::text",
+        [.Some(id.clone())],
+    )?
+    let r = rows.get(0) ?? fail .BadRow
+    let kind = realm.parts.world.string(r, 0)?
+    let low = (realm.parts.world.integer(r, 1)?).to_f64()
+    let high = (realm.parts.world.integer(r, 2)?).to_f64()
+    let capacity = amount ?? low + (tx.rng.unit() * (high - low + 1.0)).floor()
+    let row = realm.rows.common.create(
+        realm.rows.world.player_resource_nodes.PlayerResourceNode {
+            player_id: player.clone(), resource_node_id: id.clone(), remaining_capacity: capacity.to_i32(),
+            ..realm.rows.world.player_resource_nodes.PlayerResourceNode.default(),
+        },
+        mut tx, ["decayed_capacity"],
+    )?
+    let node: realm.json.Json = .Object([
+        ("id", .Text(move row.id)), ("playerId", .Text(player.clone())), ("resourceNodeId", .Text(id.clone())),
+        ("remainingCapacity", .Number(capacity)), ("decayedCapacity", .Number(0.0)),
+        ("discoveredAt", .Text(realm.online.turns.iso(tx.now))),
+    ])
+    let audit: realm.json.Json = .Object([
+        ("resourceNodeId", .Text(id.clone())), ("resourceType", .Text(kind.clone())),
+        ("capacity", .Number(capacity)),
+    ])
+    realm.shared.progress.admin_audit(mut tx, player, "spawn_resource_node", audit)?
+    .Object([
+        ("success", .Flag(true)), ("node", node), ("resourceType", .Text(move kind)),
+        ("capacity", .Number(capacity)),
+    ])
+}
+
+fn encounter(
+    mut tx: realm.works.Tx, player: str, family: str, zone: str, size: str,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let data = tx.ask(
+        "SELECT name,site_noun_small,site_noun_medium,site_noun_large FROM mob_families WHERE id=$1::text",
+        [.Some(family.clone())],
+    )?
+    let row = data.get(0) ?? fail .BadRow
+    let members = tx.ask(
+        "SELECT mob_template_id,role FROM mob_family_members WHERE mob_family_id=$1::text",
+        [.Some(family.clone())],
+    )?
+    if members.is_empty() {
+        return {
+            let code = "NO_MEMBERS"
+            let message = "Mob family has no members"
+            realm.parts.json(
+                400,
+                .Object([("error", .Object([("message", .Text(message.clone())), ("code", .Text(code.clone()))]))]),
+            )
+        }
+    }
+    let candidates: Vec<realm.parts.world.site.Member> = []
+    for r in members.list {
+        let role = realm.parts.world.string(r, 1)?
+        if role is "trash" | "elite" | "mini_boss" | "boss" {
+            candidates.push(realm.parts.world.site.Member { id: realm.parts.world.string(r, 0)?, tier: 1, role: move role })
+        }
+    }
+    if candidates.is_empty() {
+        return {
+            let code = "NO_ENCOUNTER_MEMBERS"
+            let message = "Mob family has no encounter-site members"
+            realm.parts.json(
+                400,
+                .Object([("error", .Object([("message", .Text(message.clone())), ("code", .Text(code.clone()))]))]),
+            )
+        }
+    }
+    let (key, label, noun): (u32, str, u64) = match size {
+        "small" => (0, "Small ", 1)
+        "large" => (2, "Large ", 3)
+        _ => (1, "", 2)
+    }
+    let name = "$label${realm.parts.world.string(row, 0)?} ${realm.parts.world.string(row, noun)?}"
+    let pool = realm.carry.list(candidates)
+    let mobs: Vec<realm.shared.ground.Mob> = []
+    for (room, role) in realm.parts.world.site.layout(mut tx.rng, key)? {
+        let m = realm.parts.world.site.member(mut tx.rng, pool, 1, role)?
+        mobs.push(realm.shared.ground.Mob {
+            room, slot: mobs.len().to_i32(), template_id: m.id.clone(), role: role.clone(),
+            prefix: realm.parts.world.site.prefix(mut tx.rng), status: .Alive,
+        })
+    }
+    let best: Option<i32> = .None
+    for m in mobs {
+        if best is .Some(b) && !(m.room >= b) { continue }
+        best = .Some(m.room)
+    }
+    let rooms = best ?? 1
+    let contents = realm.shared.ground.serialize(mobs)
+    let site = realm.rows.common.create(
+        realm.rows.world.encounter_sites.EncounterSite {
+            player_id: player.clone(), zone_id: zone.clone(), mob_family_id: family.clone(), name: name.clone(),
+            size: size.clone(), mobs: realm.parts.encode(contents), total_rooms: rooms,
+            ..realm.rows.world.encounter_sites.EncounterSite.default(),
+        },
+        mut tx, ["total_rooms"],
+    )?
+    let audit: realm.json.Json = .Object([
+        ("siteId", .Text(site.id.clone())), ("siteName", .Text(name.clone())), ("zoneId", .Text(zone.clone())),
+        ("size", .Text(size.clone())), ("mobCount", .Number(mobs.len().to_f64())),
+    ])
+    realm.shared.progress.admin_audit(mut tx, player, "spawn_encounter", audit)?
+    let r#view: realm.json.Json = .Object([
+        ("id", .Text(move site.id)), ("playerId", .Text(player.clone())), ("zoneId", .Text(zone.clone())),
+        ("mobFamilyId", .Text(family.clone())), ("name", .Text(move name)), ("size", .Text(size.clone())),
+        ("mobs", contents), ("discoveredAt", .Text(realm.online.turns.iso(tx.now))), ("sourceLogId", .Null),
+        ("currentRoom", .Number(1.0)), ("roomStrategy", .Null), ("roomCarryState", .Null),
+        ("totalRooms", .Number(rooms.to_f64())),
+    ])
+    realm.parts.json(200, .Object([("success", .Flag(true)), ("site", r#view)]))
+}

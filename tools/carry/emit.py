@@ -108,6 +108,23 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             self.meant[local] = {w: self.visible.get(w) for w in re.findall(r"(?<![\w.#])[a-z_]\w*", text)}
 
     @contextmanager
+    def aside(self):
+        """For a look at something that is written later: its lines and names don't stay."""
+        lines, taken, visible = len(self.pre), set(self.taken), dict(self.visible)
+        yield
+        del self.pre[lines:]
+        self.taken, self.visible = taken, visible
+
+    def attempt(self, form, *args):
+        """What this form gives, or None. A form that doesn't fit leaves nothing behind."""
+        lines, taken, visible = len(self.pre), set(self.taken), dict(self.visible)
+        got = form(*args)
+        if got is None:
+            del self.pre[lines:]
+            self.taken, self.visible = taken, visible
+        return got
+
+    @contextmanager
     def scope(self):
         """Names that are given inside are gone afterwards."""
         kept = dict(self.visible)
@@ -547,15 +564,12 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
                 return []
         if p.k == "pbind" and s.init.k == "ref":
             self.roots[p.local] = self.root(s.init)
-        for found in (self.spot_let, self.chosen_let):
-            spot = found(s, p)
-            if spot is not None:
-                return spot
-        opened = self.open_let(s, p)
-        if opened is not None:
-            return opened
+        for form in (self.spot_let, self.chosen_let, self.open_let):
+            lines = self.attempt(form, s, p)
+            if lines is not None:
+                return lines
         if p.k == "pbind":
-            made = self.built_let(s, p)
+            made = self.attempt(self.built_let, s, p)
             if made is not None:
                 if p.local in self.vars and self.vars[p.local].how == "views":
                     self.still_looks("\n".join(made))

@@ -1,0 +1,556 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.goods.inventory
+
+fn equipped_in_slot(
+    mut tx: realm.works.Tx, player: str, slot: str,
+) -> Option<(realm.rows.items.items.Item, realm.rows.items.item_templates.ItemTemplate)>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let sql = "SELECT ${realm.shared.bag.JOINED_ITEM_COLS}\n        FROM player_equipment e JOIN items i ON i.id=e.item_id JOIN item_templates t ON t.id=i.template_id\n        WHERE e.player_id=$1::text AND e.slot=$2::text"
+    match (tx.ask(sql, [.Some(player.clone()), .Some(slot.clone())])?).get(0) {
+        .Some(row) => .Some(realm.shared.bag.read_joined(row, 0)?)
+        .None => .None
+    }
+}
+
+fn realm.parts.goods.Goods.inventory_list(
+    me: realm.parts.goods.Goods, mut tx: realm.works.Tx,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let p = me.player
+    let sql = "SELECT ${realm.shared.bag.JOINED_ITEM_COLS} FROM public.items i JOIN public.item_templates t ON t.id = i.template_id WHERE i.owner_id = $1::text AND NOT i.in_stash ORDER BY i.created_at DESC LIMIT 200"
+    let item_rows = tx.ask(sql, [.Some(p.clone())])?
+    let eq_rows = tx.ask(
+        "SELECT slot, item_id FROM public.player_equipment WHERE player_id = $1::text AND item_id IS NOT NULL",
+        [.Some(p.clone())],
+    )?
+    let equipped_by_id: Vec<(str, str)> = []
+    for row in eq_rows.list {
+        let list = realm.rows.common.text(row, 0)?
+        let part = realm.rows.common.text(row, 1)?
+        if list is .Some(slot) && part is .Some(iid) { equipped_by_id.push((iid.clone(), slot.clone())) }
+    }
+    let inv = realm.shared.bag.state(mut tx, p)?
+    let totals = realm.shared.bag.material_totals(mut tx, p)?
+    let items: Vec<realm.json.Json> = []
+    for row in item_rows.list {
+        let (item, tpl) = realm.shared.bag.read_joined(row, 0)?
+        let found: Option<(str, str)> = for (iid, other) in equipped_by_id { if iid == item.id { break .Some((iid.clone(), other.clone())) } } else { .None }
+        let slot: Option<str> = match found {
+            .Some((_, s)) => .Some(s.clone())
+            .None => .None
+        }
+        items.push(realm.parts.goods.raw_item_with_template(item, tpl, .Some(slot.clone()))?)
+    }
+    realm.parts.json(
+        200,
+        .Object([
+            ("items", .List(move items)), ("capacity", .Number(inv.capacity.to_f64())),
+            ("usedSlots", .Number(inv.used_slots.to_f64())), ("materialTotals", totals),
+        ]),
+    )
+}
+
+fn realm.parts.goods.Goods.player_equipment(
+    me: realm.parts.goods.Goods, mut tx: realm.works.Tx,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let p = me.player
+    realm.shared.gear.ensure_slots(mut tx, p)?
+    // The original reads the slot rows before fetching items. A join can reverse that scan.
+    let sql = "SELECT e.player_id, e.slot, e.item_id, ${realm.shared.bag.JOINED_ITEM_COLS} FROM public.player_equipment e LEFT JOIN public.items i ON i.id = e.item_id LEFT JOIN public.item_templates t ON t.id = i.template_id WHERE e.player_id = $1::text ORDER BY e.ctid"
+    let rows = tx.ask(sql, [.Some(p.clone())])?
+    let equipment: Vec<realm.json.Json> = []
+    for row in rows.list {
+        let player_id = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        let slot = realm.rows.common.text(row, 1)? ?? fail .BadRow
+        let item_id = realm.rows.common.text(row, 2)?
+        let item_json: realm.json.Json = if item_id.is_some() {
+            let (item, tpl) = realm.shared.bag.read_joined(row, 3)?
+            realm.parts.goods.raw_item_with_template(item, tpl, .None)?
+        } else { .Null }
+        equipment.push(.Object([
+            ("playerId", .Text(move player_id)), ("slot", .Text(move slot)),
+            ("itemId", match move item_id {
+                .Some(x) => .Text(move x)
+                .None => .Null
+            }),
+            ("item", item_json),
+        ]))
+    }
+    realm.parts.json(200, .Object([("equipment", .List(move equipment))]))
+}
+
+fn realm.parts.goods.Goods.equip_init(
+    me: realm.parts.goods.Goods, mut tx: realm.works.Tx,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    realm.shared.gear.ensure_slots(mut tx, me.player)?
+    realm.parts.json(200, .Object([("success", .Flag(true))]))
+}
+
+fn realm.parts.goods.Goods.equip(
+    me: realm.parts.goods.Goods, mut tx: realm.works.Tx, item_id: str, slot: str,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let p = me.player
+    if realm.parts.goods.assert_not_recovering(mut tx, p)? is .Err(err) { return me.r#fail(err) }
+
+    let .Some((item, tpl)) = realm.parts.goods.load_item_with_template(mut tx, item_id)? else { return me.error(404, "NOT_FOUND", "Item not found") }
+    if item.owner_id != p { return me.error(404, "NOT_FOUND", "Item not found") }
+    if tpl.item_type != "weapon" && tpl.item_type != "armor" {
+        return me.error(400, "INVALID_ITEM_TYPE", "Only weapons/armor can be equipped")
+    }
+    let .Some(tpl_slot) = tpl.slot else { return me.error(400, "NOT_EQUIPABLE", "Item is not equipable") }
+    if tpl_slot != slot {
+        return me.error(400, "INVALID_SLOT", "Item must be equipped in slot $tpl_slot")
+    }
+    if item.quantity != 1 { return me.error(400, "INVALID_STACK", "Cannot equip stacked items") }
+    if tpl.item_type == "armor" {
+        let p_rows = tx.ask("SELECT character_level FROM public.players WHERE id=$1::text", [.Some(p.clone())])?
+        let .Some(p_row) = p_rows.get(0) else { return me.error(404, "NOT_FOUND", "Player not found") }
+        let level = realm.rows.common.int(p_row, 0)? ?? fail .BadRow
+        if level < tpl.required_level {
+            let msg = "Insufficient character level to equip $tpl_slot (requires level ${tpl.required_level})"
+            return me.error(400, "INSUFFICIENT_LEVEL", msg)
+        }
+    } else if tpl.required_skill is .Some(req_skill) {
+        if !realm.parts.goods.is_skill_type(req_skill) {
+            return me.error(400, "INVALID_TEMPLATE", "Item template has invalid requiredSkill")
+        }
+        let level = realm.shared.growth.skill_level(mut tx, p, req_skill)?
+        if level < tpl.required_level {
+            return me.error(400, "INSUFFICIENT_LEVEL", "Insufficient skill level to equip item")
+        }
+    }
+
+    realm.shared.gear.ensure_slots(mut tx, p)?
+
+    // Capture previously equipped item in target slot (swap detection).
+    let previous = equipped_in_slot(mut tx, p, slot)?
+
+    let _ = tx.ask(
+        "UPDATE public.player_equipment SET item_id = NULL WHERE player_id = $1::text AND item_id = $2::text",
+        [.Some(p.clone()), .Some(item_id.clone())],
+    )?
+    let _ = tx.ask(
+        "UPDATE public.player_equipment SET item_id = $3::text WHERE player_id = $1::text AND slot = $2::text",
+        [.Some(p.clone()), .Some(slot.clone()), .Some(item_id.clone())],
+    )?
+
+    let equipment = realm.shared.bag.equipment_map(mut tx, p)?
+    let inv = realm.shared.bag.state(mut tx, p)?
+    let updated: Vec<realm.json.Json> = []
+    if equipment.get(slot) is .Some(dto) { if !(dto is .Null) { updated.push(dto.to_owned()) } }
+    if previous is .Some((prev_item, prev_tpl)) {
+        if prev_item.id != item_id { updated.push(realm.shared.bag.item_dto(prev_item, prev_tpl, .None)?) }
+    }
+    realm.parts.json(
+        200,
+        .Object([("success", .Flag(true)), ("stateUpdates", .Object([
+            ("equipment", equipment), ("inventoryUpdated", .List(move updated)),
+            ("inventoryCapacity", .Number(inv.capacity.to_f64())),
+            ("inventoryUsedSlots", .Number(inv.used_slots.to_f64())),
+        ]))]),
+    )
+}
+
+fn realm.parts.goods.Goods.unequip(
+    me: realm.parts.goods.Goods, mut tx: realm.works.Tx, slot: str,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let p = me.player
+    if realm.parts.goods.assert_not_recovering(mut tx, p)? is .Err(err) { return me.r#fail(err) }
+    realm.shared.gear.ensure_slots(mut tx, p)?
+
+    let unequipped = equipped_in_slot(mut tx, p, slot)?
+
+    let _ = tx.ask(
+        "UPDATE public.player_equipment SET item_id = NULL WHERE player_id = $1::text AND slot = $2::text",
+        [.Some(p.clone()), .Some(slot.clone())],
+    )?
+
+    let equipment = realm.shared.bag.equipment_map(mut tx, p)?
+    let inv = realm.shared.bag.state(mut tx, p)?
+    let updated: Vec<realm.json.Json> = match move unequipped {
+        .Some((item, tpl)) => [realm.shared.bag.item_dto(item, tpl, .None)?]
+        .None => []
+    }
+    realm.parts.json(
+        200,
+        .Object([("success", .Flag(true)), ("stateUpdates", .Object([
+            ("equipment", equipment), ("inventoryUpdated", .List(move updated)),
+            ("inventoryCapacity", .Number(inv.capacity.to_f64())),
+            ("inventoryUsedSlots", .Number(inv.used_slots.to_f64())),
+        ]))]),
+    )
+}
+
+fn realm.parts.goods.Goods.delete_item(
+    me: realm.parts.goods.Goods, mut tx: realm.works.Tx, item_id: str, quantity: Option<i32>,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let p = me.player
+    let .Some((item, tpl)) = realm.parts.goods.load_item_with_template(mut tx, item_id)? else { return me.error(404, "NOT_FOUND", "Item not found") }
+    if item.owner_id != p { return me.error(404, "NOT_FOUND", "Item not found") }
+    if realm.parts.goods.is_equipped(mut tx, p, item_id)? {
+        return me.error(400, "ITEM_EQUIPPED", "Cannot perform this action on an equipped item")
+    }
+
+    if tpl.stackable {
+        if quantity is .Some(q) {
+            if q < item.quantity {
+                let rem = item.quantity.checked_sub(q) ?? fail .BadRow
+                let res = tx.ask(
+                    "UPDATE public.items SET quantity=$2::integer WHERE id=$1::text",
+                    [.Some(item.id.clone()), .Some("$rem")],
+                )?
+                if res.rows_affected() != .Some(1) { fail .BadRow }
+                let used = realm.shared.bag.used_slots(mut tx, p)?
+                let updated = realm.shared.bag.items(mut tx, [item.id.clone()], .None)?
+                let totals = realm.shared.bag.material_totals(mut tx, p)?
+                return realm.parts.json(
+                    200,
+                    .Object([
+                        ("destroyed", .Flag(false)), ("itemId", .Text(move item.id)),
+                        ("remainingQuantity", .Number(rem.to_f64())),
+                        ("stateUpdates", .Object([
+                            ("inventoryUsedSlots", .Number(used.to_f64())), ("inventoryUpdated", .List(move updated)),
+                            ("materialTotals", totals),
+                        ])),
+                    ]),
+                )
+            }
+        }
+    }
+
+    let res = tx.ask("DELETE FROM public.items WHERE id=$1::text", [.Some(item.id.clone())])?
+    if res.rows_affected() != .Some(1) { fail .BadRow }
+    let used = realm.shared.bag.used_slots(mut tx, p)?
+    let totals = realm.shared.bag.material_totals(mut tx, p)?
+    realm.parts.json(
+        200,
+        .Object([("destroyed", .Flag(true)), ("itemId", .Text(item.id.clone())), ("stateUpdates", .Object([
+            ("inventoryRemoved", .List(realm.json.Json.list_of_text([move item.id]))),
+            ("inventoryUsedSlots", .Number(used.to_f64())), ("materialTotals", totals),
+        ]))]),
+    )
+}
+
+fn realm.parts.goods.Goods.use_consumable(
+    me: realm.parts.goods.Goods, mut tx: realm.works.Tx, item_id: str,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let p = me.player
+    let .Some((item, tpl)) = realm.parts.goods.load_item_with_template(mut tx, item_id)? else { return me.error(404, "NOT_FOUND", "Item not found") }
+    if item.owner_id != p { return me.error(404, "NOT_FOUND", "Item not found") }
+    if tpl.item_type != "consumable" {
+        return me.error(400, "INVALID_ITEM_TYPE", "Item is not a consumable")
+    }
+    let .Some(raw_effect) = tpl.consumable_effect else {
+        return me.error(400, "NO_EFFECT", "This consumable has no usable effect yet")
+    }
+    let .Some(effect) = realm.json.read(realm.carry.bytes(raw_effect)) else {
+        return me.error(400, "NO_EFFECT", "This consumable has no usable effect yet")
+    }
+    let eff_type: str = match effect.get("type") {
+        .Some(.Text(s)) => s.clone()
+        _ => return me.error(400, "NO_EFFECT", "This consumable has no usable effect yet")
+    }
+    let eff_val: f64 = match effect.get("value") {
+        .Some(.Number(n)) if n.is_finite() => n
+        _ => return me.error(400, "NO_EFFECT", "This consumable has no usable effect yet")
+    }
+    match eff_type {
+        "restore_stamina" | "restore_mana" | "cleanse_magic_dot" | "buff_attack" | "buff_defence" => { return me.error(400, "COMBAT_ONLY", "This potion can only be used in combat") }
+        "heal_flat" | "heal_percent" => ()
+        _ => return me.error(400, "NO_EFFECT", "This consumable has no usable effect yet")
+    }
+
+    let .Some(hp) = realm.shared.pools.hp(mut tx, p)? else { return me.error(404, "NOT_FOUND", "Player not found") }
+    if hp.recovering { return me.error(400, "IS_RECOVERING", "Cannot use potions while knocked out") }
+    if hp.current >= hp.max { return me.error(400, "FULL_HP", "Already at full HP") }
+
+    let heal_amount: f64 = if eff_type == "heal_flat" { eff_val } else { (hp.max.to_f64() * eff_val).floor() }
+    let new_hp = (hp.current.to_f64() + heal_amount).min(hp.max.to_f64()).to_i32()
+    let actual_healed = new_hp.checked_sub(hp.current.to_i32()) ?? fail .BadRow
+    realm.shared.pools.set_hp(mut tx, p, new_hp.to_f64())?
+
+    let remaining_qty: Option<i32> = if item.quantity > 1 {
+        let left = item.quantity.saturating_sub(1)
+        let u = tx.ask(
+            "UPDATE public.items SET quantity=$2::integer WHERE id=$1::text",
+            [.Some(item.id.clone()), .Some("$left")],
+        )?
+        if u.rows_affected() != .Some(1) { fail .BadRow }
+        .Some(left)
+    } else {
+        let d = tx.ask("DELETE FROM public.items WHERE id=$1::text", [.Some(item.id.clone())])?
+        if d.rows_affected() != .Some(1) { fail .BadRow }
+        .None
+    }
+
+    let fields = realm.shared.bag.updates(mut tx, p, [.Hp, .Resources, .Buffs])?
+    let totals = realm.shared.bag.material_totals(mut tx, p)?
+    let state_updates: realm.json.Json = .Object([
+        ("hp", fields.get("hp").cloned() ?? realm.json.Json.Null),
+        ("resources", fields.get("resources").cloned() ?? realm.json.Json.Null),
+        ("buffs", fields.get("buffs").cloned() ?? realm.json.Json.Null), ("materialTotals", totals),
+    ])
+    if remaining_qty.is_none() {
+        realm.parts.goods.append(
+            mut state_updates, "inventoryRemoved", .List(realm.json.Json.list_of_text([item.id.clone()])),
+        )
+    } else {
+        let updated = realm.shared.bag.items(mut tx, [item.id.clone()], .None)?
+        realm.parts.goods.append(mut state_updates, "inventoryUpdated", .List(move updated))
+    }
+
+    realm.parts.json(
+        200,
+        .Object([
+            ("itemName", .Text(move tpl.name)), ("previousHp", .Number(hp.current.to_f64())),
+            ("currentHp", .Number(new_hp.to_f64())), ("maxHp", .Number(hp.max.to_f64())),
+            ("healedAmount", .Number(actual_healed.to_f64())),
+            ("remainingQuantity", match remaining_qty {
+                .Some(x) => .Number(x.to_f64())
+                .None => .Null
+            }),
+            ("stateUpdates", state_updates),
+        ]),
+    )
+}
+
+fn realm.parts.goods.Goods.loot_get(
+    me: realm.parts.goods.Goods, mut tx: realm.works.Tx, session_id: str,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let items = realm.shared.bag.get_pending(mut tx, me.player, session_id)? ?? []
+    let list: Vec<realm.json.Json> = []
+    for it in move items {
+        list.push(.Object([
+            ("templateId", .Text(move it.template_id)), ("templateName", .Text(move it.template_name)),
+            ("rarity", .Text(move it.rarity)), ("quantity", .Number(it.quantity.to_f64())),
+            ("bonusStats", move it.bonus_stats ?? realm.json.Json.Null),
+            ("currentDurability", match it.current_durability {
+                .Some(x) => .Number(x)
+                .None => .Null
+            }),
+            ("maxDurability", match it.max_durability {
+                .Some(item) => .Number(item)
+                .None => .Null
+            }),
+        ]))
+    }
+    realm.parts.json(200, .Object([("items", .List(move list))]))
+}
+
+fn realm.parts.goods.Goods.loot_claim(
+    me: realm.parts.goods.Goods, mut tx: realm.works.Tx, session_id: str, selected_indices: [i32],
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let p = me.player
+    let .Some(pending) = realm.shared.bag.take_pending(mut tx, p, session_id)? else {
+        return me.error(404, "LOOT_EXPIRED", "Pending loot expired or already claimed")
+    }
+    let inv = realm.shared.bag.state(mut tx, p)?
+    let slots_used = inv.used_slots
+    let unique: Vec<i32> = []
+    for idx in selected_indices { if !unique.contains(idx) { unique.push(idx) } }
+    let claimed_ids: Vec<str> = []
+    for idx in unique {
+        if idx < 0 || idx.to_u64() >= pending.len() { continue }
+        if slots_used >= inv.capacity { break }
+        let loot = pending.get_view(idx.to_u64()) ?? fail .BadRow
+        claimed_ids.push(realm.shared.bag.keep(mut tx, p, loot)?)
+        slots_used = slots_used.saturating_add(1)
+    }
+    let added = realm.shared.bag.items(mut tx, claimed_ids, .None)?
+    let used = realm.shared.bag.used_slots(mut tx, p)?
+    let totals = realm.shared.bag.material_totals(mut tx, p)?
+    realm.parts.json(
+        200,
+        .Object([("success", .Flag(true)), ("stateUpdates", .Object([
+            ("inventoryAdded", .List(move added)), ("inventoryUsedSlots", .Number(used.to_f64())),
+            ("materialTotals", totals),
+        ]))]),
+    )
+}
+
+fn realm.parts.goods.Goods.crafting_recipes(
+    me: realm.parts.goods.Goods, mut tx: realm.works.Tx,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let p = me.player
+    let learned = realm.shared.bag.learned(mut tx, p)?
+    let zone_rows = tx.ask(
+        "SELECT z.name, z.max_crafting_level FROM public.players p JOIN public.zones z ON z.id = p.current_zone_id WHERE p.id = $1::text",
+        [.Some(p.clone())],
+    )?
+    let (zone_name, zone_crafting_level): (Option<str>, Option<i32>) = match zone_rows.get(0) {
+        .Some(row) => (realm.rows.common.text(row, 0)?, realm.rows.common.int(row, 1)?)
+        .None => (.None, .Some(0))
+    }
+
+    let recipe_rows = tx.ask(
+        "SELECT r.id, r.skill_type, r.required_level, r.is_advanced, r.soulbound, r.mob_family_id, r.turn_cost, r.materials::text, r.xp_reward, mf.name, mf.site_noun_large, t.id, t.name, t.season_id, t.item_type, t.weight_class, t.set_id, t.slot, t.tier, t.base_stats::text, t.required_skill, t.required_level, t.max_durability, t.stackable, t.consumable_effect::text, t.sell_price, t.flavor_text FROM public.crafting_recipes r JOIN public.item_templates t ON t.id = r.result_template_id LEFT JOIN public.mob_families mf ON mf.id = r.mob_family_id ORDER BY r.required_level ASC",
+        [],
+    )?
+
+
+    let parsed: Vec<ParsedRecipe> = []
+    let all_mat_ids: Vec<str> = []
+
+    for row in recipe_rows.list {
+        let id = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        let skill_type = realm.rows.common.text(row, 1)? ?? fail .BadRow
+        let required_level = realm.rows.common.int(row, 2)? ?? fail .BadRow
+        let is_advanced = realm.rows.common.flag(row, 3)? ?? fail .BadRow
+        let soulbound = realm.rows.common.flag(row, 4)? ?? fail .BadRow
+        let mob_family_id = realm.rows.common.text(row, 5)?
+        let turn_cost = realm.rows.common.int(row, 6)? ?? fail .BadRow
+        let mats_raw = realm.rows.common.text(row, 7)? ?? fail .BadRow
+        let xp_reward = realm.rows.common.int(row, 8)? ?? fail .BadRow
+        let mf_name = realm.rows.common.text(row, 9)?
+        let mf_noun = realm.rows.common.text(row, 10)?
+
+        let tpl = realm.shared.bag.read_template(row, 11)?
+        let is_discovered = !is_advanced || std.slice.any(learned, { r => r == id })
+        let discovery_hint: Option<str> = if is_discovered { .None } else {
+            .Some(discovery_hint_text(mf_name, mf_noun))
+        }
+        let materials = parse_materials(mats_raw)?
+        for (tid, _) in materials {
+            if (!std.slice.any(all_mat_ids, { x => x == tid })) { all_mat_ids.push(tid.clone()) }
+        }
+        parsed.push(ParsedRecipe {
+            id: move id, skill_type: move skill_type, required_level,
+            result_tpl: realm.parts.goods.raw_template(tpl)?, is_advanced, is_discovered,
+            discovery_hint: move discovery_hint, soulbound, mob_family_id: move mob_family_id, turn_cost,
+            materials: move materials, xp_reward,
+        })
+    }
+
+    let mat_map: Vec<(str, realm.json.Json)> = []
+    if !all_mat_ids.is_empty() {
+        let trows = tx.ask(
+            "SELECT id, name, item_type, stackable FROM public.item_templates WHERE id = ANY($1::text[])",
+            [.Some(realm.sql.array_of_text(all_mat_ids))],
+        )?
+        for row in trows.list {
+            let id = realm.rows.common.text(row, 0)? ?? fail .BadRow
+            let name = realm.rows.common.text(row, 1)? ?? fail .BadRow
+            let item_type = realm.rows.common.text(row, 2)? ?? fail .BadRow
+            let stackable = realm.rows.common.flag(row, 3)? ?? fail .BadRow
+            mat_map.push((id.clone(), .Object([
+                ("id", .Text(move id)), ("name", .Text(move name)), ("itemType", .Text(move item_type)),
+                ("stackable", .Flag(stackable)),
+            ])))
+        }
+    }
+
+    let recipes_json: Vec<realm.json.Json> = []
+    for r in move parsed {
+        let mats_json: Vec<realm.json.Json> = []
+        for (tid, qty) in r.materials {
+            mats_json.push(.Object([("templateId", .Text(tid.clone())), ("quantity", .Number(qty.to_f64()))]))
+        }
+        let mat_tpls: Vec<realm.json.Json> = []
+        for (tid, _) in r.materials {
+            let found: Option<(str, realm.json.Json)> = for (k, other) in mat_map { if k == tid { break .Some((k.clone(), other.clone())) } } else { .None }
+            if found is .Some((_, v)) { mat_tpls.push(v.clone()) }
+        }
+        recipes_json.push(.Object([
+            ("id", .Text(move r.id)), ("skillType", .Text(move r.skill_type)),
+            ("requiredLevel", .Number(r.required_level.to_f64())), ("resultTemplate", r.result_tpl),
+            ("isAdvanced", .Flag(r.is_advanced)), ("isDiscovered", .Flag(r.is_discovered)),
+            ("discoveryHint", match move r.discovery_hint {
+                .Some(it) => .Text(move it)
+                .None => .Null
+            }),
+            ("soulbound", .Flag(r.soulbound)),
+            ("mobFamilyId", match move r.mob_family_id {
+                .Some(item) => .Text(move item)
+                .None => .Null
+            }),
+            ("turnCost", .Number(r.turn_cost.to_f64())), ("materials", .List(move mats_json)),
+            ("materialTemplates", .List(move mat_tpls)), ("xpReward", .Number(r.xp_reward.to_f64())),
+        ]))
+    }
+
+    realm.parts.json(
+        200,
+        .Object([
+            ("recipes", .List(move recipes_json)),
+            ("zoneCraftingLevel", match zone_crafting_level {
+                .Some(x2) => .Number(x2.to_f64())
+                .None => .Null
+            }),
+            ("zoneName", match move zone_name {
+                .Some(x3) => .Text(move x3)
+                .None => .Null
+            }),
+        ]),
+    )
+}
+
+fn realm.parts.goods.Goods.admin_templates(
+    me: realm.parts.goods.Goods, mut tx: realm.works.Tx, search: Option<str>, kind: Option<str>,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows: realm.sql.Rows = match (search.clone(), kind.clone()) {
+        (.Some(s), .Some(k)) => {
+            let pat = realm.shared.news.pure.escape_like(s)
+            tx.ask(
+                "${realm.rows.items.item_templates.TABLE.select()} WHERE name ILIKE $1::text ESCAPE '\\' AND item_type = $2::text ORDER BY item_type ASC, tier ASC, name ASC LIMIT 100",
+                [.Some(pat.clone()), .Some(k.clone())],
+            )?
+        }
+        (.Some(s), .None) => {
+            let pat = realm.shared.news.pure.escape_like(s)
+            tx.ask(
+                "${realm.rows.items.item_templates.TABLE.select()} WHERE name ILIKE $1::text ESCAPE '\\' ORDER BY item_type ASC, tier ASC, name ASC LIMIT 100",
+                [.Some(pat.clone())],
+            )?
+        }
+        (.None, .Some(k)) => tx.ask(
+            "${realm.rows.items.item_templates.TABLE.select()} WHERE item_type = $1::text ORDER BY item_type ASC, tier ASC, name ASC LIMIT 100",
+            [.Some(k.clone())],
+        )?
+        (.None, .None) => tx.ask(
+            "${realm.rows.items.item_templates.TABLE.select()} ORDER BY item_type ASC, tier ASC, name ASC LIMIT 100",
+            [],
+        )?
+    }
+    let templates: Vec<realm.json.Json> = []
+    for row in rows.list {
+        let tpl = realm.rows.items.item_templates.ItemTemplate.read(row)?
+        templates.push(realm.parts.goods.raw_template(tpl)?)
+    }
+    realm.parts.json(200, .Object([("templates", .List(move templates))]))
+}
+
+fn discovery_hint_text(family_name: Option<str>, site_noun_large: Option<str>) -> str {
+    match (family_name.clone(), site_noun_large.clone()) {
+        (.Some(name), .Some(noun)) => {
+            "A unique drop from a large ${std.text.ascii_lower_str(realm.shared.bag.singular_family(name))} ${std.text.ascii_lower_str(noun)}!"
+        }
+        _ => "A unique drop from a large encounter site."
+    }
+}
+
+fn parse_materials(raw: str) -> Vec<(str, i32)> fails { realm.works.Fault } {
+    let .Some(.List(entries)) = realm.json.read(realm.carry.bytes(raw)) else { fail .BadRow }
+    let out: Vec<(str, i32)> = []
+    for entry in move entries {
+        let .Some(.Text(tid)) = entry.get("templateId") else { fail .BadRow }
+        let .Some(.Number(q)) = entry.get("quantity") else { fail .BadRow }
+        if !q.is_finite() || q.fract() != 0.0 || q <= 0.0 || q > std.i32.MAX.to_f64() { fail .BadRow }
+        out.push((tid.clone(), q.to_i32()))
+    }
+    out
+}
+
+struct ParsedRecipe {
+    id: str,
+    skill_type: str,
+    required_level: i32,
+    result_tpl: realm.json.Json,
+    is_advanced: bool,
+    is_discovered: bool,
+    discovery_hint: Option<str>,
+    soulbound: bool,
+    mob_family_id: Option<str>,
+    turn_cost: i32,
+    materials: Vec<(str, i32)>,
+    xp_reward: i32,
+}

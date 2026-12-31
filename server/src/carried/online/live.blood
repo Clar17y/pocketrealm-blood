@@ -1,0 +1,357 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.online.live
+
+const MAX: u64 = 1_000_000
+const INTERVAL: u64 = 25_000
+const TIMEOUT: u64 = 20_000
+const CONNECT: u64 = 45_000
+const PROBE: u64 = 10_000
+const BATCH: u64 = 128
+
+/// A message before the sign-in. The longest token fits into it.
+const EARLY: u64 = 20 * 1024
+
+/// Sessions without a sign-in. Evict from the most represented address first.
+const STRANGERS: u64 = 256
+
+/// Sessions of one player.
+const DEVICES: u64 = 8
+
+/// The same with those that only wait for their last poll.
+const PLACES: u64 = 16
+
+/// Events of one player within a window, over all of its sessions.
+const EVENTS: u32 = 20
+
+const WINDOW: u64 = 10_000
+
+@derive(Copy)
+struct Time { elapsed: u64, unix: u64 }
+
+/// The signed-in connections in these rooms, or all without a room, but nobody in the rooms of `except`.
+/// Every connection is a room of its own too.
+@derive(Default)
+struct To { rooms: realm.carry.TreeSet<str>, except: realm.carry.TreeSet<str> }
+
+fn To.room(name: str) -> To {
+    let to: To = To.default()
+    let _ = to.rooms.insert(name.clone())
+    to
+}
+
+fn To.new(move rooms: Vec<str>, move except: Vec<str>) -> To {
+    let to: To = To.default()
+    for name in move rooms { let _ = to.rooms.insert(move name) }
+    for name in move except { let _ = to.except.insert(move name) }
+    to
+}
+
+enum Input {
+    Tick,
+    /// New session. Both identifiers must be fresh and unpredictable.
+    Open { ticket: u64, address: realm.carry.Wide, websocket: bool, sid: str, socket: str },
+    Poll(u64, str),
+    /// Optional reservation when POST headers arrive separately from the body.
+    Begin(u64, str),
+    Post(u64, str, Vec<u8>),
+    Upgrade(u64, str),
+    Bytes(u64, Vec<u8>),
+    Gone(u64),
+    /// Answer to Lookup. None means the lookup failed.
+    Membership(str, u64, Option<Membership>),
+    /// Committed application deliveries. Only the room of a zone or a guild needs its members.
+    Publish { to: To, name: str, values: Vec<realm.json.Json>, members: realm.carry.TreeMap<str, bool> },
+    Direct(str, str, realm.json.Json),
+    /// Tells everybody in this room why, and ends their connections.
+    Revoke(str, str),
+    /// Orders of another server.
+    Join(To, Vec<str>),
+    Leave(To, Vec<str>),
+    End(To),
+    /// Ends every session and opens no other one. The clients connect again by themselves, to the next process.
+    Stop,
+}
+
+struct Membership { zone: Option<str>, guild: Option<str> }
+
+enum Effect {
+    Reply(u64, u16, Vec<u8>),
+    Accept(u64),
+    Send(u64, Vec<u8>),
+    Close(u64),
+    /// So many bytes of an unfinished message are kept here for this connection.
+    Held(u64, u64),
+    Lookup { socket: str, serial: u64, player: str },
+    /// The application checks the rate limit and saves chat, or confirms the admin role for pin and unpin.
+    Chat { socket: str, actor: realm.jwt.Claims, event: str, value: realm.json.Json },
+    /// The online numbers have changed. Only a hub with `share` leaves it to the caller to tell them.
+    Presence,
+}
+
+struct Context {
+    time: Time,
+    effects: Vec<Effect>,
+    key: Vec<u8>,
+    presence: Option<u64>,
+    shared: bool,
+    online_changed: bool,
+    pins: Vec<(str, realm.json.Json)>,
+    /// Who has signed in during this step.
+    joined: Option<str>,
+    /// How much each player has sent since `begun`. The count of all begins again at the same time.
+    said: realm.carry.TreeMap<str, u32>,
+    begun: u64,
+}
+
+fn Context.admits(mut me: Context, player: str) -> bool {
+    if me.time.elapsed.saturating_sub(me.begun) >= WINDOW {
+        me.begun = me.time.elapsed
+        me.said.clear()
+    }
+    let count = (me.said.get(player).cloned() ?? 0).saturating_add(1)
+    let _ = me.said.insert(player.clone(), count)
+    count <= EVENTS
+}
+
+fn Context.changed(mut me: Context) { if me.presence.is_none() { me.presence = .Some(me.time.elapsed.saturating_add(1000)) } }
+
+fn Context.error(mut me: Context, ticket: u64, code: u32) {
+    let (status, body) = error(code)
+    me.effects.push(.Reply(ticket, status, move body))
+}
+
+fn error(code: u32) -> (u16, Vec<u8>) {
+    let message: str = match code {
+        0 => "Transport unknown"
+        1 => "Session ID unknown"
+        2 => "Bad handshake method"
+        4 => "Forbidden"
+        5 => "Unsupported protocol version"
+        _ => "Bad request"
+    }
+    let bytes: Vec<u8> = []
+    realm.json.push_value(
+        mut bytes, .Object([("code", .Number(code.to_f64())), ("message", .Text(message.clone()))]),
+    )
+    (if code == 4 { 403 } else { 400 }, move bytes)
+}
+
+struct Hub { sessions: Vec<realm.online.live.transport.Session>, limit: u64, ctx: Context }
+
+fn Hub.new(limit: u64, move key: Vec<u8>) -> Hub {
+    Hub {
+        sessions: [], limit,
+        ctx: Context {
+            time: Time { elapsed: 0, unix: 0 }, effects: [], key: move key, presence: .None, shared: false,
+            online_changed: true, pins: [], joined: .None, said: realm.carry.TreeMap.new(), begun: 0,
+        },
+    }
+}
+
+fn Hub.count(me: Hub) -> u64 { me.sessions.len() }
+
+/// Others belong to the same world, so the numbers of this hub are only a part.
+fn Hub.share(mut me: Hub) { me.ctx.shared = true }
+
+fn Hub.evict(mut me: Hub) {
+    let counts: realm.carry.TreeMap<realm.carry.Wide, u64> = realm.carry.TreeMap.new()
+    let most: u64 = 0
+    for session in me.sessions {
+        if session.stranger() {
+            let n = (counts.get(session.address).cloned() ?? 0).saturating_add(1)
+            let _ = counts.insert(session.address, n)
+            most = std.num.max(most, n)
+        }
+    }
+    // Sessions stay in opening order. A tie goes to the oldest across the tied addresses.
+    for session in mut me.sessions {
+        if session.stranger() && counts.get(session.address).cloned() == .Some(most) {
+            session.abort(1000, mut me.ctx)
+            break
+        }
+    }
+    me.sessions.retain({ s => !s.done })
+}
+
+fn Hub.open(
+    mut me: Hub, ticket: u64, address: realm.carry.Wide, websocket: bool, move sid: str, move socket: str,
+) {
+    if (sid.is_empty() || socket.is_empty() || sid == socket || std.slice.any(me.sessions, { s => s.sid == sid || s.socket == socket || s.sid == socket || s.socket == sid })) {
+        me.ctx.error(ticket, 3)
+        return
+    }
+    // Whoever never signs in cannot keep others out.
+    let strangers: u64 = 0
+    for s in me.sessions { if s.stranger() { strangers += 1 } }
+    if strangers >= STRANGERS || me.sessions.len() >= me.limit { me.evict() }
+    if me.sessions.len() >= me.limit {
+        me.ctx.error(ticket, 3)
+        return
+    }
+    me.sessions.push(realm.online.live.transport.Session.open(ticket, address, websocket, move sid, move socket, mut me.ctx))
+}
+
+// The packet of a disconnect tells the oldest device not to come back. Otherwise they would take turns.
+fn Hub.crowd(mut me: Hub, player: str) {
+    let count: u64 = 0
+    for s in me.sessions { if s.rooms.r#is(player) { count += 1 } }
+    let over = count.saturating_sub(DEVICES)
+    for session in mut me.sessions {
+        if over == 0 { break }
+        if session.rooms.r#is(player) {
+            session.disconnect(mut me.ctx)
+            over = over.saturating_sub(1)
+        }
+    }
+    // A sign-in adds one place, so ending one is enough.
+    let places: u64 = 0
+    for s in me.sessions { if s.rooms.r#is(player) || s.leaves(player) { places += 1 } }
+    if places <= PLACES { return }
+    if me.sessions.find_index({ s => s.leaves(player) }) is .Some(at) {
+        me.sessions[at].abort(1000, mut me.ctx)
+    }
+}
+
+fn Hub.request(mut me: Hub, ticket: u64, sid: str, move request: Request) {
+    if me.sessions.find_index({ s => s.sid == sid }) is .Some(at) { me.sessions[at].request(ticket, move request, mut me.ctx) } else { me.ctx.error(ticket, 1) }
+}
+
+/// Signed-in sockets and distinct players, independent of the delayed chat counts.
+fn Hub.take_online(mut me: Hub) -> Option<(u64, Vec<str>)> {
+    if !me.ctx.online_changed { return .None }
+    me.ctx.online_changed = false
+    .Some(me.listeners(To.default()))
+}
+
+/// Each player in this room once.
+fn Hub.players(me: Hub, room: str) -> Vec<str> { me.listeners(To.room(room)).1.clone() }
+
+fn Hub.listeners(me: Hub, to: To) -> (u64, Vec<str>) {
+    let players: Vec<str> = []
+    for session in me.sessions {
+        if session.rooms.within(session.socket, to) {
+            if session.rooms.actor is .Some(actor) { players.push(actor.player.clone()) }
+        }
+    }
+    let count = players.len()
+    players.sort_unstable()
+    players.dedup()
+    (count, move players)
+}
+
+fn Hub.people(me: Hub, to: To) -> Vec<realm.online.link.wire.Person> {
+    let people: Vec<realm.online.link.wire.Person> = []
+    for session in me.sessions {
+        if !session.rooms.within(session.socket, to) { continue }
+        if session.rooms.actor is .Some(actor) {
+            let rooms: Vec<str> = [name.clone() for x in session.rooms.names(session.socket) if x is .Some(name)]
+            people.push(realm.online.link.wire.Person { id: session.socket.clone(), player: actor.player.clone(), rooms: move rooms })
+        }
+    }
+    people
+}
+
+/// Every room with somebody in it.
+fn Hub.rooms(me: Hub) -> Vec<str> {
+    let rooms: realm.carry.TreeSet<str> = realm.carry.TreeSet.new()
+    for session in me.sessions {
+        for x in session.rooms.names(session.socket) { if x is .Some(name) { let _ = rooms.insert(name.clone()) } }
+    }
+    let out = realm.carry.list(rooms.items)
+    out
+}
+
+fn Hub.numbers(me: Hub) -> realm.online.live.others.Numbers {
+    let numbers: realm.online.live.others.Numbers = realm.online.live.others.Numbers.default()
+    for session in me.sessions {
+        if session.rooms.actor.is_some() { numbers.count(session.rooms.zone(), me.ctx.shared) }
+    }
+    numbers
+}
+
+fn Hub.publish(
+    mut me: Hub, to: To, move name: str, move values: Vec<realm.json.Json>,
+    members: realm.carry.TreeMap<str, bool>,
+) {
+    if name == "chat:pinned" { if realm.carry.first(values) is .Some(value) { me.ctx.pin(value) } }
+    let bytes: Vec<u8> = []
+    realm.packets.push_packet(mut bytes, .Event(move name, move values))
+    for session in mut me.sessions {
+        if session.rooms.receives(session.socket.clone(), to, members) {
+            session.deliver(bytes, mut me.ctx)
+        }
+    }
+}
+
+fn Hub.end(mut me: Hub, to: To, move last: Option<realm.packets.Packet>) {
+    for session in mut me.sessions {
+        if session.rooms.within(session.socket, to) {
+            if last is .Some(packet) { session.queue(packet, mut me.ctx) }
+            session.disconnect(mut me.ctx)
+        }
+    }
+}
+
+fn Hub.sweep(mut me: Hub, time: Time) {
+    me.ctx.time = time
+    for session in mut me.sessions { session.tick(mut me.ctx) }
+    me.sessions.retain({ s => !s.done })
+    if me.ctx.presence is .Some(due) && due <= time.elapsed {
+        me.ctx.presence = .None
+        if me.ctx.shared { me.ctx.effects.push(.Presence) } else {
+            let (world, zones) = me.numbers().json()
+            let event: realm.json.Json = .Object([("worldOnline", world), ("zoneOnline", zones)])
+            me.publish(To.room(realm.online.live.chat.WORLD), "chat:presence", [move event], realm.carry.TreeMap.new())
+        }
+    }
+}
+
+/// Apply effects in order before the next input. A failed write comes back as Gone.
+fn Hub.step(mut me: Hub, time: Time, move input: Input) -> Vec<Effect> {
+    if time.elapsed != me.ctx.time.elapsed || time.unix != me.ctx.time.unix { me.sweep(time) }
+    match move input {
+        .Tick => ()
+        .Open { ticket, address, websocket, sid, socket } => me.open(ticket, address, websocket, move sid, move socket)
+        .Poll(ticket, sid) => me.request(ticket, sid, .Poll)
+        .Begin(ticket, sid) => me.request(ticket, sid, .Begin)
+        .Post(ticket, sid, body) => me.request(ticket, sid, .Post(move body))
+        .Upgrade(ticket, sid) => me.request(ticket, sid, .Upgrade)
+        .Bytes(ticket, bytes) => if me.sessions.find_index({ s => s.link is .Some(l) && l.ticket == ticket }) is .Some(at) {
+            me.sessions[at].bytes(bytes, mut me.ctx)
+        }
+        .Gone(ticket) => for session in mut me.sessions { session.gone(ticket, mut me.ctx) }
+        .Membership(socket, serial, rooms) => if me.sessions.find_index({ s => s.socket == socket }) is .Some(place) {
+            me.sessions[place].rooms.answer(me.sessions[place].socket.clone(), serial, move rooms, mut me.ctx)
+        }
+        .Publish { to, name, values, members } => me.publish(to, move name, move values, members)
+        .Join(to, rooms) => for session in mut me.sessions {
+            if session.rooms.within(session.socket, to) { for room in rooms[..] { session.rooms.join(room) } }
+        }
+        .Leave(to, rooms) => for session in mut me.sessions {
+            if session.rooms.within(session.socket, to) { for room in rooms[..] { session.rooms.leave(room) } }
+        }
+        .End(to) => me.end(to, .None)
+        .Direct(socket, name, value) => if me.sessions.find_index({ s => s.socket == socket && s.rooms.actor.is_some() }) is .Some(slot) {
+            me.sessions[slot].queue(.Event(move name, [move value]), mut me.ctx)
+        }
+        .Stop => {
+            me.limit = 0
+            for session in mut me.sessions { session.abort(1001, mut me.ctx) }
+            // The others don't have to find out by themselves that these people are gone.
+            if me.ctx.shared { me.ctx.effects.push(.Presence) }
+        }
+        .Revoke(room, reason) => {
+            let event: realm.packets.Packet = .Event("session:revoked", [.Object([("reason", .Text(move reason))])])
+            me.end(To.room(room), .Some(move event))
+        }
+    }
+    if me.ctx.joined.take() is .Some(player) {
+        me.ctx.online_changed = true
+        me.crowd(player)
+    }
+    for session in mut me.sessions { session.flush(mut me.ctx) }
+    me.sessions.retain({ s => !s.done })
+    std.mem.take(mut me.ctx.effects)
+}
+
+enum Request { Poll, Begin, Post(Vec<u8>), Upgrade }

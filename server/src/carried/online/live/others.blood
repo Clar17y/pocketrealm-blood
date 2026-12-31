@@ -1,0 +1,701 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.online.live.others
+
+/// Messages that wait in one room, and how long they do while the database gives no answer.
+const KEPT: u64 = 256
+
+const PATIENCE: u64 = 30_000
+
+/// Before the same room is asked about again after a failure.
+const PAUSE: u64 = 250
+
+/// How long the others may take for an answer. The caller comes back every 200 ms, so it is a second at most.
+const WAIT: u64 = 800
+
+/// Between two looks at who is there.
+const LOOK: u64 = 30_000
+
+/// An original with very many people gives an answer that ends the connection. Then the same question waits so long.
+/// It also does if somebody listens and never answers.
+const REST: u64 = 300_000
+
+/// After so many counts in a row in which an answer was missing, those that came have to be enough.
+const TRIES: u32 = 3
+
+/// Connections that one message names. Then it stays far below the longest body that is read.
+const NAMED: u64 = 5_000
+
+/// More servers, zones or people than this are a mistake.
+const SERVERS: u64 = 64
+
+const ZONES: u64 = 1_000
+const CROWD: f64 = 1e6
+const PRESENCE: str = "chat:presence"
+
+enum Heard {
+    Event(realm.online.link.wire.Message),
+    Request(realm.online.link.wire.Request),
+    /// This server's own question. Now it has reached everybody.
+    Echo(str),
+    People(str, Vec<realm.online.link.wire.Person>),
+}
+
+/// What a server with this name listens to: a pattern, and whole names. Nothing fits two of them.
+fn channels(name: str) -> (str, Vec<str>) {
+    let whole: Vec<str> = [
+        realm.online.link.wire.REQUESTS.clone(), realm.online.link.wire.ANSWERS.clone(),
+        realm.online.link.wire.answers(name), realm.online.link.wire.CHAT.clone(),
+    ]
+    ("${realm.online.link.wire.MESSAGES}*", move whole)
+}
+
+/// None if this server said it itself, if it is the answer for another one, and for everything that `linkwire` refuses.
+fn heard(name: str, channel: str, body: [u8]) -> Option<Heard> {
+    if channel == realm.online.link.wire.REQUESTS {
+        let request = realm.online.link.wire.read_request(body)?
+        if request.r#from != name { return .Some(.Request(move request)) }
+        return if request.id.is_empty() { .None } else { .Some(.Echo(request.id.clone())) }
+    }
+    if channel == realm.online.link.wire.CHAT {
+        let (room, value) = realm.online.link.wire.read_chat(body)?
+        return .Some(.Event(realm.online.link.wire.Message {
+            r#from: "", rooms: [move room], except: [], event: "chat:message", values: [move value],
+        }))
+    }
+    if channel.starts_with(realm.online.link.wire.ANSWERS) {
+        let (id, people) = realm.online.link.wire.read_people(body)?
+        return if id.starts_with(name) { .Some(.People(move id, move people)) } else { .None }
+    }
+    if !channel.starts_with(realm.online.link.wire.MESSAGES) { return .None }
+    let message = realm.online.link.wire.read_message(body)?
+    if message.r#from == name { .None } else { .Some(.Event(move message)) }
+}
+
+enum Work {
+    Give(realm.online.live.Input),
+    /// A body for a channel. Nobody waits until it has left.
+    Say(str, Vec<u8>),
+    /// The same for the question with this name. `counted` gets the number of listeners, by this time at the latest.
+    Ask { id: str, channel: str, body: Vec<u8>, until: u64 },
+    /// Another server's question, for `answer`.
+    Answer(realm.online.link.wire.Request),
+    /// Who of these players still belongs to this zone or guild? The answer goes to `members`.
+    Read(str, Vec<str>),
+    /// Which channels like this have a listener? The answer goes to `listening`.
+    Look(str),
+    /// For the log: a room was full, or its messages have waited too long.
+    Full,
+    Late,
+}
+
+/// The channel and the body for a server that has asked. False if people are missing, because it would be too long.
+fn answer(
+    hub: realm.online.live.Hub, move request: realm.online.link.wire.Request,
+) -> Option<(str, Vec<u8>, bool)> {
+    let r#from = move request.r#from
+    let to = realm.online.live.To.new(move request.rooms, move request.except)
+    let (body, whole): (Vec<u8>, bool) = match request.wish {
+        .Connections => {
+            let out: Vec<str> = []
+            for person in move hub.people(to) { out.push(person.id.clone()) }
+            (realm.online.link.wire.connections(request.id, move out), true)
+        }
+        .Rooms => (realm.online.link.wire.all_rooms(request.id, hub.rooms()), true)
+        .People => realm.online.link.wire.people(request.id, hub.people(to))
+        _ => return .None
+    }
+    .Some((realm.online.link.wire.answers(r#from), move body, whole))
+}
+
+@derive(Default)
+struct Numbers {
+    world: u64,
+    /// In the order in which they were found.
+    zones: Vec<(str, u64)>,
+}
+
+fn number(value: realm.json.Json) -> Option<u64> {
+    match value {
+        .Number(it) if it >= 0.0 && it <= CROWD => .Some(it.to_u64())
+        _ => .None
+    }
+}
+
+fn Numbers.at(me: Numbers, zone: str) -> u64 {
+    let found: Option<(str, u64)> = for (id, other) in me.zones { if id == zone { break .Some((id.clone(), other)) } } else { .None }
+    match found {
+        .Some((_, count)) => count
+        .None => 0
+    }
+}
+
+fn Numbers.add_zone(mut me: Numbers, zone: str, more: u64, shared: bool) {
+    if me.zones.find_index({ it => it.0 == zone }) is .Some(at) {
+        me.zones[at].1 = me.zones[at].1.saturating_add(more)
+    } else if !shared || me.zones.len() < ZONES { me.zones.push((zone.clone(), more)) }
+}
+
+/// One more connection.
+fn Numbers.count(mut me: Numbers, zone: Option<str>, shared: bool) {
+    me.world = me.world.saturating_add(1)
+    if zone is .Some(id) { me.add_zone(id, 1, shared) }
+}
+
+fn Numbers.add(mut me: Numbers, more: Numbers) {
+    me.world = me.world.saturating_add(more.world)
+    for (id, count) in more.zones { me.add_zone(id, count, true) }
+}
+
+/// Zero if they are the same.
+fn Numbers.distance(me: Numbers, other: Numbers) -> u64 {
+    let sum = realm.carry.abs_diff_u64(me.world, other.world)
+    for (id, count) in me.zones { sum = sum.saturating_add(realm.carry.abs_diff_u64(count, other.at(id))) }
+    for (id, count) in other.zones {
+        if (!std.slice.any(me.zones, { it => it.0 == id })) { sum = sum.saturating_add(count) }
+    }
+    sum
+}
+
+fn Numbers.of(people: [realm.online.link.wire.Person]) -> Numbers {
+    let numbers: Numbers = Numbers.default()
+    for person in people {
+        let found: Option<str> = for room in person.rooms {
+            if realm.online.live.chat.zone_of(room) is .Some(hit) { break .Some(move hit) }
+        } else { .None }
+        numbers.count(found, true)
+    }
+    numbers
+}
+
+fn Numbers.read(value: realm.json.Json, world: str, zones: str) -> Option<Numbers> {
+    let .Object(counts) = value.get(zones)? else { return .None }
+    if counts.len() > ZONES { return .None }
+    let numbers = Numbers { world: number(value.get(world)?)?, zones: [] }
+    for (id, count) in counts { numbers.add_zone(id.clone(), number(count)?, true) }
+    .Some(move numbers)
+}
+
+/// For the world and for the zones.
+fn Numbers.json(me: Numbers) -> (realm.json.Json, realm.json.Json) {
+    let zones: Vec<(str, realm.json.Json)> = [(id.clone(), .Number(count.to_f64())) for (id, count) in me.zones]
+    (.Number(me.world.to_f64()), .Object(move zones))
+}
+
+struct Waiting {
+    since: u64,
+    own: bool,
+    to: realm.online.live.To,
+    name: str,
+    values: Vec<realm.json.Json>,
+}
+
+@derive(Default)
+struct Room {
+    /// The oldest first.
+    waiting: std.VecDeque<Waiting>,
+    /// So many of them get the answers that are under way. Without any it is zero.
+    asked: u64,
+    failed: Option<u64>,
+    /// Who was there on other servers when these messages were asked about.
+    elsewhere: Vec<realm.online.link.wire.Person>,
+}
+
+// Only while no answer counts on the first ones.
+fn Room.forget(mut me: Room, now: u64) -> bool {
+    let some = false
+    while me.waiting.front() is .Some(it) && now.saturating_sub(it.since) >= PATIENCE {
+        let _ = me.waiting.pop_front()
+        some = true
+    }
+    some
+}
+
+/// Who is in this room on the other servers?
+struct Question {
+    room: str,
+    since: u64,
+    /// Everybody who listens answers once. This server listens too, and hears itself.
+    listeners: Option<u64>,
+    echo: bool,
+    answers: Vec<Vec<realm.online.link.wire.Person>>,
+}
+
+fn Question.came(me: Question) -> u64 { me.answers.len().saturating_add(if me.echo { 1 } else { 0 }) }
+
+fn Question.is_over(me: Question, now: u64) -> bool {
+    now.saturating_sub(me.since) >= WAIT || me.listeners is .Some(r#all) && me.came() >= r#all
+}
+
+/// Everybody had the time to answer. Zero listeners mean that Redis didn't say how many there are.
+fn Question.is_heard(me: Question) -> bool { me.echo && (me.listeners is .Some(r#all) && r#all > 0) }
+
+fn Question.is_complete(me: Question) -> bool { me.is_heard() && (me.listeners is .Some(r#all) && me.came() >= r#all) }
+
+/// The people of another server. Answers don't say who gives them, so at first a part has no name.
+struct Part { name: str, numbers: Numbers, since: u64 }
+
+struct Others {
+    name: Option<str>,
+    serial: u64,
+    rooms: realm.carry.TreeMap<str, Room>,
+    questions: realm.carry.TreeMap<str, Question>,
+    parts: Vec<Part>,
+    /// Even an idle server counts once after joining.
+    counted: bool,
+    /// When to look again who is there. None before this server listens.
+    look: Option<u64>,
+    /// A new connection counts nobody before this time, because the last count may have ended the one before.
+    rest: Option<u64>,
+    /// So many counts in a row have missed an answer.
+    missed: u32,
+    /// Everybody has to be told the online numbers, or only the own people if they are different now.
+    due: bool,
+    changed: bool,
+    /// Totals that may need correcting at the next step.
+    seen: Vec<Numbers>,
+    told: Numbers,
+    work: Vec<Work>,
+}
+
+/// The room, if it is the only one and the database has to be asked about its people.
+fn checked(to: realm.online.live.To) -> Option<str> {
+    let items: Vec<str> = [x.clone() for x in to.rooms.items]
+    let rooms = realm.carry.walk(move items)
+    match (rooms.next(), rooms.next()) {
+        (.Some(room), .None) if realm.online.live.chat.is_scoped(room) => .Some(room.clone())
+        _ => .None
+    }
+}
+
+fn Others.new(move name: Option<str>) -> Others {
+    Others {
+        name: move name, serial: 0, rooms: realm.carry.TreeMap.new(), questions: realm.carry.TreeMap.new(),
+        parts: [], counted: false, look: .None, rest: .None, missed: 0, due: false, changed: false, seen: [],
+        told: Numbers.default(), work: [],
+    }
+}
+
+// ---- Out
+fn Others.message(
+    r#from: str, move rooms: Vec<str>, event: str, move values: Vec<realm.json.Json>,
+) -> (str, Vec<u8>) {
+    realm.online.link.wire.message(realm.online.link.wire.Message {
+        r#from: r#from.clone(), rooms: move rooms, except: [], event: event.clone(), values: move values,
+    })
+}
+
+fn Others.request(
+    r#from: str, move rooms: Vec<str>, move wish: realm.online.link.wire.Wish,
+) -> (str, Vec<u8>) {
+    let body = realm.online.link.wire.request(realm.online.link.wire.Request {
+        r#from: r#from.clone(), id: "", rooms: move rooms, except: [], wish: move wish,
+    })
+    (realm.online.link.wire.REQUESTS.clone(), move body)
+}
+
+// An empty list would be for everybody.
+fn Others.say(mut me: Others, move rooms: Vec<str>, event: str, values: [realm.json.Json]) {
+    let .Some(r#from) = me.name else { return }
+    if rooms.is_empty() { return }
+    let (channel, body) = Others.message(r#from, move rooms, event, realm.carry.list(values))
+    me.work.push(.Say(move channel, move body))
+}
+
+fn Others.order(mut me: Others, move rooms: Vec<str>, move wish: realm.online.link.wire.Wish) {
+    let .Some(r#from) = me.name else { return }
+    if rooms.is_empty() { return }
+    let (channel, body) = Others.request(r#from, move rooms, move wish)
+    me.work.push(.Say(move channel, move body))
+}
+
+/// A worker needs the same two publications as the hub, before it can answer the request.
+fn Others.revocation(r#from: str, room: str, reason: str) -> [(str, Vec<u8>); 2] {
+    let rooms: Vec<str> = [room.clone()]
+    let notice = Others.message(r#from, rooms.clone(), "session:revoked", [.Object([("reason", .Text(reason.clone()))])])
+    [move notice, Others.request(r#from, move rooms, .End)]
+}
+
+/// What this server has saved, one after the other.
+fn Others.own(mut me: Others, now: u64, move input: realm.online.live.Input) {
+    match move input {
+        .Publish { to, name, values, members } => {
+            if me.name.is_some() && checked(to).is_none() {
+                let out = realm.carry.list(to.rooms.items)
+                me.say(move out, name, values)
+            }
+            me.place(now, true, .Publish { to: move to, name: move name, values: move values, members: move members })
+        }
+        .Revoke(room, reason) => {
+            if me.name is .Some(r#from) {
+                for (channel, body) in move Others.revocation(r#from, room, reason) { me.work.push(.Say(move channel, move body)) }
+            }
+            me.work.push(.Give(.Revoke(move room, move reason)))
+        }
+        other => me.work.push(.Give(move other))
+    }
+}
+
+// Goes out at once, or waits in its room.
+fn Others.place(mut me: Others, now: u64, own: bool, move input: realm.online.live.Input) {
+    let .Publish { to, name, values, members } = move input else { return }
+    // A socket list or a cache-only pin can follow an older room broadcast that still waits for a read.
+    // Keep its original recipients, but don't let it pass that broadcast.
+    let .Some(room) = match checked(to) {
+        .Some(x) => Option<str>.Some(move x)
+        .None => realm.carry.now<Option<str>>({ =>
+            if own || !(name is "chat:pinned" | "chat:message") { return .None }
+            let .Text(channel) = realm.carry.first(values)?.get("channelId")? else { return .None }
+            let room = "chat:$channel"
+            match me.rooms.get(room) {
+                .Some(r) => if !r.waiting.is_empty() { .Some(move room) } else { .None }
+                .None => .None
+            }
+        })
+    } else {
+        me.work.push(.Give(.Publish { to: move to, name: move name, values: move values, members: move members }))
+        return
+    }
+    let at = me.rooms.slot(move room, Room.default())
+    if me.rooms.vals[at].waiting.len() >= KEPT { me.work.push(.Full) } else {
+        me.rooms.vals[at].waiting.push_back(Waiting { since: now, own, to: move to, name: move name, values: move values })
+    }
+}
+
+// ---- In
+fn Others.heard(mut me: Others, now: u64, move heard: Heard) {
+    match move heard {
+        .Event(message) => {
+            let r#from = move message.r#from
+            if message.event == PRESENCE {
+                if realm.carry.first(message.values) is .Some(value) { me.numbers(now, move r#from, value) }
+                return
+            }
+            me.place(
+                now, false,
+                .Publish {
+                    to: realm.online.live.To.new(move message.rooms, move message.except), name: move message.event,
+                    values: move message.values, members: realm.carry.TreeMap.new(),
+                },
+            )
+        }
+        .Request(request) => {
+            let to = realm.online.live.To.new(request.rooms.clone(), request.except.clone())
+            let input: realm.online.live.Input = match request.wish {
+                .Join(rooms) => .Join(move to, rooms.clone())
+                .Leave(rooms) => .Leave(move to, rooms.clone())
+                .End => .End(move to)
+                _ => {
+                    me.work.push(.Answer(move request))
+                    return
+                }
+            }
+            me.work.push(.Give(move input))
+        }
+        .Echo(id) => if me.questions.spot(id) is .Some(at) { me.questions.vals[at].echo = true }
+        .People(id, people) => if me.questions.spot(id) is .Some(place) {
+            if me.questions.vals[place].answers.len() < SERVERS {
+                me.questions.vals[place].answers.push(move people)
+            }
+        }
+    }
+}
+
+// ---- The rooms of zones and guilds
+
+/// A local message still needs a reply from another server or a membership read.
+fn Others.pending(me: Others) -> bool { std.slice.any(me.rooms.vals, { room => own(room.waiting) }) }
+
+fn Others.question(mut me: Others, now: u64, room: str) {
+    let .Some(r#from) = me.name.clone() else { return }
+    me.serial = me.serial.wrapping_add(1)
+    let id = "${r#from}-${me.serial}"
+    let body = realm.online.link.wire.request(realm.online.link.wire.Request {
+        r#from: move r#from, id: id.clone(), rooms: [room.clone()], except: [], wish: .People,
+    })
+    let question = Question { room: room.clone(), since: now, listeners: .None, echo: false, answers: [] }
+    let _ = me.questions.insert(id.clone(), move question)
+    me.work.push(.Ask {
+        id: move id, channel: realm.online.link.wire.REQUESTS.clone(), body: move body,
+        until: now.saturating_add(WAIT),
+    })
+}
+
+/// How many have heard this question. None if Redis has no answer, and then nobody is waited for.
+fn Others.counted(mut me: Others, id: str, listeners: Option<u64>) {
+    if me.questions.spot(id) is .Some(at) { me.questions.vals[at].listeners = .Some(listeners ?? 0) }
+}
+
+fn Others.read(
+    mut me: Others, now: u64, hub: realm.online.live.Hub, move name: str,
+    move elsewhere: Vec<realm.online.link.wire.Person>,
+) {
+    let players = hub.players(name)
+    for person in elsewhere { if !person.player.is_empty() { players.push(person.player.clone()) } }
+    players.sort_unstable()
+    players.dedup()
+    if me.rooms.spot(name) is .Some(at) { me.rooms.vals[at].elsewhere = move elsewhere }
+    // Nobody has to be asked about.
+    if players.is_empty() {
+        let _ = me.members(now, name, .Some(realm.carry.TreeMap.new()))
+    } else {
+        me.work.push(.Read(move name, move players))
+    }
+}
+
+/// Everybody who was asked about, or None if the database has no answer. Then the messages wait for the next one.
+/// Only the first failure in a row is worth a line in the log, and returns true.
+fn Others.members(
+    mut me: Others, now: u64, name: str, move members: Option<realm.carry.TreeMap<str, bool>>,
+) -> bool {
+    let .Some(at) = me.rooms.spot(name) else { return false }
+    let asked = std.mem.take(mut me.rooms.vals[at].asked)
+    let elsewhere = std.mem.take(mut me.rooms.vals[at].elsewhere)
+    let .Some(members) = move members else {
+        let first = me.rooms.vals[at].failed.is_none()
+        me.rooms.vals[at].failed = .Some(now)
+        return first
+    }
+    me.rooms.vals[at].failed = .None
+    let batch: Vec<Waiting> = []
+    while batch.len() < asked {
+        let .Some(waiting) = me.rooms.vals[at].waiting.pop_front() else { break }
+        batch.push(move waiting)
+    }
+    let there: Vec<str> = []
+    let gone: Vec<str> = []
+    for person in elsewhere {
+        match members.get(person.player) {
+            .Some(true) => there.push(person.id.clone())
+            .Some(false) => gone.push(person.id.clone())
+            .None => ()
+        }
+    }
+    me.order(move gone, .Leave([name.clone()]))
+    for x in move batch {
+        let own = x.own
+        if own { me.name_everybody(there, x.name, x.values) }
+        me.work.push(.Give(.Publish { to: move x.to, name: move x.name, values: move x.values, members: members.clone() }))
+    }
+    false
+}
+
+fn Others.name_everybody(mut me: Others, there: [str], event: str, values: [realm.json.Json]) {
+    for i in 0..(there.len() + NAMED - 1) / NAMED {
+        let some = there[i * NAMED..std.num.min(i * NAMED + NAMED, there.len())]
+        me.say(realm.carry.list(some), event, values)
+    }
+    // A note is also for those who come later. This is no room of anybody, so it reaches only the servers.
+    if there.is_empty() && event == "chat:pinned" {
+        if (match realm.carry.first(values) {
+            .Some(value) => match value.get("channelId") {
+                .Some(x) => Option<realm.json.Json>.Some(x.to_owned())
+                .None => Option<realm.json.Json>.None
+            }
+            .None => Option<realm.json.Json>.None
+        }) is .Some(.Text(channel)) { me.say([channel.clone()], event, values) }
+    }
+}
+
+// Asks for every room where something waits and no answer is under way.
+fn Others.ask(mut me: Others, now: u64, hub: realm.online.live.Hub) {
+    let questions: Vec<str> = []
+    let reads: Vec<str> = []
+    for i in 0..me.rooms.keys.len() {
+        let name = me.rooms.keys[i]
+        if me.rooms.vals[i].asked > 0 { continue }
+        if me.rooms.vals[i].forget(now) { me.work.push(.Late) }
+        if me.rooms.vals[i].waiting.is_empty() || me.rooms.vals[i].failed is .Some(at) && now.saturating_sub(at) < PAUSE {
+            continue
+        }
+        me.rooms.vals[i].asked = me.rooms.vals[i].waiting.len()
+        // What came from outside is only for the people of this server.
+        let is_ours = own(me.rooms.vals[i].waiting)
+        if is_ours && me.name.is_some() { questions.push(name.clone()) } else { reads.push(name.clone()) }
+    }
+    for name in move questions { me.question(now, name) }
+    for name in move reads { me.read(now, hub, move name, []) }
+    me.rooms.retain({ _, room => !room.waiting.is_empty() })
+}
+
+// ---- Who is online
+
+/// The numbers of this server have changed.
+fn Others.due(mut me: Others) { me.due = true }
+
+fn Others.numbers(mut me: Others, now: u64, move r#from: str, value: realm.json.Json) {
+    if value.get("ownWorldOnline").is_some() {
+        if Numbers.read(value, "ownWorldOnline", "ownZoneOnline") is .Some(numbers) {
+            // Two websites can announce their changes at once. Correct a stale sum once.
+            // An answer with the same contribution must never start another exchange.
+            if me.learn(now, move r#from, numbers.clone()) && me.seen.len() < SERVERS {
+                if Numbers.read(value, "worldOnline", "zoneOnline") is .Some(total) { me.seen.push(total.clone()) }
+            }
+        }
+    } else if Numbers.read(value, "worldOnline", "zoneOnline") is .Some(numbers) {
+        // An original has told everybody nothing but its own part.
+        if me.seen.len() < SERVERS { me.seen.push(numbers.clone()) }
+        let _ = me.learn(now, move r#from, numbers.clone())
+    }
+}
+
+// The first time it is most likely the part without a name that is nearest.
+fn Others.learn(mut me: Others, now: u64, move name: str, move numbers: Numbers) -> bool {
+    me.changed = true
+    let new = Part { name: move name, numbers: move numbers, since: now }
+    let known = std.slice.find_index(me.parts, { part => part.name == new.name })
+    if (match known {
+        .Some(x) => Option<u64>.Some(x)
+        .None => {
+            let items: Vec<(u64, Part)> = []
+            for k in 0..me.parts.len() {
+                let part = me.parts[k]
+                if part.name.is_empty() { items.push((k, me.parts[k].clone())) }
+            }
+            match (realm.carry.min_by_key(items, { it => it.1.numbers.distance(new.numbers) })) {
+                .Some(item) => {
+                    let i = item.0
+                    Option<u64>.Some(i)
+                }
+                .None => Option<u64>.None
+            }
+        }
+    }) is .Some(i) {
+        let changed = me.parts[i].numbers.distance(new.numbers) > 0
+        me.parts[i] = move new
+        return changed
+    }
+    if me.parts.len() >= SERVERS { return false }
+    let changed = new.numbers.world > 0 || !new.numbers.zones.is_empty()
+    me.parts.push(move new)
+    changed
+}
+
+/// The connection that listens is there again. What was said before is lost.
+fn Others.joined(mut me: Others, now: u64) {
+    me.counted = false
+    me.look = .Some(match me.rest {
+        .Some(at) => std.num.max(now, at)
+        .None => now
+    })
+}
+
+fn Others.look(mut me: Others, now: u64, hub: realm.online.live.Hub) {
+    if !(me.look is .Some(at) && at <= now) { return }
+    // As long as nobody is online, nobody sees the numbers, and none can be wrong.
+    let nobody = std.slice.all(me.parts, { part => part.numbers.world == 0 }) && hub.numbers().world == 0
+    if nobody && me.counted { return }
+    me.look = .Some(now.saturating_add(LOOK))
+    me.work.push(.Look("${realm.online.link.wire.ANSWERS}?*"))
+}
+
+/// The channels for answers to a single server. Everybody who is there has one. None if Redis has no answer.
+fn Others.listening(mut me: Others, now: u64, move channels: Option<Vec<str>>) {
+    if channels.is_none() && !me.counted { me.look = .Some(now.saturating_add(2_000)) }
+    let (.Some(name), .Some(servers)) = (me.name.clone(), move channels) else { return }
+    // Without this server among them it doesn't hear the others at the moment, and `joined` comes later.
+    if !servers.contains(realm.online.link.wire.answers(name)) { return }
+    // A publish can be lost and a whole server can come and go between two identical lists.
+    if me.counted && servers.len() == 1 && me.parts.is_empty() { return }
+    me.rest = .Some(now.saturating_add(REST))
+    me.question(now, realm.online.live.chat.WORLD)
+}
+
+// All parts are counted again, even if nobody seems to have come or gone.
+fn Others.recount(mut me: Others, move question: Question) {
+    if question.is_complete() {
+        me.counted = true
+        me.missed = 0
+        me.rest = .Some(question.since.saturating_add(LOOK))
+    } else {
+        me.counted = false
+        if question.is_heard() { me.missed = me.missed.saturating_add(1) }
+        if question.is_heard() && me.missed >= TRIES {
+            // Whoever is silent for so long may never answer. Without this the people of a server that is gone would stay as well.
+            me.look = .Some(question.since.saturating_add(REST))
+        } else if !me.parts.is_empty() || question.answers.is_empty() {
+            // Nobody knows whose answer is missing, so what is known counts until then. Without that, some are better than none.
+            return
+        }
+    }
+    let before = std.mem.take(mut me.parts)
+    for people in question.answers {
+        me.parts.push(Part { name: "", numbers: Numbers.of(people), since: question.since })
+    }
+    // Whoever said nothing meanwhile and has not changed keeps its name. Newer reports get the nearest of the rest below.
+    if me.counted {
+        for old in before {
+            if old.name.is_empty() || old.since >= question.since { continue }
+            if me.parts.find_index({ p => p.name.is_empty() && p.numbers.world == old.numbers.world && p.numbers.distance(old.numbers) == 0 }) is .Some(at) {
+                me.parts[at].name = old.name.clone()
+            }
+        }
+    }
+    // Whoever has told its numbers in the meantime knows them better.
+    for x in move before {
+        let since = x.since
+        if since >= question.since && !x.name.is_empty() {
+            let _ = me.learn(since, move x.name, move x.numbers)
+        }
+    }
+    me.changed = true
+    if me.seen.len() < SERVERS { me.seen.push(me.told.clone()) }
+}
+
+fn Others.tell(mut me: Others, hub: realm.online.live.Hub) {
+    if !me.due && !me.changed { return }
+    let own = hub.numbers()
+    let sum = own.clone()
+    for part in me.parts { sum.add(part.numbers) }
+    let everybody = std.mem.take(mut me.due) || std.slice.any(me.seen, { seen => seen.distance(sum) > 0 })
+    me.seen.clear()
+    me.changed = false
+    if !everybody && sum.distance(me.told) == 0 { return }
+    let (world, zones) = sum.json()
+    me.told = move sum
+    if everybody {
+        let (own_world, own_zones) = own.json()
+        me.say([realm.online.live.chat.WORLD.clone()], PRESENCE, [.Object([
+            ("worldOnline", world.clone()), ("zoneOnline", zones.clone()), ("ownWorldOnline", own_world),
+            ("ownZoneOnline", own_zones),
+        ])])
+    }
+    // The own people need only the sum, in the words of the original.
+    me.work.push(.Give(.Publish {
+        to: realm.online.live.To.room(realm.online.live.chat.WORLD), name: PRESENCE.clone(),
+        values: [.Object([("worldOnline", world), ("zoneOnline", zones)])], members: realm.carry.TreeMap.new(),
+    }))
+}
+
+// ----
+
+/// Everything that is to be done now. Call it after whatever has come, and at least every 200 ms.
+fn Others.step(mut me: Others, now: u64, hub: realm.online.live.Hub) -> Vec<Work> {
+    let over: Vec<str> = []
+    for i in 0..me.questions.keys.len() {
+        let id = me.questions.keys[i]
+        let question = me.questions.vals[i]
+        if question.is_over(now) { over.push(id.clone()) }
+    }
+    for id in move over {
+        let .Some(question) = me.questions.remove(id) else { continue }
+        if question.room == realm.online.live.chat.WORLD { me.recount(move question) } else {
+            let out: Vec<realm.online.link.wire.Person> = []
+            for x in move question.answers { for it in move x { out.push(move it) } }
+            me.read(now, hub, move question.room, move out)
+        }
+    }
+    me.ask(now, hub)
+    me.look(now, hub)
+    me.tell(hub)
+    std.mem.take(mut me.work)
+}
+
+// By hand, from tools/carry/by_hand.
+
+/// Whether one of these comes from this server itself.
+fn own(waiting: std.VecDeque<Waiting>) -> bool {
+    for i in 0..waiting.len() {
+        if waiting.get(i) is .Some(it) && it.own { return true }
+    }
+    false
+}

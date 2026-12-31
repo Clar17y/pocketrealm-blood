@@ -1,0 +1,81 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.news.activity
+
+@derive(Eq)
+struct NpcReaction { activity_id: str, event_type: str, line: str }
+
+// Apply the eight-page cap *before* filtering out old reactions. A single statement
+// keeps the window stable even when another player posts during the lookup.
+const CANDIDATES: str = "SELECT a.id,a.event_type,a.scope,a.zone_id,a.actor_player_id,\n    a.actor_username,a.subject_name,a.subject_rarity,a.message,a.metadata->>'skillType'\n    FROM (SELECT id,event_type,scope,zone_id,actor_player_id,actor_username,subject_name,\n        subject_rarity,message,metadata,created_at FROM chat_activities\n        WHERE created_at>=TIMESTAMP 'epoch'+$1::bigint*INTERVAL '1 ms'\n        AND expires_at>=TIMESTAMP 'epoch'+$2::bigint*INTERVAL '1 ms'\n        ORDER BY created_at DESC,id DESC LIMIT $3::bigint) a\n    WHERE NOT EXISTS (SELECT 1 FROM player_npc_activity_reactions r\n        WHERE r.player_id=$4 AND r.npc_key=$5 AND r.activity_id=a.id)\n    ORDER BY a.created_at DESC,a.id DESC"
+
+const INSERT_NPC_REACTION: str = "INSERT INTO player_npc_activity_reactions (player_id, npc_key, activity_id, reacted_at) VALUES ($1::text, $2::text, $3::text, (TIMESTAMP 'epoch' + ($4::bigint / 86400000) * INTERVAL '1 day' + ($4::bigint % 86400000) * INTERVAL '1 ms')) ON CONFLICT (player_id, npc_key, activity_id) DO NOTHING RETURNING activity_id"
+
+/// `apps/api/src/services/chatActivityService.ts:296`
+fn get_npc_activity_reaction(
+    mut tx: realm.works.Tx, player_id: str, npc_key: str,
+) -> Option<NpcReaction> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let now = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
+    let since = realm.carry.u64_to_i64(tx.now.saturating_sub(realm.shared.news.pure.NPC_REACTION_LOOKBACK_MS)) ?? fail .BadRow
+    let limit = realm.shared.news.pure.NPC_REACTION_MAX_PAGES.to_i64().saturating_mul(realm.shared.news.pure.NPC_REACTION_PAGE_SIZE)
+    for row in (tx.ask(
+        CANDIDATES,
+        [.Some("$since"), .Some("$now"), .Some("$limit"), .Some(player_id.clone()), .Some(npc_key.clone())],
+    )?).list {
+        let event_type = ({
+            let column: u64 = 1
+            realm.rows.common.text(row, column)?
+        }) ?? fail .BadRow
+        let r#scope = ({
+            let column: u64 = 2
+            realm.rows.common.text(row, column)?
+        }) ?? fail .BadRow
+        if !realm.shared.news.pure.is_activity_event_type(event_type) || !realm.shared.news.pure.is_activity_scope(r#scope) {
+            continue
+        }
+        if (r#scope == "zone" && ({
+            let column: u64 = 3
+            realm.rows.common.text(row, column)?
+        }).is_none()) { continue }
+        let rel = realm.shared.news.pure.npc_relevance(npc_key, event_type, {
+            let column: u64 = 9
+            realm.rows.common.text(row, column)?
+        })
+        if (!rel.relevant || rel.prefer_own && ({
+            let column: u64 = 4
+            realm.rows.common.text(row, column)?
+        }) != .Some(player_id.clone())) { continue }
+        let message = ({
+            let column: u64 = 8
+            realm.rows.common.text(row, column)?
+        }) ?? fail .BadRow
+        let .Some(line) = realm.shared.news.pure.npc_reaction_line(
+            npc_key, event_type,
+            {
+                let column: u64 = 5
+                realm.rows.common.text(row, column)?
+            },
+            {
+                let column: u64 = 6
+                realm.rows.common.text(row, column)?
+            },
+            {
+                let column: u64 = 7
+                realm.rows.common.text(row, column)?
+            },
+            message,
+        ) else { continue }
+        if line.is_empty() { continue }
+        let id = ({
+            let column: u64 = 0
+            realm.rows.common.text(row, column)?
+        }) ?? fail .BadRow
+        let inserted = tx.ask(
+            INSERT_NPC_REACTION,
+            [.Some(player_id.clone()), .Some(npc_key.clone()), .Some(id.clone()), .Some("$now")],
+        )?
+        if !inserted.is_empty() {
+            return .Some(NpcReaction { activity_id: move id, event_type: move event_type, line: move line })
+        }
+    }
+    .None
+}

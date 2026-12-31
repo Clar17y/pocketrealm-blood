@@ -1,0 +1,565 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.world.explore
+
+struct Request {
+    zone: str,
+    turns: f64,
+    tier: Option<f64>,
+    tracking: Option<str>,
+    prospect: Option<str>,
+}
+
+struct Exit { id: str, name: str, threshold: f64 }
+
+struct Find { turn: u32, template: str, kind: str, capacity: i32, size: str }
+
+@derive(Default)
+struct Discoveries {
+    events: Vec<realm.json.Json>,
+    nodes: Vec<Find>,
+    sites: Vec<realm.parts.world.site.Site>,
+    caches: Vec<realm.parts.world.cache.Cache>,
+    found_exit: bool,
+}
+
+struct Area {
+    zone: realm.rows.items.zones.Zone,
+    progress: realm.shared.ground.Exploration,
+    tiers: Vec<(u32, f64)>,
+    max: u32,
+    tier: u32,
+    tracking: Option<str>,
+    paused: Option<realm.json.Json>,
+    families: Vec<realm.parts.world.site.Family>,
+    nodes: Vec<(realm.rows.world.resource_nodes.ResourceNode, f64)>,
+    exits: Vec<Exit>,
+    here: Vec<realm.shared.events.Event>,
+    global: Vec<realm.shared.events.Event>,
+}
+
+fn bias(family: str, tracking: Option<str>) -> f64 {
+    match tracking {
+        .None => 1.0
+        .Some(id) if id == family => 4.0
+        .Some(_) => 0.35
+    }
+}
+
+fn apply_spawns(
+    mut families: [realm.parts.world.site.Family], here: [realm.shared.events.Event],
+    global: [realm.shared.events.Event],
+) -> f64 fails { realm.works.Fault } {
+    let rates = realm.shared.events.manage.spawn_rate_modifiers(here, global)?
+    let original: f64 = 0.0
+    let adjusted: f64 = 0.0
+    for family in mut families {
+        let targeted = rates.by_family.get(family.id).cloned() ?? 1.0
+        family.adjusted = family.weight * targeted * rates.global
+        original += family.weight
+        adjusted += family.adjusted
+    }
+    if original > 0.0 { adjusted / original } else { 1.0 }
+}
+
+fn prospect(
+    mut nodes: [(realm.rows.world.resource_nodes.ResourceNode, f64)], id: str, level: i32, required: i32,
+) {
+    let n = nodes.len()
+    let (base, limit): (f64, f64) = if n == 2 { (0.65, 0.85) } else { (0.5, 0.8) }
+    let progress = std.num.clamp(level.saturating_sub(required), 0, 10).to_f64() / 10.0
+    let fraction: f64 = if n <= 1 { 1.0 } else { base + (limit - base) * progress }
+    let others: f64 = if n <= 1 { 0.0 } else {
+        (1.0 - fraction) / n.saturating_sub(1).to_f64()
+    }
+    for (node, weight) in mut nodes { weight = if node.id == id { fraction } else { others } }
+}
+
+fn tape(
+    mut rng: realm.works.Draw, turns: u32, guided: bool, spawn: f64, prospect: bool, champion: bool,
+    exit: f64, percent: f64,
+) -> Vec<u32> fails { realm.works.Fault } {
+    if turns > 2500 || !spawn.is_finite() { fail .BadRow }
+    let masks: Vec<u32> = Vec.filled(turns.to_u64(), 0)
+    if guided {
+        let at: u64 = 49
+        if !(at < masks.len()) { fail .BadRow }
+        masks[at] = 1
+        return masks
+    }
+    let cursor = rng.x
+    let draws: Vec<f64> = []
+    for x in 0..turns.saturating_mul(6) {
+        cursor = realm.wilds.next(cursor)
+        draws.push(realm.wilds.draw(cursor))
+    }
+    if draws.len() / 6 < masks.len() { fail .BadRow }
+    let (site, node): (f64, f64) = if prospect { (1.0 / 3.0, 3.0) } else { (1.0, 1.0) }
+    let end = realm.traversal.simulate(
+        spawn, site, node, if champion { 1 } else { 0 }, realm.land.champion_cache(), exit, percent, draws,
+        mut masks,
+    )
+    for it in 0..end.used { let _ = rng.unit() }
+    masks
+}
+
+fn Area.track(mut me: Area, id: str) {
+    let found: Option<view realm.parts.world.site.Family> = for f in me.families { if f.id == id { break .Some(f) } } else { .None }
+    let .Some(f) = found else { return }
+    let best: Option<u32> = .None
+    for m in f.members {
+        if m.tier <= me.tier && m.role is "trash" | "elite" | "mini_boss" | "boss" {
+            if best is .Some(b) && !(m.tier >= b) { continue }
+            best = .Some(m.tier)
+        }
+    }
+    let .Some(tier) = best else { return }
+    me.tracking = .Some(id.clone())
+    if tier < me.tier {
+        let label: str = match tier {
+            1 => "Outskirts"
+            2 => "Interior"
+            3 => "Depths"
+            4 => "Apex"
+            _ => "Tier $tier"
+        }
+        let reason = "Tracking ${f.name} uses $label enemies here, so zone exploration progress is paused."
+        me.paused = .Some(.Object([
+            ("requestedTier", .Number(me.tier.to_f64())), ("effectiveTier", .Number(tier.to_f64())),
+            ("reason", .Text(move reason)),
+        ]))
+        me.tier = tier
+    }
+}
+
+fn Area.site(
+    me: Area, mut rng: realm.works.Draw, turn: u32, mut found: Discoveries,
+) fails { realm.works.Fault } {
+    let pool: Vec<realm.parts.world.site.Family> = []
+    for f in me.families {
+        if (std.slice.any(f.members, { m => m.tier <= me.tier })) { pool.push(f.clone()) }
+    }
+    let tracking: Option<str> = match me.tracking {
+        .Some(id) => if (std.slice.any(pool, { f => f.id == id })) { .Some(id.clone()) } else { .None }
+        .None => .None
+    }
+    let .Some(i) = realm.parts.world.site.pick(mut rng, pool, { f => f.adjusted * bias(f.id, tracking) }) else { return }
+    let family = (pool.get_view(i) ?? fail .BadRow).to_owned()
+    let result = family.build(mut rng, me.tier, me.tiers, turn)?
+    if result.is_none() && tracking == .Some(family.id.clone()) {
+        pool.retain({ f => f.id != family.id })
+        let .Some(i) = realm.parts.world.site.pick(mut rng, pool, { f => f.adjusted }) else { return }
+        family = (pool.get_view(i) ?? fail .BadRow).to_owned()
+        result = family.build(mut rng, me.tier, me.tiers, turn)?
+    }
+    let .Some(site) = move result else { return }
+    let badges = (realm.shared.events.effects(me.here, me.global, .Some(family.id.clone()), .None)?).badges.clone()
+    let message = "You stumbled into a ${site.name} (${site.mobs.len()} mobs inside)."
+    let details: realm.json.Json = .Object([
+        ("mobFamilyId", .Text(family.id.clone())), ("mobFamilyName", .Text(family.name.clone())),
+        ("siteName", .Text(site.name.clone())), ("size", .Text(site.size.clone())),
+        ("totalMobs", .Number(site.mobs.len().to_f64())), ("eventModifiers", .List(move badges)),
+    ])
+    found.events.push(.Object([
+        ("turn", .Number(turn.to_f64())), ("type", .Text("encounter_site")),
+        ("description", .Text(move message)), ("details", details),
+    ]))
+    found.sites.push(move site)
+}
+
+fn Area.node(
+    me: Area, mut rng: realm.works.Draw, turn: u32, mut found: Discoveries,
+) fails { realm.works.Fault } {
+    let .Some(i) = realm.parts.world.site.pick(mut rng, me.nodes, { pair => pair.1 }) else { return }
+    let node = (me.nodes.get_view(i) ?? fail .BadRow).0
+    let width = node.max_capacity.to_f64() - node.min_capacity.to_f64() + 1.0
+    let capacity = ((rng.unit() * width).floor() + node.min_capacity.to_f64()).to_i32()
+    let size = realm.parts.world.gathering.size(capacity, node.max_capacity)
+    let kind = node.resource_type.replace("_", " ")
+    let message = "You discovered a $size $kind node ($capacity capacity)."
+    let details: realm.json.Json = .Object([
+        ("resourceNodeId", .Text(node.id.clone())), ("resourceType", .Text(node.resource_type.clone())),
+        ("sizeName", .Text(size.clone())), ("capacity", .Number(capacity.to_f64())),
+    ])
+    found.events.push(.Object([
+        ("turn", .Number(turn.to_f64())), ("type", .Text("resource_node")),
+        ("description", .Text(move message)), ("details", details),
+    ]))
+    found.nodes.push(Find { turn, template: node.id.clone(), kind: node.resource_type.clone(), capacity, size: size.clone() })
+}
+
+fn Discoveries.persist(
+    me: Discoveries, mut tx: realm.works.Tx, player: str, zone: str,
+) -> (Vec<realm.json.Json>, Vec<realm.json.Json>)
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let nodes: Vec<realm.json.Json> = []
+    for n in me.nodes {
+        let row = realm.rows.common.create(
+            realm.rows.world.player_resource_nodes.PlayerResourceNode {
+                player_id: player.clone(), resource_node_id: n.template.clone(), remaining_capacity: n.capacity,
+                ..realm.rows.world.player_resource_nodes.PlayerResourceNode.default(),
+            },
+            mut tx, [],
+        )?
+        nodes.push(.Object([
+            ("turnOccurred", .Number(n.turn.to_f64())), ("playerNodeId", .Text(move row.id)),
+            ("resourceNodeId", .Text(n.template.clone())), ("resourceType", .Text(n.kind.clone())),
+            ("capacity", .Number(n.capacity.to_f64())), ("sizeName", .Text(n.size.clone())),
+        ]))
+    }
+    let sites: Vec<realm.json.Json> = []
+    for s in me.sites {
+        let best: Option<i32> = .None
+        for m in s.mobs {
+            if best is .Some(b) && !(m.room >= b) { continue }
+            best = .Some(m.room)
+        }
+        let rooms = best ?? 1
+        let row = realm.rows.common.create(
+            realm.rows.world.encounter_sites.EncounterSite {
+                player_id: player.clone(), zone_id: zone.clone(), mob_family_id: s.family.clone(), name: s.name.clone(),
+                size: s.size.clone(), total_rooms: rooms,
+                mobs: realm.parts.encode(realm.shared.ground.serialize(s.mobs)),
+                ..realm.rows.world.encounter_sites.EncounterSite.default(),
+            },
+            mut tx, ["total_rooms"],
+        )?
+        sites.push(.Object([
+            ("turnOccurred", .Number(s.turn.to_f64())), ("encounterSiteId", .Text(move row.id)),
+            ("mobFamilyId", .Text(s.family.clone())), ("siteName", .Text(s.name.clone())),
+            ("size", .Text(s.size.clone())), ("totalMobs", .Number(s.mobs.len().to_f64())),
+            ("discoveredAt", .Text(realm.online.turns.iso(tx.now))),
+        ]))
+    }
+    (move nodes, move sites)
+}
+
+fn realm.parts.world.World.explore(
+    me: realm.parts.world.World, mut tx: realm.works.Tx, req: Request, mut dues: realm.shared.settle.Dues,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } { me.available(mut tx, { mut tx => try { me.start(mut tx, req, mut dues)? } })? }
+
+fn realm.parts.world.World.start(
+    me: realm.parts.world.World, mut tx: realm.works.Tx, req: Request, mut dues: realm.shared.settle.Dues,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let player = me.player
+    let .Some(hp) = realm.shared.pools.hp(mut tx, player)? else { return me.error(404, "NOT_FOUND", "Player not found") }
+    if hp.recovering { return me.error(400, "IS_RECOVERING", "Cannot perform action while recovering") }
+    if realm.shared.bag.assert_not_over_encumbered(mut tx, player)? is .Err(error) {
+        return realm.parts.refused(error, me.request)
+    }
+    if hp.current == 0 {
+        return me.error(400, "NO_HP", "Cannot explore with 0 HP. Rest before exploring.")
+    }
+    let data = tx.ask("SELECT current_zone_id,tutorial_step FROM players WHERE id=$1::text", [.Some(player.clone())])?
+    let row = data.get(0) ?? fail .BadRow
+    if realm.rows.common.text(row, 0)? != .Some(req.zone.clone()) {
+        return me.error(403, "WRONG_ZONE", "You must be in this zone to perform this action")
+    }
+    if req.turns < 100.0 { return me.error(400, "INVALID_TURNS", "Minimum exploration is 100 turns") }
+    if req.turns > 2500.0 { return me.error(400, "INVALID_TURNS", "Maximum exploration is 2500 turns") }
+    let guided = realm.parts.world.integer(row, 1)? == 6
+    let .Some(zone) = realm.shared.ground.zone(mut tx, .Id(req.zone.clone()))? else { return me.error(404, "NOT_FOUND", "Zone not found") }
+    if zone.zone_type == "town" {
+        return me.error(400, "TOWN_ZONE", "Cannot explore in towns. Travel to a wild zone first.")
+    }
+    let families = realm.parts.world.site.load(mut tx, req.zone)?
+    let sql = "${realm.rows.world.resource_nodes.TABLE.select()} WHERE zone_id=$1::text"
+    let nodes: Vec<(realm.rows.world.resource_nodes.ResourceNode, f64)> = []
+    for row in (tx.ask(sql, [.Some(req.zone.clone())])?).list {
+        let node = realm.rows.world.resource_nodes.ResourceNode.read(row)?
+        let weight = node.discovery_weight.to_f64()
+        nodes.push((move node, weight))
+    }
+    let prepared = realm.shared.fighters.prepare(mut tx, player, .None, hp.max)?
+    // Preparation can create skill allocations. The original keeps them even when a later check refuses.
+    let buffs = realm.shared.growth.combat_buffs(mut tx, player)?
+    let progress = realm.shared.ground.exploration(mut tx, player, req.zone)?
+    let tiers = realm.parts.world.site.tiers(zone)?
+    let unlocked: Vec<u32> = [p.0 for p in tiers if progress.percent >= p.1]
+    let max = realm.carry.last(unlocked).cloned() ?? 0
+    let tier = req.tier ?? max.to_f64()
+    if (req.tier.is_some() && !std.slice.any(unlocked, { n => n.to_f64() == tier })) {
+        let label = realm.parts.encode(.Number(tier))
+        return {
+            let answer = me.error(400, "INVALID_TIER", "Tier $label is not unlocked. Max unlocked: $max")
+            answer.save_refusal = true
+            answer
+        }
+    }
+    let area = Area {
+        zone: move zone, progress: move progress, tiers: move tiers, max, tier: tier.to_u32(), tracking: .None,
+        paused: .None, families: move families, nodes: move nodes, exits: [], here: [], global: [],
+    }
+    if (match req.tracking {
+        .Some(x) => if !guided { Option<str>.Some(x.clone()) } else { Option<str>.None }
+        .None => Option<str>.None
+    }) is .Some(id) {
+        let kills = tx.ask(
+            "SELECT 1 FROM player_bestiary b JOIN mob_family_members f ON f.mob_template_id=b.mob_template_id\n                JOIN mob_templates m ON m.id=b.mob_template_id WHERE b.player_id=$1::text AND b.kills>0 AND m.zone_id=$2::text\n                AND f.mob_family_id=$3::text LIMIT 1",
+            [.Some(player.clone()), .Some(req.zone.clone()), .Some(id.clone())],
+        )?
+        if kills.is_empty() {
+            return {
+                let answer = me.error(400, "INVALID_TRACKING_FAMILY", "That mob family is not unlocked for tracking in this zone.")
+                answer.save_refusal = true
+                answer
+            }
+        }
+        area.track(id)
+    }
+    let target: Option<str> = match req.prospect {
+        .Some(it) => if !guided { .Some(it.clone()) } else { .None }
+        .None => .None
+    }
+    if target is .Some(id) {
+        let hit: Option<(realm.rows.world.resource_nodes.ResourceNode, f64)> = for p in area.nodes { if p.0.id == id { break .Some(p.clone()) } } else { .None }
+        let .Some((node, _)) = hit else {
+            return {
+                let answer = me.error(400, "INVALID_PROSPECTING_RESOURCE", "That resource cannot be prospected in this zone.")
+                answer.save_refusal = true
+                answer
+            }
+        }
+        let level = realm.shared.growth.skill_level(mut tx, player, realm.parts.world.zones.gathering_skill(node.skill_required))?
+        let required = node.level_required
+        prospect(mut area.nodes, id, level, required)
+    }
+    let exits = tx.ask(
+        "SELECT z.id,z.name,c.exploration_threshold FROM zone_connections c JOIN zones z ON z.id=c.to_zone_id\n            WHERE c.from_zone_id=$2::text AND NOT EXISTS\n            (SELECT 1 FROM player_zone_discoveries d WHERE d.zone_id=c.to_zone_id AND d.player_id=$1::text)",
+        [.Some(player.clone()), .Some(req.zone.clone())],
+    )?
+    for r in exits.list {
+        area.exits.push(Exit {
+            id: realm.parts.world.string(r, 0)?, name: realm.parts.world.string(r, 1)?,
+            threshold: realm.rows.common.real(r, 2)? ?? 0.0,
+        })
+    }
+    let done: realm.works.Done = realm.works.Done.default()
+    realm.parts.world.scheduler.catch_up(mut tx, mut done)?
+    area.here = realm.shared.events.active(mut tx, .Some(req.zone.clone()))?
+    area.global = realm.shared.events.active(mut tx, .None)?
+    let gross: u32 = if guided { 100 } else { req.turns.to_u32() }
+    let spend: realm.json.Json = match me.spend(mut tx, gross)? {
+        .Ok(value) => value
+        .Err(refusal) => {
+            let refusal = move refusal
+            refusal.live = move done.live
+            return {
+                let answer = move refusal
+                answer.save_refusal = true
+                answer
+            }
+        }
+    }
+    let tax = realm.shared.tax.assess(realm.shared.tax.rate(mut tx, player)?, gross)
+    let turns: u32 = if guided { gross } else { tax.post_tax_amount }
+    let spawn = apply_spawns(mut area.families, area.here, area.global)?
+    if area.tracking.is_some() { spawn *= 0.75 }
+    let premium = realm.shared.growth.premium(mut tx, player)?
+    let exit: f64 = if area.exits.is_empty() { 0.0 } else { area.zone.zone_exit_chance ?? 0.0 }
+    let masks = tape(mut tx.rng, turns, guided, spawn, target.is_some(), premium, exit, area.progress.percent)?
+    let found: Discoveries = Discoveries.default()
+    let battle = realm.parts.world.ambush.Party.new(move prepared, hp, .Some(buffs))
+    for index in 0..masks.len() {
+        let mask = masks[index]
+        let turn = index.to_u32().saturating_add(1)
+        if mask & 1 != 0 {
+            let encounter = realm.parts.world.ambush.Context {
+                zone: area.zone.clone(), progress: area.progress.percent, tiers: area.tiers.clone(),
+                selected: area.tier, tracking: area.tracking.clone(), here: area.here.clone(),
+                global: area.global.clone(), guided, road: false,
+            }
+            battle.fight(mut tx, me, encounter, turn, mut found.events, mut done.live)?
+            if battle.stopped.is_some() { break }
+        }
+        if mask & 2 != 0 { area.site(mut tx.rng, turn, mut found)? }
+        if mask & 4 != 0 { area.node(mut tx.rng, turn, mut found)? }
+        if mask & 8 != 0 {
+            let family: Option<str> = match (realm.parts.world.site.pick(mut tx.rng, area.families, { f => f.weight })) {
+                .Some(i) => match area.families.get_view(i) {
+                    .Some(f) => .Some(f.id.clone())
+                    .None => .None
+                }
+                .None => .None
+            }
+            found.caches.push(realm.parts.world.cache.Cache { turn, family: move family, index: found.events.len() })
+            found.events.push(.Object([
+                ("turn", .Number(turn.to_f64())), ("type", .Text("hidden_cache")),
+                ("description", .Text("You found a hidden cache!")), ("details", .Object([])),
+            ]))
+        }
+        if mask & 16 != 0 {
+            let choices: Vec<u64> = []
+            for i in 0..area.exits.len() {
+                let e = area.exits[i]
+                if area.progress.percent >= e.threshold { choices.push(i) }
+            }
+            if !choices.is_empty() {
+                let i = choices.get_view((tx.rng.unit() * choices.len().to_f64()).to_u64()) ?? fail .BadRow
+                let neighbor = realm.carry.remove(mut area.exits, i)
+                me.exit(mut tx, req.zone, move neighbor, turn, false, mut done, mut found)?
+            }
+        }
+        if mask & 32 != 0 {
+            if realm.parts.world.scheduler.discover(mut tx, mut done, req.zone, area.zone.name, turn)? is .Some(event) {
+                found.events.push(event.clone())
+            }
+        }
+    }
+    battle.save(mut tx, player)?
+    let used = battle.stopped ?? turns
+    let add: i32 = if area.tier == area.max { used.to_i32() } else { 0 }
+    let before = area.progress.turns_explored
+    let goal = area.progress.turns_to_explore
+    let applied: i32 = match goal {
+        .Some(n) if n > 0 => std.num.min(std.num.max(n.saturating_sub(before), 0), add)
+        _ => add
+    }
+    if applied > 0 {
+        if (tx.ask(
+            "UPDATE player_zone_explorations SET turns_explored=turns_explored+$3::integer\n                WHERE player_id=$1::text AND zone_id=$2::text RETURNING id",
+            [.Some(player.clone()), .Some(req.zone.clone()), .Some("$applied")],
+        )?).is_empty() {
+            let _ = realm.rows.common.create(
+                realm.rows.items.player_zone_explorations.PlayerZoneExploration {
+                    player_id: player.clone(), zone_id: req.zone.clone(), turns_explored: applied,
+                    ..realm.rows.items.player_zone_explorations.PlayerZoneExploration.default(),
+                },
+                mut tx, ["turns_explored"],
+            )?
+        }
+    }
+    let after = realm.shared.ground.percent(before.saturating_add(applied), goal)
+    let full = area.progress.percent < 100.0 && after >= 100.0
+    if full {
+        for e in move area.exits {
+            if after >= e.threshold { me.exit(mut tx, req.zone, move e, turns, true, mut done, mut found)? }
+        }
+    }
+    let refund = realm.parts.world.rules.unused(turns, used)
+    let balance: realm.json.Json = if refund == 0 { spend } else { me.refund(mut tx, refund)? }
+    let (nodes, sites) = found.persist(mut tx, player, req.zone)?
+    let logs = battle.logs(mut tx, player)?
+    let caches = realm.parts.world.cache.open(
+        mut tx, player, req.zone, battle.luck(), premium, found.caches, mut found.events, mut battle.granted,
+        mut battle.sessions,
+    )?
+    let aborted = battle.stopped.is_some()
+    let log = realm.shared.progress.log(
+        mut tx, player, "exploration", gross,
+        .Object([
+            ("zoneId", .Text(req.zone.clone())), ("zoneName", .Text(area.zone.name.clone())),
+            ("aborted", .Flag(aborted)),
+            ("abortedAtTurn", match battle.stopped {
+                .Some(item) => .Number(item.to_f64())
+                .None => .Null
+            }),
+            ("refundedTurns", .Number(refund.to_f64())), ("events", .List(found.events.clone())),
+            ("resourceDiscoveries", .List(nodes.clone())), ("encounterSites", .List(sites.clone())),
+            ("hiddenCaches", .List(caches.clone())), ("zoneExitDiscovered", .Flag(found.found_exit)),
+            ("finalHp", .Number(battle.hp.to_f64())),
+        ]),
+    )?
+    for (index, id) in move logs {
+        if index < found.events.len() && found.events[index] is .Object(_) {
+            let .Object(fields) = std.mem.replace(mut found.events[index], .Null) else { assert false }
+            if fields.find_index({ p => p.0 == "details" }) is .Some(at) {
+                realm.shared.foes.put(mut fields[at].1, "combatLogId", .Text(move id))
+            }
+            found.events[index] = .Object(move fields)
+        }
+    }
+    let keys: Vec<str> = ["totalTurnsSpent"]
+    if battle.kills > 0 {
+        realm.carry.extend(mut keys, ["totalKills", "totalUniqueMonsterKills", "totalBestiaryCompleted"])
+    }
+    if found.found_exit { keys.push("totalZonesDiscovered") }
+    if full { keys.push("totalZonesFullyExplored") }
+    if battle.respawn.is_some() { keys.push("totalDeaths") }
+    let counters: [(str, u32); 2] = [("totalTurnsSpent", used), ("totalDeaths", if battle.respawn.is_some() { 1 } else { 0 })]
+    realm.shared.progress.achieve(mut tx, player, counters, .Some(keys.clone()), battle.families, mut done.live)?
+    let quests = move battle.quests
+    quests.append_move(realm.shared.progress.track(mut tx, player, "exploration_turns", used, realm.shared.progress.Metadata.default())?)
+    if !caches.is_empty() {
+        quests.append_move(realm.shared.progress.track(
+            mut tx, player, "chest_open", caches.len().to_u32(), realm.shared.progress.Metadata.default(),
+        )?)
+    }
+    if found.events.is_empty() {
+        let description = "You explored the ${area.zone.name} for $turns turns but found nothing of interest."
+        found.events.push(.Object([
+            ("turn", .Number(turns.to_f64())), ("type", .Text("hidden_cache")),
+            ("description", .Text(move description)), ("details", .Object([])),
+        ]))
+    }
+    let updates = me.combat_updates(mut tx, battle.kills, .Some(battle.granted.clone()))?
+    let shown = before.saturating_add(add)
+    let progress: realm.json.Json = .Object([
+        ("turnsExplored", .Number(shown.to_f64())),
+        ("percent", .Number(realm.shared.ground.percent(shown, goal))),
+        ("turnsToExplore", match goal {
+            .Some(x2) => .Number(x2.to_f64())
+            .None => .Null
+        }),
+    ])
+    let body: realm.json.Json = .Object([
+        ("logId", .Text(move log.id)),
+        ("zone", .Object([
+            ("id", .Text(req.zone.clone())), ("name", .Text(move area.zone.name)),
+            ("difficulty", .Number(area.zone.difficulty.to_f64())),
+        ])),
+        ("turns", balance), ("aborted", .Flag(aborted)), ("refundedTurns", .Number(refund.to_f64())),
+        ("events", .List(move found.events)), ("encounterSites", .List(move sites)),
+        ("resourceDiscoveries", .List(move nodes)), ("hiddenCaches", .List(move caches)),
+        ("zoneExitDiscovered", .Flag(found.found_exit)),
+    ])
+    if battle.respawn is .Some(respawn) {
+        realm.shared.foes.put(mut body, "respawnedTo", respawn.clone())
+    }
+    if !battle.sessions.is_empty() {
+        realm.shared.foes.put(mut body, "pendingLootSessionIds", .List(realm.json.Json.list_of_text(battle.sessions)))
+    }
+    if area.paused is .Some(paused) {
+        realm.shared.foes.put(mut body, "explorationProgressPaused", paused.clone())
+    }
+    realm.shared.foes.put(mut body, "explorationProgress", move progress)
+    realm.shared.foes.put(mut body, "tax", realm.shared.tax.info(tax)?)
+    if !quests.is_empty() { realm.shared.foes.put(mut body, "questProgress", .List(move quests)) }
+    realm.shared.foes.put(mut body, "stateUpdates", move updates)
+    dues.tax = .Some(move tax)
+    for x3 in 0..battle.kills { dues.kill() }
+    dues.contracts.push(("exploration_turns", used))
+    realm.works.Done { live: move done.live, ..realm.parts.json(200, body) }
+}
+
+fn realm.parts.world.World.exit(
+    me: realm.parts.world.World, mut tx: realm.works.Tx, zone: str, move neighbor: Exit, turn: u32,
+    auto: bool, mut done: realm.works.Done, mut found: Discoveries,
+)
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let _ = tx.ask(
+        "INSERT INTO player_zone_discoveries(id,player_id,zone_id,discovered_at)\n            VALUES(gen_random_uuid()::text,$1::text,$2::text,timestamp 'epoch'+$3::bigint*interval '1 ms') ON CONFLICT DO NOTHING",
+        [.Some(me.player.clone()), .Some(neighbor.id.clone()), .Some("${tx.now}")],
+    )?
+    realm.shared.news.activity(
+        mut tx,
+        realm.shared.news.Activity {
+            event_type: "zone_discovery", global: false, zone_id: .Some(zone.clone()),
+            actor_player_id: .Some(me.player.clone()), actor_username: .Some(me.username.clone()),
+            subject_name: .Some(neighbor.name.clone()), subject_rarity: .None, metadata: .Null,
+        },
+        mut done.live,
+    )?
+    let description: str = if auto {
+        "Zone fully explored! You discovered ${neighbor.name}."
+    } else {
+        "You discovered a path leading to **${neighbor.name}**."
+    }
+    let details: realm.json.Json = .Object([("discoveredZoneId", .Text(move neighbor.id)), ("discoveredZoneName", .Text(move neighbor.name))])
+    found.events.push(.Object([
+        ("turn", .Number(turn.to_f64())), ("type", .Text("zone_exit")),
+        ("description", .Text(move description)), ("details", details),
+    ]))
+    found.found_exit = true
+}

@@ -1,0 +1,531 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.acts
+
+/// Everything that the board can carry out.
+enum Act {
+    /// An action that is away while it changes itself.
+    Gone,
+    Delivery(realm.shared.champion.Delivery),
+    Status(realm.shared.champion.Status),
+    Awards(realm.parts.awards.Awards),
+    Ranking(realm.parts.awards.leaderboard.Ranking),
+    Monday(realm.parts.awards.weekly.Monday),
+    Piece(realm.parts.awards.weekly.Piece),
+    Battle(realm.parts.battle.Battle),
+    LinksRequest(realm.parts.discord.links.Request),
+    Errand(realm.parts.discord.desk.Action),
+    EntryRequest(realm.parts.entry.Request),
+    Manual(realm.parts.entry.links.Manual),
+    Goods(realm.parts.goods.Goods),
+    Hall(realm.parts.hall.Hall),
+    Hero(realm.parts.hero.Hero),
+    Office(realm.parts.office.Office),
+    FlushLatency(realm.parts.office.admin.FlushLatency),
+    DueRoulette(realm.parts.office.casino.DueRoulette),
+    PeopleAct(realm.parts.people.PeopleAct),
+    LiveChatAct(realm.parts.people.chat.LiveChatAct),
+    Rounds(realm.parts.rounds.Rounds),
+    Scan(realm.parts.rounds.clock.Scan),
+    World(realm.parts.world.World),
+    Visit(realm.app.entry.Visit),
+    Lookup(realm.app.entry.Lookup),
+    Read(realm.app.messages.Read),
+    Cleanup(realm.app.schedule.Cleanup),
+}
+
+fn Act.players(me: Act) -> Vec<str> {
+    match me {
+        .Delivery(x) => x.players()
+        .Status(x) => x.players()
+        .Awards(x) => x.players()
+        .Ranking(x) => x.players()
+        .Monday(x) => x.players()
+        .Piece(x) => x.players()
+        .Battle(x) => x.players()
+        .LinksRequest(x) => x.players()
+        .Errand(x) => x.players()
+        .EntryRequest(x) => x.players()
+        .Manual(x) => x.players()
+        .Goods(x) => x.players()
+        .Hall(x) => x.players()
+        .Hero(x) => x.players()
+        .Office(x) => x.players()
+        .FlushLatency(x) => x.players()
+        .DueRoulette(x) => x.players()
+        .PeopleAct(x) => x.players()
+        .LiveChatAct(x) => x.players()
+        .Rounds(x) => x.players()
+        .Scan(x) => x.players()
+        .World(x) => x.players()
+        .Visit(x) => x.players()
+        .Lookup(x) => x.players()
+        .Read(x) => x.players()
+        .Cleanup(x) => x.players()
+        .Gone => []
+    }
+}
+
+fn Act.shared_keys(me: Act) -> Vec<str> {
+    match me {
+        .Ranking(x) => x.shared_keys()
+        .Monday(x) => x.shared_keys()
+        .Piece(x) => x.shared_keys()
+        .LinksRequest(x) => x.shared_keys()
+        .EntryRequest(x) => x.shared_keys()
+        .Hall(x) => x.shared_keys()
+        .Office(x) => x.shared_keys()
+        .Rounds(x) => x.shared_keys()
+        _ => []
+    }
+}
+
+fn Act.mode(me: Act) -> realm.works.Mode needs { realm.parts.discord.links.Links } {
+    match me {
+        .Delivery(x) => x.mode()
+        .Status(x) => x.mode()
+        .Awards(x) => x.mode()
+        .Ranking(x) => x.mode()
+        .Monday(x) => x.mode()
+        .Piece(x) => x.mode()
+        .Battle(x) => x.mode()
+        .LinksRequest(x) => x.mode()
+        .Errand(x) => x.mode()
+        .EntryRequest(x) => x.mode()
+        .Manual(x) => x.mode()
+        .Goods(x) => x.mode()
+        .Hall(x) => x.mode()
+        .Hero(x) => x.mode()
+        .Office(x) => x.mode()
+        .FlushLatency(x) => x.mode()
+        .DueRoulette(x) => x.mode()
+        .PeopleAct(x) => x.mode()
+        .LiveChatAct(x) => x.mode()
+        .Rounds(x) => x.mode()
+        .Scan(x) => x.mode()
+        .World(x) => x.mode()
+        .Visit(x) => x.mode()
+        .Lookup(x) => x.mode()
+        .Read(x) => x.mode()
+        .Cleanup(x) => x.mode()
+        .Gone => .One
+    }
+}
+
+fn Act.may_have_saved(me: Act) -> bool {
+    match me {
+        .Office(x) => x.may_have_saved()
+        _ => false
+    }
+}
+
+fn Act.seed(me: Act) -> u32 {
+    match me {
+        .Delivery(x) => x.seed()
+        .Status(x) => x.seed()
+        .Awards(x) => x.seed()
+        .Ranking(x) => x.seed()
+        .Monday(x) => x.seed()
+        .Piece(x) => x.seed()
+        .Battle(x) => x.seed()
+        .LinksRequest(x) => x.seed()
+        .Errand(x) => x.seed()
+        .EntryRequest(x) => x.seed()
+        .Manual(x) => x.seed()
+        .Goods(x) => x.seed()
+        .Hall(x) => x.seed()
+        .Hero(x) => x.seed()
+        .Office(x) => x.seed()
+        .FlushLatency(x) => x.seed()
+        .DueRoulette(x) => x.seed()
+        .PeopleAct(x) => x.seed()
+        .LiveChatAct(x) => x.seed()
+        .Rounds(x) => x.seed()
+        .Scan(x) => x.seed()
+        .World(x) => x.seed()
+        .Visit(x) => x.seed()
+        .Lookup(x) => x.seed()
+        .Read(x) => x.seed()
+        .Cleanup(x) => x.seed()
+        .Gone => 0
+    }
+}
+
+fn Act.locks(mut me: Act, mut tx: realm.works.Tx, as_of: u64) -> realm.works.Locks
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    match std.mem.replace(mut me, .Gone) {
+        .Monday(x) => {
+            let x = move x
+            let r = try x.locks(mut tx, as_of)
+            me = .Monday(move x)
+            r?
+        }
+        .Piece(x) => {
+            let x = move x
+            let r = try x.locks(mut tx, as_of)
+            me = .Piece(move x)
+            r?
+        }
+        .Hall(x) => {
+            let x = move x
+            let r = try x.locks(mut tx, as_of)
+            me = .Hall(move x)
+            r?
+        }
+        .Office(x) => {
+            let x = move x
+            let r = try x.locks(mut tx, as_of)
+            me = .Office(move x)
+            r?
+        }
+        .FlushLatency(x) => {
+            let x = move x
+            let r = try x.locks(mut tx, as_of)
+            me = .FlushLatency(move x)
+            r?
+        }
+        .DueRoulette(x) => {
+            let x = move x
+            let r = try x.locks(mut tx, as_of)
+            me = .DueRoulette(move x)
+            r?
+        }
+        .Rounds(x) => {
+            let x = move x
+            let r = try x.locks(mut tx, as_of)
+            me = .Rounds(move x)
+            r?
+        }
+        other => {
+            me = move other
+            realm.works.Locks.default()
+        }
+    }
+}
+
+fn Act.roster(mut me: Act, mut tx: realm.works.Tx, roots: [realm.works.Root]) -> Vec<str>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    match std.mem.replace(mut me, .Gone) {
+        .Piece(x) => {
+            let x = move x
+            let r = try x.roster(mut tx, roots)
+            me = .Piece(move x)
+            r?
+        }
+        .Hall(x) => {
+            let x = move x
+            let r = try x.roster(mut tx, roots)
+            me = .Hall(move x)
+            r?
+        }
+        .Office(x) => {
+            let x = move x
+            let r = try x.roster(mut tx, roots)
+            me = .Office(move x)
+            r?
+        }
+        .DueRoulette(x) => {
+            let x = move x
+            let r = try x.roster(mut tx, roots)
+            me = .DueRoulette(move x)
+            r?
+        }
+        .PeopleAct(x) => {
+            let x = move x
+            let r = try x.roster(mut tx, roots)
+            me = .PeopleAct(move x)
+            r?
+        }
+        .Rounds(x) => {
+            let x = move x
+            let r = try x.roster(mut tx, roots)
+            me = .Rounds(move x)
+            r?
+        }
+        other => {
+            let r = other.players()
+            me = move other
+            r
+        }
+    }
+}
+
+fn Act.guilds(me: Act, mut tx: realm.works.Tx, ids: [str]) -> Vec<str>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    match me {
+        .Awards(x) => x.guilds(mut tx, ids)?
+        .Hall(x) => x.guilds(mut tx, ids)?
+        .Rounds(x) => x.guilds(mut tx, ids)?
+        _ => []
+    }
+}
+
+fn Act.as_saved(mut me: Act) -> bool {
+    match std.mem.replace(mut me, .Gone) {
+        .Rounds(x) => {
+            let x = move x
+            let r: bool = x.as_saved()
+            me = .Rounds(move x)
+            r
+        }
+        other => {
+            me = move other
+            false
+        }
+    }
+}
+
+fn Act.enter(mut me: Act, mut tx: realm.works.Tx) -> Option<realm.works.Done>
+    needs { realm.link.Redis, realm.parts.office.wheel.Chairs, realm.parts.rounds.turn.Refused, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Clock, std.sys.Random } fails { realm.works.Failure } {
+    match std.mem.replace(mut me, .Gone) {
+        .Monday(x) => {
+            let x = move x
+            let r = try x.enter(mut tx)
+            me = .Monday(move x)
+            r?
+        }
+        .Battle(x) => {
+            let x = move x
+            let r = try x.act_enter(mut tx)
+            me = .Battle(move x)
+            r?
+        }
+        .EntryRequest(x) => {
+            let x = move x
+            let r = try x.enter(mut tx)
+            me = .EntryRequest(move x)
+            r?
+        }
+        .Office(x) => {
+            let x = move x
+            let r = try x.enter(mut tx)
+            me = .Office(move x)
+            r?
+        }
+        .DueRoulette(x) => {
+            let x = move x
+            let r = try x.enter(mut tx)
+            me = .DueRoulette(move x)
+            r?
+        }
+        .LiveChatAct(x) => {
+            let x = move x
+            let r = try x.enter(mut tx)
+            me = .LiveChatAct(move x)
+            r?
+        }
+        .Rounds(x) => {
+            let x = move x
+            let r = try x.enter(mut tx)
+            me = .Rounds(move x)
+            r?
+        }
+        other => {
+            me = move other
+            .None
+        }
+    }
+}
+
+fn Act.leave(mut me: Act, known: bool)
+    needs { realm.link.Redis, realm.parts.office.wheel.Drawn, realm.sql.Database, std.sys.Clock } {
+    match std.mem.replace(mut me, .Gone) {
+        .Monday(x) => {
+            let x = move x
+            x.leave(known)
+            me = .Monday(move x)
+        }
+        .Office(x) => {
+            let x = move x
+            x.leave(known)
+            me = .Office(move x)
+        }
+        .DueRoulette(x) => {
+            let x = move x
+            x.leave(known)
+            me = .DueRoulette(move x)
+        }
+        .Rounds(x) => {
+            let x = move x
+            x.leave(known)
+            me = .Rounds(move x)
+        }
+        other => {
+            me = move other
+            ()
+        }
+    }
+}
+
+fn Act.run(mut me: Act, mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.link.Redis, realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    match std.mem.replace(mut me, .Gone) {
+        .Delivery(x) => {
+            let x = move x
+            let r = try x.run(mut tx)
+            me = .Delivery(move x)
+            r?
+        }
+        .Status(x) => {
+            let x = move x
+            let r = try x.run(mut tx)
+            me = .Status(move x)
+            r?
+        }
+        .Awards(x) => {
+            let x = move x
+            let r = try x.run(mut tx)
+            me = .Awards(move x)
+            r?
+        }
+        .Ranking(x) => {
+            let x = move x
+            let r = try x.run(mut tx)
+            me = .Ranking(move x)
+            r?
+        }
+        .Monday(x) => {
+            let x = move x
+            let r = try x.run(mut tx)
+            me = .Monday(move x)
+            r?
+        }
+        .Piece(x) => {
+            let x = move x
+            let r = try x.run(mut tx)
+            me = .Piece(move x)
+            r?
+        }
+        .Battle(x) => {
+            let x = move x
+            let r = try x.run(mut tx)
+            me = .Battle(move x)
+            r?
+        }
+        .LinksRequest(x) => {
+            let x = move x
+            let r = try x.run(mut tx)
+            me = .LinksRequest(move x)
+            r?
+        }
+        .Errand(x) => {
+            let x = move x
+            let r = try x.run(mut tx)
+            me = .Errand(move x)
+            r?
+        }
+        .EntryRequest(x) => {
+            let x = move x
+            let r = try x.run(mut tx)
+            me = .EntryRequest(move x)
+            r?
+        }
+        .Manual(x) => {
+            let x = move x
+            let r = try x.run(mut tx)
+            me = .Manual(move x)
+            r?
+        }
+        .Goods(x) => {
+            let x = move x
+            let r = try x.run(mut tx)
+            me = .Goods(move x)
+            r?
+        }
+        .Hall(x) => {
+            let x = move x
+            let r = try x.run(mut tx)
+            me = .Hall(move x)
+            r?
+        }
+        .Hero(x) => {
+            let x = move x
+            let r = try x.run(mut tx)
+            me = .Hero(move x)
+            r?
+        }
+        .Office(x) => {
+            let x = move x
+            let r = try x.run(mut tx)
+            me = .Office(move x)
+            r?
+        }
+        .FlushLatency(x) => {
+            let x = move x
+            let r = try x.run(mut tx)
+            me = .FlushLatency(move x)
+            r?
+        }
+        .DueRoulette(x) => {
+            let x = move x
+            let r = try x.run(mut tx)
+            me = .DueRoulette(move x)
+            r?
+        }
+        .PeopleAct(x) => {
+            let x = move x
+            let r = try x.run(mut tx)
+            me = .PeopleAct(move x)
+            r?
+        }
+        .LiveChatAct(x) => {
+            let x = move x
+            let r = try x.run(mut tx)
+            me = .LiveChatAct(move x)
+            r?
+        }
+        .Rounds(x) => {
+            let x = move x
+            let r = try x.run(mut tx)
+            me = .Rounds(move x)
+            r?
+        }
+        .Scan(x) => {
+            let x = move x
+            let r = try x.run(mut tx)
+            me = .Scan(move x)
+            r?
+        }
+        .World(x) => {
+            let x = move x
+            let r = try x.run(mut tx)
+            me = .World(move x)
+            r?
+        }
+        .Visit(x) => {
+            let x = move x
+            let r = try x.run(mut tx)
+            me = .Visit(move x)
+            r?
+        }
+        .Lookup(x) => {
+            let x = move x
+            let r = try x.run(mut tx)
+            me = .Lookup(move x)
+            r?
+        }
+        .Read(x) => {
+            let x = move x
+            let r = try x.run(mut tx)
+            me = .Read(move x)
+            r?
+        }
+        .Cleanup(x) => {
+            let x = move x
+            let r = try x.run(mut tx)
+            me = .Cleanup(move x)
+            r?
+        }
+        .Gone => fail .BadRow
+    }
+}
+
+/// Call this once when nobody needs the action any more, also if nobody has ever tried it.
+fn Act.over(me: Act)
+    needs { realm.parts.awards.leaderboard.Seats, realm.parts.battle.rooms.Pending, realm.parts.rounds.orders.Book } {
+    match me {
+        .Ranking(x) => x.over()
+        .Battle(x) => x.over()
+        .Rounds(x) => x.over()
+        _ => ()
+    }
+}

@@ -1,0 +1,292 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.discord.tickets
+
+enum Button {
+    Post { guild: str, channel: str, message: str },
+    Thread { thread: str, actor: str },
+    Status { status: str, actor: str },
+    Archive(str),
+}
+
+fn route(
+    route: realm.api.routes.Route, input: realm.api.input.Input, id: str, seed: u32,
+) -> Option<realm.acts.Act> {
+    let (public, button): (str, Button) = match input {
+        .DiscordReport { discord_guild_id, discord_user_id, privacy, category, area, title, description, expected_behavior, actual_behavior, reproduction_steps, screen, app_version, api_version, browser, device, request_id, sentry_event_id, attachments } => {
+            let draft = realm.rows.support.support_tickets.SupportTicket {
+                source: "discord", privacy: privacy.clone(), category: category.clone(), area: area.clone(),
+                title: title.clone(), description: description.clone(), expected_behavior: expected_behavior.clone(),
+                actual_behavior: actual_behavior.clone(), reproduction_steps: reproduction_steps.clone(),
+                screen: screen.clone(), app_version: app_version.clone(), api_version: api_version.clone(),
+                browser: browser.clone(), device: device.clone(), request_id: request_id.clone(),
+                sentry_event_id: sentry_event_id.clone(),
+                attachment_metadata: match attachments {
+                    .Some(items) => {
+                        let out: Vec<realm.json.Json> = [attachment(x) for x in items[..]]
+                        .Some(realm.parts.encode(.List(move out)))
+                    }
+                    .None => .None
+                },
+                discord_reporter_guild_id: .Some(discord_guild_id.clone()),
+                discord_reporter_user_id: .Some(discord_user_id.clone()),
+                ..realm.rows.support.support_tickets.SupportTicket.default(),
+            }
+            return .Some(realm.parts.discord.desk.job(id, seed, .Write, .TicketsReport { draft: move draft }))
+        }
+        .DiscordLimit { limit } if route.path == "/api/v1/discord/support/tickets/unposted" => {
+            let limit = (limit ?? 10.0).to_i32()
+            return .Some(realm.parts.discord.desk.job(id, seed, .One, .TicketsUnposted { limit }))
+        }
+        .Id { id: public } if route.path == "/api/v1/discord/support/tickets/:publicId/action-context" => {
+            let public = public.clone()
+            return .Some(realm.parts.discord.desk.job(id, seed, .One, .TicketsContext { public: move public }))
+        }
+        .DiscordTriage { public_id, guild_id, triage_channel_id, triage_message_id } => {
+            (public_id.clone(), .Post { guild: guild_id.clone(), channel: triage_channel_id.clone(), message: triage_message_id.clone() })
+        }
+        .DiscordThread { public_id, thread_id, created_by_discord_user_id } => {
+            (public_id.clone(), .Thread { thread: thread_id.clone(), actor: created_by_discord_user_id.clone() })
+        }
+        .DiscordStatus { public_id, status, actor_discord_user_id } => {
+            (public_id.clone(), .Status { status: status.clone(), actor: actor_discord_user_id.clone() })
+        }
+        .DiscordArchive { public_id, actor_discord_user_id } => { (public_id.clone(), .Archive(actor_discord_user_id.clone())) }
+        _ => return .None
+    }
+    let public = public.clone()
+    .Some(
+        realm.parts.discord.desk.job(id, seed, .Write, .TicketsPress { button: move button, public: move public }),
+    )
+}
+
+fn errand_report(
+    mut tx: realm.works.Tx, req: str, draft: realm.rows.support.support_tickets.SupportTicket,
+) -> realm.works.Done
+    needs { realm.online.triage.Triage, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } { report(mut tx, req, draft)? }
+
+fn errand_unposted(
+    mut tx: realm.works.Tx, req: str, limit: i32,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } { unposted(mut tx, limit)? }
+
+fn errand_context(
+    mut tx: realm.works.Tx, req: str, public: str,
+) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } { context(mut tx, req, public)? }
+
+fn errand_press(
+    mut tx: realm.works.Tx, req: str, button: Button, public: str,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } { press(mut tx, req, public, button)? }
+
+fn attachment(a: realm.api.input.Attachment) -> realm.json.Json {
+    let value: realm.json.Json = .Object([("name", .Text(a.name.clone())), ("url", .Text(a.url.clone()))])
+    if value is .Object(_) {
+        let .Object(fields) = std.mem.replace(mut value, .Null) else { assert false }
+        if a.content_type is .Some(ct) { fields.push(("contentType", .Text(ct.clone()))) }
+        if a.size_bytes is .Some(size) { fields.push(("sizeBytes", .Number(size))) }
+        value = .Object(move fields)
+    }
+    value
+}
+
+fn report(
+    mut tx: realm.works.Tx, req: str, draft: realm.rows.support.support_tickets.SupportTicket,
+) -> realm.works.Done
+    needs { realm.online.triage.Triage, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let .Some(guild) = draft.discord_reporter_guild_id else { fail .BadRow }
+    let .Some(user) = draft.discord_reporter_user_id else { fail .BadRow }
+    let linked = tx.ask(
+        "SELECT a.id,p.id,p.username,p.season_id,s.name FROM discord_account_links l\n        JOIN accounts a ON l.account_id=a.id LEFT JOIN players p ON p.id=a.active_player_id\n        LEFT JOIN seasons s ON s.id=p.season_id\n        WHERE l.discord_guild_id=$1::text AND l.discord_user_id=$2::text AND l.unlinked_at IS NULL",
+        [.Some(guild.clone()), .Some(user.clone())],
+    )?
+    let .Some(row) = linked.get(0) else { return realm.parts.discord.member.unlinked(req) }
+    let season = realm.rows.common.text(row, 3)?
+    let realm_: str = if (season.clone() ?? "").is_empty() { "Preseason" } else {
+        realm.rows.common.text(row, 4)? ?? "Seasonal Realm"
+    }
+    let created = realm.rows.common.create(
+        realm.rows.support.support_tickets.SupportTicket {
+            public_id: realm.online.triage.pure.public_id(realm.crypto.array_4() ?? fail .BadRow),
+            reporter_account_id: realm.parts.discord.member.required(row, 0)?,
+            reporter_player_id: realm.rows.common.text(row, 1)?,
+            reporter_display_name: realm.rows.common.text(row, 2)? ?? "Discord Adventurer", season_id: move season,
+            realm_label: move realm_, ..draft.clone(),
+        },
+        mut tx, [],
+    )?
+    let _ = realm.rows.common.create(
+        realm.rows.support.support_ticket_events.SupportTicketEvent {
+            ticket_id: created.id.clone(), actor_account_id: .Some(created.reporter_account_id.clone()),
+            event_type: "created", to_status: .Some("new"),
+            ..realm.rows.support.support_ticket_events.SupportTicketEvent.default(),
+        },
+        mut tx, [],
+    )?
+    realm.online.triage.created(mut tx, created)?
+    realm.parts.json(
+        201,
+        .Object([("ticket", .Object([("publicId", .Text(move created.public_id)), ("status", .Text(move created.status))]))]),
+    )
+}
+
+fn unposted(mut tx: realm.works.Tx, limit: i32) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT public_id,status,privacy,category,area,sensitivity_flags,title,description,realm_label,\n        (extract(epoch FROM created_at)*1000)::bigint FROM support_tickets\n        WHERE discord_message_id IS NULL AND status IN ('new','needs_info') ORDER BY created_at LIMIT $1::integer",
+        [.Some("$limit")],
+    )?
+    let list = realm.rows.common.map_rows(rows, { r =>
+        try {
+            let items: Vec<Option<str>> = realm.rows.common.array(r, 5)? ?? []
+            let flags: Vec<realm.json.Json> = []
+            for x in move items {
+                flags.push(match move x {
+                    .Some(it) => .Text(move it)
+                    .None => .Null
+                })
+            }
+            let privacy = realm.parts.discord.member.required(r, 2)?
+            realm.json.Json.Object([
+                ("publicId", .Text(realm.parts.discord.member.required(r, 0)?)),
+                ("status", .Text(realm.parts.discord.member.required(r, 1)?)), ("privacy", .Text(privacy.clone())),
+                ("category", .Text(realm.parts.discord.member.required(r, 3)?)),
+                ("area", .Text(realm.parts.discord.member.required(r, 4)?)), ("sensitivityFlags", .List(move flags)),
+                ("title", .Text(realm.online.triage.pure.title(realm.parts.discord.member.required(r, 6)?))),
+                ("summary", .Text(realm.online.triage.pure.summary(privacy, realm.parts.discord.member.required(r, 7)?))),
+                ("realmLabel", .Text(realm.parts.discord.member.required(r, 8)?)),
+                ("createdAt", .Text(realm.parts.discord.member.date(r, 9)?)),
+            ])
+        }
+    })?
+    realm.parts.json(200, .Object([("tickets", .List(move list))]))
+}
+
+fn missing(req: str) -> realm.works.Done {
+    realm.parts.discord.member.error(req, 404, "SUPPORT_TICKET_NOT_FOUND", "Support ticket not found")
+}
+
+fn no_mapping(req: str) -> realm.works.Done {
+    realm.parts.discord.member.error(
+        req, 404, "SUPPORT_DISCORD_THREAD_NOT_FOUND", "Discord support thread mapping not found",
+    )
+}
+
+fn conflict(req: str) -> realm.works.Done {
+    realm.parts.discord.member.error(
+        req, 409, "SUPPORT_TRIAGE_MESSAGE_CONFLICT",
+        "Support ticket already has a different Discord triage message",
+    )
+}
+
+fn context(mut tx: realm.works.Tx, req: str, public: str) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT t.title,d.reporter_discord_user_id,d.thread_id,d.triage_channel_id,d.triage_message_id\n        FROM support_tickets t LEFT JOIN support_ticket_discord_threads d ON t.id=d.ticket_id WHERE t.public_id=$1::text",
+        [.Some(public.clone())],
+    )?
+    let .Some(r) = rows.get(0) else { return missing(req) }
+    let .Some(message) = realm.rows.common.text(r, 4)? else { return no_mapping(req) }
+    realm.parts.json(
+        200,
+        .Object([("ticket", .Object([
+            ("publicId", .Text(public.clone())),
+            ("title", .Text(realm.online.triage.pure.title(realm.parts.discord.member.required(r, 0)?))),
+            ("reporterDiscordUserId", match realm.rows.common.text(r, 1)? {
+                .Some(x) => .Text(move x)
+                .None => .Null
+            }),
+            ("threadId", match realm.rows.common.text(r, 2)? {
+                .Some(it) => .Text(move it)
+                .None => .Null
+            }),
+            ("triageChannelId", .Text(realm.parts.discord.member.required(r, 3)?)),
+            ("triageMessageId", .Text(move message)),
+        ]))]),
+    )
+}
+
+/// Lock the ticket before touching its mapping. Conflicting claims refuse the whole action.
+fn press(
+    mut tx: realm.works.Tx, req: str, public: str, button: Button,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT id,status,discord_message_id FROM support_tickets WHERE public_id=$1::text FOR UPDATE",
+        [.Some(public.clone())],
+    )?
+    let .Some(ticket) = rows.get(0) else { return missing(req) }
+    let id = realm.parts.discord.member.required(ticket, 0)?
+    let now = tx.now
+    let result: realm.json.Json = match button {
+        .Post { guild, channel, message } => {
+            if realm.rows.common.text(ticket, 2)? is .Some(stored) {
+                if stored != message { return conflict(req) }
+            } else {
+                let _ = tx.ask(
+                    "UPDATE support_tickets SET discord_message_id=$2::text,updated_at=TIMESTAMP 'epoch'+$3::bigint*INTERVAL '1 ms'\n                    WHERE id=$1::text",
+                    [.Some(id.clone()), .Some(message.clone()), .Some("$now")],
+                )?
+            }
+            let saved = tx.ask(
+                "INSERT INTO support_ticket_discord_threads AS d(id,ticket_id,guild_id,triage_channel_id,\n                triage_message_id,reporter_discord_user_id,created_at)\n                SELECT gen_random_uuid()::text,t.id,$2::text,$3::text,$4::text,\n                    coalesce(nullif(t.discord_reporter_user_id,''),l.discord_user_id),TIMESTAMP 'epoch'+$5::bigint*INTERVAL '1 ms'\n                FROM support_tickets t LEFT JOIN discord_account_links l ON l.account_id=t.reporter_account_id AND l.unlinked_at IS NULL\n                WHERE t.id=$1::text ON CONFLICT(ticket_id) DO UPDATE SET guild_id=EXCLUDED.guild_id,\n                    triage_channel_id=EXCLUDED.triage_channel_id,triage_message_id=EXCLUDED.triage_message_id\n                WHERE d.triage_message_id=EXCLUDED.triage_message_id OR d.triage_message_id='' RETURNING id",
+                [.Some(id.clone()), .Some(guild.clone()), .Some(channel.clone()), .Some(message.clone()), .Some("$now")],
+            )?
+            if saved.is_empty() { return conflict(req) }
+            .Object([("publicId", .Text(public.clone())), ("discordMessageId", .Text(message.clone()))])
+        }
+        .Thread { thread, actor } => {
+            let saved = tx.ask(
+                "UPDATE support_ticket_discord_threads SET thread_id=$2::text,created_by_discord_user_id=$3::text,\n                status='thread_created' WHERE ticket_id=$1::text AND (thread_id IS NULL OR thread_id=$2) RETURNING id",
+                [.Some(id.clone()), .Some(thread.clone()), .Some(actor.clone())],
+            )?
+            if saved.is_empty() {
+                if !mapped(mut tx, id)? { return no_mapping(req) }
+                return realm.parts.discord.member.error(
+                    req, 409, "SUPPORT_DISCORD_THREAD_CONFLICT",
+                    "Support ticket already has a different Discord support thread",
+                )
+            }
+            .Object([
+                ("publicId", .Text(public.clone())), ("threadId", .Text(thread.clone())),
+                ("status", .Text("thread_created")),
+            ])
+        }
+        .Archive(actor) => {
+            let saved = tx.ask(
+                "UPDATE support_ticket_discord_threads SET archived_at=TIMESTAMP 'epoch'+$2::bigint*INTERVAL '1 ms',\n                status='archived' WHERE ticket_id=$1::text AND archived_at IS NULL RETURNING id",
+                [.Some(id.clone()), .Some("$now")],
+            )?
+            if saved.is_empty() && !mapped(mut tx, id)? { return no_mapping(req) }
+            .Object([
+                ("publicId", .Text(public.clone())), ("archivedByDiscordUserId", .Text(actor.clone())),
+                ("status", .Text("archived")),
+            ])
+        }
+        .Status { status, actor } => {
+            let old = realm.parts.discord.member.required(ticket, 1)?
+            if old != status {
+                let _ = tx.ask(
+                    "UPDATE support_tickets SET status=$2::text,updated_at=TIMESTAMP 'epoch'+$3::bigint*INTERVAL '1 ms',\n                    closed_at=CASE WHEN $2 IN ('closed','rejected') THEN coalesce(closed_at,TIMESTAMP 'epoch'+$3::bigint*INTERVAL '1 ms')\n                    ELSE NULL END WHERE id=$1::text",
+                    [.Some(id.clone()), .Some(status.clone()), .Some("$now")],
+                )?
+                let _ = realm.rows.common.create(
+                    realm.rows.support.support_ticket_events.SupportTicketEvent {
+                        ticket_id: move id, event_type: "status_changed", from_status: .Some(move old),
+                        to_status: .Some(status.clone()),
+                        metadata: .Some(realm.parts.encode(
+                            .Object([("actorDiscordUserId", .Text(actor.clone())), ("source", .Text("discord_support_button"))]),
+                        )),
+                        ..realm.rows.support.support_ticket_events.SupportTicketEvent.default(),
+                    },
+                    mut tx, [],
+                )?
+            }
+            .Object([("publicId", .Text(public.clone())), ("status", .Text(status.clone()))])
+        }
+    }
+    realm.parts.json(200, .Object([("ticket", result)]))
+}
+
+fn mapped(mut tx: realm.works.Tx, id: str) -> bool needs { realm.sql.Database } fails { realm.works.Fault } {
+    !(tx.ask("SELECT 1 FROM support_ticket_discord_threads WHERE ticket_id=$1::text", [.Some(id.clone())])?).is_empty()
+}

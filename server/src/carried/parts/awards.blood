@@ -1,0 +1,152 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.awards
+
+enum Action {
+    QuestsList,
+    QuestBonus,
+    QuestClaim(str),
+    QuestReroll(str),
+    AdminGrantTokens(i32),
+    AchievementsList,
+    AchievementsUnclaimed,
+    AchievementClaim(str),
+    TitleGet,
+    TitleSet(Option<str>),
+    ShopList,
+    ShopPurchase { item_id: str, target_zone_id: Option<str>, target_mob_template_id: Option<str>, target_contract_id: Option<str> },
+    LeaderboardCategories,
+}
+
+struct Awards { players: Vec<str>, request: str, seed: u32, action: Action }
+
+fn handles(route: realm.api.routes.Route) -> bool {
+    route.path is "/api/v1/quests" | "/api/v1/quests/bonus" | "/api/v1/quests/:id/claim" | "/api/v1/quests/:id/reroll" | "/api/v1/admin/tokens/grant" | "/api/v1/achievements" | "/api/v1/achievements/unclaimed-count" | "/api/v1/achievements/:id/claim" | "/api/v1/achievements/title" | "/api/v1/shop" | "/api/v1/shop/purchase/:itemId" | "/api/v1/leaderboard/categories" | "/api/v1/leaderboard/public-summary" | "/api/v1/leaderboard/crowns" | "/api/v1/leaderboard/:category"
+}
+
+/// The action behind a checked request, or None if the address belongs to another part.
+fn route(
+    route: realm.api.routes.Route, input: realm.api.input.Input, claims: Option<realm.jwt.Claims>, id: str,
+    seed: u32,
+) -> Option<realm.acts.Act>
+    needs { realm.parts.awards.kept.Pages, realm.parts.awards.leaderboard.Seats, std.sys.Clock } fails { realm.api.Refusal } {
+    if realm.parts.awards.leaderboard.question(route, input, claims)? is .Some(ranking) {
+        return .Some(ranking.clone())
+    }
+    let action: Action = match (route.method, route.path.clone(), input.clone()) {
+        (.Get, "/api/v1/quests", .Empty) => .QuestsList
+        (.Post, "/api/v1/quests/bonus", .Empty) => .QuestBonus
+        (.Post, "/api/v1/quests/:id/claim", .Id { id }) => .QuestClaim(id.clone())
+        (.Post, "/api/v1/quests/:id/reroll", .Id { id }) => .QuestReroll(id.clone())
+        (.Post, "/api/v1/admin/tokens/grant", .Amount { amount }) => .AdminGrantTokens(amount.to_i32())
+        (.Get, "/api/v1/achievements", .Empty) => .AchievementsList
+        (.Get, "/api/v1/achievements/unclaimed-count", .Empty) => .AchievementsUnclaimed
+        (.Post, "/api/v1/achievements/:id/claim", .Id { id }) => .AchievementClaim(id.clone())
+        (.Get, "/api/v1/achievements/title", .Empty) => .TitleGet
+        (.Put, "/api/v1/achievements/title", .Title { achievement_id }) => {
+            let target: Option<str> = match achievement_id.clone() {
+                .Some(x) => x
+                .None => .None
+            }
+            .TitleSet(move target)
+        }
+        (.Get, "/api/v1/shop", .Empty) => .ShopList
+        (.Post, "/api/v1/shop/purchase/:itemId", .Purchase { item_id, target_zone_id, target_mob_template_id, target_contract_id }) => .ShopPurchase {
+            item_id: item_id.clone(), target_zone_id: target_zone_id.clone(),
+            target_mob_template_id: target_mob_template_id.clone(), target_contract_id: target_contract_id.clone(),
+        }
+        (.Get, "/api/v1/leaderboard/categories", .Empty) => .LeaderboardCategories
+        _ => return .None
+    }
+
+    let players: Vec<str> = match (action.clone(), claims.clone()) {
+        (.LeaderboardCategories, _) => []
+        (_, .Some(c)) => [c.player.clone()]
+        (_, .None) => return .None
+    }
+    .Some(.Awards(Awards { players: move players, request: id.clone(), seed, action: move action }))
+}
+
+fn now_ms(tx: realm.works.Tx) -> i64 fails { realm.works.Fault } { realm.carry.u64_to_i64(tx.now) ?? fail .BadRow }
+
+fn roll_inclusive(mut tx: realm.works.Tx, low: u32, high: u32) -> u32 fails { realm.works.Fault } {
+    if low > high { fail .BadRow }
+    tx.rng.x = realm.wilds.next(tx.rng.x)
+    tx.rng.count = tx.rng.count.saturating_add(1)
+    realm.wilds.roll(low, high, tx.rng.x)
+}
+
+fn choose<T: std.Clone>(mut tx: realm.works.Tx, values: [T]) -> T fails { realm.works.Fault } {
+    let last: u32 = match (try values.len().checked_sub(1)).ok() {
+        .Some(i) => match (try realm.carry.u64_to_u32(i)).ok() {
+            .Some(x) => x
+            .None => fail .BadRow
+        }
+        .None => fail .BadRow
+    }
+    let index = roll_inclusive(mut tx, 0, last)?
+    realm.carry.pick(values, index.to_u64()) ?? fail .BadRow
+}
+
+fn append(mut value: realm.json.Json, key: str, move field: realm.json.Json) {
+    if value is .Object(_) {
+        let .Object(fields) = std.mem.replace(mut value, .Null) else { assert false }
+        fields.push((key.clone(), move field))
+        value = .Object(move fields)
+    }
+}
+
+fn Awards.player(me: Awards) -> str fails { realm.works.Fault } {
+    match realm.carry.first(me.players) {
+        .Some(x) => x.to_owned()
+        .None => fail .BadRow
+    }
+}
+
+fn Awards.error(me: Awards, status: u16, code: str, message: str) -> realm.works.Done { realm.parts.refused(realm.api.refusal(status, code, message), me.request) }
+
+fn Awards.players(me: Awards) -> Vec<str> { me.players.clone() }
+
+fn Awards.mode(me: Awards) -> realm.works.Mode {
+    match me.action {
+        .QuestsList => .View
+        .AchievementsUnclaimed | .TitleGet | .LeaderboardCategories => .One
+        .AchievementsList | .ShopList => .Snapshot
+        _ => .Write
+    }
+}
+
+fn Awards.seed(me: Awards) -> u32 { me.seed }
+
+fn Awards.guilds(me: Awards, mut db: realm.works.Tx, ids: [str]) -> Vec<str>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    if me.action is .ShopPurchase { target_contract_id: .Some(_), .. } {
+        if realm.carry.first(ids) is .Some(player) {
+            let rows = db.ask("SELECT guild_id FROM guild_members WHERE player_id=$1::text LIMIT 1", [.Some(player.to_owned())])?
+            if rows.get(0) is .Some(row) {
+                if (row.get_text(0) ?? fail .BadRow) is .Some(gid) { return [gid.to_owned()] }
+            }
+        }
+    }
+    []
+}
+
+fn Awards.run(me: Awards, mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    match me.action {
+        .QuestsList => me.quests_list(mut tx)?
+        .QuestBonus => me.quest_bonus(mut tx)?
+        .QuestClaim(id) => me.quest_claim(mut tx, id)?
+        .QuestReroll(id) => me.quest_reroll(mut tx, id)?
+        .AdminGrantTokens(amount) => me.admin_grant_tokens(mut tx, amount)?
+        .AchievementsList => me.achievements_list(mut tx)?
+        .AchievementsUnclaimed => me.achievements_unclaimed(mut tx)?
+        .AchievementClaim(id) => me.achievement_claim(mut tx, id)?
+        .TitleGet => me.title_get(mut tx)?
+        .TitleSet(target) => me.title_set(mut tx, target)?
+        .ShopList => me.shop_list(mut tx)?
+        .ShopPurchase { item_id, target_zone_id, target_mob_template_id, target_contract_id } => {
+            me.shop_purchase(mut tx, item_id, target_zone_id, target_mob_template_id, target_contract_id)?
+        }
+        .LeaderboardCategories => realm.parts.awards.leaderboard.groups()
+    }
+}

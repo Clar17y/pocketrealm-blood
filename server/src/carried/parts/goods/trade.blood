@@ -1,0 +1,311 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.goods.trade
+
+fn sell_price_unit(
+    item: realm.rows.items.items.Item, tpl: realm.rows.items.item_templates.ItemTemplate,
+) -> i64 {
+    let .Some(base) = tpl.sell_price else { return 0 }
+    if base <= 0 { return 0 }
+    let mult: i64 = match item.rarity {
+        "common" => 1
+        "uncommon" => 2
+        "rare" => 4
+        "epic" => 8
+        "legendary" => 16
+        _ => 1
+    }
+    let price = base.to_i64().saturating_mul(mult)
+    if item.current_durability is .Some(cur) && item.max_durability is .Some(max) {
+        if max > 0 {
+            let ratio = cur / max.to_f64()
+            if ratio < 0.5 { price = (price.to_f64() * ratio).floor().to_i64() }
+        }
+    }
+    std.num.max(price, 1)
+}
+
+fn repair_turn_cost(tier: i32, broken: bool) -> u32 { realm.parts.goods.rules.repair_price(std.num.max(tier, 0).to_u32(), broken) }
+
+struct RepairOutcome { new_max: i32, decay: i32, destroyed: bool }
+
+fn apply_repair_durability(
+    mut tx: realm.works.Tx, item: realm.rows.items.items.Item,
+    tpl: realm.rows.items.item_templates.ItemTemplate,
+) -> RepairOutcome needs { realm.sql.Database } fails { realm.works.Fault } {
+    let max = item.max_durability ?? tpl.max_durability
+    let _ = tx.rng.unit()
+    let decay = realm.parts.goods.rules.decay(realm.parts.goods.roll.rank(item.rarity) ?? 0, tx.rng.x).to_i32()
+    let new_max = std.num.max(max.saturating_sub(decay), 0)
+
+    if new_max <= 0 {
+        let _ = tx.ask("UPDATE public.player_equipment SET item_id = NULL WHERE item_id = $1::text", [.Some(item.id.clone())])?
+        let d = tx.ask("DELETE FROM public.items WHERE id = $1::text", [.Some(item.id.clone())])?
+        if d.rows_affected() != .Some(1) { fail .BadRow }
+        return RepairOutcome { new_max: 0, decay, destroyed: true }
+    }
+
+    let new_cur = new_max.to_f64()
+    let u = tx.ask(
+        "UPDATE public.items SET max_durability=$2::integer, current_durability=$3::double precision WHERE id=$1::text AND owner_id=$4::text",
+        [.Some(item.id.clone()), .Some("$new_max"), .Some(realm.sql.real(new_cur)), .Some(item.owner_id.clone())],
+    )?
+    if u.rows_affected() != .Some(1) { fail .Replan }
+    RepairOutcome { new_max, decay, destroyed: false }
+}
+
+fn spend_turns_direct(
+    mut tx: realm.works.Tx, player: str, amount: u32,
+) -> Result<realm.json.Json, realm.api.Refusal> needs { realm.sql.Database } fails { realm.works.Fault } {
+    match realm.online.turns.checked_change(mut tx, player, amount, false)? {
+        .Ok(x) => .Ok(realm.parts.goods.turn_spend_json(x.previous, amount, x.balance, tx.now, x.wait))
+        .Err(e) => .Err(move e)
+    }
+}
+
+fn player_gold(mut tx: realm.works.Tx, player: str) -> i32
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask("SELECT gold FROM public.players WHERE id=$1::text", [.Some(player.clone())])?
+    realm.rows.common.int(rows.get(0) ?? fail .BadRow, 0)? ?? fail .BadRow
+}
+
+fn realm.parts.goods.Goods.sell(
+    me: realm.parts.goods.Goods, mut tx: realm.works.Tx, item_id: str, quantity: Option<i32>,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let p = me.player
+    if realm.parts.goods.assert_in_town(mut tx, p)? is .Err(err) { return me.r#fail(err) }
+    let .Some((item, tpl)) = realm.parts.goods.load_item_with_template(mut tx, item_id)? else { return me.error(404, "NOT_FOUND", "Item not found") }
+    if item.owner_id != p { return me.error(404, "NOT_FOUND", "Item not found") }
+    if realm.parts.goods.is_equipped(mut tx, p, item_id)? {
+        return me.error(400, "ITEM_EQUIPPED", "Cannot sell equipped items")
+    }
+    if item.in_stash { return me.error(400, "ITEM_STASHED", "Cannot sell stashed items") }
+    if item.is_soulbound { return me.error(400, "ITEM_SOULBOUND", "Soulbound items cannot be sold") }
+    if (tpl.sell_price ?? 0) <= 0 { return me.error(400, "NOT_SELLABLE", "Item cannot be sold") }
+    let sell_qty = quantity ?? item.quantity
+    if sell_qty <= 0 || sell_qty > item.quantity {
+        return me.error(400, "INVALID_QUANTITY", "Invalid quantity")
+    }
+
+    let unit = sell_price_unit(item, tpl)
+    let earned_i64 = unit.checked_mul(sell_qty.to_i64()) ?? fail .BadRow
+    let gold_earned = realm.carry.i64_to_i32(earned_i64) ?? fail .BadRow
+
+    if sell_qty >= item.quantity {
+        let d = tx.ask("DELETE FROM public.items WHERE id=$1::text", [.Some(item_id.clone())])?
+        if d.rows_affected() != .Some(1) { fail .BadRow }
+    } else {
+        let left = item.quantity.checked_sub(sell_qty) ?? fail .BadRow
+        let u = tx.ask(
+            "UPDATE public.items SET quantity=$2::integer WHERE id=$1::text",
+            [.Some(item_id.clone()), .Some("$left")],
+        )?
+        if u.rows_affected() != .Some(1) { fail .BadRow }
+    }
+
+    let g_rows = tx.ask(
+        "UPDATE public.players SET gold = gold + $2::integer WHERE id=$1::text RETURNING gold",
+        [.Some(p.clone()), .Some("$gold_earned")],
+    )?
+    let new_gold = realm.rows.common.int(g_rows.get(0) ?? fail .BadRow, 0)? ?? fail .BadRow
+
+    let remaining_dtos: Vec<realm.json.Json> = if sell_qty < item.quantity {
+        realm.shared.bag.items(mut tx, [item.id.clone()], .None)?
+    } else { [] }
+    let used = realm.shared.bag.used_slots(mut tx, p)?
+    let totals = realm.shared.bag.material_totals(mut tx, p)?
+    let state_updates: realm.json.Json = .Object([])
+    if remaining_dtos.is_empty() {
+        realm.parts.goods.append(
+            mut state_updates, "inventoryRemoved", .List(realm.json.Json.list_of_text([item_id.clone()])),
+        )
+    } else {
+        realm.parts.goods.append(mut state_updates, "inventoryUpdated", .List(move remaining_dtos))
+    }
+    realm.parts.goods.append(mut state_updates, "gold", .Number(new_gold.to_f64()))
+    realm.parts.goods.append(mut state_updates, "inventoryUsedSlots", .Number(used.to_f64()))
+    realm.parts.goods.append(mut state_updates, "materialTotals", move totals)
+
+    realm.parts.json(
+        200,
+        .Object([
+            ("goldEarned", .Number(gold_earned.to_f64())), ("newGold", .Number(new_gold.to_f64())),
+            ("stateUpdates", state_updates),
+        ]),
+    )
+}
+
+fn realm.parts.goods.Goods.sell_bulk(
+    me: realm.parts.goods.Goods, mut tx: realm.works.Tx, item_ids: [str],
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let p = me.player
+    if realm.parts.goods.assert_in_town(mut tx, p)? is .Err(err) { return me.r#fail(err) }
+    let total_gold: i64 = 0
+    let sold_count: u32 = 0
+    for (item, tpl) in move realm.parts.goods.batch_items(mut tx, p, item_ids, false)? {
+        if item.is_soulbound || (tpl.sell_price ?? 0) <= 0 { continue }
+        let earned = sell_price_unit(item, tpl).checked_mul(item.quantity.to_i64()) ?? fail .BadRow
+        total_gold = total_gold.checked_add(earned) ?? fail .BadRow
+        sold_count = sold_count.saturating_add(1)
+        let d = tx.ask("DELETE FROM public.items WHERE id=$1::text", [.Some(item.id.clone())])?
+        if d.rows_affected() != .Some(1) { fail .BadRow }
+    }
+    let delta = realm.carry.i64_to_i32(total_gold) ?? fail .BadRow
+    let g_rows = tx.ask(
+        "UPDATE public.players SET gold = gold + $2::integer WHERE id=$1::text RETURNING gold",
+        [.Some(p.clone()), .Some("$delta")],
+    )?
+    let new_gold = realm.rows.common.int(g_rows.get(0) ?? fail .BadRow, 0)? ?? fail .BadRow
+    let used = realm.shared.bag.used_slots(mut tx, p)?
+    let totals = realm.shared.bag.material_totals(mut tx, p)?
+
+    realm.parts.json(
+        200,
+        .Object([
+            ("totalGoldEarned", .Number(total_gold.to_f64())), ("newGold", .Number(new_gold.to_f64())),
+            ("soldCount", .Number(sold_count.to_f64())),
+            ("stateUpdates", .Object([
+                ("inventoryRemoved", .List(realm.json.Json.list_of_text(realm.carry.list(item_ids)))),
+                ("gold", .Number(new_gold.to_f64())), ("inventoryUsedSlots", .Number(used.to_f64())),
+                ("materialTotals", totals),
+            ])),
+        ]),
+    )
+}
+
+fn realm.parts.goods.Goods.repair(
+    me: realm.parts.goods.Goods, mut tx: realm.works.Tx, item_id: str,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let p = me.player
+    let .Some((item, tpl)) = realm.parts.goods.load_item_with_template(mut tx, item_id)? else { return me.error(404, "NOT_FOUND", "Item not found") }
+    if item.owner_id != p { return me.error(404, "NOT_FOUND", "Item not found") }
+    if tpl.item_type != "weapon" && tpl.item_type != "armor" {
+        return me.error(400, "INVALID_ITEM_TYPE", "Only weapons/armor can be repaired")
+    }
+    let current = item.current_durability ?? tpl.max_durability.to_f64()
+    let max = item.max_durability ?? tpl.max_durability
+    if current >= max.to_f64() {
+        return realm.parts.json(
+            200,
+            .Object([
+                ("repaired", .Flag(false)), ("itemId", .Text(move item.id)), ("currentDurability", .Number(current)),
+                ("maxDurability", .Number(max.to_f64())),
+            ]),
+        )
+    }
+
+    let guild_mods = realm.shared.tax.modifiers(mut tx, p)?
+    let base_cost = repair_turn_cost(tpl.tier, current <= 0.0)
+    let turn_cost: u32 = if guild_mods.repair_cost_reduction > 0.0 {
+        (base_cost.to_f64() * (1.0 - guild_mods.repair_cost_reduction)).round().max(1.0).to_u32()
+    } else { base_cost }
+    let turns: realm.json.Json = match spend_turns_direct(mut tx, p, turn_cost)? {
+        .Ok(t) => t
+        .Err(err) => return me.r#fail(err)
+    }
+    let outcome = apply_repair_durability(mut tx, item, tpl)?
+    let gold = player_gold(mut tx, p)?
+
+    let state_updates: realm.json.Json = if outcome.destroyed {
+        let used = realm.shared.bag.used_slots(mut tx, p)?
+        let totals = realm.shared.bag.material_totals(mut tx, p)?
+        .Object([
+            ("inventoryRemoved", .List(realm.json.Json.list_of_text([item.id.clone()]))),
+            ("inventoryUsedSlots", .Number(used.to_f64())), ("gold", .Number(gold.to_f64())),
+            ("materialTotals", totals),
+        ])
+    } else {
+        let dtos = realm.shared.bag.items(mut tx, [item.id.clone()], .None)?
+        .Object([("inventoryUpdated", .List(move dtos)), ("gold", .Number(gold.to_f64()))])
+    }
+
+    realm.parts.json(
+        200,
+        .Object([
+            ("repaired", .Flag(true)), ("turns", turns), ("turnCost", .Number(turn_cost.to_f64())),
+            ("itemId", .Text(move item.id)), ("name", .Text(move tpl.name)),
+            ("currentDurability", .Number(outcome.new_max.to_f64())),
+            ("maxDurability", .Number(outcome.new_max.to_f64())),
+            ("maxDurabilityDecay", .Number(outcome.decay.to_f64())), ("destroyed", .Flag(outcome.destroyed)),
+            ("stateUpdates", state_updates),
+        ]),
+    )
+}
+
+fn realm.parts.goods.Goods.repair_equipped(
+    me: realm.parts.goods.Goods, mut tx: realm.works.Tx,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let p = me.player
+    let sql = "SELECT e.slot, ${realm.shared.bag.JOINED_ITEM_COLS} FROM public.player_equipment e JOIN public.items i ON i.id = e.item_id JOIN public.item_templates t ON t.id = i.template_id WHERE e.player_id = $1::text AND e.item_id IS NOT NULL ORDER BY e.ctid"
+    let rows = tx.ask(sql, [.Some(p.clone())])?
+    let damaged: Vec<Damaged> = []
+    let total_turn_cost: u32 = 0
+    for row in rows.list {
+        let slot = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        let (item, tpl) = realm.shared.bag.read_joined(row, 1)?
+        if tpl.item_type != "weapon" && tpl.item_type != "armor" { continue }
+        let current = item.current_durability ?? tpl.max_durability.to_f64()
+        let max = item.max_durability ?? tpl.max_durability
+        if current < max.to_f64() {
+            let cost = repair_turn_cost(tpl.tier, current <= 0.0)
+            total_turn_cost = total_turn_cost.checked_add(cost) ?? fail .BadRow
+            damaged.push(Damaged { slot: move slot, item: move item, tpl: move tpl, turn_cost: cost })
+        }
+    }
+    if damaged.is_empty() {
+        return realm.parts.json(
+            200,
+            .Object([("repaired", .Flag(false)), ("totalTurnCost", .Number(0.0)), ("items", .List([]))]),
+        )
+    }
+
+    let turns: realm.json.Json = match spend_turns_direct(mut tx, p, total_turn_cost)? {
+        .Ok(t) => t
+        .Err(err) => return me.r#fail(err)
+    }
+
+    let repaired_json: Vec<realm.json.Json> = []
+    let surviving_ids: Vec<str> = []
+    let destroyed_ids: Vec<str> = []
+    for d in move damaged {
+        let outcome = apply_repair_durability(mut tx, d.item, d.tpl)?
+        if outcome.destroyed {
+            destroyed_ids.push(d.item.id.clone())
+        } else {
+            surviving_ids.push(d.item.id.clone())
+        }
+        repaired_json.push(.Object([
+            ("itemId", .Text(move d.item.id)), ("name", .Text(move d.tpl.name)), ("slot", .Text(move d.slot)),
+            ("turnCost", .Number(d.turn_cost.to_f64())), ("currentDurability", .Number(outcome.new_max.to_f64())),
+            ("maxDurability", .Number(outcome.new_max.to_f64())),
+            ("maxDurabilityDecay", .Number(outcome.decay.to_f64())), ("destroyed", .Flag(outcome.destroyed)),
+        ]))
+    }
+
+    let surviving_dtos = realm.shared.bag.items(mut tx, surviving_ids, .None)?
+    let gold = player_gold(mut tx, p)?
+    let state_updates: realm.json.Json = .Object([("inventoryUpdated", .List(move surviving_dtos))])
+    if !destroyed_ids.is_empty() {
+        realm.parts.goods.append(
+            mut state_updates, "inventoryRemoved", .List(realm.json.Json.list_of_text(destroyed_ids.clone())),
+        )
+    }
+    realm.parts.goods.append(mut state_updates, "gold", .Number(gold.to_f64()))
+    if !destroyed_ids.is_empty() {
+        realm.parts.goods.append(mut state_updates, "materialTotals", realm.shared.bag.material_totals(mut tx, p)?)
+    }
+
+    realm.parts.json(
+        200,
+        .Object([
+            ("repaired", .Flag(true)), ("turns", turns), ("totalTurnCost", .Number(total_turn_cost.to_f64())),
+            ("items", .List(move repaired_json)), ("stateUpdates", state_updates),
+        ]),
+    )
+}
+
+struct Damaged {
+    slot: str,
+    item: realm.rows.items.items.Item,
+    tpl: realm.rows.items.item_templates.ItemTemplate,
+    turn_cost: u32,
+}

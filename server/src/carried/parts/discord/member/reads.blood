@@ -1,0 +1,211 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.discord.member.reads
+
+struct Player {
+    id: str,
+    name: str,
+    level: i32,
+    title: Option<str>,
+    season: Option<str>,
+    realm: Option<str>,
+    active: bool,
+}
+
+@derive(Copy)
+enum Viewer { Profile, Challenger, Target }
+
+fn Viewer.missing(me: Viewer, request: str, linked: bool) -> realm.works.Done {
+    let (code, message): (str, str) = match (me, linked) {
+        (.Profile, false) => return realm.parts.discord.member.unlinked(request)
+        (.Profile, true) => ("DISCORD_PLAYER_NOT_FOUND", "Linked PocketRealm account has no active player")
+        (.Challenger, false) => ("DISCORD_DUEL_CHALLENGER_LINK_REQUIRED", "Challenger Discord account is not linked")
+        (.Challenger, true) => {
+            ("DISCORD_DUEL_CHALLENGER_PLAYER_NOT_FOUND", "Challenger linked account has no active player")
+        }
+        (.Target, false) => ("DISCORD_DUEL_TARGET_LINK_REQUIRED", "Target Discord account is not linked")
+        (.Target, true) => ("DISCORD_DUEL_TARGET_PLAYER_NOT_FOUND", "Target linked account has no active player")
+    }
+    realm.parts.discord.member.error(request, 404, code, message)
+}
+
+fn linked(
+    mut tx: realm.works.Tx, request: str, guild: str, user: str, viewer: Viewer,
+) -> Result<Player, realm.works.Done> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT p.id,p.username,p.character_level,p.active_title,p.season_id,s.name,s.status='active'\n        FROM discord_account_links l JOIN accounts a ON a.id=l.account_id\n        LEFT JOIN players p ON p.id=a.active_player_id LEFT JOIN seasons s ON s.id=p.season_id\n        WHERE l.discord_guild_id=$1 AND l.discord_user_id=$2 AND l.unlinked_at IS NULL ORDER BY l.linked_at DESC LIMIT 1",
+        [.Some(guild.clone()), .Some(user.clone())],
+    )?
+    let .Some(row) = rows.get(0) else { return .Err(viewer.missing(request, false)) }
+    let .Some(id) = realm.rows.common.text(row, 0)? else { return .Err(viewer.missing(request, true)) }
+    .Ok(Player {
+        id: move id, name: realm.parts.discord.member.required(row, 1)?,
+        level: realm.rows.common.int(row, 2)? ?? fail .BadRow, title: realm.rows.common.text(row, 3)?,
+        season: realm.rows.common.text(row, 4)?, realm: realm.rows.common.text(row, 5)?,
+        active: realm.rows.common.flag(row, 6)? ?? false,
+    })
+}
+
+// Discord asks for one private position. Share it only with the same player on the same board.
+struct Position {
+    player: str,
+    category: str,
+    season: Option<str>,
+    active: bool,
+    at: u64,
+    value: realm.json.Json,
+}
+
+fn calculate(
+    mut tx: realm.works.Tx, p: Player, category: str,
+) -> realm.json.Json needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rank: Option<f64> = .None
+    let score: Option<f64> = .None
+    let total: f64 = 0.0
+    // Only permanent and active realms are refreshed.
+    if p.season.is_none() || p.active {
+        let scores = (realm.shared.progress.scores.scores(category)?).replace("$$CATEGORY", "$1")
+        let rows = tx.ask(
+            "$scores, ranked AS (\n            SELECT id,score,row_number() OVER (ORDER BY score DESC,id COLLATE \"C\" DESC) AS place FROM scores\n            WHERE category=$1::text AND season_id IS NOT DISTINCT FROM $2::text)\n            SELECT count(*),max(place) FILTER (WHERE id=$3::text),max(score) FILTER (WHERE id=$3::text) FROM ranked",
+            [.Some(category.clone()), p.season.clone(), .Some(p.id.clone())],
+        )?
+        let row = rows.get(0) ?? fail .BadRow
+        total = (realm.rows.common.big(row, 0)? ?? fail .BadRow).to_f64()
+        rank = match realm.rows.common.big(row, 1)? {
+            .Some(n) => .Some(n.to_f64())
+            .None => .None
+        }
+        score = match realm.rows.common.big(row, 2)? {
+            .Some(n) => .Some(n.to_f64())
+            .None => .None
+        }
+    }
+    .Object([("rank", .Object([
+        ("category", .Text(category.clone())),
+        ("rank", match rank {
+            .Some(x) => .Number(x)
+            .None => .Null
+        }),
+        ("score", match score {
+            .Some(it) => .Number(it)
+            .None => .Null
+        }),
+        ("totalPlayers", .Number(total)), ("lastRefreshedAt", .Text(realm.online.turns.iso(tx.now))),
+    ]))])
+}
+
+enum Read { Profile, Turns, Skills, Rank(str, u64) }
+
+fn show(
+    mut tx: realm.works.Tx, request: str, guild: str, user: str, read: Read,
+) -> realm.works.Done
+    needs { realm.parts.discord.member.reads.Ranks, realm.sql.Database } fails { realm.works.Fault } {
+    let p: Player = match linked(mut tx, request, guild, user, .Profile)? {
+        .Ok(p) => p
+        .Err(done) => return done
+    }
+    let body: realm.json.Json = match read {
+        .Profile => {
+            let title: Option<str> = match p.title {
+                .Some(v) => match realm.shared.news.pure.resolve_title_display(v) {
+                    .Some(v) => .Some(v.title.clone())
+                    .None => .None
+                }
+                .None => .None
+            }
+            let realm_: str = if (p.season.clone() ?? "").is_empty() { "Preseason" } else { p.realm.clone() ?? "Seasonal Realm" }
+            .Object([("profile", .Object([
+                ("username", .Text(move p.name)), ("characterLevel", .Number(p.level.to_f64())),
+                ("activeTitle", match title {
+                    .Some(x) => .Text(x.clone())
+                    .None => .Null
+                }),
+                ("realmLabel", .Text(realm_.clone())),
+            ]))])
+        }
+        .Turns => {
+            let .Some(bank) = realm.online.turns.state(mut tx, p.id)? else {
+                return realm.parts.discord.member.error(request, 404, "NOT_FOUND", "Turn bank not found")
+            }
+            .Object([("turns", .Object([
+                ("currentTurns", .Number(bank.turns.to_f64())),
+                ("timeToCapMs", match bank.wait {
+                    .Some(it) => .Number(it.to_f64())
+                    .None => .Null
+                }),
+                ("lastRegenAt", .Text(realm.online.turns.iso(bank.last))),
+            ]))])
+        }
+        .Skills => {
+            let skills: Vec<realm.json.Json> = []
+            for row in (tx.ask(
+                "SELECT skill_type,level,xp FROM player_skills WHERE player_id=$1\n                ORDER BY level DESC,xp DESC,skill_type LIMIT 5",
+                [.Some(p.id.clone())],
+            )?).list {
+                skills.push(.Object([
+                    ("skillType", .Text(realm.parts.discord.member.required(row, 0)?)),
+                    ("level", .Number((realm.rows.common.int(row, 1)? ?? fail .BadRow).to_f64())),
+                    ("xp", .Number((realm.rows.common.big(row, 2)? ?? fail .BadRow).to_f64())),
+                ]))
+            }
+            .Object([("skills", .List(move skills))])
+        }
+        .Rank(category, seconds) => return rank(mut tx, request, p, category, seconds)?
+    }
+    realm.parts.json(200, body)
+}
+
+// By hand, from tools/carry/by_hand.
+
+// In place of Rattle's RANKS.
+
+/// The places that a bot asked for lately.
+shareable service Ranks {
+    fn find(player: Player, category: str) -> Option<Position>;
+    fn put(player: Player, new: Position);
+}
+
+layer Ranks.Live: Ranks {
+    let ranks: std.sync.Shared<std.sync.Mutex<Vec<Position>>> = std.sync.Shared.new_mutex([])
+
+    fn find(player: Player, category: str) -> Option<Position> {
+        ranks.with_mutex({ mut list => list.find({ r => r.fits(player, category) }) })
+    }
+    fn put(player: Player, new: Position) {
+        ranks.with_mutex({ mut list =>
+            list.retain({ r => !r.fits(player, new.category) })
+            if list.len() >= 256 { list.drop_front(1) }
+            list.push(new.clone())
+        })
+    }
+}
+
+fn Position.fits(me: Position, player: Player, category: str) -> bool {
+    me.player == player.id && me.category == category && me.season == player.season && me.active == player.active
+}
+
+fn rank(mut tx: realm.works.Tx, request: str, p: Player, category: str, seconds: u64) -> realm.works.Done
+    needs { Ranks, realm.sql.Database } fails { realm.works.Fault } {
+    if realm.shared.progress.stats.crown_group(category).is_none() && !(category is "guild_level" | "guild_members" | "guild_renown") {
+        return realm.parts.discord.member.error(
+            request, 400, "INVALID_CATEGORY", "Invalid leaderboard category: $category",
+        )
+    }
+    if seconds == 0 { return realm.parts.json(200, calculate(mut tx, p, category)?) }
+    let previous = Ranks.find(p, category)
+    if previous is .Some(r) && realm.parts.discord.member.pure.fresh(r.at, tx.now, seconds) {
+        return realm.parts.json(200, r.value)
+    }
+    let value: realm.json.Json = match try calculate(mut tx, p, category) {
+        .Ok(value) => value
+        .Err(fault) => {
+            if fault is .Db(.Refused(_)) && previous is .Some(r) { return realm.parts.json(200, r.value) }
+            fail move fault
+        }
+    }
+    let done = realm.parts.json(200, value)
+    Ranks.put(p, Position {
+        player: p.id.clone(), category: category.clone(), season: p.season.clone(), active: p.active, at: tx.now,
+        value: move value,
+    })
+    done
+}

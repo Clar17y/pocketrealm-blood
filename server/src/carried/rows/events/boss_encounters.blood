@@ -1,0 +1,127 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.events.boss_encounters
+
+const ID: str = "id"
+const EVENT_ID: str = "event_id"
+const MOB_TEMPLATE_ID: str = "mob_template_id"
+const CURRENT_HP: str = "current_hp"
+const MAX_HP: str = "max_hp"
+const BASE_HP: str = "base_hp"
+const BOSS_EFFECTS: str = "boss_effects"
+const SCALED_AT: str = "scaled_at"
+const ROUND_NUMBER: str = "round_number"
+const NEXT_ROUND_AT: str = "next_round_at"
+const STATUS: str = "status"
+const KILLED_BY: str = "killed_by"
+const ROUND_SUMMARIES: str = "round_summaries"
+const REWARDS_BY_PLAYER: str = "rewards_by_player"
+const COLUMNS: str = "id,event_id,mob_template_id,current_hp,max_hp,base_hp,boss_effects::text AS boss_effects,(extract(epoch from scaled_at)*1000)::bigint AS rattle_scaled_at,round_number,(extract(epoch from next_round_at)*1000)::bigint AS rattle_next_round_at,status,killed_by,round_summaries::text AS round_summaries,rewards_by_player::text AS rewards_by_player"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "boss_encounters", projection: COLUMNS.clone(), unique: ["event_id"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "event_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "mob_template_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "current_hp", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "max_hp", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "base_hp", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "boss_effects", cast: "jsonb", key: 0, fill: .Database, definition: "jsonb NOT NULL '[]'::jsonb",
+        },
+        realm.rows.common.Column {
+            name: "scaled_at", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NULL -",
+        },
+        realm.rows.common.Column {
+            name: "round_number", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "next_round_at", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NULL -",
+        },
+        realm.rows.common.Column {
+            name: "status", cast: "text", key: 0, fill: .Database,
+            definition: "character varying(16) NOT NULL 'waiting'::character varying",
+        },
+        realm.rows.common.Column { name: "killed_by", cast: "text", key: 0, fill: .Required, definition: "text NULL -" },
+        realm.rows.common.Column {
+            name: "round_summaries", cast: "jsonb", key: 0, fill: .Required, definition: "jsonb NULL -",
+        },
+        realm.rows.common.Column {
+            name: "rewards_by_player", cast: "jsonb", key: 0, fill: .Required, definition: "jsonb NULL -",
+        },
+    ],
+}
+
+@derive(Default)
+struct BossEncounter {
+    id: str,
+    event_id: str,
+    mob_template_id: str,
+    current_hp: i32,
+    max_hp: i32,
+    base_hp: i32,
+    boss_effects: str,
+    scaled_at: Option<i64>,
+    round_number: i32,
+    next_round_at: Option<i64>,
+    status: str,
+    killed_by: Option<str>,
+    round_summaries: Option<str>,
+    rewards_by_player: Option<str>,
+}
+
+impl realm.rows.common.Record for BossEncounter {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> BossEncounter fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        BossEncounter {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            event_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            mob_template_id: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            current_hp: realm.rows.common.int(row, 3)? ?? fail .BadRow,
+            max_hp: realm.rows.common.int(row, 4)? ?? fail .BadRow,
+            base_hp: realm.rows.common.int(row, 5)? ?? fail .BadRow,
+            boss_effects: realm.rows.common.text(row, 6)? ?? fail .BadRow, scaled_at: realm.rows.common.ms(row, 7)?,
+            round_number: realm.rows.common.int(row, 8)? ?? fail .BadRow,
+            next_round_at: realm.rows.common.ms(row, 9)?, status: realm.rows.common.text(row, 10)? ?? fail .BadRow,
+            killed_by: realm.rows.common.text(row, 11)?, round_summaries: realm.rows.common.text(row, 12)?,
+            rewards_by_player: realm.rows.common.text(row, 13)?,
+        }
+    }
+    fn values(me: BossEncounter) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.event_id.clone()))
+        values.push(.Some(me.mob_template_id.clone()))
+        values.push(.Some("${me.current_hp}"))
+        values.push(.Some("${me.max_hp}"))
+        values.push(.Some("${me.base_hp}"))
+        values.push(.Some(me.boss_effects.clone()))
+        values.push(match me.scaled_at {
+            .Some(x) => .Some("$x")
+            .None => .None
+        })
+        values.push(.Some("${me.round_number}"))
+        values.push(match me.next_round_at {
+            .Some(it) => .Some("$it")
+            .None => .None
+        })
+        values.push(.Some(me.status.clone()))
+        values.push(me.killed_by.clone())
+        values.push(me.round_summaries.clone())
+        values.push(me.rewards_by_player.clone())
+        values
+    }
+}

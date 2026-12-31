@@ -1,0 +1,43 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.api.heads.outside
+
+fn post_subscribe(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let endpoint = body.at("endpoint").text(mut body).url(mut body).get()
+    let keys = body.at("keys").object(mut body, { mut keys =>
+        let p256dh = keys.at("p256dh").text(mut keys).least(mut keys, 1).get()
+        let auth = keys.at("auth").text(mut keys).least(mut keys, 1).get()
+        (move p256dh, move auth)
+    })
+    body.end()?
+    let (p256dh, auth) = move keys ?? ("", "")
+    .Subscribe { endpoint: move endpoint, p256dh: move p256dh, auth: move auth }
+}
+
+fn delete_unsubscribe(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let endpoint = body.at("endpoint").text(mut body).url(mut body).get()
+    body.end()?
+    .Unsubscribe { endpoint: move endpoint }
+}
+
+fn post_confirm(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let session_id = body.at("sessionId").text(mut body).least(mut body, 1).get()
+    body.end()?
+    .Confirm { session_id: move session_id }
+}
+
+fn code_length(bytes: u64) -> bool { bytes == 8 }
+
+fn post_link(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let field = body.at("code").text(mut body).trim()
+    let code = realm.carry.upper(field.value())
+    if (!code_length(code.len()) || !std.slice.all(realm.carry.bytes(code), { b => std.text.is_ascii_upper(b) || std.text.is_ascii_digit(b) })) {
+        field.issue(mut body, "Invalid")
+    }
+    body.nothing_else()
+    body.end()?
+    .Discord { code: move code }
+}

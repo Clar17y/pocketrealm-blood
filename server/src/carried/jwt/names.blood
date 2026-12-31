@@ -1,0 +1,30 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.jwt.names
+
+// Random bytes as text.
+fn digit(half: u8) -> std.text.Char { realm.carry.char(if half < 10 { '0' + half } else { 'a' - 10 + half }) }
+
+fn push_byte(mut out: str, byte: u8) {
+    out.push_char(digit(byte / 16))
+    out.push_char(digit(byte % 16))
+}
+
+fn hex(bytes: [u8]) -> str {
+    let out: str = ""
+    for byte in bytes { push_byte(mut out, byte) }
+    out
+}
+
+/// A UUID of version 4 (RFC 9562, section 5.4).
+fn uuid(random: [u8; 16]) -> str {
+    let bytes = random
+    bytes[6] = 64 + bytes[6] % 16
+    bytes[8] = 128 + bytes[8] % 64
+    let out: str = ""
+    for i in 0..bytes.len() {
+        let byte = bytes[i]
+        if i is 4 | 6 | 8 | 10 { out.push("-") }
+        push_byte(mut out, byte)
+    }
+    out
+}

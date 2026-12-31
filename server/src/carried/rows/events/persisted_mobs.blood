@@ -1,0 +1,75 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.events.persisted_mobs
+
+const ID: str = "id"
+const PLAYER_ID: str = "player_id"
+const MOB_TEMPLATE_ID: str = "mob_template_id"
+const ZONE_ID: str = "zone_id"
+const CURRENT_HP: str = "current_hp"
+const MAX_HP: str = "max_hp"
+const DAMAGED_AT: str = "damaged_at"
+const COLUMNS: str = "id,player_id,mob_template_id,zone_id,current_hp,max_hp,(extract(epoch from damaged_at)*1000)::bigint AS rattle_damaged_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "persisted_mobs", projection: COLUMNS.clone(), unique: [],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "player_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "mob_template_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "zone_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "current_hp", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "max_hp", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "damaged_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+    ],
+}
+
+@derive(Default)
+struct PersistedMob {
+    id: str,
+    player_id: str,
+    mob_template_id: str,
+    zone_id: str,
+    current_hp: i32,
+    max_hp: i32,
+    damaged_at: i64,
+}
+
+impl realm.rows.common.Record for PersistedMob {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> PersistedMob fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        PersistedMob {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            player_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            mob_template_id: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            zone_id: realm.rows.common.text(row, 3)? ?? fail .BadRow,
+            current_hp: realm.rows.common.int(row, 4)? ?? fail .BadRow,
+            max_hp: realm.rows.common.int(row, 5)? ?? fail .BadRow,
+            damaged_at: realm.rows.common.ms(row, 6)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: PersistedMob) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.player_id.clone()))
+        values.push(.Some(me.mob_template_id.clone()))
+        values.push(.Some(me.zone_id.clone()))
+        values.push(.Some("${me.current_hp}"))
+        values.push(.Some("${me.max_hp}"))
+        values.push(.Some("${me.damaged_at}"))
+        values
+    }
+}
