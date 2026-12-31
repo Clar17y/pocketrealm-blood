@@ -1,0 +1,14 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.battle.templates.tests
+
+test "both branches require available actions" {
+    let slot = realm.rows.quests.combat_template_slots.CombatTemplateSlot {
+        action_id: "normal_attack", then_action_id: .Some("power_strike"), condition_type: .Some(.AnyDebuff),
+        ..realm.rows.quests.combat_template_slots.CombatTemplateSlot.default(),
+    }
+    let unlocked: Vec<str> = ["power_strike"]
+    assert realm.parts.battle.templates.check([slot.clone()], []).is_some()
+    assert realm.parts.battle.templates.check([slot.clone()], unlocked).is_none()
+    slot.action_id = "unknown"
+    assert realm.parts.battle.templates.check([move slot], unlocked).is_some()
+}

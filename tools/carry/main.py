@@ -1,9 +1,11 @@
 """Carries Rattle's rules over to Blood.
 
     python -B tools/carry/main.py [--rattle C:/dev/PocketRealm-Rattle/public] [--out server/src/carried] [NAMESPACE...]
+    python -B tools/carry/main.py --tests
 
 Without names every module is written, and files of modules that no longer exist go away. Pieces that need a person are
-listed and left out; the files in `by_hand` hold them, one file per namespace.
+listed and left out; the files in `by_hand` hold them, one file per namespace. With `--tests` it leaves the rules alone and
+writes Rattle's own tests for them.
 """
 
 import argparse
@@ -25,6 +27,7 @@ from infer import World, infer_module  # noqa: E402
 from lost import lost  # noqa: E402
 from program import Program, read_builds  # noqa: E402
 from spell import CARRIED, HOMES, ROOT, file_of, namespace  # noqa: E402
+from tests import Choice, is_test, test_modules  # noqa: E402
 from used import used  # noqa: E402
 
 NOTE = "// Carried over from the Rattle server by tools/carry. Change the rules there, not here.\n"
@@ -126,8 +129,8 @@ def written_by_hand():
     return out
 
 
-def fill_services(writer, texts):
-    """Puts into each function's head which services it needs, by following its calls."""
+def fill_services(writer):
+    """Follows the calls of each function. Gives what puts the services that it needs into its head."""
     known, memory = written_by_hand(), in_memory()
     need = {name: x - {MEMORY} | (memory if MEMORY in x else set()) for name, x in known.items()}
     for name in writer.names:
@@ -160,12 +163,11 @@ def fill_services(writer, texts):
                 line = new
             out.append(line)
         return "\n".join(out)
-    return {space: fill(text) for space, text in texts.items()}, need
+    return fill
 
 
-def write(writer, mod, stuck, stubs):
+def write(writer, mod, stuck, stubs, hand):
     space = namespace(mod)
-    hand = hand_text(space)
     skip = set(KINDS.findall(hand)) | {x.strip() for row in PLACE.findall(hand) for x in row.split(",")}
     skip |= {"Action.run"} if space == DESK else set()
     writer.current = mod
@@ -232,8 +234,9 @@ def remember(writer, mods, path):
         json.dump(rows, f)
 
 
-def write_all(world, mods, stubs=False, notes=None):
-    """Every module as text. It takes a few rounds until it is clear which functions change what they only borrow."""
+def write_all(world, mods, stubs=False, notes=None, tests=()):
+    """Every module as text, and those with tests. It takes a few rounds until it is clear which functions change what they
+    only borrow."""
     writer = Writer(world)
     impls = find_acts(world, mods, writer)
     if notes:
@@ -242,15 +245,16 @@ def write_all(world, mods, stubs=False, notes=None):
         before = writer.learned()
         writer.restart()
         writer.missed = []
-        texts, stuck = {}, []
-        for m in mods:
-            got = write(writer, m, stuck, stubs)
+        texts, stuck, theirs, lost = {}, [], {}, []
+        for m in [*mods, *tests]:
+            here, left = (theirs, lost) if m in tests else (texts, stuck)
+            got = write(writer, m, left, stubs, "" if m in tests else hand_text(namespace(m)))
             if got is None:
                 continue
             space, body = got
-            if space in texts:
+            if space in here:
                 raise SystemExit(f"two modules want to be {space}")
-            texts[space] = body
+            here[space] = body
         if writer.learned() == before:
             break
     else:
@@ -261,8 +265,9 @@ def write_all(world, mods, stubs=False, notes=None):
         texts[DESK] += errands_text(writer)
     if impls:
         texts[ROOT + ".acts"] = acts_text(writer, impls, written_by_hand())
-    texts, need = fill_services(writer, texts)
-    return writer, texts, stuck, need
+    fill = fill_services(writer)
+    texts, theirs = ({space: fill(text) for space, text in x.items()} for x in (texts, theirs))
+    return writer, texts, stuck, theirs, lost
 
 
 def statements(folder):
@@ -278,16 +283,17 @@ def named(space, names):
     return any(space == x or x.endswith("*") and space.startswith(x[:-1]) for x in names)
 
 
-def put_down(out, texts, names):
-    """Writes the files. It replaces or removes only what an earlier run has written."""
-    old = {os.path.join(path, x) for path, _, files in os.walk(out) for x in files}
+def put_down(out, texts, names, end=".blood"):
+    """Writes the files, given as {path: (namespace, text)}. It replaces or removes only what an earlier run has written."""
+    tests = "_tests.blood"
+    old = {os.path.join(path, x) for path, _, files in os.walk(out) for x in files if x.endswith(tests) == (end == tests)}
     for path in old:
         if not read(path).startswith(NOTE):
             raise SystemExit(f"{path} is no file of this program, so {out} is the wrong folder")
-    for space, text in texts.items():
+    for name, (space, text) in texts.items():
         if names and not named(space, names):
             continue
-        path = os.path.join(out, file_of(space))
+        path = os.path.normpath(os.path.join(out, name))
         old.discard(path)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf8", newline="\n") as f:
@@ -295,6 +301,28 @@ def put_down(out, texts, names):
     if not names:
         for path in old:
             os.remove(path)
+
+
+def write_tests(a, writer, rules, theirs, mods, strange, stuck):
+    full = lambda m, x: f"{namespace(m)}.{getattr(x, 'name', x.k)}"
+    every = {full(m, x) for m in mods for x in m.items if is_test(x)} | {full(m, x) for m, x, _ in strange if is_test(x)}
+    lost = {full(m, x): why for m, x, why in strange} | {f"{s[0]}.{s[1]}": s[3] for s in stuck}
+    # A made-up Redis or database. Here both are layers.
+    lost |= {f"{namespace(m)}.{x.ty.segs[-1][0]}": "stands in for a service" for m in mods for x in m.impls
+             if x.trait is not None and x.trait.segs[-1][0] in ("Session", "Store")}
+    for space, text in [*hand_files(HAND), *hand_files(SERVER)]:
+        there = [x.strip() for row in PLACE.findall(text) for x in row.split(",")]
+        lost |= {x if x.startswith(ROOT + ".") else f"{space}.{x}": "written in another way" for x in there}
+    calls = {name: writer.calls.get(f, ()) for name, f in writer.names.items()}
+    files, out = Choice(theirs, every, rules, list(hand_files(SERVER)), calls, lost).files()
+    put_down(os.path.abspath(a.out), files, a.names, "_tests.blood")
+    print(f"wrote {len(files)} files with {len(every) - len(out)} of {len(every)} tests")
+    rows = [f"{name} | {why}" for name, why in sorted(out.items())]
+    if a.list:
+        with open(a.list, "w", encoding="utf8", newline="\n") as f:
+            f.write("\n".join(rows) + "\n")
+    else:
+        print("\n".join("  " + x for x in rows))
 
 
 def main():
@@ -307,24 +335,28 @@ def main():
     ap.add_argument("--notes", help="a file in which a run leaves for the next one what it found out")
     ap.add_argument("--lost", help="a file for what the written text may have lost")
     ap.add_argument("--without", nargs="*", default=[], help="leave these modules out")
+    ap.add_argument("--tests", action="store_true", help="write Rattle's own tests instead of the rules")
     ap.add_argument("names", nargs="*")
     a = ap.parse_args()
     gc.disable()
     t = time.time()
-    prog = load(a.rattle, os.path.abspath(a.made))
+    prog = load(a.rattle, os.path.abspath(a.made), tests="all" if a.tests else ())
     world = World(prog)
     mods = modules(prog)
+    tests, strange = test_modules(world, prog, mods, by_hand) if a.tests else ([], [])
     for m in mods:
         infer_module(world, m)
     mods = [m for m in mods if not named(namespace(m), a.without)]
-    for e in world.errors[:20]:
+    for e in world.errors[:0 if a.tests else 20]:
         print("type:", e[0], e[2], e[3])
     print(f"read {len(mods)} modules in {time.time() - t:.0f} s", flush=True)
     t = time.time()
-    writer, texts, stuck, _ = write_all(world, mods, a.stubs, a.notes)
+    writer, texts, stuck, theirs, lost_tests = write_all(world, mods, a.stubs, a.notes, tests)
     texts[ROOT + ".app.statements"] = statements(os.path.join(a.rattle, STATEMENTS))
+    if a.tests:
+        return write_tests(a, writer, texts, theirs, tests, strange, lost_tests)
     texts, saved = used(texts, list(hand_files(SERVER)))
-    put_down(os.path.abspath(a.out), texts, a.names)
+    put_down(os.path.abspath(a.out), {file_of(space): (space, text) for space, text in texts.items()}, a.names)
     print(f"wrote {len(texts)} files in {time.time() - t:.0f} s without {saved} lines that nothing uses, {len(stuck)} pieces left for a person")
     rows = [f"{s[0]} {s[1]} {s[2].replace(chr(92), '/').split('/public/')[-1]} | {s[3]}" for s in stuck]
     for here, fn, name, other in sorted(set(writer.renamed)):

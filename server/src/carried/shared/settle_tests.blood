@@ -1,0 +1,38 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.settle.tests
+
+test "dues without an amount need no guild" {
+    let rate = realm.shared.tax.Rate { percent: 10, guild_id: .Some("g") }
+    let small = realm.shared.settle.Dues {
+        tax: .Some(realm.shared.tax.assess(rate.clone(), 9)), contracts: [("pvp_wins", 0)],
+        ..realm.shared.settle.Dues.default(),
+    }
+    assert realm.shared.settle.Dues.default().is_empty() && small.is_empty()
+    assert !realm.shared.settle.Dues {
+        tax: .Some(realm.shared.tax.assess(move rate, 10)), ..realm.shared.settle.Dues.default(),
+    }.is_empty()
+    assert !realm.shared.settle.Dues { joined: true, ..realm.shared.settle.Dues.default() }.is_empty()
+}
+
+test "victories stay apart" {
+    let dues: realm.shared.settle.Dues = realm.shared.settle.Dues.default()
+    dues.kill()
+    dues.kill()
+    assert dues.xp == 2
+    assert realm.carry.same(dues.contracts, [("kill_count", 1), ("kill_family", 1), ("kill_count", 1), ("kill_family", 1)])
+    assert std.slice.all(dues.contracts, { it => realm.shared.settle.book.title(it.0).is_some() })
+}
+
+test "every guild statistic has badges" {
+    for (stat, goals) in [
+        ("guildLevel", [5u32, 15, 30]), ("guildContractsCompleted", [1, 10, 50]),
+        ("guildTurnsContributed", [10_000, 100_000, 500_000]), ("guildMemberCount", [5, 15, 30]),
+    ] {
+        let metric = realm.carry.sure(realm.shared.progress.stats.stat_metric(stat))
+        let found: Vec<u32> = []
+        for x in 0..realm.badges.data.COUNT {
+            if realm.badges.data.definition(x) is .Some(badge) { if badge.metric == metric { found.push(badge.threshold) } }
+        }
+        assert realm.carry.same(found, goals)
+    }
+}

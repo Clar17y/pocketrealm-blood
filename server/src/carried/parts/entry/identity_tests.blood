@@ -1,0 +1,23 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.entry.identity.tests
+
+test "either empty token prevents session writes" {
+    provide { std.sys.Random.Live } {
+        let who = realm.jwt.Claims {
+            account: "account", player: "player", username: "name", role: "player", season: .None, name: .None,
+        }
+        for (access, refresh) in [(std.u64.MAX, 1u64), (1, std.u64.MAX), (1, 1)] {
+            let writes: i32 = 0
+            let result = try realm.parts.entry.identity.with_tokens(
+                who.clone(), 1, realm.parts.entry.identity.Lifetimes { access, refresh }, b"key",
+                { move _, move _, move _ =>
+                    writes += 1
+                    .Ok(realm.works.Done.default())
+                },
+            )
+            let valid = access == 1 && refresh == 1
+            assert result.is_ok() == valid
+            assert writes == (if valid { 1 } else { 0 })
+        }
+    }
+}

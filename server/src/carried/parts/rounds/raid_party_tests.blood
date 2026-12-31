@@ -1,0 +1,15 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.rounds.raid_party
+
+test "a stored effect is read as it was" {
+    for origin in 0u32..104 {
+        let .Some(e) = realm.shared.hand.raidfight.nature(origin) else { continue }
+        let bite: u32 = if e.flat > 0 || e.percent > 0 { 3 } else { 0 }
+        let stored = realm.carry.sure((try effects([realm.shared.hand.raidfight.Active { origin, left: 2, bite }])).ok())
+        let again = realm.carry.sure((try effects(realm.carry.sure<Vec<realm.shared.hand.raidfight.Active>>((try active(.Some(stored.clone()))).ok()))).ok())
+        assert again == stored
+        // The original has no kind of damage for this one, so its web page shows none.
+        let .List(list) = stored else { assert false }
+        assert list[0].get("dotDamageType").is_some() == (bite > 0 && e.name != "Death Mark")
+    }
+}

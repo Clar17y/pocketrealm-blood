@@ -1,0 +1,622 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.online.live.tests
+
+fn now(elapsed: u64) -> realm.online.live.Time { realm.online.live.Time { elapsed, unix: 100_000 } }
+
+fn open(ticket: u64, ws: bool) -> realm.online.live.Input {
+    .Open { ticket, address: realm.carry.wide(0), websocket: ws, sid: "s$ticket", socket: "n$ticket" }
+}
+
+fn auth(player: str, lifetime: u64) -> str {
+    let claims = realm.jwt.Claims {
+        player: player.clone(), account: "account", role: "player", username: "A", season: .None, name: .None,
+    }
+    let token = realm.carry.sure((try std.text.from_utf8_slice(realm.jwt.issue(claims, 100, lifetime, b"test"))).ok())
+    "40{\"token\":\"$token\"}"
+}
+
+fn masked(text: str) -> Vec<u8> {
+    let wire: Vec<u8> = [129]
+    if text.len() < 126 { wire.push(128 | text.len().to_u8()) } else {
+        wire.push(254)
+        realm.carry.extend(mut wire, realm.carry.to_be_bytes_u16(text.len().to_u16()))
+    }
+    realm.carry.extend(mut wire, [0; 4])
+    realm.carry.extend(mut wire, realm.carry.bytes(text))
+    wire
+}
+
+fn ws(ticket: u64, text: str) -> realm.online.live.Input { .Bytes(ticket, masked(text)) }
+
+fn reply(effects: [realm.online.live.Effect], id: u64, status: u16) -> str {
+    for effect in effects {
+        if effect is .Reply(ticket, code, bytes) {
+            if ticket == id && code == status {
+                return realm.carry.sure((try std.text.from_utf8_slice(bytes.clone())).ok())
+            }
+        }
+    }
+    realm.carry.stop("missing reply")
+}
+
+fn sent(effects: [realm.online.live.Effect], id: u64, text: str) -> bool {
+    let wire = realm.carry.sure(realm.frames.encode(realm.frames.TEXT, realm.carry.bytes(text)))
+    std.slice.any(effects, { e => e is .Send(t, v) && t == id && realm.carry.same(v, wire) })
+}
+
+fn login(mut hub: realm.online.live.Hub, ticket: u64, player: str) {
+    let _ = hub.step(now(0), open(ticket, true))
+    let effects = hub.step(now(0), ws(ticket, auth(player, 900)))
+    assert sent(effects, ticket, "40{\"sid\":\"n$ticket\"}")
+    assert std.slice.any(effects, { e => e is .Lookup { serial: 1, .. } })
+}
+
+fn membership(ticket: u64, serial: u64) -> realm.online.live.Input {
+    .Membership("n$ticket", serial, .Some(realm.online.live.Membership { zone: .Some("z"), guild: .Some("g") }))
+}
+
+fn known(players: [(str, bool)]) -> realm.carry.TreeMap<str, bool> {
+    let members: realm.carry.TreeMap<str, bool> = realm.carry.TreeMap.new()
+    for (id, member) in players { let _ = members.insert(id.clone(), member) }
+    members
+}
+
+fn publish(room: str, players: [(str, bool)]) -> realm.online.live.Input {
+    .Publish { to: realm.online.live.To.room(room), name: "a", values: [.Null], members: known(players) }
+}
+
+fn inside(hub: realm.online.live.Hub, room: str, players: [str]) -> bool {
+    let found = hub.players(room)
+    found.len() == players.len() && ({
+        let fits: bool = for i in 0..std.num.min(found.len(), players.len()) {
+            let a = found[i]
+            let b = players[i]
+            if !(a == b) { break false }
+        } else { true }
+        fits
+    })
+}
+
+fn closed(effects: [realm.online.live.Effect], id: u64) -> bool { std.slice.any(effects, { e => match e { .Close(t) if t == id => true, _ => false } }) }
+
+test "polling then upgrade with queued events" {
+    let hub = realm.online.live.Hub.new(3, realm.carry.list(b"test"))
+    let start = hub.step(now(0), open(1, false))
+    assert reply(start, 1, 200) == "0{\"sid\":\"s1\",\"upgrades\":[\"websocket\"],\"pingInterval\":25000,\"pingTimeout\":20000,\"maxPayload\":1000000}"
+    let posted = hub.step(now(0), .Post(2, "s1", std.bytes.of_str(auth("p", 900))))
+    assert reply(posted, 2, 200) == "ok"
+    let poll = hub.step(now(0), .Poll(3, "s1"))
+    assert reply(poll, 3, 200) == "40{\"sid\":\"n1\"}"
+    assert hub.step(now(1), .Poll(4, "s1")).is_empty()
+    let _ = hub.step(now(2), .Upgrade(5, "s1"))
+    let probe = hub.step(now(3), ws(5, "2probe"))
+    assert sent(probe, 5, "3probe")
+    assert reply(probe, 4, 200) == "6"
+    let _ = hub.step(now(4), publish("p", []))
+    let _ = hub.step(now(4), .Direct("n1", "b", .Null))
+    let both = masked("5")
+    realm.carry.extend(mut both, masked("42[\"chat:join-casino\"]"))
+    let upgraded = hub.step(now(5), .Bytes(5, move both))
+    assert upgraded.len() == 2
+    assert sent(upgraded[..1], 5, "42[\"a\",null]")
+    assert sent(upgraded[1..], 5, "42[\"b\",null]")
+    assert sent(hub.step(now(5), publish("chat:casino", [])), 5, "42[\"a\",null]")
+    assert reply(hub.step(now(6), .Poll(6, "s1")), 6, 400).contains("Bad request")
+}
+
+test "failed probe and overlaps" {
+    let hub = realm.online.live.Hub.new(1, realm.carry.list(b"test"))
+    let _ = hub.step(now(0), open(1, false))
+    let _ = hub.step(now(0), .Upgrade(2, "s1"))
+    let _ = hub.step(now(0), ws(2, "5"))
+    assert hub.count() == 1
+    let _ = hub.step(now(0), .Upgrade(3, "s1"))
+    let expired = hub.step(now(10_000), .Tick)
+    assert std.slice.any(expired, { e => e is .Close(3) })
+    let _ = hub.step(now(10_000), .Poll(4, "s1"))
+    let double = hub.step(now(10_000), .Poll(5, "s1"))
+    assert reply(double, 4, 200) == "1"
+    assert reply(double, 5, 400).contains("Bad request")
+    assert hub.count() == 0
+    let _ = hub.step(now(10_000), open(6, false))
+    let _ = hub.step(now(10_000), .Begin(7, "s6"))
+    let double = hub.step(now(10_000), .Post(8, "s6", realm.carry.list(b"40")))
+    assert reply(double, 7, 400).contains("Bad request")
+    assert reply(double, 8, 400).contains("Bad request")
+    assert hub.count() == 0
+}
+
+test "handshake denials and heartbeat" {
+    let hub = realm.online.live.Hub.new(1, realm.carry.list(b"test"))
+    let start = hub.step(now(0), open(1, true))
+    assert sent(
+        start, 1,
+        "0{\"sid\":\"s1\",\"upgrades\":[],\"pingInterval\":25000,\"pingTimeout\":20000,\"maxPayload\":1000000}",
+    )
+    for text in ["40", "40{}", "40{\"token\":\"\"}"] {
+        assert sent(hub.step(now(0), ws(1, text)), 1, "44{\"message\":\"Missing auth token\"}")
+    }
+    assert hub.count() == 0
+    let _ = hub.step(now(0), open(1, true))
+    let items: Vec<str> = [auth("p", 0), "40{\"token\":\"bad\"}"]
+    for text in move items {
+        assert sent(hub.step(now(0), ws(1, text)), 1, "44{\"message\":\"Invalid or expired token\"}")
+    }
+    assert hub.step(now(0), publish("chat:world", [])).is_empty()
+    let _ = hub.step(now(0), ws(1, auth("p", 900)))
+    assert hub.step(now(24_999), .Tick).is_empty()
+    assert sent(hub.step(now(25_000), .Tick), 1, "2")
+    assert hub.step(now(44_999), ws(1, "3")).is_empty()
+    assert sent(hub.step(now(69_999), .Tick), 1, "2")
+    let _ = hub.step(now(89_999), ws(1, "3"))
+    assert hub.count() == 0
+}
+
+test "expiry and polling revocation" {
+    let hub = realm.online.live.Hub.new(3, realm.carry.list(b"test"))
+    let _ = hub.step(now(0), open(1, false))
+    let _ = hub.step(now(0), .Post(2, "s1", std.bytes.of_str(auth("p", 900))))
+    let _ = hub.step(now(0), open(3, true))
+    let _ = hub.step(now(0), ws(3, auth("q", 1)))
+    assert realm.carry.sure(hub.take_online()) == (2, ["p", "q"])
+    let expired = hub.step(now(1000), publish("q", []))
+    assert realm.carry.sure(hub.take_online()) == (1, ["p"])
+    assert sent(expired, 3, "41")
+    assert !sent(expired, 3, "42[\"a\",null]")
+    let _ = hub.step(now(1000), .Revoke("p", "logout"))
+    assert realm.carry.sure(hub.take_online()) == (0, [])
+    let _ = hub.step(now(1000), membership(1, 1))
+    let _ = hub.step(now(1000), publish("p", []))
+    let end = hub.step(now(1000), .Poll(4, "s1"))
+    assert reply(end, 4, 200) == "40{\"sid\":\"n1\"}\u{1e}42[\"session:revoked\",{\"reason\":\"logout\"}]\u{1e}41\u{1e}1"
+    assert hub.count() == 0
+}
+
+test "a full hub keeps the last poll after revocation" {
+    let hub = realm.online.live.Hub.new(2, realm.carry.list(b"test"))
+    let _ = hub.step(now(0), open(1, false))
+    let _ = hub.step(now(0), .Post(2, "s1", std.bytes.of_str(auth("p", 900))))
+    assert reply(hub.step(now(0), .Poll(3, "s1")), 3, 200) == "40{\"sid\":\"n1\"}"
+    let _ = hub.step(now(1), open(4, true))
+    let _ = hub.step(now(2), .Revoke("p", "logout"))
+    assert hub.count() == 2
+    let newcomer = hub.step(now(3), open(5, true))
+    let end = hub.step(now(4), .Poll(6, "s1"))
+    assert reply(end, 6, 200) == "42[\"session:revoked\",{\"reason\":\"logout\"}]\u{1e}41\u{1e}1"
+    assert closed(newcomer, 4) && hub.count() == 1
+}
+
+test "refused sessions make room" {
+    let hub = realm.online.live.Hub.new(3, realm.carry.list(b"test"))
+    for ticket in 1u64..4 {
+        let _ = hub.step(now(0), open(ticket, false))
+        let _ = hub.step(now(0), .Post(ticket + 10, "s$ticket", realm.carry.list(b"40\x1e40\x1e40")))
+    }
+    assert hub.count() == 3
+    assert std.slice.any(hub.step(now(1), open(4, true)), { e => e is .Accept(4) })
+    assert hub.count() == 3
+    // Whoever still has his place hears why he was refused.
+    let end = hub.step(now(2), .Poll(20, "s3"))
+    assert reply(end, 20, 200).ends_with("Missing auth token\"}\u{1e}1")
+}
+
+test "one player waits for few last polls" {
+    let hub = realm.online.live.Hub.new(40, realm.carry.list(b"test"))
+    for ticket in 1u64..21 {
+        let _ = hub.step(now(0), open(ticket, false))
+        let _ = hub.step(now(0), .Post(ticket + 100, "s$ticket", std.bytes.of_str(auth("p", 900))))
+    }
+    assert hub.count() == 2 * realm.online.live.DEVICES
+    let last = hub.step(now(1), .Poll(200, "s5"))
+    assert reply(last, 200, 200) == "40{\"sid\":\"n5\"}\u{1e}41\u{1e}1"
+    assert reply(hub.step(now(1), .Poll(201, "s4")), 201, 400).contains("Session ID unknown")
+}
+
+test "rooms and stale answers" {
+    let hub = realm.online.live.Hub.new(2, realm.carry.list(b"test"))
+    login(mut hub, 1, "p")
+    login(mut hub, 2, "q")
+    let _ = hub.step(now(0), membership(1, 2))
+    let _ = hub.step(now(0), membership(2, 1))
+    assert inside(hub, "chat:guild:g", ["q"])
+    let first = hub.step(now(0), publish("chat:guild:g", [("p", true), ("q", true)]))
+    assert first.len() == 1
+    assert sent(first, 2, "42[\"a\",null]")
+    let _ = hub.step(now(0), membership(1, 1))
+    assert inside(hub, "chat:guild:g", ["p", "q"])
+    assert hub.players("chat:guild:z").is_empty() && inside(hub, "chat:world", ["p", "q"])
+    // Somebody who came after the question gets nothing, but he stays in the room.
+    let late = hub.step(now(0), publish("chat:guild:g", [("p", true)]))
+    assert late.len() == 1
+    assert sent(late, 1, "42[\"a\",null]")
+    assert inside(hub, "chat:guild:g", ["p", "q"])
+    let prune = hub.step(now(0), publish("chat:guild:g", [("p", true), ("q", false)]))
+    assert prune.len() == 1
+    assert sent(prune, 1, "42[\"a\",null]")
+    assert inside(hub, "chat:guild:g", ["p"])
+    assert hub.step(now(0), publish("chat:guild:g", [("q", true)])).is_empty()
+    let _ = hub.step(now(0), ws(1, "42[\"chat:join-casino\"]"))
+    let _ = hub.step(now(0), ws(1, "42[\"chat:leave-casino\"]"))
+    assert hub.step(now(0), publish("chat:casino", [])).is_empty()
+    let updates = hub.step(now(1000), .Tick)
+    assert sent(updates, 1, "42[\"chat:presence\",{\"worldOnline\":2,\"zoneOnline\":{\"z\":2}}]")
+    let revoked = hub.step(now(1001), .Revoke("account", "reset"))
+    assert sent(revoked, 1, "41") && sent(revoked, 2, "41")
+    assert hub.count() == 0
+}
+
+test "slow queue isolated from other readers" {
+    let hub = realm.online.live.Hub.new(3, realm.carry.list(b"test"))
+    let _ = hub.step(now(0), open(1, false))
+    let _ = hub.step(now(0), .Post(2, "s1", std.bytes.of_str(auth("p", 900))))
+    login(mut hub, 3, "q")
+    for x in 0..realm.online.live.BATCH { let _ = hub.step(now(0), publish("chat:world", [])) }
+    assert hub.count() == 1
+    assert sent(hub.step(now(0), publish("chat:world", [])), 3, "42[\"a\",null]")
+    let _ = hub.step(now(0), .Bytes(3, [129, 0]))
+    assert hub.count() == 0
+}
+
+test "query and refusals" {
+    assert (try {
+        let method: realm.online.live.handshake.Method = .Get
+        let query = "t=x&transport=polling&EIO=4"
+        let upgrade = false
+        realm.online.live.handshake.handshake(1, realm.carry.wide(0), method, query, upgrade, [], .Some(("s", "n")))?
+    }) is .Ok(.Open { websocket: false, .. })
+    assert (try {
+        let method: realm.online.live.handshake.Method = .Get
+        let query = "EIO=4&transport=websocket"
+        let upgrade = true
+        realm.online.live.handshake.handshake(1, realm.carry.wide(0), method, query, upgrade, [], .Some(("s", "n")))?
+    }) is .Ok(.Open { websocket: true, .. })
+    assert (try {
+        let method: realm.online.live.handshake.Method = .Get
+        let query = "transport=websocket&sid=s&EIO=4"
+        let upgrade = true
+        realm.online.live.handshake.handshake(1, realm.carry.wide(0), method, query, upgrade, [], .Some(("s", "n")))?
+    }) is .Ok(.Upgrade(1, _))
+    assert (try {
+        let method: realm.online.live.handshake.Method = .Post
+        let query = "transport=polling&sid=s&EIO=4"
+        let upgrade = false
+        realm.online.live.handshake.handshake(1, realm.carry.wide(0), method, query, upgrade, [], .Some(("s", "n")))?
+    }) is .Ok(.Post(1, _, _))
+    assert match (try {
+        let method: realm.online.live.handshake.Method = .Get
+        let query = "transport=unknown"
+        let upgrade = false
+        realm.online.live.handshake.handshake(1, realm.carry.wide(0), method, query, upgrade, [], .Some(("s", "n")))?
+    }) { .Err(why) if why.reason == 0 => true, _ => false }
+    assert match (try {
+        let method: realm.online.live.handshake.Method = .Get
+        let query = "transport=polling&sid="
+        let upgrade = false
+        realm.online.live.handshake.handshake(1, realm.carry.wide(0), method, query, upgrade, [], .Some(("s", "n")))?
+    }) { .Err(e3) if e3.reason == 1 => true, _ => false }
+    assert match (try {
+        let method: realm.online.live.handshake.Method = .Post
+        let query = "transport=polling"
+        let upgrade = false
+        realm.online.live.handshake.handshake(1, realm.carry.wide(0), method, query, upgrade, [], .Some(("s", "n")))?
+    }) { .Err(e5) if e5.reason == 2 => true, _ => false }
+    assert match (try {
+        let method: realm.online.live.handshake.Method = .Get
+        let query = "transport=websocket&EIO=4"
+        let upgrade = false
+        realm.online.live.handshake.handshake(1, realm.carry.wide(0), method, query, upgrade, [], .Some(("s", "n")))?
+    }) { .Err(e7) if e7.reason == 3 => true, _ => false }
+    assert match (try {
+        let method: realm.online.live.handshake.Method = .Get
+        let query = "transport=polling&sid=1&sid=2"
+        let upgrade = false
+        realm.online.live.handshake.handshake(1, realm.carry.wide(0), method, query, upgrade, [], .Some(("s", "n")))?
+    }) { .Err(e9) if e9.reason == 3 => true, _ => false }
+    assert match (try {
+        let method: realm.online.live.handshake.Method = .Get
+        let query = "transport=polling&EIO=3"
+        let upgrade = false
+        realm.online.live.handshake.handshake(1, realm.carry.wide(0), method, query, upgrade, [], .Some(("s", "n")))?
+    }) { .Err(e11) if e11.reason == 5 => true, _ => false }
+    assert realm.online.live.error(4).0 == 403
+}
+
+test "split frames and many listeners" {
+    let hub = realm.online.live.Hub.new(1000, realm.carry.list(b"test"))
+    for ticket in 1u64..=1000 {
+        let _ = hub.step(now(0), open(ticket, true))
+        let bytes = masked(auth("p$ticket", 900))
+        let at: u64 = ticket % bytes.len()
+        let a = bytes[..at]
+        let b = bytes[at..]
+        let part = hub.step(now(0), .Bytes(ticket, realm.carry.list(a)))
+        if a.is_empty() { assert part.is_empty() } else {
+            assert match part { items if items.len() == 1 && items[0] is .Held(t, n) && t == ticket && n == a.len() => true, _ => false }
+        }
+        let _ = hub.step(now(0), .Bytes(ticket, realm.carry.list(b)))
+    }
+    assert reply(hub.step(now(0), open(1001, false)), 1001, 400).contains("Bad request")
+    assert hub.step(now(0), publish("account", [])).len() == 1000
+    let _ = hub.step(now(0), .Gone(7))
+    assert hub.step(now(25_000), .Tick).len() == 1998
+    let _ = hub.step(now(45_000), .Tick)
+    assert hub.count() == 0
+}
+
+test "revoke during upgrade cancels post and ignores late work" {
+    let hub = realm.online.live.Hub.new(1, realm.carry.list(b"test"))
+    let _ = hub.step(now(0), open(1, false))
+    let _ = hub.step(now(0), .Post(2, "s1", std.bytes.of_str(auth("p", 900))))
+    let _ = hub.step(now(0), .Poll(3, "s1"))
+    let _ = hub.step(now(0), .Begin(4, "s1"))
+    let _ = hub.step(now(0), .Upgrade(5, "s1"))
+    assert sent(hub.step(now(0), ws(5, "2probe")), 5, "3probe")
+    let effects = hub.step(now(1), .Revoke("account", "reset"))
+    assert std.slice.any(effects, { e => e is .Close(5) })
+    assert reply(effects, 4, 400).contains("Bad request")
+    assert hub.step(now(1), ws(5, "5")).is_empty()
+    assert hub.step(now(1), membership(1, 1)).is_empty()
+    assert hub.step(now(1), publish("p", [])).is_empty()
+    let end = hub.step(now(2), .Poll(6, "s1"))
+    assert reply(end, 6, 200) == "42[\"session:revoked\",{\"reason\":\"reset\"}]\u{1e}41\u{1e}1"
+    assert hub.count() == 0
+    let late = hub.step(now(3), .Post(7, "s1", realm.carry.list(b"3")))
+    assert reply(late, 7, 400).contains("Session ID unknown")
+}
+
+test "broken probe preserves poll and cancelled poll retires session" {
+    let hub = realm.online.live.Hub.new(1, realm.carry.list(b"test"))
+    let _ = hub.step(now(0), open(1, false))
+    let _ = hub.step(now(0), .Poll(2, "s1"))
+    let _ = hub.step(now(0), .Upgrade(3, "s1"))
+    let broken = hub.step(now(0), .Bytes(3, [129, 0]))
+    assert std.slice.any(broken, { e => e is .Close(3) })
+    assert hub.step(now(0), .Gone(3)).is_empty()
+    let denied = hub.step(now(1), .Post(4, "s1", realm.carry.list(b"40")))
+    assert reply(denied, 2, 200) == "44{\"message\":\"Missing auth token\"}"
+    let _ = hub.step(now(2), .Poll(5, "s1"))
+    let _ = hub.step(now(3), .Upgrade(6, "s1"))
+    let cancelled = hub.step(now(4), .Gone(5))
+    assert std.slice.any(cancelled, { e => e is .Close(6) })
+    assert hub.count() == 0
+}
+
+test "scoped pins and serial chat checks" {
+    let hub = realm.online.live.Hub.new(1, realm.carry.list(b"test"))
+    let _ = hub.step(now(0), {
+        let id: realm.json.Json = .Text("one")
+        .Publish {
+            to: realm.online.live.To.room("chat:guild:g"), name: "chat:pinned",
+            values: [.Object([("id", id), ("channelId", .Text("guild:g"))])], members: known([("p", true)]),
+        }
+    })
+    login(mut hub, 1, "p")
+    assert hub.step(now(0), {
+        let text = "ignored"
+        ws(1, "42[\"chat:send\",{\"channelType\":\"guild\",\"channelId\":\"guild:g\",\"message\":\"$text\"}]")
+    }).is_empty()
+    assert hub.step(now(0), {
+        let text = " hi\\u0001 "
+        ws(1, "42[\"chat:send\",{\"channelType\":\"guild\",\"channelId\":\"guild:g\",\"message\":\"$text\"}]")
+    }).is_empty()
+    let first = hub.step(now(0), membership(1, 1))
+    assert sent(first, 1, "42[\"chat:pinned\",{\"id\":\"one\",\"channelId\":\"guild:g\"}]")
+    assert std.slice.any(first, { e => e is .Lookup { serial: 2, .. } })
+    let failed = hub.step(now(0), .Membership("n1", 2, .None))
+    assert match failed { items if items.len() == 1 && items[0] is .Lookup { serial: 3, .. } => true, _ => false }
+    assert hub.step(now(0), membership(1, 2)).is_empty()
+    let chat = hub.step(now(0), membership(1, 3))
+    if !(chat.len() == 1) { assert false }
+    let .Chat { actor, value, .. } = chat[0] else { assert false }
+    assert actor.player == "p" && value.get("message").cloned() == .Some(.Text("hi"))
+    for (n, serial, expected) in [(100u64, 4u64, 1u64), (101, 5, 0)] {
+        let _ = hub.step(now(0), {
+            let text = std.text.repeat("😂", n)
+            ws(1, "42[\"chat:send\",{\"channelType\":\"guild\",\"channelId\":\"guild:g\",\"message\":\"$text\"}]")
+        })
+        let result = hub.step(now(0), membership(1, serial))
+        assert result.len() == expected
+    }
+    let _ = hub.step(now(0), {
+        let id: realm.json.Json = .Null
+        .Publish {
+            to: realm.online.live.To.room("chat:guild:g"), name: "chat:pinned",
+            values: [.Object([("id", id), ("channelId", .Text("guild:g"))])], members: known([("p", true)]),
+        }
+    })
+    let _ = hub.step(now(0), ws(1, "42[\"chat:refresh-rooms\"]"))
+    assert hub.step(now(0), membership(1, 6)).is_empty()
+}
+
+test "polling boundaries and abandoned disconnect" {
+    let hub = realm.online.live.Hub.new(1, realm.carry.list(b"test"))
+    let batch = realm.carry.list(b"40")
+    for x in 1..realm.online.live.BATCH { realm.carry.extend(mut batch, b"\x1e40") }
+    let _ = hub.step(now(0), open(1, false))
+    let ack = hub.step(now(0), .Post(2, "s1", batch.clone()))
+    assert reply(ack, 2, 200) == "ok"
+    let r#all = hub.step(now(0), .Poll(3, "s1"))
+    let text = reply(r#all, 3, 200)
+    let count: u64 = 0
+    for it in realm.carry.matches(text, "Missing auth token") { count += 1 }
+    assert count == 3
+    assert text.ends_with("\u{1e}1")
+    assert hub.count() == 0
+    let _ = hub.step(now(0), open(1, false))
+    realm.carry.extend(mut batch, b"\x1e40")
+    let over = hub.step(now(0), .Post(4, "s1", move batch))
+    assert reply(over, 4, 413) == ""
+    assert hub.count() == 0
+
+    let _ = hub.step(now(0), open(5, false))
+    let body = std.bytes.of_str(auth("p", 1))
+    realm.carry.resize(mut body, realm.online.live.EARLY, ' ')
+    let ack = hub.step(now(0), .Post(6, "s5", move body))
+    assert reply(ack, 6, 200) == "ok"
+    // A signed-in player may send much more at once.
+    let body = realm.carry.list(b"42[\"a\"]")
+    realm.carry.resize(mut body, realm.online.live.MAX, ' ')
+    let ack = hub.step(now(0), .Post(10, "s5", move body))
+    assert reply(ack, 10, 200) == "ok"
+    let connected = hub.step(now(0), .Poll(7, "s5"))
+    assert reply(connected, 7, 200) == "40{\"sid\":\"n5\"}"
+    let _ = hub.step(now(1000), .Tick)
+    let _ = hub.step(now(20_999), .Tick)
+    assert hub.count() == 1
+    let _ = hub.step(now(21_000), .Tick)
+    assert hub.count() == 0
+
+    let _ = hub.step(now(21_000), open(8, false))
+    let over = hub.step(now(21_000), .Post(9, "s8", Vec.filled(realm.online.live.EARLY + 1, 0)))
+    assert reply(over, 9, 413) == ""
+    assert hub.count() == 0
+}
+
+test "the oldest makes room" {
+    let hub = realm.online.live.Hub.new(1000, realm.carry.list(b"test"))
+    for ticket in 1u64..=8 { login(mut hub, ticket, "p") }
+    // The ninth device of a player takes the place of the first, which hears that it shall not come back.
+    let _ = hub.step(now(0), open(9, true))
+    let ninth = hub.step(now(0), ws(9, auth("p", 900)))
+    assert sent(ninth, 1, "41") && closed(ninth, 1) && !closed(ninth, 2)
+    assert sent(ninth, 9, "40{\"sid\":\"n9\"}")
+    assert hub.count() == realm.online.live.DEVICES
+    login(mut hub, 10, "q")
+    let strangers = realm.online.live.STRANGERS
+    for ticket in 11..11 + strangers {
+        assert !std.slice.any(hub.step(now(0), open(ticket, true)), { e => e is .Close(_) })
+    }
+    // Players stay, and of those without a sign-in the oldest one goes.
+    let next = hub.step(now(0), open(2000, true))
+    assert closed(next, 11) && !closed(next, 12) && !closed(next, 2)
+    assert hub.count() == realm.online.live.DEVICES + 1 + realm.online.live.STRANGERS
+
+    let hub = realm.online.live.Hub.new(2, realm.carry.list(b"test"))
+    login(mut hub, 1, "p")
+    let _ = hub.step(now(0), open(2, true))
+    assert closed(hub.step(now(0), open(3, true)), 2)
+    let _ = hub.step(now(0), ws(3, auth("q", 900)))
+    assert reply(hub.step(now(0), open(4, false)), 4, 400).contains("Bad request")
+    assert hub.count() == 2
+}
+
+test "one player has so many events over all devices" {
+    let hub = realm.online.live.Hub.new(3, realm.carry.list(b"test"))
+    for (ticket, player) in [(1u64, "p"), (2, "p"), (3, "q")] { login(mut hub, ticket, player) }
+    let error = "42[\"chat:error\",{\"code\":\"RATE_LIMITED\",\"message\":\"Sending too fast, slow down.\"}]"
+    for n in 0..realm.online.live.EVENTS {
+        assert hub.step(now(0), {
+            let ticket = 1 + (n % 2).to_u64()
+            ws(ticket, "42[\"chat:join-casino\"]")
+        }).is_empty()
+    }
+    // Nothing of the next one reaches the application.
+    let pin = hub.step(now(0), ws(2, "42[\"chat:pin\",{\"channelId\":\"world\",\"message\":\"x\"}]"))
+    assert pin.len() == 1 && sent(pin, 2, error)
+    assert hub.step(now(0), {
+        let ticket: u64 = 3
+        ws(ticket, "42[\"chat:join-casino\"]")
+    }).is_empty()
+    assert sent(
+        hub.step(now(realm.online.live.WINDOW - 1), {
+            let ticket: u64 = 1
+            ws(ticket, "42[\"chat:join-casino\"]")
+        }),
+        1, error,
+    )
+    assert hub.step(now(realm.online.live.WINDOW), {
+        let ticket: u64 = 1
+        ws(ticket, "42[\"chat:join-casino\"]")
+    }).is_empty()
+}
+
+test "unfinished messages are short before the sign in and counted" {
+    let hub = realm.online.live.Hub.new(3, realm.carry.list(b"test"))
+    let piece: str = std.text.repeat(" ", realm.online.live.EARLY)
+    let long = masked("42[\"a\"]$piece")
+    let _ = hub.step(now(0), open(1, true))
+    let head = realm.carry.sure(realm.carry.between(long, 0, 8))
+    assert closed(hub.step(now(0), .Bytes(1, head.clone())), 1)
+    assert hub.count() == 0
+    login(mut hub, 2, "p")
+    assert match hub.step(now(0), .Bytes(2, move head)) { items if items.len() == 1 && items[0] is .Held(2, 8) => true, _ => false }
+    let rest = hub.step(now(0), .Bytes(2, realm.carry.sure(realm.carry.between(long, 8, long.len()))))
+    assert match rest { list if list.len() == 1 && list[0] is .Held(2, 0) => true, _ => false }
+    // The first part of a message, a ping that comes between, a part of a ping, its rest and the end.
+    let part = hub.step(now(0), .Bytes(2, [1, 129, 0, 0, 0, 0, '3']))
+    assert match part { items2 if items2.len() == 1 && items2[0] is .Held(2, 7) => true, _ => false }
+    let ping = hub.step(now(0), .Bytes(2, [137, 129, 0, 0, 0, 0, 88]))
+    assert match ping { items3 if items3.len() == 1 && items3[0] is .Send(2, _) => true, _ => false }
+    assert match hub.step(now(0), .Bytes(2, [137, 129, 0])) { items4 if items4.len() == 1 && items4[0] is .Held(2, 10) => true, _ => false }
+    let ping = hub.step(now(0), .Bytes(2, [0, 0, 0, 88]))
+    assert match ping { items5 if items5.len() == 2 && items5[0] is .Send(2, _) && items5[1] is .Held(2, 7) => true, _ => false }
+}
+
+test "online until the last device leaves" {
+    let hub = realm.online.live.Hub.new(3, realm.carry.list(b"test"))
+    assert realm.carry.sure(hub.take_online()) == (0, [])
+    let _ = hub.step(now(0), open(3, true))
+    let _ = hub.step(now(0), ws(3, "40{}"))
+    assert hub.take_online().is_none()
+    login(mut hub, 1, "p")
+    login(mut hub, 2, "p")
+    assert realm.carry.sure(hub.take_online()) == (2, ["p"])
+    assert hub.take_online().is_none()
+    let _ = hub.step(now(0), .Gone(1))
+    assert realm.carry.sure(hub.take_online()) == (1, ["p"])
+    let _ = hub.step(now(0), .Stop)
+    assert realm.carry.sure(hub.take_online()) == (0, [])
+}
+
+test "a stop ends every session and opens no other" {
+    let hub = realm.online.live.Hub.new(8, realm.carry.list(b"test"))
+    login(mut hub, 1, "p")
+    let _ = hub.step(now(0), open(2, false))
+    let _ = hub.step(now(0), .Poll(3, "s2"))
+    let last = hub.step(now(0), .Stop)
+    // The poll that waits gets the last packet of its session, not an error.
+    assert closed(last, 1) && reply(last, 3, 200) == "1"
+    assert hub.count() == 0
+    assert reply(hub.step(now(0), open(4, false)), 4, 400).contains("Bad request")
+}
+
+test "crowded addresses and ties" {
+    let hub = realm.online.live.Hub.new(4, realm.carry.list(b"test"))
+    for (ticket, address) in [(1u64, realm.carry.wide(1)), (2, realm.carry.wide(2)), (3, realm.carry.wide(2)), (4, realm.carry.wide(2))] {
+        let _ = hub.step(now(0), .Open { ticket, address, websocket: false, sid: "s$ticket", socket: "n$ticket" })
+    }
+    let _ = hub.step(now(0), .Poll(5, "s2"))
+    assert reply(
+        hub.step(now(0), {
+            let ticket: u64 = 6
+            let address = realm.carry.wide(1)
+            .Open { ticket, address, websocket: false, sid: "s$ticket", socket: "n$ticket" }
+        }),
+        5, 200,
+    ) == "1"
+    let _ = hub.step(now(0), .Poll(7, "s1"))
+    assert reply(
+        hub.step(now(0), {
+            let ticket: u64 = 8
+            let address = realm.carry.wide(3)
+            .Open { ticket, address, websocket: false, sid: "s$ticket", socket: "n$ticket" }
+        }),
+        7, 200,
+    ) == "1"
+    assert hub.count() == 4
+}
+
+test "refusals follow an upgrade and stop a batch" {
+    let hub = realm.online.live.Hub.new(1, realm.carry.list(b"test"))
+    let _ = hub.step(now(0), open(1, false))
+    let _ = hub.step(now(0), .Post(2, "s1", realm.carry.list(b"40\x1e40")))
+    let _ = hub.step(now(0), .Upgrade(3, "s1"))
+    let _ = hub.step(now(0), ws(3, "2probe"))
+    let _ = hub.step(now(0), ws(3, "5"))
+    let batch = masked("40")
+    realm.carry.extend(mut batch, masked(auth("p", 900)))
+    let last = hub.step(now(0), .Bytes(3, move batch))
+    assert sent(last, 3, "44{\"message\":\"Missing auth token\"}") && closed(last, 3)
+    assert !std.slice.any(last, { effect => effect is .Lookup { .. } })
+    assert hub.count() == 0
+}

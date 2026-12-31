@@ -1,0 +1,60 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.discord.member.pure.tests
+
+test "links and deadlines" {
+    assert realm.parts.discord.member.pure.code([0, 25, 26, 35, 36, 37, 254, 255]) == "AZ09ABCD"
+    assert realm.parts.discord.member.pure.expiry(1, false) == 900001
+    assert realm.parts.discord.member.pure.expiry(1, true) == 120001
+    assert (match realm.parts.discord.member.pure.refusal("completed", true, false) {
+        .Some(e) => Option<u16>.Some(e.0)
+        .None => Option<u16>.None
+    }) == .Some(409)
+    assert (match realm.parts.discord.member.pure.refusal("pending", true, false) {
+        .Some(e) => Option<u16>.Some(e.0)
+        .None => Option<u16>.None
+    }) == .Some(410)
+    assert (match realm.parts.discord.member.pure.refusal("pending", false, false) {
+        .Some(e) => Option<u16>.Some(e.0)
+        .None => Option<u16>.None
+    }) == .Some(403)
+    assert realm.parts.discord.member.pure.refusal("pending", false, true).is_none()
+}
+
+test "pages" {
+    let out: Vec<realm.json.Json> = [.Number(x.to_f64()) for x in 0u32..11]
+    let log: realm.json.Json = .List(move out)
+    let summary: realm.json.Json = .Object([("challengerUsername", .Text("Old")), ("winnerUsername", .Text("Old"))])
+    let first = realm.parts.discord.member.pure.replay("id", "completed", 1, move summary, log.clone(), "New", "B")
+    assert first.get("hasMore").cloned() == .Some(.Flag(true))
+    assert first.get("summary").cloned() == .Some(
+        .Object([("winnerUsername", .Text("Old")), ("challengerUsername", .Text("New")), ("targetUsername", .Text("B"))]),
+    )
+    let next = realm.parts.discord.member.pure.replay("id", "completed", 2, .Null, move log, "A", "B")
+    assert next.get("entries").cloned() == .Some(.List([.Number(10.0)]))
+    assert realm.parts.discord.member.pure.offset(100) == 990
+    let empty = realm.parts.discord.member.pure.replay("id", "pending", 1, .Null, .Flag(false), "A", "B")
+    assert empty.get("entries").cloned() == .Some(.List([]))
+}
+
+test "matching" {
+    assert realm.parts.discord.member.pure.normalize("  Copper\t  ORE ") == "copper ore"
+    assert realm.parts.discord.member.pure.priority("ore", "ore") == .Some(0)
+    assert realm.parts.discord.member.pure.priority("ore", "ores") == .Some(1)
+    assert realm.parts.discord.member.pure.priority("ore", "copper ore") == .Some(2)
+    assert realm.parts.discord.member.pure.priority("coper ore", "copper ore") == .Some(3)
+    assert realm.parts.discord.member.pure.priority("xyz", "abc") == .Some(5)
+    assert realm.parts.discord.member.pure.priority("wxyz", "abcd") == .None
+    assert realm.parts.discord.member.pure.wiki.search(" turn   BANK ", "https://example.test/") == .Object([("results", .List([.Object([
+        ("title", .Text("Turns & Regeneration")), ("section", .Text("Resources")),
+        ("snippet", .Text("Resources: Turns & Regeneration")),
+        ("url", .Text("https://example.test/wiki/resources/turns")),
+    ])]))])
+}
+
+test "ranking lifetime" {
+    assert realm.parts.discord.member.pure.fresh(5, 60004, 60)
+    assert !realm.parts.discord.member.pure.fresh(5, 60005, 60)
+    assert !realm.parts.discord.member.pure.fresh(5, 4, 60)
+    assert !realm.parts.discord.member.pure.fresh(5, 5, 0)
+    assert !realm.parts.discord.member.pure.fresh(5, 900005, std.u64.MAX)
+}

@@ -3,7 +3,7 @@
 import re
 
 from base import (
-    LINE, PLAIN, STORED, Stuck, V, braces, brief, cat, full, indent, is_ref, is_unit, nodes, plain, variant, width, word,
+    LINE, PLAIN, STORED, Stuck, V, braces, brief, cat, full, indent, is_ref, is_unit, nodes, peel, plain, variant, width, word,
 )
 from infer import UNIT, Ty, is_adt, ref, short, strip
 from spell import KIT
@@ -310,6 +310,8 @@ class Chains:
             return self.opt_default(n, name)
         if name in ("ok_or", "ok_or_else", "transpose"):
             return self.stored(n)
+        if name in ("unwrap", "expect") and n.e.k == "method" and n.e.name == "get_mut" and cat(n.e.e.ty) == "vec" and self.is_library(n.e):
+            return V(f"{self.paren(self.ex(n.e.e), 20)}[{brief(self.lent(self.ex(n.e.args[0])))}]", "mut", t)
         o = self.option(n.e)
         if name in ("as_ref", "as_deref", "as_deref_mut", "as_mut", "copied", "cloned"):
             if name in ("copied", "cloned") and o.how in ("view", "views"):
@@ -607,8 +609,9 @@ class Chains:
             text = f"({brief(self.tried(v))})" if v.how != "held" else ("move " if name in ("ok", "err") else "") + v.t
             if v.how == "held" and name in ("ok", "err"):
                 return V(f"({text}).{name}()", "temp", t)
-            if name == "err" and self.error(have)[1] is not None:
-                raise Stuck(n, "err() of a wrapped error")
+            field = self.error(have)[1] if name == "err" else None
+            if field is not None:
+                return V(f"{text}.err().map({{ move e => e.{field} }})", "temp", t)
             return V(f"{text}.{name}()", "temp", t, seen=v.how == "fail" and v.seen)
         if name in ("unwrap_or", "unwrap_or_default"):
             v = self.inside(n.e)
@@ -639,6 +642,10 @@ class Chains:
         if name in ("unwrap", "expect"):
             v = self.inside(n.e)
             return V(f"{KIT}.sure(({brief(self.tried(v))}).ok())", "temp", t)
+        if name in ("unwrap_err", "expect_err"):
+            v = self.inside(n.e)
+            field = self.error(have)[1]
+            return V(f"{KIT}.sure(({brief(self.tried(v))}).err())" + (f".{field}" if field else ""), "temp", t)
         if name == "transpose":
             v = self.inside(n.e)
             raise Stuck(n, "Result.transpose")
@@ -836,7 +843,12 @@ class Chains:
             s.fresh = v
             return s
         how = kind if kind == "mut" else "lent"
-        if kind == "lent" and text in self.looked_at:
+        part = re.fullmatch(r"(?s)([\w.#]+)\[([^\[\]]*?)\.\.([^\[\]]*)\]", text) if kind == "mut" else None
+        if part:
+            # Blood changes the items of a part of a list only by their place.
+            base, lo, hi = part.group(1), part.group(2) or "0", part.group(3) or f"{part.group(1)}.len()"
+            s = Seq(item, None, hi if lo == "0" else f"({hi} - {lo})", lambda i: V(f"{base}[{i if lo == '0' else f'{lo} + {i}'}]", how, item), None, kind)
+        elif kind == "lent" and text in self.looked_at:
             # A loop over the name alone would take the list, but something still looks at a part of it.
             s = Seq(item, f"{text}[..]", f"{text}.len()", lambda i: V(f"{text}[{i}]", how, item), text, kind)
         else:
@@ -900,6 +912,8 @@ class Chains:
                 if r == "opt" or r == "deque":
                     return None
                 if r == "vec":
+                    if peel(n.e).k == "array":
+                        self.say_types(n.e)
                     v = self.ex(n.e)
                     item = short(n.ty).a[0]
                     if name == "iter_mut":
@@ -999,6 +1013,8 @@ class Chains:
             return self.list_seq(V(f"{KIT}.words({brief(v.t)})", "temp", None), item, "lent")
         if name in ("split", "splitn", "rsplit", "split_terminator", "matches", "rsplitn"):
             p = self.needle(n.args[-1])
+            if name == "matches" and p is not None:
+                return self.list_seq(V(f"{KIT}.matches({brief(v.t)}, {p})", "temp", None), item, "lent")
             if p is None:
                 if name != "split":
                     raise Stuck(n, f"{name} with a test")
@@ -1069,7 +1085,8 @@ class Chains:
             return s
         if s is not None and hasattr(s, "fresh"):
             name = self.fresh("items", "list")
-            self.pre.append(f"let {name} = {s.text}")
+            mark = f": {self.ty(s.fresh.ty)}" if s.fresh.bare else ""
+            self.pre.append(f"let {name}{mark} = {s.text}")
             item = s.item
             how = "lent"
             return Seq(item, name, f"{name}.len()", lambda i: V(f"{name}[{i}]", how, item), name, "lent")

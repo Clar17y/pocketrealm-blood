@@ -1,0 +1,71 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.fighters.tests
+
+test "contribution order and zero grants" {
+    let v = realm.shared.fighters.Victory {
+        mob_id: "", level: 1, drop_multiplier: 1.0, xp_reward: 0, prefix: .None, attack_skill: "magic",
+        damage: .None, cost: .None, guild_xp_boost: .None, include_bestiary: true,
+    }
+    assert realm.carry.same(realm.carry.sure((try realm.shared.fighters.grants(v)).ok()), [("magic", 0)])
+    v.cost = .Some(realm.shared.fighters.BySkill { melee: 0.0, ranged: 12.0, magic: 0.0 })
+    assert realm.carry.same(realm.carry.sure((try realm.shared.fighters.grants(v)).ok()), [("ranged", 0)])
+    v.damage = .Some(realm.shared.fighters.BySkill { melee: 6.0, ranged: 0.0, magic: 0.0 })
+    assert realm.carry.sure((try realm.shared.fighters.grants(v)).ok()).is_empty()
+    v.xp_reward = 13
+    assert realm.carry.same(realm.carry.sure((try realm.shared.fighters.grants(v)).ok()), [("melee", 7), ("ranged", 6)])
+}
+
+test "both actors null pools and ticks" {
+    let items: Vec<realm.json.Json> = []
+    for x in move realm.carry.sure((try realm.shared.fighters.wire.map_log([
+        .Object([
+            ("actor", .Text("combatantA")), ("combatantAAction", .Text("light_attack")),
+            ("combatantAStaminaAfter", .Number(50.0)),
+        ]),
+        .Object([
+            ("actor", .Text("combatantB")), ("combatantAAction", .Text("defend")),
+            ("combatantBAction", .Text("normal_attack")), ("combatantBManaAfter", .Null),
+            ("wasExhausted", .Flag(false)),
+        ]),
+        .Object([("actor", .Text("tick"))]),
+    ])).ok()) { items.push(move x) }
+    let log = realm.carry.walk(move items)
+    let a = realm.carry.sure(log.next())
+    assert match a.get("staminaCost") { .Some(.Number(n)) if n == 10.0 => true, _ => false }
+    assert match a.get("staminaAfter") { .Some(.Number(n)) if n == 50.0 => true, _ => false }
+    assert a.get("manaAfter").is_none()
+    let b = realm.carry.sure(log.next())
+    assert match b.get("actionName") { .Some(.Text(s)) if s == "Normal Attack" => true, _ => false }
+    assert b.get("manaAfter") is .Some(.Null)
+    assert b.get("wasExhausted") is .Some(.Flag(false))
+    assert realm.carry.sure(log.next()).get("actionId").is_none()
+}
+
+test "guild rounding and potion percent" {
+    let stats: realm.json.Json = .Object([
+        ("damageMin", .Number(5.0)), ("damageMax", .Number(15.0)), ("defence", .Number(2.0)),
+        ("magicDefence", .Number(6.0)),
+    ])
+    realm.carry.sure((try realm.shared.fighters.wire.apply_guild(
+        mut stats,
+        realm.shared.tax.Modifiers { combat_damage: 0.1, defense_boost: 0.25, ..realm.shared.tax.Modifiers.default() },
+    )).ok())
+    for (field, expected) in [("damageMin", 6.0f64), ("damageMax", 17.0), ("defence", 3.0), ("magicDefence", 8.0)] {
+        assert match stats.get(field) { .Some(.Number(n)) if n == expected => true, _ => false }
+    }
+    let heal: realm.json.Json = .Object([("type", .Text("heal_percent")), ("value", .Number(0.25))])
+    let potion = realm.carry.sure(realm.shared.fighters.wire.potion("t", "p", heal, 103))
+    assert match potion.get("healAmount") { .Some(.Number(n)) if n == 25.0 => true, _ => false }
+}
+
+test "a plan brings its own actions" {
+    let plan: [realm.rows.quests.combat_template_slots.CombatTemplateSlot; 1] = [realm.rows.quests.combat_template_slots.CombatTemplateSlot {
+        action_id: "power_strike", then_action_id: .Some("fire_bolt"),
+        ..realm.rows.quests.combat_template_slots.CombatTemplateSlot.default(),
+    }]
+    let actions = realm.carry.sure((try realm.shared.fighters.wire.usable(["cleave"], plan)).ok())
+    assert std.slice.all(["defend", "cleave", "power_strike", "fire_bolt"], { id => actions.get(id).is_some() })
+    assert actions.get("meteor_strike").is_none()
+    let other = realm.carry.sure((try realm.shared.fighters.wire.usable([], [])).ok())
+    assert other.get("defend").is_some() && other.get("cleave").is_none() && other.get("power_strike").is_none()
+}

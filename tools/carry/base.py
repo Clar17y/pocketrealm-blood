@@ -386,6 +386,12 @@ def is_never(t):
     return short(t).k == "never"
 
 
+def only_numbers(n):
+    """Whether something is calculated from written-out numbers alone."""
+    n = peel(n)
+    return n.k == "num" or n.k == "unary" and only_numbers(n.e) or n.k == "binary" and only_numbers(n.l) and only_numbers(n.r)
+
+
 def peel(n):
     """Without the parentheses and references around an expression."""
     while n.k == "ref" or n.k == "unary" and n.op == "*" or n.k == "block" and not n.stmts and n.tail is not None and not getattr(n, "last", None):

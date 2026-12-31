@@ -1,0 +1,98 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.accounts
+
+// The server leaves this out, but tests need it.
+
+const OPENED: u32 = 0
+const REFUSED: u32 = 1
+const COUNTED: u32 = 2
+const LOCKED: u32 = 3
+
+const SETTINGS: u32 = 20
+
+const SIGN_IN: Limit = Limit { most: 10, span: 900_000 }
+const RECOVERY: Limit = Limit { most: 3, span: 3_600_000 }
+const LOCK_SPAN: u64 = 900_000
+
+/// The window that `locked` reads, after one more wrong password.
+fn r#fail(failures: Window, now: u64) -> Window { attempt(failures, now, LOCK_SPAN) }
+
+fn locked(failures: Window, now: u64) -> bool { recent(failures, now, LOCK_SPAN) >= 5 }
+
+/// A lock decides before the password, so it never confirms a guess.
+fn entry(member: bool, locked: bool, matching: bool) -> u32 {
+    if !member { REFUSED } else if locked { LOCKED } else if matching { OPENED } else { COUNTED }
+}
+
+@derive(Copy, Eq)
+struct Ticket { unused: bool, issued: u64 }
+
+/// Keep the returned ticket only once the new password is stored.
+fn redeem(ticket: Ticket, matching: bool, now: u64) -> (Ticket, bool) {
+    let accepted = ticket.unused && matching && ticket.issued <= now && now - ticket.issued <= 3_600_000
+    (Ticket { unused: ticket.unused && !accepted, issued: ticket.issued }, accepted)
+}
+
+fn active(issued: u64, used: u64, now: u64) -> bool { issued <= used && used <= now && now - used < 86_400_000 && now - issued < 2_592_000_000 }
+
+fn within(value: u32, first: u32, last: u32, step: u32) -> bool { first <= value && value <= last && value % step == 0 }
+
+fn allowed(id: u32, value: u32) -> bool {
+    match id {
+        1 | 2 => within(value, 100, 1000, 100)
+        4 => within(value, 100, 2500, 10)
+        5 => within(value, 25, 100, 25)
+        8 | 9 | 10 => value <= 5
+        n if (n == 3 || n == 6 || n == 7 || n >= 11 && n <= 20) => value <= 1
+        _ => false
+    }
+}
+
+fn initial(id: u32) -> u32 {
+    match id {
+        1 | 2 => 800
+        4 | 5 => 100
+        8 | 9 => 2
+        10 => 3
+        3 | 6 => 0
+        _ => 1
+    }
+}
+
+/// Rarity 1 to 5 from Common to Legendary. Threshold zero never asks.
+fn asks(threshold: u32, rarity: u32) -> bool { threshold > 0 && rarity >= threshold }
+
+/// Below a quarter of the maximum.
+fn hurt(hp: u32, maximum: u32) -> bool { 4 * hp.to_u64() < maximum.to_u64() }
+
+fn fp(n: u32) -> f64 { n.to_f64() }
+
+fn needed(missing: u32, percent: u32, rate: f64) -> u32 {
+    if missing == 0 { return 0 }
+    let amount: f64 = fp(missing) * (fp(percent) / fp(100))
+    let turns: f64 = amount / rate
+    turns.ceil().to_u32()
+}
+
+fn offer(effective: u32, tax: u32, available: u64) -> u64 {
+    let turns = realm.guildworks.raised(effective, tax)
+    let tens = 10 * ((turns.to_u64() + 9) / 10)
+    std.num.min(std.num.max(tens, 10), available)
+}
+
+/// Missing points of one pool and what one turn of rest restores.
+@derive(Copy)
+struct Need { missing: u32, rate: f64 }
+
+/// The chosen share applies to health. Stamina and mana refill completely.
+fn quick_rest(percent: u32, hp: Need, stamina: Need, mana: Need, tax: u32, available: u64) -> u64 {
+    let body = needed(hp.missing, percent, hp.rate)
+    let pools = needed(stamina.missing, 100, stamina.rate)
+    let spell = needed(mana.missing, 100, mana.rate)
+    offer(std.num.max(std.num.max(body, pools), spell), tax, available)
+}
+
+// By hand, from tools/carry/by_hand.
+
+/// Every pair of bytes is compared, whatever the earlier ones gave.
+fn same(a: [u8], b: [u8]) -> bool { std.crypto.ct_eq(a, b) }

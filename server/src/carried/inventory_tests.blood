@@ -1,0 +1,155 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.inventory.tests
+
+fn assert_plan(
+    p: realm.inventory.Plan, status: u32, deleted: u64, partial_left: u32, missing: u32,
+    committed_deletes: u64, consumed: u32,
+) {
+    assert p.status == status
+    assert p.deleted == deleted
+    assert p.partial_left == partial_left
+    assert p.missing == missing
+    assert p.committed_deletes == committed_deletes
+    assert p.consumed == consumed
+}
+
+fn assert_capacity(c: realm.inventory.Capacity, backpack: u32, slots: u32, available: u32, blocked: u32) {
+    assert c.backpack == backpack
+    assert c.slots == slots
+    assert c.available == available
+    assert c.blocked == blocked
+}
+
+test "plan invalid zero request" {
+    let empty: [u32; 0] = []
+    assert_plan(realm.inventory.plan(empty, 0, 0), 1, 0, 0, 0, 0, 0)
+    assert_plan(realm.inventory.plan(empty, 0, 1), 1, 0, 0, 0, 0, 0)
+
+    let stacks: [u32; 3] = [0, 5, 10]
+    assert_plan(realm.inventory.plan(stacks, 0, 0), 1, 0, 0, 0, 0, 0)
+    assert_plan(realm.inventory.plan(stacks, 0, 1), 1, 0, 0, 0, 0, 0)
+}
+
+test "plan empty insufficient" {
+    let empty: [u32; 0] = []
+    assert_plan(realm.inventory.plan(empty, 1, 0), 2, 0, 0, 1, 0, 0)
+    assert_plan(realm.inventory.plan(empty, 1, 1), 2, 0, 0, 1, 0, 0)
+    assert_plan(realm.inventory.plan(empty, std.u32.MAX, 0), 2, 0, 0, std.u32.MAX, 0, 0)
+    assert_plan(realm.inventory.plan(empty, std.u32.MAX, 1), 2, 0, 0, std.u32.MAX, 0, 0)
+}
+
+test "plan zero stacks before and after exact" {
+    let stacks: [u32; 7] = [0, 0, 4, 0, 6, 0, 0]
+    // Consumes leading zeros, 4, middle zero, and 6 (5 rows), then stops before trailing zeros.
+    assert_plan(realm.inventory.plan(stacks, 10, 0), 0, 5, 0, 0, 5, 10)
+    assert_plan(realm.inventory.plan(stacks, 10, 1), 0, 5, 0, 0, 5, 10)
+
+    // Stops immediately on exact match at 4 (3 rows), leaving middle zero untouched.
+    assert_plan(realm.inventory.plan(stacks, 4, 1), 0, 3, 0, 0, 3, 4)
+
+    // Partial on first nonzero stack deletes leading zeros only.
+    assert_plan(realm.inventory.plan(stacks, 3, 1), 0, 2, 1, 0, 2, 3)
+
+    // Insufficient visits and deletes all 7 rows including trailing zeros.
+    assert_plan(realm.inventory.plan(stacks, 11, 0), 2, 7, 0, 1, 7, 10)
+    assert_plan(realm.inventory.plan(stacks, 11, 1), 2, 7, 0, 1, 0, 0)
+}
+
+test "plan fifo prefix partial and ties" {
+    // Partial second stack
+    let stacks: [u32; 3] = [3, 10, 5]
+    assert_plan(realm.inventory.plan(stacks, 7, 0), 0, 1, 6, 0, 1, 7)
+    assert_plan(realm.inventory.plan(stacks, 7, 1), 0, 1, 6, 0, 1, 7)
+
+    // Partial first stack
+    assert_plan(realm.inventory.plan(stacks, 2, 1), 0, 0, 1, 0, 0, 2)
+
+    // Before, at, and above total
+    let pair: [u32; 2] = [4, 6]
+    assert_plan(realm.inventory.plan(pair, 9, 1), 0, 1, 1, 0, 1, 9)
+    assert_plan(realm.inventory.plan(pair, 10, 1), 0, 2, 0, 0, 2, 10)
+    assert_plan(realm.inventory.plan(pair, 11, 0), 2, 2, 0, 1, 2, 10)
+    assert_plan(realm.inventory.plan(pair, 11, 1), 2, 2, 0, 1, 0, 0)
+
+    // Equal stack sizes (ties)
+    let ties: [u32; 3] = [5, 5, 5]
+    assert_plan(realm.inventory.plan(ties, 5, 1), 0, 1, 0, 0, 1, 5)
+    assert_plan(realm.inventory.plan(ties, 10, 1), 0, 2, 0, 0, 2, 10)
+    assert_plan(realm.inventory.plan(ties, 12, 1), 0, 2, 3, 0, 2, 12)
+    assert_plan(realm.inventory.plan(ties, 15, 0), 0, 3, 0, 0, 3, 15)
+    assert_plan(realm.inventory.plan(ties, 16, 0), 2, 3, 0, 1, 3, 15)
+    assert_plan(realm.inventory.plan(ties, 16, 1), 2, 3, 0, 1, 0, 0)
+}
+
+test "plan large u32 max and stock over 32 bits" {
+    let huge: [u32; 3] = [std.u32.MAX, std.u32.MAX, std.u32.MAX]
+    assert_plan(realm.inventory.plan(huge, std.u32.MAX, 0), 0, 1, 0, 0, 1, std.u32.MAX)
+    assert_plan(realm.inventory.plan(huge, std.u32.MAX, 1), 0, 1, 0, 0, 1, std.u32.MAX)
+    assert_plan(realm.inventory.plan(huge, std.u32.MAX - 1, 1), 0, 0, 1, 0, 0, std.u32.MAX - 1)
+
+    let split_huge: [u32; 3] = [1, std.u32.MAX, std.u32.MAX]
+    assert_plan(realm.inventory.plan(split_huge, std.u32.MAX, 1), 0, 1, 1, 0, 1, std.u32.MAX)
+
+    let exact_two: [u32; 3] = [std.u32.MAX - 10, 10, std.u32.MAX]
+    assert_plan(realm.inventory.plan(exact_two, std.u32.MAX, 1), 0, 2, 0, 0, 2, std.u32.MAX)
+
+    // Stock just below u32::MAX -> insufficient
+    let almost: [u32; 2] = [std.u32.MAX - 5, 4]
+    assert_plan(realm.inventory.plan(almost, std.u32.MAX, 0), 2, 2, 0, 1, 2, std.u32.MAX - 1)
+    assert_plan(realm.inventory.plan(almost, std.u32.MAX, 1), 2, 2, 0, 1, 0, 0)
+}
+
+test "plan coupled transitions rollback vs plain" {
+    // Step 1: start with [3, 10, 5], consume 7 -> deletes 3, reduces 10 to 6 -> [6, 5]
+    let step1: [u32; 3] = [3, 10, 5]
+    let p1 = realm.inventory.plan(step1, 7, 1)
+    assert_plan(p1, 0, 1, 6, 0, 1, 7)
+
+    // Step 2: [6, 5], consume 6 -> deletes 6 -> [5]
+    let step2: [u32; 2] = [p1.partial_left, 5]
+    let p2 = realm.inventory.plan(step2, 6, 1)
+    assert_plan(p2, 0, 1, 0, 0, 1, 6)
+
+    // Step 3a: [5], request 8 with rollback=1 -> failed transaction commits nothing -> [5] remains
+    let step3: [u32; 1] = [5]
+    let p3_rb = realm.inventory.plan(step3, 8, 1)
+    assert_plan(p3_rb, 2, 1, 0, 3, 0, 0)
+
+    // Step 3b: [5], request 8 with rollback=0 -> plain writes deplete remaining stack
+    let p3_plain = realm.inventory.plan(step3, 8, 0)
+    assert_plan(p3_plain, 2, 1, 0, 3, 1, 5)
+
+    // Step 4: after plain depletion, empty inventory yields full shortage
+    let step4: [u32; 0] = []
+    let p4 = realm.inventory.plan(step4, 3, 0)
+    assert_plan(p4, 2, 0, 0, 3, 0, 0)
+}
+
+test "capacity no backpack ignores rank" {
+    assert_capacity(realm.inventory.capacity(0, 0, 0, 0, 0), 0, 24, 24, 0)
+    assert_capacity(realm.inventory.capacity(0, 4, 0, 0, 10), 0, 24, 14, 0)
+    assert_capacity(realm.inventory.capacity(0, 4, 8, 1, 40), 0, 40, 0, 0)
+    assert_capacity(realm.inventory.capacity(0, 4, 8, 1, 41), 0, 40, 0, 1)
+}
+
+test "capacity full overfull and max used" {
+    // tier=1, rank=0 => backpack=8, slots=32
+    assert_capacity(realm.inventory.capacity(1, 0, 0, 0, 31), 8, 32, 1, 0)
+    assert_capacity(realm.inventory.capacity(1, 0, 0, 0, 32), 8, 32, 0, 0)
+    assert_capacity(realm.inventory.capacity(1, 0, 0, 0, 33), 8, 32, 0, 1)
+    assert_capacity(realm.inventory.capacity(1, 0, 0, 0, std.u32.MAX), 8, 32, 0, 1)
+}
+
+test "capacity all bonuses and bounds" {
+    // tier=2, rank=3 => backpack=16+6=22, belt=5, champion=1 => slots=24+22+5+8=59
+    assert_capacity(realm.inventory.capacity(2, 3, 5, 1, 20), 22, 59, 39, 0)
+
+    // Max valid bounds: tier=65535, rank=4, belt=8, champion=1
+    // backpack = 8*65535 + 2*4 = 524280 + 8 = 524288
+    // slots = 24 + 524288 + 8 + 8 = 524328
+    assert_capacity(realm.inventory.capacity(65535, 4, 8, 1, 0), 524288, 524328, 524328, 0)
+    assert_capacity(realm.inventory.capacity(65535, 4, 8, 1, 500000), 524288, 524328, 24328, 0)
+    assert_capacity(realm.inventory.capacity(65535, 4, 8, 1, 524328), 524288, 524328, 0, 0)
+    assert_capacity(realm.inventory.capacity(65535, 4, 8, 1, 524329), 524288, 524328, 0, 1)
+    assert_capacity(realm.inventory.capacity(65535, 4, 8, 1, std.u32.MAX), 524288, 524328, 0, 1)
+}

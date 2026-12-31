@@ -1,0 +1,27 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.online.triage.pure.tests
+
+test "protect cards" {
+    assert realm.online.triage.pure.public_id([0, 0xab, 1, 255]) == "SUP-00AB01FF"
+    assert realm.online.triage.pure.title("a@b.co Bearer xyz accessToken=abc") == "[redacted-email] Bearer [redacted-token] accessToken=[redacted]"
+    assert realm.online.triage.pure.summary("private", "body") == realm.online.triage.pure.PRIVATE
+    assert realm.online.triage.pure.summary("not_sure", "body") == realm.online.triage.pure.PRIVATE
+    assert realm.online.triage.pure.summary("public_candidate", "00000000-0000-4000-8000-000000000000") == "[redacted-id]"
+    let part: str = std.text.repeat("x", 77)
+    assert realm.online.triage.pure.title(std.text.repeat("x", 81)) == "${part}..."
+    let card = realm.online.triage.pure.Card {
+        public_id: "SUP-1", title: "mail a@b.co", privacy: "private", category: "bug", area: "guild",
+        name: "Secret", realm: "Preseason", screen: .None,
+    }
+    let body = realm.carry.sure((try std.text.from_utf8_slice(realm.online.triage.pure.webhook(card, "now"))).ok())
+    assert !body.contains("Secret") && !body.contains("a@b.co")
+    assert body.contains("Reporter SUP-1") && body.contains("unknown")
+
+    let expanded = std.text.repeat("a@b.co ", 17)
+    let card = realm.online.triage.pure.Card { title: expanded.clone(), screen: .Some(""), ..card.clone() }
+    let body = realm.carry.sure((try std.text.from_utf8_slice(realm.online.triage.pure.webhook(card, "now"))).ok())
+    let title = realm.carry.sure(realm.carry.first(std.text.split(realm.carry.sure(realm.carry.split_once(body, "\"title\":\"")).1, "\"")).cloned())
+    assert realm.shared.news.pure.utf16_len(title) == 256
+    assert title.starts_with("SUP-1: [redacted-email]") && !body.contains("a@b.co")
+    assert body.contains("unknown")
+}

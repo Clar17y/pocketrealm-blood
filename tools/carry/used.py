@@ -63,12 +63,10 @@ def names(space, text):
     return found, set(METHOD.findall(text))
 
 
-def used(texts, ours):
-    """The texts without what nobody uses, and how many lines that saves. `ours` has the hand-written files as (namespace, text)."""
-    parts = {space: pieces(space, text) for space, text in texts.items()}
-    every = [p for some in parts.values() for p in some]
+def reached(every, start):
+    """The pieces that these texts need, given as (namespace, text)."""
     carried = {p.name for p in every}
-    kept, known, called, new = set(), set(), set(), list(ours)
+    kept, known, called, new = set(), set(), set(), list(start)
     while new:
         for space, text in new:
             found, methods = names(space, text)
@@ -79,14 +77,24 @@ def used(texts, ours):
             or p.method in called and (p.owner in known or p.owner not in carried))}
         kept |= more
         new = [(p.space, p.text) for p in more]
-    out = {}
-    for space, some in parts.items():
-        text, gap = [], False
-        for p in some:
-            if p in kept:
-                text += ([""] if gap and text else []) + [p.text]
-                gap = False
-            gap = gap or p.gap
-        if text:
-            out[space] = "\n".join(text) + "\n"
+    return kept
+
+
+def together(some, kept):
+    """A text of those pieces that stay."""
+    text, gap = [], False
+    for p in some:
+        if p in kept:
+            text += ([""] if gap and text else []) + [p.text]
+            gap = False
+        gap = gap or p.gap
+    return "\n".join(text) + "\n" if text else ""
+
+
+def used(texts, ours):
+    """The texts without what nobody uses, and how many lines that saves. `ours` has the hand-written files as (namespace, text)."""
+    parts = {space: pieces(space, text) for space, text in texts.items()}
+    every = [p for some in parts.values() for p in some]
+    kept = reached(every, ours)
+    out = {space: text for space, some in parts.items() if (text := together(some, kept))}
     return out, sum(p.text.count("\n") + 1 for p in every if p not in kept)

@@ -1,0 +1,21 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.friends
+
+// The server leaves this out, but tests need it.
+
+fn enrolled(players: u32, id: u32) -> bool { id > 0 && id <= players }
+
+/// Player identities have already been resolved to local account numbers.
+/// The services test identical IDs even before looking up either account.
+fn address(players: u32, actor: u32, target: u32, blocking: bool) -> u32 {
+    if actor == target { return if blocking { 9 } else { 1 } }
+    if !enrolled(players, actor) || !enrolled(players, target) { return 2 }
+    0
+}
+
+/// For the same unordered pair, preserve the reverse block (0), reuse
+/// an existing forward block (1), or retire a friendship or request (2).
+fn block_effect(kind: u32, forward: bool) -> u32 { if kind != BLOCKED { 2 } else if forward { 1 } else { 0 } }
+
+/// Friendships reserve both directions. Blocks reserve only their own.
+fn vacant(kind: u32, forward: bool, reverse: bool) -> bool { !forward && (kind == BLOCKED || !reverse) }

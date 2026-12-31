@@ -1,0 +1,51 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shares.tests
+
+const ZERO: [u32; 3] = [0; 3]
+const MAX: [u32; 3] = [std.u32.MAX; 3]
+const LIMIT: u32 = 1_000_000_000
+
+test "fallback and single contributors" {
+    for i in 0u64..3 {
+        let only = ZERO
+        only[i] = LIMIT
+        assert (try realm.shares.split(LIMIT, i.to_u32(), ZERO, ZERO)) == .Ok(only)
+        assert (try realm.shares.split(0, i.to_u32(), ZERO, ZERO)) == .Ok(ZERO)
+        let fallback = (i.to_u32() + 1) % 3
+        let one = ZERO
+        one[i] = 1
+        assert (try realm.shares.split(LIMIT, fallback, ZERO, one)) == .Ok(only)
+        assert (try realm.shares.split(LIMIT, fallback, one, ZERO)) == .Ok(only)
+        assert (try realm.shares.split(0, fallback, one, one)) == .Ok(ZERO)
+    }
+}
+
+test "half costs ties and remainders" {
+    for (damage, cost, shares) in [
+        ([1u32, 0, 0], [0u32, 2, 0], [4u32, 3, 0]), ([0, 0, 1], [2, 0, 0], [4, 0, 3]),
+        ([0, 1, 0], [0, 0, 2], [0, 4, 3]), ([1, 1, 0], [0, 0, 1], [4, 2, 1]), ([1, 0, 1], [0, 1, 0], [4, 1, 2]),
+        ([0, 1, 1], [1, 0, 0], [1, 4, 2]), ([0, 0, 1], [1, 1, 1], [1, 1, 5]), ([1, 1, 1], ZERO, [3, 2, 2]),
+    ] {
+        for fallback in 0u32..3 { assert (try realm.shares.split(7, fallback, damage, cost)) == .Ok(shares) }
+    }
+    assert (try realm.shares.split(0, 2, MAX, MAX)) == .Ok(ZERO)
+    assert (try realm.shares.split(2, 2, MAX, MAX)) == .Ok([2, 0, 0])
+    assert (try realm.shares.split(LIMIT, 2, MAX, MAX)) == .Ok([333_333_334, 333_333_333, 333_333_333])
+}
+
+test "service rounding can cross an integer in either direction" {
+    // Each quotient is just below 333333333 after the rounded product.
+    assert (try realm.shares.split(999_999_999, 1, [2_499_999_520; 3], ZERO)) == .Ok([333_333_335, 333_333_332, 333_333_332])
+    // The first quotient rounds up to 142857143 before flooring.
+    assert (try realm.shares.split(LIMIT, 0, [714_285_716, 4_285_714_291, 0], ZERO)) == .Ok([142_857_143, 857_142_857, 0])
+}
+
+test "invalid domain" {
+    for xp in [LIMIT + 1, std.u32.MAX] {
+        assert (try realm.shares.split(xp, 0, MAX, MAX)) == .Err(realm.carry.Why { text: "INVALID_XP" })
+    }
+    for fallback in [3u32, std.u32.MAX] {
+        assert (try realm.shares.split(0, fallback, ZERO, ZERO)) == .Err(realm.carry.Why { text: "INVALID_SKILL" })
+        assert (try realm.shares.split(LIMIT, fallback, MAX, MAX)) == .Err(realm.carry.Why { text: "INVALID_SKILL" })
+    }
+}

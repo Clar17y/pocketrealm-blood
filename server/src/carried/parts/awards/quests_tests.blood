@@ -1,0 +1,32 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.awards.quests.tests
+
+test "reroll terms match generated boards" {
+    for level in [1u32, 10, 11, 25, 26, 100] {
+        let a = realm.quests.Access { level, zones: 2, prefixed: true, casino: true, pvp: true }
+        let seen: realm.carry.TreeMap<u32, (u32, u32)> = realm.carry.TreeMap.new()
+        for seed in 0u32..2048 {
+            let board = realm.carry.sure((try realm.quests.open(seed.wrapping_mul(2_654_435_761), 1_781_697_600_000, a)).ok())
+            for row in board.rows {
+                let pair = realm.parts.awards.quests.TERMS[row.kind.to_u64()][realm.parts.awards.quests.level_bracket(level.to_i32())]
+                let target = pair.0
+                let low = pair.1
+                let high = pair.2
+                assert target == row.target.to_i32()
+                assert row.reward >= low && row.reward <= high
+                let at = seen.slot(row.kind, (std.u32.MAX, 0))
+                seen.vals[at].0 = std.num.min(seen.vals[at].0, row.reward)
+                seen.vals[at].1 = std.num.max(seen.vals[at].1, row.reward)
+            }
+        }
+        assert seen.keys.len() == (if level < 10 { 13 } else { 15 })
+        for i in 0..seen.keys.len() {
+            let kind = seen.keys[i]
+            let bounds = seen.vals[i]
+            let both = realm.parts.awards.quests.TERMS[kind.to_u64()][realm.parts.awards.quests.level_bracket(level.to_i32())]
+            let low = both.1
+            let high = both.2
+            assert bounds == (low, high)
+        }
+    }
+}

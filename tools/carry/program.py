@@ -46,8 +46,8 @@ class Module:
 
 
 class Package:
-    def __init__(self, name, dir, root, deps):
-        self.name, self.dir, self.root, self.deps = name, dir, root, deps
+    def __init__(self, name, dir, root, deps, test_deps=()):
+        self.name, self.dir, self.root, self.deps, self.test_deps = name, dir, root, deps, test_deps
         self.label = name
         # What the names of other packages mean in this one.
         self.others = {}
@@ -100,15 +100,15 @@ def read_builds(root, made=None):
         for m in re.finditer(r"(rattle_library|rattle_binary)\((.*?)\n\)", text, re.S):
             b = m.group(2)
             name = re.search(r'name = "([^"]+)"', b).group(1)
-            deps = re.search(r"(?m)^    deps = \[(.*?)\]", b, re.S)
-            deps = re.findall(r'"([^"]+)"', deps.group(1)) if deps else []
+            deps, test_deps = ([full(x, pkg) for m in re.finditer(rf"(?ms)^    {word} = \[(.*?)\]", b)
+                                for x in re.findall(r'"([^"]+)"', m.group(1)) if not x.startswith("@")] for word in ("deps", "test_deps"))
             r = re.search(r'root = "([^"]+)"', b)
             place = os.path.join(root, pkg)
             rule = re.search(r'genrule\((.*?)\n\)', text, re.S)
             if made and rule and not os.path.exists(os.path.join(place, r.group(1) if r else "src/lib.rt")):
                 place = make_sources(root, pkg, rule.group(1), made) or place
             label = f"//{pkg}:{name}"
-            out[label] = Package(name, place, r.group(1) if r else "src/lib.rt", [full(x, pkg) for x in deps if not x.startswith("@")])
+            out[label] = Package(name, place, r.group(1) if r else "src/lib.rt", deps, test_deps)
             out[label].label = label
     return out
 
@@ -423,6 +423,10 @@ class Program:
 
         for label in start:
             visit(label)
+        for p in list(order) if tests == "all" else ():
+            for d in p.test_deps:
+                visit(d)
+                p.others.setdefault(builds[d].name, builds[d])
         for p in order:
             file = os.path.join(p.dir, p.root)
             p.top = Module(p, (p.name,), file, None)

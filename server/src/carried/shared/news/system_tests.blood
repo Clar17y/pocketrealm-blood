@@ -1,0 +1,37 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.news.system_tests
+
+fn defeat(global: bool, zone: Option<str>, move metadata: realm.json.Json) -> realm.shared.news.Activity {
+    realm.shared.news.Activity {
+        event_type: "boss_defeat", global,
+        zone_id: match zone {
+            .Some(x) => .Some(x.clone())
+            .None => .None
+        },
+        actor_player_id: .None, actor_username: .Some("AmberOak"), subject_name: .Some("Alpha Wolf"),
+        subject_rarity: .None, metadata: move metadata,
+    }
+}
+
+test "channels follow the scope" {
+    let world = realm.carry.sure((try realm.shared.news.place(defeat(true, .Some("z1"), .Null))).ok())
+    assert (world.kind.clone(), world.channel.clone(), world.r#scope.clone()) == ("world", "world", "global")
+    let zone = realm.carry.sure((try realm.shared.news.place(defeat(false, .Some("z1"), .Null))).ok())
+    assert (zone.kind.clone(), zone.channel.clone(), zone.r#scope.clone()) == ("zone", "zone:z1", "zone")
+    assert (try realm.shared.news.place(defeat(false, .None, .Null))) is .Err(.BadRow)
+    assert (try realm.shared.news.place(defeat(false, .Some(""), .Null))) is .Err(.BadRow)
+}
+
+test "a boss falls in the zone of its metadata" {
+    let named = defeat(true, .None, .Object([("zoneName", .Text("Forest Edge"))]))
+    assert realm.shared.news.sentence(named) == "Alpha Wolf in Forest Edge has been defeated. AmberOak dealt the final blow."
+    assert realm.shared.news.sentence(defeat(true, .None, .Null)) == "Alpha Wolf has been defeated. AmberOak dealt the final blow."
+}
+
+test "long sentences end after 200 units" {
+    let item = defeat(true, .None, .Null)
+    item.subject_name = .Some(std.text.repeat("🐺", 150))
+    let count: u64 = 0
+    for x in realm.carry.utf16(realm.shared.news.sentence(item)) { count += 1 }
+    assert count == 200
+}

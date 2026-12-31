@@ -1,0 +1,50 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.events.tests
+
+fn event(kind: str, effect: str, value: f64, family: Option<str>) -> realm.shared.events.Event {
+    realm.shared.events.Event {
+        row: realm.rows.events.world_events.WorldEvent {
+            kind: kind.clone(), effect_type: effect.clone(), effect_value: value,
+            target_family: match family {
+                .Some(x) => .Some(x.clone())
+                .None => .None
+            },
+            ..realm.rows.events.world_events.WorldEvent.default(),
+        },
+        zone_name: .None,
+    }
+}
+
+test "targets badge order and minimum per factor" {
+    let zone: [realm.shared.events.Event; 2] = [event("mob", "hp_down", 2.0, .Some("wolves")), event("resource", "yield_up", 0.5, .None)]
+    let world: [realm.shared.events.Event; 2] = [event("mob", "hp_up", 1.0, .None), event("mob", "hp_down", 1.0, .Some("bears"))]
+    let applied = realm.carry.sure((try realm.shared.events.effects(zone, world, .Some("wolves"), .None)).ok())
+    assert applied.multipliers.mob_hp == 0.2
+    assert applied.multipliers.resource_yield == 1.5
+    assert applied.badges.len() == 2
+    assert applied.badges[0].get("isGlobal") is .Some(.Flag(false))
+    assert applied.badges[1].get("isGlobal") is .Some(.Flag(true))
+    let general = realm.carry.sure((try realm.shared.events.effects(zone, world, .None, .None)).ok())
+    assert general.multipliers.mob_hp == 2.0
+    let both = event("mob", "damage_up", 1.0, .Some("wolves"))
+    both.row.target_resource = .Some("ore")
+    assert !realm.shared.events.applies(both.row, .Some("bears"), .Some("ore"))
+    assert realm.shared.events.applies(both.row, .None, .Some("ore"))
+}
+
+test "templates cover all 68 entries and spawn rate modifiers" {
+    let r#all = realm.shared.events.templates.r#all()
+    assert r#all.len() == 68
+    assert r#all[0].title == "Bountiful Harvest"
+    assert r#all[0].r#scope == "zone"
+    assert r#all[14].title == "{target} Weakening"
+    assert r#all[15].fixed_target == .Some("Abominations")
+    assert r#all[67].title == "Scarcity"
+    assert realm.shared.events.templates.pick_weighted([], 0) == .None
+    assert realm.shared.events.templates.pick_weighted([15, 38, 67], 0) == .Some(15)
+    assert realm.shared.events.templates.pick_weighted([15, 38, 67], std.u32.MAX) == .Some(67)
+    let z: [realm.shared.events.Event; 2] = [event("mob", "spawn_rate_up", 0.5, .Some("wolves")), event("mob", "spawn_rate_down", 0.3, .None)]
+    let rates = realm.carry.sure((try realm.shared.events.manage.spawn_rate_modifiers(z, [])).ok())
+    assert (rates.global - 0.7).abs() < 1e-12
+    assert (rates.by_family.vals[rates.by_family.spot("wolves") ?? { assert false }] - 1.5).abs() < 1e-12
+}

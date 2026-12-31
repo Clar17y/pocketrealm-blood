@@ -1,0 +1,28 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.friends.tests
+
+test "precedence and roles" {
+    assert realm.friends.address(2, 0, 0, false) == 1
+    assert realm.friends.address(2, 3, 3, true) == 9
+    assert realm.friends.address(2, 1, 0, true) == 2
+    assert realm.friends.address(2, 1, 2, false) == 0
+    for (kind, expected) in [(realm.friends.BLOCKED, 3u32), (realm.friends.ACCEPTED, 4), (realm.friends.PENDING, 5), (0, 6)] { assert realm.friends.admission(kind, 20, 50, 50) == expected }
+    assert realm.friends.admission(0, 19, 50, 50) == 7
+    assert realm.friends.admission(0, 19, 49, 50) == 8
+    assert realm.friends.admission(0, 19, 49, 49) == 0
+    assert realm.friends.capacity(50, 50) == 7
+    assert realm.friends.capacity(49, 50) == 8
+    assert realm.friends.capacity(49, 49) == 0
+    for kind in 1u32..=3 {
+        for op in 0u32..=7 {
+            assert !realm.friends.authority(op, kind, false, false)
+            assert realm.friends.authority(op, kind, true, false) == (match (op, kind) { (realm.friends.DECLINE, realm.friends.PENDING) | (realm.friends.REMOVE, realm.friends.ACCEPTED) | (realm.friends.UNBLOCK, realm.friends.BLOCKED) => true, _ => false })
+            assert realm.friends.authority(op, kind, false, true) == (match (op, kind) { (realm.friends.ACCEPT, realm.friends.PENDING) | (realm.friends.DECLINE, realm.friends.PENDING) | (realm.friends.REMOVE, realm.friends.ACCEPTED) => true, _ => false })
+        }
+        assert !realm.friends.vacant(kind, true, false)
+        assert realm.friends.vacant(kind, false, false)
+        assert realm.friends.vacant(kind, false, true) == (kind == realm.friends.BLOCKED)
+        assert realm.friends.block_effect(kind, true) == (if kind == realm.friends.BLOCKED { 1 } else { 2 })
+        assert realm.friends.block_effect(kind, false) == (if kind == realm.friends.BLOCKED { 0 } else { 2 })
+    }
+}

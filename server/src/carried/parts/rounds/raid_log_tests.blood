@@ -1,0 +1,91 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.rounds.raid_log
+
+test "each member drinks from the own bag" {
+    // Two potions of one amount can have different names.
+    let bags: [Vec<realm.shared.foes.Bottle>; 2] = [
+        [
+            {
+                let name = "Red Flask"
+                realm.shared.foes.Bottle { index: 2, id: name.clone(), name: name.clone(), count: 1 }
+            },
+            {
+                let name = "Health Potion"
+                realm.shared.foes.Bottle { index: 2, id: name.clone(), name: name.clone(), count: 1 }
+            },
+        ],
+        [{
+            let name = "Health Potion"
+            realm.shared.foes.Bottle { index: 2, id: name.clone(), name: name.clone(), count: 1 }
+        }],
+    ]
+    let each: [str; 2] = ["Amber", "Birch"]
+    let names: [(str, str); 2] = [{
+        let name = each[0]
+        (std.text.ascii_lower_str(name), name.clone())
+    }, {
+        let name = each[1]
+        (std.text.ascii_lower_str(name), name.clone())
+    }]
+    let told = realm.carry.sure((try {
+        let drinks: Vec<u32> = [0, 1, 0]
+        let log: Vec<realm.shared.hand.raidfight.Line> = []
+        for who in drinks {
+            log.push({
+                let kind = realm.shared.hand.raidfight.POTION
+                let what: u32 = 2
+                realm.shared.hand.raidfight.Line {
+                    kind, who, what, whom: who, amount: 50, rolled: 0, word: 0, score: 0, avoid: 0, mark: 0,
+                }
+            })
+        }
+        log.push({
+            let kind = realm.shared.hand.raidfight.OUTCOME
+            let who: u32 = 1
+            let what: u32 = 0
+            let whom: u32 = 2
+            realm.shared.hand.raidfight.Line {
+                kind, who, what, whom, amount: 50, rolled: 0, word: 0, score: 0, avoid: 0, mark: 0,
+            }
+        })
+        logs(realm.shared.hand.raidfight.Report { rounds: 1, seed: 0, log: move log }, 2, 0, 1, names, bags)?
+    }).ok())
+    let .Some(.List(healing)) = match told[0].get("phases") {
+        .Some(p) => match p.get("healing") {
+            .Some(x) => Option<realm.json.Json>.Some(x.to_owned())
+            .None => Option<realm.json.Json>.None
+        }
+        .None => Option<realm.json.Json>.None
+    } else { assert false }
+    let labels: Vec<str> = []
+    for h in healing {
+        labels.push(match (h.get("username").cloned(), h.get("actionLabel").cloned()) {
+            (.Some(.Text(who)), .Some(.Text(what))) => "$who: $what"
+            _ => realm.carry.stop("this can not happen")
+        })
+    }
+    assert realm.carry.same(labels, ["Amber: Red Flask", "Birch: Health Potion", "Amber: Health Potion"])
+    assert (try {
+        let drinks: Vec<u32> = [1, 1]
+        let log: Vec<realm.shared.hand.raidfight.Line> = []
+        for who in drinks {
+            log.push({
+                let kind = realm.shared.hand.raidfight.POTION
+                let what: u32 = 2
+                realm.shared.hand.raidfight.Line {
+                    kind, who, what, whom: who, amount: 50, rolled: 0, word: 0, score: 0, avoid: 0, mark: 0,
+                }
+            })
+        }
+        log.push({
+            let kind = realm.shared.hand.raidfight.OUTCOME
+            let who: u32 = 1
+            let what: u32 = 0
+            let whom: u32 = 2
+            realm.shared.hand.raidfight.Line {
+                kind, who, what, whom, amount: 50, rolled: 0, word: 0, score: 0, avoid: 0, mark: 0,
+            }
+        })
+        logs(realm.shared.hand.raidfight.Report { rounds: 1, seed: 0, log: move log }, 2, 0, 1, names, bags)?
+    }).is_err()
+}

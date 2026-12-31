@@ -1,0 +1,117 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.badges.tests
+
+const NOW: u64 = 1_700_000_000_000
+
+test "catalogue and stable group order" {
+    assert (realm.badges.data.COUNT, realm.badges.NONE, realm.badges.METRICS, realm.badges.data.GROUPS) == (155, 155, 55, 59)
+    assert realm.badges.data.definition(realm.badges.NONE) == .None
+    assert realm.badges.data.definition(std.u32.MAX) == .None
+    let seen: [bool; 155] = [false; 155]
+    let metrics: [bool; 55] = [false; 55]
+    let last_first: Option<u32> = .None
+    for group in 0..realm.badges.data.GROUPS {
+        let (ids, size) = realm.badges.data.group(group)
+        let members = ids[..size.to_u64()]
+        let best: Option<u32> = .None
+        for x in members {
+            if best is .Some(b) && !(x < b) { continue }
+            best = .Some(x)
+        }
+        let first = realm.carry.sure(best)
+        assert last_first < .Some(first)
+        last_first = .Some(first)
+        let metric = realm.carry.sure(realm.badges.data.definition(first)).metric
+        if metric == 55 { assert size == 1 } else {
+            assert !metrics[metric.to_u64()]
+            metrics[metric.to_u64()] = true
+        }
+        let previous: Option<(u32, u32)> = .None
+        for id in members {
+            let d = realm.carry.sure(realm.badges.data.definition(id))
+            assert d.metric == metric
+            assert !seen[id.to_u64()]
+            seen[id.to_u64()] = true
+            let key: (u32, u32) = (if d.tier == 0 { d.threshold } else { d.tier }, id)
+            assert previous < .Some(key)
+            previous = .Some(key)
+        }
+    }
+    assert realm.carry.same(seen, [true; 155])
+    assert realm.carry.same(metrics, [true; 55])
+    assert realm.badges.data.group(0) == ([1, 2, 3, 4, 0], 5)
+    assert realm.badges.data.group(4) == ([14, 13, 15, realm.badges.NONE, realm.badges.NONE], 3)
+    for family in 0u32..19 {
+        let d = realm.carry.sure(realm.badges.data.definition(54 + 3 * family))
+        assert (d.metric, d.item) == (36 + family, 144 + family)
+    }
+}
+
+test "subscriptions and progress at each boundary" {
+    for id in 0..realm.badges.data.COUNT {
+        let d = realm.carry.sure(realm.badges.data.definition(id))
+        let values: [u64; 55] = [std.u64.MAX; 55]
+        if d.metric == 55 {
+            assert realm.badges.progress(d, values) == 0
+            continue
+        }
+        let threshold = d.threshold.to_u64()
+        let bit = 1u64 << d.metric
+        for value in [threshold - 1, threshold, threshold + 1, std.u64.MAX] {
+            values[d.metric.to_u64()] = value
+            assert realm.badges.progress(d, values).to_u64() == std.num.min(threshold, value)
+            let b = realm.badges.EMPTY
+            let expected: Vec<u32> = []
+            for i in 0..realm.badges.data.COUNT {
+                let entry = realm.carry.sure(realm.badges.data.definition(i))
+                if entry.metric == d.metric && entry.threshold.to_u64() <= value { expected.push(i) }
+            }
+            assert realm.carry.same(realm.badges.check(mut b, values, bit, NOW), expected)
+            let saved = b
+            assert realm.badges.check(mut b, values, bit, NOW + 1).is_empty()
+            assert b == saved
+        }
+    }
+    let b = realm.badges.EMPTY
+    let values: [u64; 55] = [std.u64.MAX; 55]
+    assert realm.badges.check(mut b, values, 1 << 55, NOW).is_empty()
+    assert realm.badges.check(mut b, values, std.u64.MAX, 0).is_empty()
+    assert b == realm.badges.EMPTY
+    assert realm.carry.same(realm.badges.check(mut b, values, (1 << 54) | 1, NOW), [0, 1, 2, 3, 4, 106, 107, 108])
+    assert realm.carry.same(realm.badges.check(mut b, values, (1 << 15) | 1, NOW + 1), [24, 51])
+    assert (b.at[4], b.at[51]) == (NOW, NOW + 1)
+    assert realm.badges.check(mut b, values, std.u64.MAX, NOW + 2).len() == 141
+    for id in [43u64, 152, 153, 154] { assert b.at[id] == 0 }
+}
+
+test "service errors rewardless claims and titles" {
+    let b = realm.badges.EMPTY
+    assert (try realm.badges.claim(mut b, realm.badges.NONE)) == .Err(realm.carry.Why { text: "NOT_FOUND" })
+    assert (try realm.badges.claim(mut b, 0)) == .Err(realm.carry.Why { text: "NOT_UNLOCKED" })
+    assert (try realm.badges.select(mut b, std.u32.MAX)) == .Err(realm.carry.Why { text: "NO_TITLE_REWARD" })
+    assert (try realm.badges.select(mut b, 0)) == .Err(realm.carry.Why { text: "NO_TITLE_REWARD" })
+    assert (try realm.badges.select(mut b, 1)) == .Err(realm.carry.Why { text: "NOT_UNLOCKED" })
+    assert b == realm.badges.EMPTY
+    b.at[0] = NOW
+    b.at[1] = NOW
+    let d = realm.carry.sure((try realm.badges.claim(mut b, 0)).ok())
+    assert (d.points, d.turns, d.item) == (0, 0, 0)
+    assert (try realm.badges.claim(mut b, 0)) == .Err(realm.carry.Why { text: "ALREADY_CLAIMED" })
+    realm.carry.sure((try realm.badges.select(mut b, 1)).ok())
+    assert (try realm.badges.select(mut b, 2)) == .Err(realm.carry.Why { text: "NOT_UNLOCKED" })
+    assert b.active == 1
+    realm.carry.sure((try realm.badges.select(mut b, realm.badges.NONE)).ok())
+    assert b.active == realm.badges.NONE
+}
+
+test "locked presentation" {
+    for id in 0..realm.badges.data.COUNT {
+        let d = realm.carry.sure(realm.badges.data.definition(id))
+        let shown = realm.badges.visible(d, false)
+        assert realm.badges.visible(d, true) == d
+        assert (shown.flavor.clone(), shown.honor.clone(), shown.style.clone()) == ("", "", "")
+        assert (shown.title.clone(), shown.description.clone()) == (if d.secret { ("???", "???") } else { (d.title.clone(), d.description.clone()) })
+    }
+    assert realm.carry.sure(realm.badges.data.definition(49)).secret
+    assert realm.carry.sure(realm.badges.data.definition(152)).style == "rainbow"
+}

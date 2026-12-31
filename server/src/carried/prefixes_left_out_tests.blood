@@ -1,0 +1,68 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.prefixes
+
+// The server leaves this out, but tests need it.
+
+struct Spell { count: u32, round: u32, damage: u32 }
+
+struct Raid {
+    hp: u32,
+    cap: u32,
+    stat_hp: u32,
+    stat_cap: u32,
+    attack: u32,
+    accuracy: u32,
+    defence: u32,
+    magic_defence: u32,
+    dodge: u32,
+    evasion: u32,
+    low: u32,
+    high: u32,
+    speed: u32,
+    magic: u32,
+    has_chance: u32,
+    has_damage: u32,
+    chance: f64,
+    crit_damage: f64,
+}
+
+fn compute_base(kind: u32, low: u32, high: u32) -> u32 { if kind == 0 { low } else if kind == 1 { high } else { (low + high) / 2 } }
+
+fn compute_count(first: u32, gap: u32) -> u32 {
+    if first == 0 {
+        0
+    } else if gap == 0 {
+        0
+    } else if 100 < first {
+        0
+    } else {
+        1 + (100 - first) / gap
+    }
+}
+
+fn compute_position(first: u32, gap: u32, i: u32, cnt: u32) -> u32 { if i < cnt { first + i * gap } else { 0 } }
+
+fn optional_float(flag: u32, value: f64) -> f64 { if flag == 0 { fp(0) } else { value } }
+
+fn spell(first: u32, gap: u32, kind: u32, low: u32, high: u32, factor: f64, i: u32) -> Spell {
+    let count = compute_count(first, gap)
+    let round = compute_position(first, gap, i, count)
+    let base_damage = compute_base(kind, low, high)
+    let damage = scaled(base_damage, factor, 1)
+
+    Spell { count, round, damage }
+}
+
+fn raid(
+    hp: u32, accuracy: u32, defence: u32, magic_defence: u32, evasion: u32, low: u32, high: u32, magic: u32,
+    has_chance: u32, chance: f64, has_damage: u32, crit_multiplier: f64,
+) -> Raid {
+    let chance_out = optional_float(has_chance, chance)
+    let crit_damage_out = optional_float(has_damage, crit_multiplier)
+
+    Raid {
+        hp, cap: hp, stat_hp: hp, stat_cap: hp, attack: accuracy, accuracy, defence, magic_defence, dodge: 0,
+        evasion, low, high, speed: 10, magic, has_chance, has_damage, chance: chance_out,
+        crit_damage: crit_damage_out,
+    }
+}

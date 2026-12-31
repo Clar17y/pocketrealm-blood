@@ -1,0 +1,80 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.styles.award_tests
+
+test "blade requires melee even when broken and only working grants bonuses" {
+    let hero = realm.attributes.starter()
+    let worn: [u32; 12] = [0; 12]
+    for (code, broken, attack, chance) in [(148u32, 0u32, 42u32, 0.05f64), (0, 148, 30, 0.0)] {
+        worn[0] = code
+        let form = realm.carry.sure((try realm.styles.award_snapshot(0, worn, 80, 90, 148)).ok())
+        assert form == realm.styles.Form { ranged: 80, magic: 90, broken }
+        assert (try realm.styles.award_hand(0, worn, form)) == .Ok(148)
+        assert (try realm.styles.hand(0, worn, form)) == .Err(realm.carry.Why { text: "INVALID_SLOT" })
+        assert (try realm.styles.snapshot(0, worn, 80, 90, 148)) == .Err(realm.carry.Why { text: "INVALID_SLOT" })
+        for room in [false, true] {
+            assert (try realm.styles.chosen(29, form, 0, worn, room)) == .Err(realm.carry.Why { text: "INSUFFICIENT_LEVEL" })
+            assert (try realm.styles.rewarded(hero, 125, 29, 0, worn, form, room)).is_err()
+            assert (try realm.styles.prepare(hero, 125, 30, 0, worn, form, room)).is_err()
+            assert (try realm.styles.chosen(30, form, 0, worn, room)) == .Ok(0)
+            let p = realm.carry.sure((try realm.styles.rewarded(hero, 125, 30, 0, worn, form, room)).ok())
+            assert (p.skill, p.magical, p.attack, p.accuracy) == (0, 0, attack, 15)
+            assert p.crit_chance.to_bits() == chance.to_bits()
+        }
+    }
+    let empty = realm.carry.sure((try realm.styles.award_snapshot(0, worn, 80, 90, 0)).ok())
+    assert (try realm.styles.award_hand(0, worn, empty)) == .Ok(0)
+    assert (try realm.styles.chosen(30, empty, 0, worn, false)) == .Ok(2)
+    assert (try realm.styles.chosen(30, empty, 0, worn, true)) == .Ok(0)
+}
+
+test "award history still requires one consistent hand" {
+    let broken = realm.styles.Form { broken: 148, ..realm.styles.PLAIN }
+    let worn: [u32; 12] = [0; 12]
+    for bad in [55u32, 147, 149, 0xff00 | 148, std.u32.MAX] {
+        assert (try realm.styles.award_snapshot(0, worn, 1, 1, bad)).is_err()
+        assert (try realm.styles.award_hand(0, worn, realm.styles.Form { broken: bad, ..realm.styles.PLAIN })).is_err()
+    }
+    assert (try realm.styles.award_hand(8, worn, broken)).is_err()
+    assert (try realm.styles.award_snapshot(8, worn, 1, 1, 148)).is_err()
+    for kind in [42u32, 148] {
+        worn[0] = kind
+        assert (try realm.styles.award_hand(0, worn, broken)).is_err()
+        assert (try realm.styles.chosen(30, broken, 0, worn, false)).is_err()
+        assert (try realm.styles.rewarded(realm.attributes.starter(), 125, 30, 0, worn, broken, true)).is_err()
+        assert (try realm.styles.award_snapshot(0, worn, 1, 1, 0)).is_err()
+        assert (try realm.styles.award_snapshot(0, worn, 1, 1, 43)).is_err()
+    }
+}
+
+test "award health and forged health reach both combat paths" {
+    let hero = realm.attributes.Stats { vitality: 160, ..realm.attributes.starter() }
+    let worn: [u32; 12] = [0, 149, 0, 162, 155, 0, 0, 158, 0, 0, 0, 0]
+    assert realm.outfit.rewarded_maximum(hero, 0, worn) == 945
+    worn[9] = realm.carry.sure(realm.forge.encode(realm.forge.Details { kind: 134, rarity: 5, picks: [(5, 5); 4] }))
+    let form = realm.carry.sure((try realm.styles.award_snapshot(0, worn, 50, 60, 148)).ok())
+    for room in [false, true] {
+        let p = realm.carry.sure((try realm.styles.rewarded(hero, 981, 30, 0, worn, form, room)).ok())
+        assert p.cap == 981 && p.hp == 981 && p.skill == 0 && p.attack == 30 && p.defence == 32
+        assert (try realm.styles.rewarded(hero, 982, 30, 0, worn, form, room)).is_err()
+    }
+    worn[3] = 0
+    assert (try realm.styles.rewarded(hero, 981, 30, 0, worn, form, false)).is_err()
+    assert realm.carry.sure((try realm.styles.rewarded(hero, 961, 30, 0, worn, form, false)).ok()).cap == 961
+}
+
+test "crystal core charm adds five to the previous armour ceiling" {
+    let hero = realm.attributes.starter()
+    let worn: [u32; 12] = [0; 12]
+    for (kind, points) in [(24u32, 2u32), (103, 6), (104, 8), (105, 7), (106, 5), (108, 4)] {
+        let code = realm.carry.sure(realm.forge.encode(realm.forge.Details { kind, rarity: 5, picks: [(4, points); 4] }))
+        worn[(realm.wardrobe.data.slot(kind) - 1).to_u64()] = code
+    }
+    worn[6] = 0xff00 | 107
+    assert realm.carry.sure((try realm.styles.prepare(hero, 125, 30, 8, worn, realm.styles.PLAIN, false)).ok()).defence == 249
+    worn[10] = 154
+    assert (try realm.styles.prepare(hero, 125, 30, 8, worn, realm.styles.PLAIN, false)).is_err()
+    for room in [false, true] {
+        let p = realm.carry.sure((try realm.styles.rewarded(hero, 125, 30, 8, worn, realm.styles.PLAIN, room)).ok())
+        assert (p.defence, p.magic_defence) == (254, 15)
+    }
+}

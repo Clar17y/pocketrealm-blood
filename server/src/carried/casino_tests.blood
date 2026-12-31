@@ -1,0 +1,473 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.casino.tests
+
+const TOP: u32 = 2_147_483_647
+const LAST: u32 = std.u32.MAX
+
+/// The first word whose spin stops at n.
+fn word(n: u32) -> u32 { ((n.to_u64() * (1 << 32) + 36) / 37).to_u32() }
+
+test "the wheel has 37 equal parts" {
+    for n in 0u32..=36 {
+        assert realm.casino.reveal(60_000, word(n)) == .Some(n)
+        if n > 0 { assert realm.casino.reveal(60_000, word(n) - 1) == .Some(n - 1) }
+    }
+    assert realm.casino.reveal(60_000, LAST) == .Some(36)
+}
+
+test "an exchange is all or nothing" {
+    assert realm.casino.exchange(500, 20, 90, 500) == realm.casino.Exchange { reason: 0, gold: 520, peak: 520 }
+    assert realm.casino.exchange(500, 20, 900, 1) == realm.casino.Exchange { reason: 0, gold: 21, peak: 900 }
+    assert realm.casino.exchange(500, 20, 90, 0) == realm.casino.Exchange { reason: 1, gold: 20, peak: 90 }
+    assert realm.casino.exchange(500, 20, 90, 501) == realm.casino.Exchange { reason: 2, gold: 20, peak: 90 }
+    assert realm.casino.exchange(std.u64.MAX, TOP - 5, 7, 5) == realm.casino.Exchange { reason: 0, gold: TOP, peak: TOP }
+    assert realm.casino.exchange(std.u64.MAX, TOP - 5, 7, 6) == realm.casino.Exchange { reason: 3, gold: TOP - 5, peak: 7 }
+    assert realm.casino.exchange(std.u64.MAX, LAST, 7, LAST).reason == 3
+}
+
+test "one clock drives every phase" {
+    assert realm.casino.elapsed(1_000, 999) == .None
+    assert realm.casino.elapsed(1_000, 1_000) == .Some(0)
+    assert realm.casino.elapsed(0, std.u64.MAX) == .Some(LAST)
+    let each: [u32; 8] = [0, 49_999, 50_000, 59_999, 60_000, 64_999, 65_000, LAST]
+    let at: [u32; 8] = [realm.casino.phase(each[0]), realm.casino.phase(each[1]), realm.casino.phase(each[2]), realm.casino.phase(each[3]), realm.casino.phase(each[4]), realm.casino.phase(each[5]), realm.casino.phase(each[6]), realm.casino.phase(each[7])]
+    assert realm.carry.same(at, [1, 1, 2, 2, 3, 3, 0, 0])
+}
+
+test "a clock that is set back opens nothing again" {
+    for t in [0u32, 49_999, 50_000, 64_999, 65_000, LAST] { assert realm.casino.reached(t, 0, false) == t }
+    let each: [(u32, u32, bool); 3] = [(45_000, 61_000, false), (45_000, 0, true), (62_000, 61_000, true)]
+    assert realm.carry.same([{
+        let t = each[0].0
+        let s = each[0].1
+        let p = each[0].2
+        realm.casino.reached(t, s, p)
+    }, {
+        let t = each[1].0
+        let s = each[1].1
+        let p = each[1].2
+        realm.casino.reached(t, s, p)
+    }, {
+        let t = each[2].0
+        let s = each[2].1
+        let p = each[2].2
+        realm.casino.reached(t, s, p)
+    }], [61_000, 60_000, 62_000])
+    // However far the game has looked, only the clock starts the next round.
+    let all_of: [u32; 2] = [64_999, 65_000]
+    assert realm.carry.same([{
+        let t = all_of[0]
+        realm.casino.reached(t, LAST, true)
+    }, {
+        let t = all_of[1]
+        realm.casino.reached(t, LAST, true)
+    }], [64_999, 65_000])
+    for (seen, paid) in [(50_000u32, false), (0, true), (LAST, false)] {
+        assert realm.casino.admit(4, realm.casino.reached(45_000, seen, paid), 0, 0, 15, (17, 10)).reason == 11
+    }
+    assert realm.casino.admit(4, realm.casino.reached(45_000, 49_999, false), 0, 0, 15, (17, 10)).reason == 0
+}
+
+test "a stake outside the limits is refused" {
+    for id in 0..realm.casino.PLACES {
+        let each: [u32; 5] = [0, 1, 1_000, 1_001, LAST]
+        assert realm.carry.same([{
+            let gold = each[0]
+            realm.casino.reason((id, gold))
+        }, {
+            let gold = each[1]
+            realm.casino.reason((id, gold))
+        }, {
+            let gold = each[2]
+            realm.casino.reason((id, gold))
+        }, {
+            let gold = each[3]
+            realm.casino.reason((id, gold))
+        }, {
+            let gold = each[4]
+            realm.casino.reason((id, gold))
+        }], [1, 0, 0, 2, 2])
+    }
+    assert realm.casino.reason((129, 10)) == 10
+    assert realm.casino.reason((LAST, 10)) == 10
+}
+
+test "the first bet opens a round and the others join it" {
+    let bet: (u32, u32) = (17, 10)
+    let joined = realm.casino.Admission { reason: 0, gold: 5, round: 4, fresh: false }
+    let opened = realm.casino.Admission { reason: 0, gold: 5, round: 5, fresh: true }
+    assert realm.casino.admit(0, 0, 0, 0, 15, bet) == realm.casino.Admission { round: 1, ..opened }
+    assert realm.casino.admit(4, 0, 0, 0, 15, bet) == joined
+    assert realm.casino.admit(4, 49_999, 4, 11, 15, bet) == joined
+    // An old count belongs to a round that is already paid.
+    assert realm.casino.admit(4, 49_999, 0, 12, 15, bet) == joined
+    assert realm.casino.admit(4, 65_000, 0, 0, 15, bet) == opened
+    assert realm.casino.admit(LAST - 1, 65_000, 0, 0, 15, bet) == realm.casino.Admission { round: LAST, ..opened }
+}
+
+test "refusals come in the original order and cost nothing" {
+    let bet: (u32, u32) = (17, 10)
+    assert realm.casino.admit(4, 50_000, 4, 12, 9, (17, 0)) == ({
+        let reason: u32 = 1
+        realm.casino.Admission { reason, gold: 9, round: 4, fresh: false }
+    })
+    assert realm.casino.admit(4, 50_000, 4, 12, 9, (129, 10)) == ({
+        let reason: u32 = 10
+        realm.casino.Admission { reason, gold: 9, round: 4, fresh: false }
+    })
+    assert realm.casino.admit(4, 50_000, 4, 12, 9, bet) == ({
+        let reason: u32 = 11
+        realm.casino.Admission { reason, gold: 9, round: 4, fresh: false }
+    })
+    assert realm.casino.admit(4, 64_999, 0, 0, 9, bet) == ({
+        let reason: u32 = 11
+        realm.casino.Admission { reason, gold: 9, round: 4, fresh: false }
+    })
+    assert realm.casino.admit(4, 49_999, 4, 12, 9, bet) == ({
+        let reason: u32 = 12
+        realm.casino.Admission { reason, gold: 9, round: 4, fresh: false }
+    })
+    assert realm.casino.admit(4, 49_999, 4, 12, 9, (17, 9)) == ({
+        let reason: u32 = 13
+        realm.casino.Admission { reason, gold: 9, round: 4, fresh: false }
+    })
+    // Unpaid bets come first, of this round or of an earlier one.
+    assert realm.casino.admit(4, 60_000, 4, 1, 9, (17, 9)) == ({
+        let reason: u32 = 14
+        realm.casino.Admission { reason, gold: 9, round: 4, fresh: false }
+    })
+    assert realm.casino.admit(4, 0, 3, 1, 9, (17, 9)) == ({
+        let reason: u32 = 14
+        realm.casino.Admission { reason, gold: 9, round: 4, fresh: false }
+    })
+    // The last round number is never reused.
+    assert realm.casino.admit(LAST, 65_000, 0, 0, 9, (17, 9)).reason == 11
+}
+
+test "nobody learns the number before the wheel stops" {
+    let bets: [(u32, u32); 2] = [(17, 1_000), (37, 5)]
+    for w in 0u32..=36 {
+        let w = word(w)
+        for t in [0u32, 49_999, 50_000, 59_999] {
+            assert realm.casino.reveal(t, w) == .None
+            let open = realm.casino.Settlement { state: 0, number: 37, payout: 0, gold: 8, peak: 9 }
+            assert realm.casino.settle(t, w, 8, 9, bets) == open
+        }
+        assert realm.casino.reveal(LAST, w) == realm.casino.reveal(60_000, w)
+    }
+}
+
+test "all bets of a round are paid together" {
+    let w = word(17)
+    // Black, odd, the second dozen and the second column hold 17. So do the
+    // square 13, 14, 16, 17 and the pairs 16, 17 and 14, 17.
+    let bets: [(u32, u32); 12] = [
+        (17, 10), (38, 10), (39, 10), (42, 10), (45, 10), (55, 10), (82, 10), (109, 10), (0, 10), (37, 10),
+        (40, 10), (18, 10),
+    ]
+    let paid: [u32; 12] = [360, 20, 20, 30, 30, 90, 180, 180, 0, 0, 0, 0]
+    assert realm.carry.same([{
+        let bet = bets[0]
+        realm.casino.pays(bet, 17)
+    }, {
+        let bet = bets[1]
+        realm.casino.pays(bet, 17)
+    }, {
+        let bet = bets[2]
+        realm.casino.pays(bet, 17)
+    }, {
+        let bet = bets[3]
+        realm.casino.pays(bet, 17)
+    }, {
+        let bet = bets[4]
+        realm.casino.pays(bet, 17)
+    }, {
+        let bet = bets[5]
+        realm.casino.pays(bet, 17)
+    }, {
+        let bet = bets[6]
+        realm.casino.pays(bet, 17)
+    }, {
+        let bet = bets[7]
+        realm.casino.pays(bet, 17)
+    }, {
+        let bet = bets[8]
+        realm.casino.pays(bet, 17)
+    }, {
+        let bet = bets[9]
+        realm.casino.pays(bet, 17)
+    }, {
+        let bet = bets[10]
+        realm.casino.pays(bet, 17)
+    }, {
+        let bet = bets[11]
+        realm.casino.pays(bet, 17)
+    }], paid)
+    assert realm.casino.settle(60_000, w, 5, 0, bets) == realm.casino.Settlement { state: 1, number: 17, payout: 910, gold: 915, peak: 915 }
+    // Zero loses every bet except its own and its pairs.
+    let zero: Vec<u32> = [id for id in 0..realm.casino.PLACES if realm.casino.pays((id, 1), 0) > 0]
+    assert realm.carry.same(zero, [0, 69, 70, 71])
+    let each: [u32; 3] = [37, 38, LAST]
+    assert realm.carry.same([{
+        let n = each[0]
+        realm.casino.pays((39, 10), n)
+    }, {
+        let n = each[1]
+        realm.casino.pays((39, 10), n)
+    }, {
+        let n = each[2]
+        realm.casino.pays((39, 10), n)
+    }], [0, 0, 0])
+}
+
+test "a payment without room waits whole" {
+    let w = word(17)
+    let bets: [(u32, u32); 2] = [(17, 10), (38, 1)]
+    let full = realm.casino.Settlement { state: 1, number: 17, payout: 362, gold: TOP, peak: TOP }
+    assert realm.casino.settle(60_000, w, TOP - 362, 3, bets) == full
+    assert realm.casino.settle(60_000, w, TOP - 361, 3, bets) == realm.casino.Settlement { state: 2, gold: TOP - 361, peak: 3, ..full }
+    // A loss always fits and is no new record.
+    assert realm.casino.settle(60_000, w, TOP, 3, [(18, 10)]) == realm.casino.Settlement { state: 1, number: 17, payout: 0, gold: TOP, peak: 3 }
+}
+
+test "every step checks its own achievements" {
+    assert realm.carry.same(({
+        let event = realm.casino.EXCHANGE
+        let payout: u32 = 0
+        let out: Vec<u32> = [m for m in 0u32..60 if realm.casino.checks(event, payout, m)]
+        out
+    }), [24, 27])
+    assert realm.carry.same(({
+        let event = realm.casino.BET
+        let payout: u32 = 0
+        let list: Vec<u32> = [m for m in 0u32..60 if realm.casino.checks(event, payout, m)]
+        list
+    }), [25, 26])
+    assert realm.carry.same(({
+        let event = realm.casino.PAYMENT
+        let payout: u32 = 1
+        let all_of: Vec<u32> = [m for m in 0u32..60 if realm.casino.checks(event, payout, m)]
+        all_of
+    }), [24])
+    assert realm.carry.same(({
+        let event = realm.casino.PAYMENT
+        let payout: u32 = 0
+        let out2: Vec<u32> = [m for m in 0u32..60 if realm.casino.checks(event, payout, m)]
+        out2
+    }), [])
+    assert realm.carry.same(({
+        let event: u32 = 3
+        let payout: u32 = 1
+        let out3: Vec<u32> = [m for m in 0u32..60 if realm.casino.checks(event, payout, m)]
+        out3
+    }), [])
+}
+
+test "only finished bets are ranked" {
+    assert ({
+        let placed: u32 = 0
+        let open: u32 = 0
+        let wagered: u64 = 0
+        let staked: u64 = 0
+        let paid: u64 = 0
+        match realm.casino.standing(placed, open, wagered, staked, paid) {
+            .Some((score, stakes)) => Option<((bool, u64), u64)>.Some((realm.casino.signed(score), stakes))
+            .None => Option<((bool, u64), u64)>.None
+        }
+    }) == .None
+    assert ({
+        let placed: u32 = 3
+        let open: u32 = 3
+        let wagered: u64 = 60
+        let staked: u64 = 60
+        let paid: u64 = 0
+        match realm.casino.standing(placed, open, wagered, staked, paid) {
+            .Some((score, stakes)) => Option<((bool, u64), u64)>.Some((realm.casino.signed(score), stakes))
+            .None => Option<((bool, u64), u64)>.None
+        }
+    }) == .None
+    assert ({
+        let placed: u32 = 4
+        let open: u32 = 3
+        let wagered: u64 = 61
+        let staked: u64 = 60
+        let paid: u64 = 0
+        match realm.casino.standing(placed, open, wagered, staked, paid) {
+            .Some((score, stakes)) => Option<((bool, u64), u64)>.Some((realm.casino.signed(score), stakes))
+            .None => Option<((bool, u64), u64)>.None
+        }
+    }) == .Some(((true, 1), 1))
+    assert ({
+        let placed: u32 = 4
+        let open: u32 = 0
+        let wagered: u64 = 100
+        let staked: u64 = 0
+        let paid: u64 = 100
+        match realm.casino.standing(placed, open, wagered, staked, paid) {
+            .Some((score, stakes)) => Option<((bool, u64), u64)>.Some((realm.casino.signed(score), stakes))
+            .None => Option<((bool, u64), u64)>.None
+        }
+    }) == .Some(((false, 0), 100))
+    assert ({
+        let placed: u32 = 4
+        let open: u32 = 1
+        let wagered: u64 = 1_100
+        let staked: u64 = 1_000
+        let paid: u64 = 3_600
+        match realm.casino.standing(placed, open, wagered, staked, paid) {
+            .Some((score, stakes)) => Option<((bool, u64), u64)>.Some((realm.casino.signed(score), stakes))
+            .None => Option<((bool, u64), u64)>.None
+        }
+    }) == .Some(((false, 3_500), 100))
+    // The most that a player can lose and win.
+    let most = 1_000 * LAST.to_u64()
+    assert ({
+        let open: u32 = 0
+        let staked: u64 = 0
+        let paid: u64 = 0
+        match realm.casino.standing(LAST, open, most, staked, paid) {
+            .Some((score, stakes)) => Option<((bool, u64), u64)>.Some((realm.casino.signed(score), stakes))
+            .None => Option<((bool, u64), u64)>.None
+        }
+    }) == .Some(((true, most), most))
+    assert ({
+        let open: u32 = 0
+        let staked: u64 = 0
+        let paid = 36 * most
+        match realm.casino.standing(LAST, open, most, staked, paid) {
+            .Some((score, stakes)) => Option<((bool, u64), u64)>.Some((realm.casino.signed(score), stakes))
+            .None => Option<((bool, u64), u64)>.None
+        }
+    }) == .Some(((false, 35 * most), most))
+    // Losses rank below nothing, and the larger profit ranks higher.
+    let each: [(u64, u64); 5] = [(5, 0), (4, 0), (4, 3), (0, 3), (0, 4)]
+    let order: [u64; 5] = [{
+        let won = each[0].0
+        let lost = each[0].1
+        realm.carry.sure(realm.casino.standing(9, 0, lost, 0, won)).0
+    }, {
+        let won = each[1].0
+        let lost = each[1].1
+        realm.carry.sure(realm.casino.standing(9, 0, lost, 0, won)).0
+    }, {
+        let won = each[2].0
+        let lost = each[2].1
+        realm.carry.sure(realm.casino.standing(9, 0, lost, 0, won)).0
+    }, {
+        let won = each[3].0
+        let lost = each[3].1
+        realm.carry.sure(realm.casino.standing(9, 0, lost, 0, won)).0
+    }, {
+        let won = each[4].0
+        let lost = each[4].1
+        realm.carry.sure(realm.casino.standing(9, 0, lost, 0, won)).0
+    }]
+    let size: u64 = 2
+    let size2: u64 = 2
+    let found: bool = for i in 0..(order.len() + 1).saturating_sub(size2) {
+        let w = order[i..i + size2]
+        if !(w[0] > w[1]) { break false }
+    } else { true }
+    assert found
+    let all_of: [u64; 2] = [0, std.u64.MAX]
+    assert realm.carry.same([realm.casino.signed(all_of[0]), realm.casino.signed(all_of[1])], [(true, 1 << 63), (false, (1 << 63) - 1)])
+}
+
+test "a saved table has one number for every earlier round" {
+    assert realm.casino.history(0, []) && realm.casino.history(1, []) && realm.casino.history(2, [36])
+    assert !realm.casino.history(0, [1]) && !realm.casino.history(1, [1]) && !realm.casino.history(3, [1]) && !realm.casino.history(2, [37])
+    assert realm.casino.history(201, [4; 200]) && realm.casino.history(LAST, [4; 200])
+    assert !realm.casino.history(200, [4; 200]) && !realm.casino.history(LAST, [4; 199]) && !realm.casino.history(LAST, [4; 201])
+}
+
+test "a saved copy must fit the table" {
+    let w = realm.casino.tests.word(17)
+    let results: [u32; 3] = [3, 17, 8]
+    // The table is at round 4. Rounds 3, 2 and 1 gave 3, 17 and 8.
+    assert ({
+        let held: u32 = 4
+        let begun: u64 = 500_000
+        let word: u32 = 99
+        realm.casino.agrees(held, begun, word, 4, 500_000, 99, results)
+    })
+    assert !({
+        let held: u32 = 4
+        let begun: u64 = 500_001
+        let word: u32 = 99
+        realm.casino.agrees(held, begun, word, 4, 500_000, 99, results)
+    }) && !({
+        let held: u32 = 4
+        let begun: u64 = 500_000
+        let word: u32 = 98
+        realm.casino.agrees(held, begun, word, 4, 500_000, 99, results)
+    }) && !({
+        let held: u32 = 5
+        let begun: u64 = 500_000
+        let word: u32 = 99
+        realm.casino.agrees(held, begun, word, 4, 500_000, 99, results)
+    })
+    assert ({
+        let held: u32 = 2
+        let begun: u64 = 370_000
+        realm.casino.agrees(held, begun, w, 4, 500_000, 99, results)
+    })
+    assert !({
+        let held: u32 = 2
+        let begun: u64 = 370_001
+        realm.casino.agrees(held, begun, w, 4, 500_000, 99, results)
+    }) && !({
+        let held: u32 = 2
+        let begun: u64 = 500_001
+        realm.casino.agrees(held, begun, w, 4, 500_000, 99, results)
+    }) && !({
+        let held: u32 = 3
+        let begun: u64 = 370_000
+        realm.casino.agrees(held, begun, w, 4, 500_000, 99, results)
+    }) && !({
+        let held: u32 = 1
+        let begun: u64 = 0
+        realm.casino.agrees(held, begun, w, 4, 500_000, 99, results)
+    })
+    // The table forgets a number after two hundred rounds.
+    assert realm.casino.agrees(1, 0, w, 500, std.u64.MAX, 99, [0; 200])
+    assert !realm.casino.agrees(300, 0, w, 500, std.u64.MAX, 99, [0; 200])
+}
+
+test "equal counts are listed from the smaller number" {
+    let counts: [u32; 37] = [0; 37]
+    for n in 0u32..=36 { counts[n.to_u64()] = realm.casino.tally(n, [0, 0, 0, 20, 20, 5, 9]) }
+    assert (counts[0], counts[20], counts[5], counts[1]) == (3, 2, 1, 0)
+    let hot: [u32; 36] = {
+        let cold = false
+        let out: [u32; 36] = [0; 36]
+        for n in 1u32..=36 { out[realm.casino.rank(cold, n, counts).to_u64()] = n }
+        out
+    }
+    let cold: [u32; 36] = {
+        let cold = true
+        let out: [u32; 36] = [0; 36]
+        for n in 1u32..=36 { out[realm.casino.rank(cold, n, counts).to_u64()] = n }
+        out
+    }
+    assert realm.carry.same(hot[..5], [20, 5, 9, 1, 2])
+    assert hot[35] == 36
+    assert realm.carry.same(cold[..6], [1, 2, 3, 4, 6, 7])
+    assert realm.carry.same(cold[33..], [5, 9, 20])
+    let each: [u32; 3] = [0, 37, LAST]
+    assert realm.carry.same([{
+        let n = each[0]
+        realm.casino.rank(false, n, counts)
+    }, {
+        let n = each[1]
+        realm.casino.rank(false, n, counts)
+    }, {
+        let n = each[2]
+        realm.casino.rank(false, n, counts)
+    }], [37, 37, 37])
+    assert realm.casino.tally(4, [4; 250]) == 200
+}
+
+test "twice the expected share fills the bar" {
+    let each: [u32; 7] = [0, 1, 5, 10, 11, 200, LAST]
+    assert realm.carry.same([realm.casino.bar(each[0]), realm.casino.bar(each[1]), realm.casino.bar(each[2]), realm.casino.bar(each[3]), realm.casino.bar(each[4]), realm.casino.bar(each[5]), realm.casino.bar(each[6])], [0, 925, 4_625, 9_250, 10_000, 10_000, 10_000])
+}

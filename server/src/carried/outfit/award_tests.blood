@@ -1,0 +1,36 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.outfit.award_tests
+
+test "awards cannot overwrite kit or repeat in a second slot" {
+    let worn: [u32; 12] = [0; 12]
+    assert realm.carry.sure((try realm.outfit.working(0, worn)).ok()).1 == 0
+    for (kind, mask) in [(144u32, 1u32), (158, 2), (145, 4), (148, 8)] {
+        let at = (realm.wardrobe.data.slot(kind) - 1).to_u64()
+        worn[at] = kind
+        assert (try realm.outfit.working(mask, worn)).is_err()
+        worn[11] = kind
+        assert (try realm.outfit.working(0, worn)).is_err()
+        worn = [0; 12]
+    }
+    for bad in [143u32, 167, std.u32.MAX] {
+        worn[0] = bad
+        assert (try realm.outfit.working(0, worn)).is_err()
+    }
+}
+
+test "mixed awards keep slot order and recompute health after removal" {
+    // The ring has three critical damage picks, in order +10%, +18%, +15%.
+    let worn: [u32; 12] = [148, 149, 152, 162, 155, 0, 157, 158, 0xb6b9_b100 | 133, 5, 26, 0]
+    let s = realm.carry.sure((try realm.outfit.awarded(4, worn)).ok())
+    assert s.attack == 27 && s.accuracy == 13 && s.armour == 34 && s.health == 47 && s.luck == 7
+    assert s.crit_chance.to_bits() == realm.carry.f64(0.05 + 0.04 + 0.01).to_bits()
+    // Gloves, ring base, accumulated ring picks, charm. Regrouping changes the low bit.
+    assert s.crit_damage.to_bits() == 0x3fe8_f5c2_8f5c_28f7
+    let hero = realm.attributes.Stats { vitality: 160, ..realm.attributes.starter() }
+    assert realm.outfit.rewarded_maximum(hero, 4, worn) == 947
+    assert realm.outfit.rewarded_maximum(hero, 0, worn) == 945
+    assert realm.outfit.expanded_maximum(hero, 0, worn) == 0
+    assert realm.outfit.expanded_maximum(realm.attributes.starter(), 0, worn) == 170
+    worn[3] = 0
+    assert realm.outfit.rewarded_maximum(hero, 0, worn) == 925
+}

@@ -1,0 +1,29 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.tests
+
+test "generated tables" {
+    assert realm.rows.generated.TABLES.len() == 77
+    let columns: u64 = 0
+    for table in realm.rows.generated.TABLES {
+        assert std.slice.any(table.columns, { c => c.key == 1 })
+        columns += table.columns.len()
+    }
+    assert columns == 730
+}
+
+test "exact words and decimals" {
+    assert (try realm.rows.common.labels.ConditionType.parse("any_magic_dot")) is .Ok(.AnyMagicDot)
+    assert (try realm.rows.common.labels.ResourceType.parse("HP")).is_err()
+    assert realm.rows.common.labels.ResourceType.Hp.label() == "hp"
+    assert realm.rows.common.pure.valid_decimal("-9.9999")
+    for bad in ["10.0000", "1.00001", "NaN", "5.0e00"] { assert !realm.rows.common.pure.valid_decimal(bad) }
+}
+
+test "uuid version and variant" {
+    assert realm.rows.common.pure.uuid([255; 16]) == "ffffffff-ffff-4fff-bfff-ffffffffffff"
+    assert realm.rows.common.pure.uuid([0; 16]) == "00000000-0000-4000-8000-000000000000"
+    assert realm.rows.common.pure.uuid([0x9a; 16]) == "9a9a9a9a-9a9a-4a9a-9a9a-9a9a9a9a9a9a"
+    assert realm.rows.common.pure.digits(35, 4) == "000z"
+    assert realm.rows.common.pure.digits(36, 4) == "0010"
+    assert realm.rows.common.pure.digits(realm.carry.pow_u64(36u64, 4), 4) == "0000"
+}

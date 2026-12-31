@@ -1,0 +1,14 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.world.site.tests
+
+test "one member still takes three draws per slot" {
+    let rng = realm.works.Draw { x: 0, count: 0 }
+    let family = realm.parts.world.site.Family {
+        id: "f", name: "Wolves", low: 0, high: 0, small: "Den", medium: "", large: "", weight: 1.0,
+        adjusted: 1.0, members: [realm.parts.world.site.Member { id: "m", role: "trash", tier: 1 }],
+    }
+    let site = realm.carry.sure(realm.carry.sure((try family.build(mut rng, 1, [(1, 0.0)], 7)).ok()))
+    assert site.name == "Small Wolves Den"
+    assert std.slice.all(site.mobs, { m => m.room == 1 && m.template_id == "m" })
+    assert rng.count == 2 + 4 * site.mobs.len()
+}

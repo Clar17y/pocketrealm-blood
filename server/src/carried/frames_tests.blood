@@ -1,0 +1,46 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.frames.tests
+
+test "every split with an interleaved ping" {
+    let wire: [u8; 21] = [1, 129, 1, 2, 3, 4, 0xe3, 137, 128, 7, 7, 7, 7, 128, 130, 2, 1, 3, 4, 0x80, 0xad]
+    for split in 0..=wire.len() {
+        let reader = realm.frames.Reader.new(3)
+        let events: Vec<(u8, Vec<u8>)> = []
+        for block in [realm.carry.list(wire[..split]), realm.carry.list(wire[split..])] {
+            let block = realm.carry.list(block)
+            while !block.is_empty() {
+                let (n, event) = realm.carry.sure((try reader.read(block)).ok())
+                assert n > 0
+                if event is .Some(event) { events.push((event.kind, event.bytes.clone())) }
+                block = realm.carry.list(block[n..])
+            }
+        }
+        assert realm.carry.same(events, [(realm.frames.PING, []), (realm.frames.TEXT, [0xe2, 0x82, 0xac])])
+    }
+}
+
+/// A text without letters, which every open stream accepts.
+const EMPTY: [u8; 6] = [129, 128, 0, 0, 0, 0]
+
+test "nothing is read after a close" {
+    let reader = realm.frames.Reader.new(1)
+    assert (try reader.read(EMPTY)) is .Ok((6, .Some(_)))
+    assert (try reader.read([136, 128, 0, 0, 0, 0])) is .Ok((6, .Some(_)))
+    assert match try reader.read(EMPTY) { .Err(why) if why.code == 1002 => true, _ => false }
+}
+
+test "lengths and terminal errors" {
+    let reader = realm.frames.Reader.new(1)
+    assert match try reader.read([1, 129, 0, 0, 0, 0, 65, 128, 129]) { .Err(why) if why.code == 1009 => true, _ => false }
+    assert match try reader.read(EMPTY) { .Err(e3) if e3.code == 1002 => true, _ => false }
+    let scratch = realm.frames.Reader.new(1)
+    let it = realm.frames.Reader.new(1)
+    assert match try it.read([129, 1]) { .Err(e5) if e5.code == 1002 => true, _ => false }
+    let reader = realm.frames.Reader.new(1)
+    assert match try reader.read([129, 129, 0, 0, 0, 0, 255]) { .Err(e7) if e7.code == 1007 => true, _ => false }
+    assert match try reader.read(EMPTY) { .Err(e9) if e9.code == 1002 => true, _ => false }
+    assert realm.frames.encode(realm.frames.CLOSE, [3, 237]).is_none()
+    assert realm.frames.encode(realm.frames.PONG, [0; 125]).is_some()
+    assert realm.frames.encode(realm.frames.PONG, [0; 126]).is_none()
+    assert realm.carry.same(realm.carry.sure(realm.frames.encode(realm.frames.TEXT, b"Hi")), [129, 2, 72, 105])
+}

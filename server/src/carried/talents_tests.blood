@@ -1,0 +1,186 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.talents.tests
+
+const START: [u32; 15] = [1; 15]
+const MAX: [u32; 15] = [100; 15]
+const FULL: [u32; 4] = [0x3ffff, 0x3ffff, 0x3ffff, 0x3fff]
+
+test "each skill adds to the same invested budget" {
+    assert realm.talents.earned(START) == 5
+    assert realm.talents.earned(MAX) == 1490
+    let book = realm.carry.sure((try realm.talents.buy(realm.talents.EMPTY, START, 0)).ok())
+    for i in 0u64..15 {
+        let levels = START
+        levels[i] = 2
+        assert realm.talents.earned(levels) - realm.talents.spent(book) == 1
+        levels[i] = 5
+        assert (try realm.talents.buy(book, levels, 18)) == .Err(realm.carry.Why { text: "INSUFFICIENT_POINTS" })
+        levels[i] = 6
+        let both = realm.carry.sure((try realm.talents.buy(book, levels, 18)).ok())
+        assert realm.carry.same(both, [1, 1, 0, 0])
+        assert realm.talents.spent(both) == realm.talents.earned(levels)
+        assert !realm.talents.validate(both, START)
+        assert (try realm.talents.buy(both, START, 36)) == .Err(realm.carry.Why { text: "INVALID_STATE" })
+        for bad in [0u32, 101, std.u32.MAX] {
+            levels[i] = bad
+            assert realm.talents.earned(levels) == 0
+            assert !realm.talents.validate(realm.talents.EMPTY, levels)
+            assert (try realm.talents.buy(book, levels, 1)) == .Err(realm.carry.Why { text: "INVALID_STATE" })
+        }
+    }
+}
+
+test "all fifteen first choices and refusal order" {
+    for index in [0u32, 1, 2, 3, 18, 19, 20, 21, 36, 37, 38, 39, 54, 55, 56] {
+        let book = realm.carry.sure((try realm.talents.buy(realm.talents.EMPTY, START, index)).ok())
+        assert realm.talents.spent(book) == 5
+        assert realm.talents.has(book, index)
+        assert realm.talents.validate(book, START)
+        assert (try realm.talents.buy(book, START, index)) == .Err(realm.carry.Why { text: "ALREADY_ALLOCATED" })
+        assert (try realm.talents.buy(book, START, 4)) == .Err(realm.carry.Why { text: "INSUFFICIENT_POINTS" })
+        for bad in [realm.talents.data.COUNT, std.u32.MAX] {
+            assert !realm.talents.has(book, bad)
+            assert (try realm.talents.buy(book, START, bad)) == .Err(realm.carry.Why { text: "NODE_NOT_FOUND" })
+        }
+    }
+    let levels = START
+    levels[14] = 11
+    assert (try realm.talents.buy(realm.talents.EMPTY, levels, 4)) == .Err(realm.carry.Why { text: "PREREQUISITE_NOT_MET" })
+    let strike = realm.carry.sure((try realm.talents.buy(realm.talents.EMPTY, levels, 0)).ok())
+    assert (try realm.talents.buy(strike, levels, 4)) == .Err(realm.carry.Why { text: "SKILL_GATE_NOT_MET" })
+    assert realm.talents.spent(strike) == 5
+}
+
+test "combat gates use the matching skill and survival needs none" {
+    for tree in 0u32..3 {
+        let book = realm.talents.EMPTY
+        let prior_tiers = realm.talents.EMPTY
+        for offset in 0u32..18 {
+            if offset % 4 == 0 { prior_tiers = book }
+            let index = tree * 18 + offset
+            let gate = [0u32, 15, 35, 60, 85][(offset / 4).to_u64()]
+            let levels = MAX
+            if gate != 0 {
+                levels[tree.to_u64()] = gate - 1
+                assert (try realm.talents.buy(prior_tiers, levels, index)) == .Err(realm.carry.Why { text: "SKILL_GATE_NOT_MET" })
+                levels[tree.to_u64()] = gate
+            }
+            book = realm.carry.sure((try realm.talents.buy(book, levels, index)).ok())
+            assert realm.talents.validate(book, levels)
+            if gate != 0 {
+                levels[tree.to_u64()] -= 1
+                assert !realm.talents.validate(book, levels)
+            }
+        }
+        assert realm.talents.spent(book) == 380
+    }
+    let levels = MAX
+    for i in 0u64..4 { levels[i] = 1 }
+    let book = realm.talents.EMPTY
+    for index in 54..realm.talents.data.COUNT { book = realm.carry.sure((try realm.talents.buy(book, levels, index)).ok()) }
+    assert realm.carry.same(book, [0, 0, 0, 0x3fff])
+    assert realm.talents.spent(book) == 310
+    assert realm.talents.validate(book, levels)
+}
+
+test "neither parent alone opens a join" {
+    for (join, first, second) in [(17u32, 14u32, 15u32), (35, 32, 33), (53, 50, 51), (60, 57, 59), (67, 64, 65)] {
+        for missing in [first, second] {
+            let book = realm.talents.EMPTY
+            for i in join / 18 * 18..join {
+                if i != missing { book = realm.carry.sure((try realm.talents.buy(book, MAX, i)).ok()) }
+            }
+            assert realm.talents.validate(book, MAX)
+            assert (try realm.talents.buy(book, MAX, join)) == .Err(realm.carry.Why { text: "PREREQUISITE_NOT_MET" })
+            let broken = book
+            broken[(join / 18).to_u64()] = broken[(join / 18).to_u64()] | 1u32 << (join % 18)
+            assert !realm.talents.validate(broken, MAX)
+            assert (try realm.talents.reset(broken, realm.talents.RESET_COST)) == .Err(realm.carry.Why { text: "INVALID_STATE" })
+            book = realm.carry.sure((try realm.talents.buy(book, MAX, missing)).ok())
+            assert (try realm.talents.buy(book, MAX, join)).is_ok()
+        }
+    }
+}
+
+test "complete catalog in order and exact last debit" {
+    assert realm.talents.data.COUNT == 68
+    let book = realm.talents.EMPTY
+    let actions: i32 = 0
+    let passives: i32 = 0
+    for i in 0..realm.talents.data.COUNT {
+        let n = realm.carry.sure(realm.talents.data.node(i))
+        assert !realm.talents.has(book, i)
+        assert n.tree == i / 18
+        assert n.cost == [5u32, 10, 20, 35, 50][(n.tier - 1).to_u64()]
+        if !n.action.is_empty() { actions += 1 }
+        if !n.passive.is_empty() { passives += 1 }
+        if i == 67 {
+            let levels = MAX
+            levels[14] = 59
+            assert realm.talents.earned(levels) - realm.talents.spent(book) == 49
+            assert (try realm.talents.buy(book, levels, i)) == .Err(realm.carry.Why { text: "INSUFFICIENT_POINTS" })
+            assert !realm.talents.validate(FULL, levels)
+            levels[14] = 60
+            assert (try realm.talents.buy(book, levels, i)) == .Ok(FULL)
+            assert realm.talents.validate(FULL, levels)
+        }
+        let before = realm.talents.spent(book)
+        book = realm.carry.sure((try realm.talents.buy(book, MAX, i)).ok())
+        assert realm.talents.has(book, i)
+        assert realm.talents.spent(book) == before + n.cost
+        assert realm.talents.validate(book, MAX)
+    }
+    assert realm.carry.same(book, FULL)
+    assert realm.talents.spent(book) == 1450
+    assert (actions, passives) == (38, 30)
+    for i in 0u32..12 { assert !realm.talents.data.base(i).is_empty() }
+    assert realm.talents.data.base(12) == ""
+    assert realm.talents.data.node(realm.talents.data.COUNT).is_none()
+}
+
+test "displayed offers agree with purchases before and after each unlock" {
+    let book = realm.talents.EMPTY
+    for i in 0..=realm.talents.data.COUNT {
+        let (left, options) = realm.carry.sure(realm.talents.offers(book, MAX))
+        assert left == realm.talents.earned(MAX) - realm.talents.spent(book)
+        for candidate in 0..realm.talents.data.COUNT {
+            assert options[candidate.to_u64()] == (try realm.talents.buy(book, MAX, candidate)).is_ok()
+        }
+        if i < realm.talents.data.COUNT {
+            book = realm.carry.sure((try realm.talents.buy(book, MAX, i)).ok())
+        }
+    }
+    assert realm.talents.offers(FULL, START).is_none()
+    let (_, roots) = realm.carry.sure(realm.talents.offers(realm.talents.EMPTY, START))
+    for i in 0..realm.talents.data.COUNT {
+        assert roots[i.to_u64()] == (try realm.talents.buy(realm.talents.EMPTY, START, i)).is_ok()
+    }
+}
+
+test "bad masks and orphans are never repaired by a transition" {
+    for i in 0u64..4 {
+        let book = FULL
+        book[i] += 1
+        assert !realm.talents.validate(book, MAX)
+        assert (try realm.talents.buy(book, MAX, 0)) == .Err(realm.carry.Why { text: "INVALID_STATE" })
+        assert (try realm.talents.reset(book, 86_400)) == .Err(realm.carry.Why { text: "INVALID_STATE" })
+    }
+    let orphan: [u32; 4] = [1 << 4, 0, 0, 0]
+    assert !realm.talents.validate(orphan, MAX)
+    assert (try realm.talents.buy(orphan, MAX, 0)) == .Err(realm.carry.Why { text: "INVALID_STATE" })
+    assert (try realm.talents.reset(orphan, 86_400)) == .Err(realm.carry.Why { text: "INVALID_STATE" })
+}
+
+test "reset requires an investment and the full price" {
+    assert realm.talents.RESET_COST == 50_000
+    assert (try realm.talents.reset(realm.talents.EMPTY, 0)) == .Err(realm.carry.Why { text: "NOTHING_TO_RESPEC" })
+    assert (try realm.talents.reset(realm.talents.EMPTY, realm.talents.RESET_COST)) == .Err(realm.carry.Why { text: "NOTHING_TO_RESPEC" })
+    assert (try realm.talents.reset(FULL, 49_999)) == .Err(realm.carry.Why { text: "INSUFFICIENT_TURNS" })
+    for turns in [50_000u64, 50_001, 86_400, std.u64.MAX] {
+        let cleared = realm.carry.sure((try realm.talents.reset(FULL, turns)).ok())
+        assert realm.carry.same(cleared, realm.talents.EMPTY)
+        assert realm.talents.spent(cleared) == 0
+        assert (try realm.talents.reset(cleared, turns)) == .Err(realm.carry.Why { text: "NOTHING_TO_RESPEC" })
+        assert (try realm.talents.buy(cleared, START, 0)) == .Ok([1, 0, 0, 0])
+    }
+}

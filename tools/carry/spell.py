@@ -51,8 +51,8 @@ def namespace(mod):
     d = mod.pkg.dir.replace("\\", "/")
     if mod.pkg.name in OWN_NAMES:
         return ".".join([ROOT, OWN_NAMES[mod.pkg.name]] + [word(x) for x in mod.path[1:]])
-    if "/deps/made/" in d:
-        parts = d.split("/deps/made/")[1].split("_")
+    if "/made/" in d:
+        parts = d.split("/made/")[1].split("_")
     else:
         d = d.split("/public/", 1)[-1]
         if d in HOMES:

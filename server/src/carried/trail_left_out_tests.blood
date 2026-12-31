@@ -1,0 +1,81 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.trail
+
+// The server leaves this out, but tests need it.
+
+const FULL: u32 = 30_000
+
+@derive(Eq)
+struct Tape { masks: Vec<u32>, seed: u32, used: u32 }
+
+fn unlocked(progress: u32) -> u32 {
+    if progress < 7_500 { 1 } else if progress < 15_000 { 2 } else if progress < 22_500 { 3 } else { 4 }
+}
+
+/// Full debit and refund occur at the same instant. The aborting turn
+/// itself was played, so returning the unused turns cannot fill the bank.
+fn refund(after_payment: u64, offered: u32, spent: u32) -> u64 { after_payment + (offered - spent).to_u64() }
+
+/// Only the highest tier at departure earns progress, including an aborting turn.
+fn advance(progress: u32, tier: u32, spent: u32) -> u32 {
+    let start = std.num.min(progress, FULL)
+    if tier == unlocked(progress) { start + std.num.min(spent, FULL - start) } else { start }
+}
+
+fn fp(n: u32) -> f64 { n.to_f64() }
+
+fn roll(
+    progress: u32, exits: u32, champion: bool, turns: u32, seed: u32,
+) -> Tape fails { realm.carry.Why } {
+    if realm.exploration.validate(turns, 1) != 0 { fail realm.carry.Why { text: "INVALID_TURNS" } }
+    if progress > FULL || exits > 3 { fail realm.carry.Why { text: "INVALID_STATE" } }
+    let percent = fp(progress) / fp(FULL) * fp(100)
+    let exit_base: f64 = if exits == 3 { fp(0) } else { fp(1) / fp(10_000) }
+    let cache = fp(1) / fp(5_000) * (fp(11) / fp(10))
+    let present: u32 = if champion { 1 } else { 0 }
+
+    // Traversal requires room for six slots per turn. After either one-shot
+    // succeeds, later turns start earlier in this same stream.
+    let n = turns.to_u64()
+    let draws: Vec<f64> = []
+    let word = seed
+    for x in 0..6 * n {
+        word = realm.wilds.next(word)
+        draws.push(realm.wilds.draw(word))
+    }
+    if draws.len() != 6 * n { fail realm.carry.Why { text: "INVALID_STATE" } }
+    let masks: Vec<u32> = Vec.filled(n, 0)
+    let end = realm.traversal.simulate(fp(1), fp(1), fp(1), present, cache, exit_base, percent, draws, mut masks)
+    // Recover the consumed word without keeping a second buffer of seeds.
+    let cursor = seed
+    for it in 0..end.used { cursor = realm.wilds.next(cursor) }
+    Tape { masks: move masks, seed: cursor, used: end.used.to_u32() }
+}
+
+fn node(seed: u32) -> (u32, u32, u32) {
+    let pick = realm.wilds.next(seed)
+    let index = realm.spawns.pick([fp(100); 3], realm.wilds.draw(pick)).index
+    let kind: u32 = match index {
+        1 => 0
+        2 => 1
+        _ => 2
+    }
+    let word = realm.wilds.next(pick)
+    let offset: u32 = (realm.wilds.draw(word) * fp(66)).to_u32()
+    (kind, 15 + std.num.min(offset, 65), word)
+}
+
+/// A hit consumes a selection draw only when at least one neighbor qualifies.
+fn exit(progress: u32, exits: u32, seed: u32) -> (u32, u32) {
+    if progress < 12_000 || exits >= 3 || exits == 1 && progress < 18_000 { return (exits, seed) }
+    let word = realm.wilds.next(seed)
+    if exits != 0 {
+        (3, word)
+    } else if progress < 18_000 || realm.wilds.draw(word) < fp(1) / fp(2) {
+        (1, word)
+    } else {
+        (2, word)
+    }
+}
+
+fn finish_exits(before: u32, after: u32, exits: u32) -> u32 { if before < FULL && after >= FULL { 3 } else { exits } }

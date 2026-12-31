@@ -3,14 +3,19 @@
 namespace realm.carry
 
 // Rattle fails with plain texts, numbers and places. Blood wants a type of its own for each.
+@derive(Eq)
 struct Why { text: str }
+@derive(Copy, Eq)
 struct Code { code: u16 }
+@derive(Copy, Eq)
 struct Reason { reason: u32 }
+@derive(Copy, Eq)
 struct Place { place: u64 }
 
 /// 128 bits, such as the address of a client.
 @derive(Copy, Eq, Ord, Hash)
 struct Wide { hi: u64, lo: u64 }
+@derive(Copy, Eq)
 struct Unreadable {}
 
 // Closures
@@ -99,7 +104,6 @@ fn binary_search<T: std.Ord>(xs: [T], x: T) -> u64 fails { Place } {
     fail Place { place: lo }
 }
 
-/// The first of the smallest items.
 fn binary_search_by<T>(xs: [T], order: (T) -> Ordering) -> u64 fails { Place } {
     let (lo, hi): (u64, u64) = (0, xs.len())
     while lo < hi {
@@ -113,6 +117,7 @@ fn binary_search_by<T>(xs: [T], order: (T) -> Ordering) -> u64 fails { Place } {
     fail Place { place: lo }
 }
 
+/// The first of the smallest items.
 fn min_by_key<T, K: std.Ord>(xs: [T], key: (T) -> K) -> Option<view T> {
     let best: u64 = 0
     for i in 0..xs.len() { if key(xs[i]).cmp(key(xs[best])) == .Less { best = i } }
@@ -323,12 +328,12 @@ fn i64_to_i32(x: i64) -> i32 fails { Unreadable } { if x >= -0x8000_0000 && x <=
 fn saturating_add_u8(a: u8, b: u8) -> u8 { std.num.min(a.to_u32() + b.to_u32(), 255).to_u8() }
 fn saturating_sub_u8(a: u8, b: u8) -> u8 { if a > b { a - b } else { 0 } }
 
-/// Rounds towards minus infinity for a positive `b`, as Rust's `div_euclid` does.
 fn saturating_neg_i32(x: i32) -> i32 { if x == std.i32.MIN { std.i32.MAX } else { -x } }
 fn saturating_neg_i64(x: i64) -> i64 { if x == std.i64.MIN { std.i64.MAX } else { -x } }
 
 fn div_ceil_u64(a: u64, b: u64) -> u64 { a / b + if a % b == 0 { 0 } else { 1 } }
 
+/// Rounds so that something from 0 up is left over, as Rust's `div_euclid` does.
 fn div_euclid_i32(a: i32, b: i32) -> i32 { div_euclid_i64(a.to_i64(), b.to_i64()).to_i32() }
 fn rem_euclid_i32(a: i32, b: i32) -> i32 { rem_euclid_i64(a.to_i64(), b.to_i64()).to_i32() }
 

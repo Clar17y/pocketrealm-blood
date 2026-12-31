@@ -1,0 +1,41 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.base64.tests
+
+fn text(bytes: [u8]) -> str {
+    let out: Vec<u8> = []
+    realm.base64.push_base64(mut out, bytes, realm.base64.URL)
+    realm.carry.sure((try std.text.from_utf8_slice(out)).ok())
+}
+
+// RFC 4648, section 10, without the padding.
+test "published values" {
+    for (bytes, expected) in [
+        ("", ""), ("f", "Zg"), ("fo", "Zm8"), ("foo", "Zm9v"), ("foob", "Zm9vYg"), ("fooba", "Zm9vYmE"),
+        ("foobar", "Zm9vYmFy"),
+    ] {
+        assert text(realm.carry.bytes(bytes)) == expected
+        assert realm.carry.same(realm.carry.sure(realm.base64.read_base64(realm.carry.bytes(expected), realm.base64.URL)), realm.carry.bytes(bytes))
+    }
+    assert text([0xfb, 0xff, 0xfe]) == "-__-"
+    let out: Vec<u8> = []
+    realm.base64.push_base64(mut out, [0xfb, 0xff, 0xfe], realm.base64.STANDARD)
+    assert realm.carry.same(out, b"+//+")
+}
+
+test "every length comes back" {
+    for n in 0u64..70 {
+        let bytes: Vec<u8> = [(i * 37 + 200).to_u8() for i in 0..n]
+        for letters in [realm.base64.STANDARD, realm.base64.URL, realm.base64.BCRYPT] {
+            let out: Vec<u8> = []
+            realm.base64.push_base64(mut out, bytes, letters)
+            assert out.len() == (n * 8 + 5) / 6
+            assert realm.base64.read_base64(out, letters) == .Some(bytes.clone())
+        }
+    }
+}
+
+test "only one text stands for each list" {
+    for text in ["Z", "Zh", "Zm9", "Zm9vY", "Zm=v", "Zg==", "Zm 9", "Zm9/", "Zm9+"] {
+        assert realm.base64.read_base64(realm.carry.bytes(text), realm.base64.URL).is_none()
+    }
+}

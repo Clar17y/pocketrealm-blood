@@ -370,12 +370,16 @@ pub struct Numbers {"""),
 """, """        Json::Object(fields) => if fields.iter().all(|(_, v)| matches!(v, Json::Number(_))) { fields } else { Vec::new() },
 """),
     ],
+    # Blood doesn't walk through a list while something still looks at an item of it.
+    "made/realm_online_shared_hand_pvp/src/fight_tests.rt": [("for e in &shots {", "for e in &own(&f, false) {")],
 }
 
 
 def edited(file, text):
     """The text of a file with our changes."""
     name = file.replace("\\", "/").split("/public/")[-1]
+    if "/made/" in name:
+        name = "made/" + name.split("/made/")[1]
     for old, new in EDITS.get(name, ()):
         if text.count(old) != 1:
             raise ValueError(f"{name} has this {text.count(old)} times: {old[:80]!r}")

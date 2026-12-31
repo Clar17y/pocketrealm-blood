@@ -1,0 +1,17 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.pools.tests
+
+test "independent caps and clocks" {
+    let hp = realm.carry.sure(realm.shared.pools.rules.hp(0, 4, 1000, 0, false))
+    assert hp.current == 104
+    let down = realm.carry.sure(realm.shared.pools.rules.hp(0, 4, 0, std.u64.MAX, true))
+    assert (down.current, down.exit_hp, down.recovery_cost) == (0, 26, 104)
+    let (s, m) = realm.carry.sure(realm.shared.pools.rules.energy(20, 20, 1, 20, 0, 0, 0, std.u64.MAX))
+    assert (s.maximum, m.maximum, m.current) == (139, 110, 110)
+    assert realm.carry.sure((try realm.shared.pools.heal(1, s, 10)).ok()).value == 89
+    assert realm.carry.sure((try realm.shared.pools.heal(2, m, 10)).ok()).used == 0
+    assert realm.carry.sure(realm.shared.pools.rules.hp(0, 150, 1000, 0, false)).current == 250
+    assert realm.carry.sure(realm.shared.pools.rules.hp(160, 65535, 0, 0, false)).maximum == 66435
+    assert realm.shared.pools.rules.hp(0, 65536, 0, 0, false).is_none()
+    assert realm.shared.pools.rules.hp(161, 0, 0, 0, false).is_none()
+}

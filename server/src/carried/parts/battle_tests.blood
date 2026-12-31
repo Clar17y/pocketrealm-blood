@@ -1,0 +1,132 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.battle.tests
+
+test "an interrupted action is paid" {
+    let stats = realm.carry.sure((try realm.shared.growth.normalize(.Object([]))).ok())
+    // A Light Attack costs 10 stamina and a Ward 30 mana.
+    assert realm.carry.sure((try realm.parts.battle.training.rest({
+        let action: u32 = 0
+        let found: Option<realm.shared.hand.tactics.Battle> = for seed in 0u32..200 {
+            let battle = {
+                let hp: u32 = 1
+                realm.carry.sure((try realm.shared.hand.tactics.hunt_detail(
+                    stats, hp, 100, 50, 1, 0, [0; 12], realm.styles.PLAIN, realm.carry.sure(realm.roster.data.mob(1)), 0, 0,
+                    0, seed, [realm.rotations.plain(action)], realm.talents.EMPTY, [0; 17],
+                    realm.shared.hand.tactics.alone(), true,
+                )).ok())
+            }
+            if battle.fight.rounds == 1 && !realm.carry.sure(realm.carry.last(battle.steps).cloned()).executed { break .Some({
+                let hp: u32 = 1
+                realm.carry.sure((try realm.shared.hand.tactics.hunt_detail(
+                    stats, hp, 100, 50, 1, 0, [0; 12], realm.styles.PLAIN, realm.carry.sure(realm.roster.data.mob(1)), 0, 0,
+                    0, seed, [realm.rotations.plain(action)], realm.talents.EMPTY, [0; 17],
+                    realm.shared.hand.tactics.alone(), true,
+                )).ok())
+            }) }
+        } else { .None }
+        realm.carry.sure(move found)
+    })).ok()) == (90.0, 50.0)
+    assert realm.carry.sure((try realm.parts.battle.training.rest({
+        let action: u32 = 5
+        let hit: Option<realm.shared.hand.tactics.Battle> = for seed in 0u32..200 {
+            let battle = {
+                let hp: u32 = 1
+                realm.carry.sure((try realm.shared.hand.tactics.hunt_detail(
+                    stats, hp, 100, 50, 1, 0, [0; 12], realm.styles.PLAIN, realm.carry.sure(realm.roster.data.mob(1)), 0, 0,
+                    0, seed, [realm.rotations.plain(action)], realm.talents.EMPTY, [0; 17],
+                    realm.shared.hand.tactics.alone(), true,
+                )).ok())
+            }
+            if battle.fight.rounds == 1 && !realm.carry.sure(realm.carry.last(battle.steps).cloned()).executed { break .Some({
+                let hp: u32 = 1
+                realm.carry.sure((try realm.shared.hand.tactics.hunt_detail(
+                    stats, hp, 100, 50, 1, 0, [0; 12], realm.styles.PLAIN, realm.carry.sure(realm.roster.data.mob(1)), 0, 0,
+                    0, seed, [realm.rotations.plain(action)], realm.talents.EMPTY, [0; 17],
+                    realm.shared.hand.tactics.alone(), true,
+                )).ok())
+            }) }
+        } else { .None }
+        realm.carry.sure(move hit)
+    })).ok()) == (100.0, 20.0)
+    let won: realm.shared.hand.tactics.Battle = {
+        let hp: u32 = 100
+        let seed: u32 = 0
+        let action: u32 = 0
+        realm.carry.sure((try realm.shared.hand.tactics.hunt_detail(
+            stats, hp, 100, 50, 1, 0, [0; 12], realm.styles.PLAIN, realm.carry.sure(realm.roster.data.mob(1)), 0, 0,
+            0, seed, [realm.rotations.plain(action)], realm.talents.EMPTY, [0; 17],
+            realm.shared.hand.tactics.alone(), true,
+        )).ok())
+    }
+    let last = realm.carry.sure(realm.carry.last(won.events).cloned())
+    assert realm.carry.sure((try realm.parts.battle.training.rest(won)).ok()) == (std.f64.from_bits(last.stamina), std.f64.from_bits(last.mana))
+}
+
+test "resume room without rerolling" {
+    let row = realm.rows.world.mob_templates.MobTemplate {
+        hp: 10, xp_reward: 7, ..realm.rows.world.mob_templates.MobTemplate.default(),
+    }
+    let slot = realm.shared.ground.Mob { slot: 1, template_id: "mouse", room: 1, role: "elite", status: .Alive, prefix: .None }
+    let (cap, xp) = realm.carry.sure((try realm.parts.battle.sites.vitals(row, slot, 1.25)).ok())
+    assert (cap, xp) == (21, 10)
+    let base: realm.json.Json = .Object([
+        ("attributes", .List(realm.json.Json.list_of_whole([5, 0, 0, 0, 0, 0]))),
+        ("skills", .List(realm.json.Json.list_of_whole([20, 1, 1, 0]))), ("mask", .Number(0.0)),
+        ("worn", .List(realm.json.Json.list_of_whole(Vec.filled<u32>(12, 0)))),
+        ("stock", .List(realm.json.Json.list_of_whole(Vec.filled<u32>(14, 0)))), ("marks", .List([])),
+        ("room", .Number(1.0)),
+        ("party", .List([.Object([
+            ("mob", .Number(1.0)), ("rank", .Number(1.0)), ("modifier", .Number(0.0)),
+            ("cap", .Number(cap.to_f64())), ("xp", .Number(xp.to_f64())),
+        ])])),
+        ("guildDamage", .Number(0.25)), ("guildDefence", .Number(0.1)), ("hp", .Number(100.0)),
+        ("stamina", .Number(100.0)), ("mana", .Number(50.0)),
+    ])
+    let room = realm.carry.sure((try realm.parts.battle.session.Room.open(move base, 456, true)).ok())
+    let defend = realm.rotations.plain(3)
+    realm.carry.sure((try realm.parts.battle.siteplay.round.round(mut room.fight, defend, 0)).ok())
+    room.logs.push(.Null)
+    assert !realm.carry.sure(realm.carry.first(room.fight.foes).cloned()).effects.is_empty()
+    let value = realm.carry.sure((try realm.parts.battle.parse(realm.parts.encode(room.snapshot()))).ok())
+    let r#copy = realm.carry.sure((try realm.parts.battle.session.Room.resume(value, room.fight.seed)).ok())
+    let foe = realm.carry.sure(realm.carry.first(r#copy.fight.foes).cloned())
+    assert (foe.cap, foe.hp, foe.xp) == (21, 21, 10)
+    assert room.fight.hero.stats.high == r#copy.fight.hero.stats.high
+    // A bag with the potions of an older world is saved with all kinds, any other as the version before did.
+    assert match value.get("stock") { .Some(.List(kinds)) if kinds.len() == 14 => true, _ => false }
+    let older = realm.carry.sure((try realm.parts.battle.session.Room.resume(value, room.fight.seed)).ok())
+    older.fight.stock[15] = 2
+    older.fight.consumed[15] = 1
+    let again = realm.carry.sure((try realm.parts.battle.session.Room.resume(older.snapshot(), room.fight.seed)).ok())
+    assert (again.fight.stock, again.fight.consumed) == (older.fight.stock, older.fight.consumed)
+    {
+        realm.carry.sure((try realm.parts.battle.siteplay.round.round(mut room.fight, realm.rotations.plain(0), 0)).ok())
+    }
+    {
+        realm.carry.sure((try realm.parts.battle.siteplay.round.round(mut r#copy.fight, realm.rotations.plain(0), 0)).ok())
+    }
+    assert r#copy.fight.seed == room.fight.seed
+    assert r#copy.snapshot() == room.snapshot()
+}
+
+test "every marked route of the part takes wrong fields" {
+    provide { realm.parts.battle.rooms.Pending.Live } {
+        let claims = realm.jwt.Claims { account: "a", player: "p", username: "Trial", season: .None, role: "player", name: .None }
+        let wrong: realm.api.input.Input = .Refused(realm.api.refusal(400, "VALIDATION_ERROR", "Wrong"))
+        let marked: Vec<str> = []
+        for r in realm.api.routes.ROUTES {
+            let taken = (realm.parts.battle.route(r, wrong, .Some(claims.clone()), "", 0) ?? .None).is_some()
+            assert taken == realm.parts.battle.handles(r)
+            if taken && r.state_first { marked.push(r.path.clone()) }
+        }
+        assert realm.carry.same(marked, ["/api/v1/combat/start", "/api/v1/training/fight"])
+    }
+}
+
+test "defence scroll applies after guild rounding" {
+    let buffs: realm.shared.growth.CombatBuffs = realm.shared.growth.CombatBuffs.default()
+    buffs.defence.bonus = 0.1
+    assert realm.carry.sure((try realm.parts.battle.load.defence(0.0, 0.1, buffs)).ok()) == 0.1
+    assert realm.carry.sure((try realm.parts.battle.load.defence(9.0, 0.1, buffs)).ok()) == 11.0 / 9.0 - 1.0
+    assert realm.carry.sure((try realm.parts.battle.load.defence(8.0, 0.1, buffs)).ok()) == 0.1
+}

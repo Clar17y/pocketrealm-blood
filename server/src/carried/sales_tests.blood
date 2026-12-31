@@ -1,0 +1,79 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.sales.tests
+
+test "quote zero base all ranks and durability" {
+    assert realm.sales.r#quote(0, 0, 0, 0) == 0
+    assert realm.sales.r#quote(0, 1, 0, 100) == 0
+    assert realm.sales.r#quote(0, 2, 49, 100) == 0
+    assert realm.sales.r#quote(0, 3, 50, 100) == 0
+    assert realm.sales.r#quote(0, 4, 65536, 65535) == 0
+    assert realm.sales.r#quote(0, 4, 65535, 1) == 0
+}
+
+test "quote rarity multipliers undamaged and sentinels" {
+    // All rarity ranks 0..=4 without durability penalty.
+    assert realm.sales.r#quote(1, 0, 100, 100) == 1
+    assert realm.sales.r#quote(1, 1, 100, 100) == 2
+    assert realm.sales.r#quote(1, 2, 100, 100) == 4
+    assert realm.sales.r#quote(1, 3, 100, 100) == 8
+    assert realm.sales.r#quote(1, 4, 100, 100) == 16
+
+    assert realm.sales.r#quote(1_000_000, 0, 100, 100) == 1_000_000
+    assert realm.sales.r#quote(1_000_000, 1, 100, 100) == 2_000_000
+    assert realm.sales.r#quote(1_000_000, 2, 100, 100) == 4_000_000
+    assert realm.sales.r#quote(1_000_000, 3, 100, 100) == 8_000_000
+    assert realm.sales.r#quote(1_000_000, 4, 100, 100) == 16_000_000
+
+    // Absent/zero maximum never discounts regardless of current.
+    assert realm.sales.r#quote(250, 2, 0, 0) == 1_000
+    assert realm.sales.r#quote(250, 2, 10, 0) == 1_000
+    assert realm.sales.r#quote(250, 2, 65535, 0) == 1_000
+    assert realm.sales.r#quote(250, 2, 65536, 0) == 1_000
+
+    // Absent current sentinel (65536) never discounts for any maximum.
+    assert realm.sales.r#quote(250, 3, 65536, 1) == 2_000
+    assert realm.sales.r#quote(250, 3, 65536, 100) == 2_000
+    assert realm.sales.r#quote(250, 3, 65536, 65535) == 2_000
+
+    // Current above maximum never discounts.
+    assert realm.sales.r#quote(100, 1, 101, 100) == 200
+    assert realm.sales.r#quote(100, 4, 65535, 1) == 1_600
+}
+
+test "quote strict half threshold and minimum floor" {
+    // Even maximum: strict < 50% discounts, exact 50% does not.
+    assert realm.sales.r#quote(100, 0, 49, 100) == 49
+    assert realm.sales.r#quote(100, 0, 50, 100) == 100
+    assert realm.sales.r#quote(100, 0, 51, 100) == 100
+    assert realm.sales.r#quote(1_000_000, 4, 32767, 65534) == 16_000_000
+
+    // Odd maximum: 2 * current < maximum is exact threshold.
+    assert realm.sales.r#quote(100, 0, 1, 3) == 33
+    assert realm.sales.r#quote(100, 0, 2, 3) == 100
+    assert realm.sales.r#quote(100, 0, 0, 1) == 1
+    assert realm.sales.r#quote(100, 0, 1, 1) == 100
+    assert realm.sales.r#quote(1_000_000, 4, 32767, 65535) == 7_999_877
+    assert realm.sales.r#quote(1_000_000, 4, 32768, 65535) == 16_000_000
+
+    // Floor of 1 when positive base is damaged down to < 1.
+    assert realm.sales.r#quote(1, 0, 0, 100) == 1
+    assert realm.sales.r#quote(1_000_000, 4, 0, 65535) == 1
+    assert realm.sales.r#quote(1, 0, 1, 65535) == 1
+    assert realm.sales.r#quote(100, 0, 1, 1000) == 1
+    assert realm.sales.r#quote(49, 0, 1, 49) == 1
+}
+
+test "quote binary64 rounding order" {
+    // Cases where binary64 evaluation of scaled * (current / maximum) rounds below exact rational.
+    assert realm.sales.r#quote(49, 0, 2, 49) == 1
+    assert realm.sales.r#quote(49, 0, 4, 98) == 1
+    assert realm.sales.r#quote(100, 1, 29, 100) == 57
+    assert realm.sales.r#quote(100, 2, 29, 100) == 115
+    assert realm.sales.r#quote(1_000_000, 4, 41, 160) == 4_099_999
+
+    // Nearby exact or non-dropping cases.
+    assert realm.sales.r#quote(1_000_000, 4, 1, 65535) == 244
+    assert realm.sales.r#quote(55, 0, 1, 55) == 1
+    assert realm.sales.r#quote(55, 0, 2, 55) == 2
+    assert realm.sales.r#quote(7, 3, 29, 100) == 16
+}

@@ -1,0 +1,214 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.templates.tests
+
+fn num(v: f64) -> f64 { v }
+
+fn normalize_bytes(input: [u8]) -> [u32; 9] {
+    assert input.len() == 9
+    [
+        realm.templates.normalize(input[0].to_u32()), realm.templates.normalize(input[1].to_u32()),
+        realm.templates.normalize(input[2].to_u32()), realm.templates.normalize(input[3].to_u32()),
+        realm.templates.normalize(input[4].to_u32()), realm.templates.normalize(input[5].to_u32()),
+        realm.templates.normalize(input[6].to_u32()), realm.templates.normalize(input[7].to_u32()),
+        realm.templates.normalize(input[8].to_u32()),
+    ]
+}
+
+fn assert_def(
+    d: realm.templates.Definition, kind: u32, offensive: u32, has_heal: u32, heal: u32, channel: u32,
+    has_effect: u32, stat: u32, duration: u32, debuff: u32, modifier_bits: u64,
+) {
+    assert d.kind == kind
+    assert d.offensive == offensive
+    assert d.has_multiplier == offensive
+    assert d.multiplier == offensive
+    assert d.has_heal == has_heal
+    assert d.heal == heal
+    assert d.channel == channel
+    assert d.has_effect == has_effect
+    assert d.stat == stat
+    assert d.duration == duration
+    assert d.debuff == debuff
+    assert d.magic == 1
+    assert d.stamina == 0
+    assert d.mana == 0
+    assert d.modifier.to_bits() == modifier_bits
+}
+
+test "normalize ascii cutoffs and collisions" {
+    // Lower boundary before '0' (48).
+    assert realm.templates.normalize(0) == 95
+    assert realm.templates.normalize(32) == 95
+    assert realm.templates.normalize(45) == 95
+    assert realm.templates.normalize(47) == 95
+
+    // Digits '0'..'9' (48..=57).
+    assert realm.templates.normalize(48) == 48
+    assert realm.templates.normalize(57) == 57
+
+    // Gap between '9' and 'A' (58..=64).
+    assert realm.templates.normalize(58) == 95
+    assert realm.templates.normalize(64) == 95
+
+    // Uppercase ASCII 'A'..'Z' (65..=90) -> 'a'..'z' (97..=122).
+    assert realm.templates.normalize(65) == 97
+    assert realm.templates.normalize(90) == 122
+
+    // Gap between 'Z' and 'a' (91..=96), including '_' (95).
+    assert realm.templates.normalize(91) == 95
+    assert realm.templates.normalize(95) == 95
+    assert realm.templates.normalize(96) == 95
+
+    // Lowercase ASCII 'a'..'z' (97..=122).
+    assert realm.templates.normalize(97) == 97
+    assert realm.templates.normalize(122) == 122
+
+    // Above 'z' (123+) and non-ASCII bytes map to '_' without casing assumptions.
+    assert realm.templates.normalize(123) == 95
+    assert realm.templates.normalize(127) == 95
+    assert realm.templates.normalize(128) == 95
+    assert realm.templates.normalize(196) == 95
+    assert realm.templates.normalize(228) == 95
+    assert realm.templates.normalize(255) == 95
+    assert realm.templates.normalize(std.u32.MAX) == 95
+
+    // Case and punctuation collisions produce identical normalized identifiers,
+    // without collapsing repeated separators.
+    let a = normalize_bytes(b"Fire-Bolt")
+    let b = normalize_bytes(b"FIRE_BOLT")
+    let c = normalize_bytes(b"fire bolt")
+    let d = normalize_bytes(b"fire/bolt")
+    assert realm.carry.same(a, b)
+    assert realm.carry.same(b, c)
+    assert realm.carry.same(c, d)
+
+    let sep1 = normalize_bytes(b"A--B!!9z0")
+    let sep2 = normalize_bytes(b"a__b__9Z0")
+    assert realm.carry.same(sep1, sep2)
+    assert sep1[1] == 95
+    assert sep1[2] == 95
+}
+
+test "rotation empty all zero and ordered positions" {
+    // Empty list produces rotation length 1 (one basic attack).
+    let empty: [u32; 0] = []
+    assert realm.templates.rotation(empty) == 1
+    assert realm.templates.first(1, empty) == 0
+    assert realm.templates.first(0, empty) == 0
+    assert realm.templates.last(1, empty) == 0
+    assert realm.templates.last(0, empty) == 0
+
+    // Nonempty list containing only nonpositive rounds (normalized to 0) has length 0.
+    let single_zero: [u32; 1] = [0]
+    let all_zeros: [u32; 3] = [0, 0, 0]
+    assert realm.templates.rotation(single_zero) == 0
+    assert realm.templates.rotation(all_zeros) == 0
+    assert realm.templates.first(1, all_zeros) == 0
+    assert realm.templates.first(0, all_zeros) == 1
+    assert realm.templates.last(0, all_zeros) == 3
+
+    // Maximum at first, middle, last, and max domain value.
+    assert realm.templates.rotation([5, 0, 2]) == 5
+    assert realm.templates.rotation([0, 5, 2]) == 5
+    assert realm.templates.rotation([1, 0, 5]) == 5
+    assert realm.templates.rotation([0, 1_000_000, 3]) == 1_000_000
+
+    // First vs last element, missing, and repeated matches.
+    let elems: [u32; 5] = [7, 2, 0, 2, 9]
+    assert realm.templates.first(7, elems) == 1
+    assert realm.templates.last(7, elems) == 1
+    assert realm.templates.first(9, elems) == 5
+    assert realm.templates.last(9, elems) == 5
+    assert realm.templates.first(2, elems) == 2
+    assert realm.templates.last(2, elems) == 4
+    assert realm.templates.first(4, elems) == 0
+    assert realm.templates.last(4, elems) == 0
+
+    // Single-element slice.
+    let one: [u32; 1] = [4]
+    assert realm.templates.rotation(one) == 4
+    assert realm.templates.first(4, one) == 1
+    assert realm.templates.last(4, one) == 1
+    assert realm.templates.first(1, one) == 0
+    assert realm.templates.last(1, one) == 0
+}
+
+test "slot empty single and cyclic turns" {
+    // Zero-length rotation yields 0 on every turn.
+    assert realm.templates.slot(0, 1) == 0
+    assert realm.templates.slot(0, 2) == 0
+    assert realm.templates.slot(0, 50) == 0
+    assert realm.templates.slot(0, 0) == 0
+
+    // Length-1 rotation always selects slot 1.
+    assert realm.templates.slot(1, 1) == 1
+    assert realm.templates.slot(1, 2) == 1
+    assert realm.templates.slot(1, 17) == 1
+
+    // Length-3 rotation cycles 1, 2, 3 across multiple cycles.
+    assert realm.templates.slot(3, 1) == 1
+    assert realm.templates.slot(3, 2) == 2
+    assert realm.templates.slot(3, 3) == 3
+    assert realm.templates.slot(3, 4) == 1
+    assert realm.templates.slot(3, 5) == 2
+    assert realm.templates.slot(3, 6) == 3
+    assert realm.templates.slot(3, 7) == 1
+
+    // Boundary values near domain and u32 limits.
+    assert realm.templates.slot(1_000_000, 1_000_000) == 1_000_000
+    assert realm.templates.slot(1_000_000, 1_000_001) == 1
+    assert realm.templates.slot(std.u32.MAX, std.u32.MAX) == std.u32.MAX
+}
+
+test "define optional effects mixed and modifier cases" {
+    let pos_zero = num(0.0).to_bits()
+
+    // Absent heal with nonzero raw heal (amount flag mismatch) + absent effects => buff, heal=0, channel=0.
+    let absent_mismatch = realm.templates.define(0, 0, 75, 0, 4, num(-5.0), 3)
+    assert_def(absent_mismatch, 0, 0, 0, 0, 0, 0, 0, 0, 0, pos_zero)
+
+    // Present-zero heal (has_heal=1, heal=0) preserves has_heal=1 while heal=0, kind=0, channel=0.
+    let present_zero = realm.templates.define(0, 1, 0, 0, 4, num(-5.0), 3)
+    assert_def(present_zero, 0, 0, 1, 0, 0, 0, 0, 0, 0, pos_zero)
+
+    // Empty effects array (effects=1) with zero damage and no heal => buff, channel=1, no effect copied.
+    let empty_eff_buff = realm.templates.define(0, 0, 0, 1, 8, num(-10.0), 5)
+    assert_def(empty_eff_buff, 0, 0, 0, 0, 1, 0, 0, 0, 0, pos_zero)
+
+    // Empty effects array (effects=1) with nonzero damage => offensive damage spell, channel=0.
+    let empty_eff_dmg = realm.templates.define(25, 0, 0, 1, 8, num(-10.0), 5)
+    assert_def(empty_eff_dmg, 2, 1, 0, 0, 0, 0, 0, 0, 0, pos_zero)
+
+    // Pure self-heal (damage=0, has_heal=1, heal=40, effects=0) => kind=1, supportive, channel=1.
+    let self_heal = realm.templates.define(0, 1, 40, 0, 0, num(0.0), 0)
+    assert_def(self_heal, 1, 0, 1, 40, 1, 0, 0, 0, 0, pos_zero)
+
+    // Mixed damage and healing (damage=120, has_heal=1, heal=35, effects=0):
+    // Offensive damage spell with multiplier 1, retains flat heal, channel=1 due to nonzero heal.
+    let mixed = realm.templates.define(120, 1, 35, 0, 2, num(-1.0), 4)
+    assert_def(mixed, 2, 1, 1, 35, 1, 0, 0, 0, 0, pos_zero)
+
+    // Mixed damage with present-zero heal and populated negative effect:
+    // Damage > 0 and heal == 0 => channel=0, effect copied and marked debuff=1.
+    let neg_mod = num(-2.5)
+    let dmg_debuff = realm.templates.define(500, 1, 0, 2, 5, neg_mod, 4)
+    assert_def(dmg_debuff, 2, 1, 1, 0, 0, 1, 5, 4, 1, neg_mod.to_bits())
+
+    // Populated effect on zero-damage spell with positive modifier => buff, channel=1, debuff=0.
+    let pos_mod = num(12.5)
+    let eff_buff = realm.templates.define(0, 0, 0, 2, 3, pos_mod, 6)
+    assert_def(eff_buff, 0, 0, 0, 0, 1, 1, 3, 6, 0, pos_mod.to_bits())
+
+    // Populated effect with +0.0 and -0.0: neither is strictly less than +0.0, so debuff=0.
+    let zero_eff = realm.templates.define(0, 0, 0, 2, 1, num(0.0), 2)
+    assert_def(zero_eff, 0, 0, 0, 0, 1, 1, 1, 2, 0, pos_zero)
+
+    let neg_zero = num(-0.0)
+    let neg_zero_eff = realm.templates.define(0, 0, 0, 2, 1, neg_zero, 2)
+    assert_def(neg_zero_eff, 0, 0, 0, 0, 1, 1, 1, 2, 0, neg_zero.to_bits())
+
+    // Extreme negative boundary modifier marks debuff=1.
+    let min_mod = num(-1_000_000.0)
+    let max_debuff = realm.templates.define(1_000_000, 1, 1_000_000, 2, 1_000_000, min_mod, 1_000_000)
+    assert_def(max_debuff, 2, 1, 1, 1_000_000, 1, 1, 1_000_000, 1_000_000, 1, min_mod.to_bits())
+}

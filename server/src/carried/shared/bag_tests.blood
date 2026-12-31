@@ -1,0 +1,41 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.bag.tests
+
+test "aggregate merges only stackable overflow" {
+    let items: Vec<realm.shared.bag.Pending> = [
+        realm.shared.bag.Pending {
+            template_id: "iron_ore", template_name: "Iron Ore", rarity: "common", quantity: 3, bonus_stats: .None,
+            current_durability: .None, max_durability: .None,
+        },
+        realm.shared.bag.Pending {
+            template_id: "iron_sword", template_name: "Iron Sword", rarity: "uncommon", quantity: 1,
+            bonus_stats: .Some(.Object([("attack", .Number(2.0))])), current_durability: .Some(100.0),
+            max_durability: .Some(100.0),
+        },
+        realm.shared.bag.Pending {
+            template_id: "iron_ore", template_name: "Iron Ore", rarity: "common", quantity: 4, bonus_stats: .None,
+            current_durability: .None, max_durability: .None,
+        },
+    ]
+    let agg = realm.carry.sure((try realm.shared.bag.aggregate_pending(items)).ok())
+    assert agg.len() == 2
+    assert agg[0].template_id == "iron_ore"
+    assert agg[0].quantity == 7
+    assert agg[1].template_id == "iron_sword"
+}
+
+test "inventory updates omits empty arrays" {
+    let empty = realm.carry.sure((try realm.shared.bag.inventory_updates([], [], [], 5, .None)).ok())
+    assert empty.get("inventoryUsedSlots").cloned() == .Some(.Number(5.0))
+    assert empty.get("inventoryRemoved").is_none()
+    assert empty.get("inventoryAdded").is_none()
+    assert empty.get("inventoryUpdated").is_none()
+    assert empty.get("materialTotals").is_none()
+
+    let totals: realm.json.Json = .Object([("iron_ore", .Number(10.0))])
+    let full = realm.carry.sure((try realm.shared.bag.inventory_updates(["id1"], [.Object([("id", .Text("id2"))])], [], 6, .Some(totals.clone()))).ok())
+    assert full.get("inventoryRemoved").is_some()
+    assert full.get("inventoryAdded").is_some()
+    assert full.get("inventoryUpdated").is_none()
+    assert full.get("materialTotals").is_some()
+}

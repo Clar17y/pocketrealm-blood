@@ -1,0 +1,43 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.rounds.clock.tests
+
+test "the clock lets an original play its raids" {
+    assert ({
+        let bosses = false
+        let check: Option<realm.parts.rounds.clock.Check> = .None
+        realm.parts.rounds.clock.Scan { bosses, check: move check, ids: realm.carry.TreeSet.new() }
+    }).patience(true) == 2_000
+    let others: [u64; 3] = [
+        ({
+            let bosses = false
+            let check: Option<realm.parts.rounds.clock.Check> = .None
+            realm.parts.rounds.clock.Scan { bosses, check: move check, ids: realm.carry.TreeSet.new() }
+        }).patience(false),
+        ({
+            let bosses = true
+            let check: Option<realm.parts.rounds.clock.Check> = .None
+            realm.parts.rounds.clock.Scan { bosses, check: move check, ids: realm.carry.TreeSet.new() }
+        }).patience(true),
+        ({
+            let bosses = false
+            let check: Option<realm.parts.rounds.clock.Check> = .Some(.Always)
+            realm.parts.rounds.clock.Scan { bosses, check: move check, ids: realm.carry.TreeSet.new() }
+        }).patience(true),
+    ]
+    assert realm.carry.same(others, [0; 3])
+}
+
+test "one open job then exponential delay" {
+    provide { std.sys.Clock.Live } {
+        let job: realm.parts.rounds.clock.Retry = realm.parts.rounds.clock.Retry.default()
+        let now = realm.carry.Instant.now()
+        assert job.reserve(now)
+        for delay in [5u64, 10, 20, 40, 80, 160, 300, 300] {
+            assert !job.reserve(now.plus(realm.carry.Span.from_secs(600)))
+            job.r#fail(now)
+            now = now.plus(realm.carry.Span.from_secs(delay))
+            assert !job.reserve(now.minus(realm.carry.Span.from_millis(1)))
+            assert job.reserve(now)
+        }
+    }
+}

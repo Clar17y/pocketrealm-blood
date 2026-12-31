@@ -1,0 +1,55 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.arena
+
+// The server leaves this out, but tests need it.
+
+const BASIC: u32 = 0
+const ENRAGE: u32 = 1
+const FRENZY: u32 = 2
+const ROOT: u32 = 3
+const SMOKE: u32 = 4
+const WITHER: u32 = 5
+const WEAKEN: u32 = 6
+const VENOM: u32 = 7
+const MAUL: u32 = 8
+const CRUSH: u32 = 9
+const LANCE: u32 = 10
+const DRAIN: u32 = 11
+const FINISH: u32 = 12
+
+// Keyword search compiled against the immutable roster. "Venomous" wins
+// before every family. Wolves lacks "wolf", so Pack Alpha falls through.
+// Giant Cave Spider, Flesh Golem and Crystal Wisp match outside their families.
+// Backstab and Crushing Blow have identical raid mechanics.
+fn rotation(id: u32, family: u32, prefix: u32, role: u32, magic: u32) -> (u32, u32) {
+    if role == 0 { return (BASIC, BASIC) }
+    if prefix == 8 || family == 1 || id == 37 { return (ROOT, VENOM) }
+    if family == 3 && id != 62 { return (if role == 2 && magic == 1 { WEAKEN } else { FRENZY }, MAUL) }
+    if family == 4 || family == 9 { return (SMOKE, CRUSH) }
+    if family == 5 || family == 10 || id == 105 { return (ROOT, CRUSH) }
+    if family == 6 || family == 7 || family == 15 || id == 92 { return (WEAKEN, LANCE) }
+    if family == 13 { return (WITHER, if magic == 1 { LANCE } else { DRAIN }) }
+    if magic == 1 { (WEAKEN, LANCE) } else { (ENRAGE, CRUSH) }
+}
+
+// Every mob uses the absolute raid round. Buffs tick on application and
+// increase the next two rolls, even if the first of those attacks misses.
+fn action(role: u32, setup: u32, special: u32, turn: u32) -> (u32, u32) {
+    let boost: u32 = if setup == ENRAGE { 10 } else if setup == FRENZY { 20 } else { 0 }
+    if role == 1 {
+        match turn % 4 {
+            1 => (setup, 0)
+            2 => (BASIC, boost)
+            3 => (special, boost)
+            _ => (BASIC, 0)
+        }
+    } else if role == 2 {
+        match turn % 5 {
+            2 => (special, 0)
+            3 => (setup, 0)
+            4 => (BASIC, boost)
+            0 => (FINISH, boost)
+            _ => (BASIC, 0)
+        }
+    } else { (BASIC, 0) }
+}

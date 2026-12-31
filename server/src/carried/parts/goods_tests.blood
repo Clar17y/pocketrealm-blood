@@ -1,0 +1,20 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.goods.tests
+
+test "repair boundaries" {
+    assert realm.parts.goods.rules.repair_price(2, true) == 113
+    assert realm.parts.goods.rules.repair_price(5, true) == 225
+    assert realm.parts.goods.rules.repair_price(0, false) == 100
+    assert realm.parts.goods.rules.decay(0, 0) == 1
+    assert realm.parts.goods.rules.decay(0, std.u32.MAX) == 5
+    assert realm.parts.goods.rules.decay(4, std.u32.MAX) == 1
+}
+
+test "route claims goods endpoints" {
+    let count: u64 = 0
+    for r in realm.api.routes.ROUTES { if realm.parts.goods.handles(r) { count += 1 } }
+    assert count == 28
+    let (r, _) = realm.carry.sure(realm.api.routes.find(.Get, "/api/v1/inventory"))
+    let claims = realm.jwt.Claims { account: "acc", player: "p1", username: "Hero", season: .None, role: "player", name: .None }
+    assert (try realm.parts.goods.route(r, .Empty, .Some(claims.clone()), "req", 1)) is .Ok(.Some(_))
+}

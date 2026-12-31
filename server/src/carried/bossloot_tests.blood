@@ -1,0 +1,26 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.bossloot.tests
+
+test "an equal party earns the base award" {
+    for (tier, xp) in [(0u32, 100u32), (1, 100), (2, 250), (3, 500), (4, 1000), (5, 2000), (std.u32.MAX, 2000)] {
+        assert realm.bossloot.base(tier) == xp
+        for count in [1u32, 2, 3, 5, 64] {
+            let even = realm.bossloot.multiplier(
+                realm.bossloot.portion(realm.bossloot.fp(7), realm.bossloot.fp(7) * realm.bossloot.fp(count), count),
+                count, false,
+            )
+            assert realm.bossloot.experience(tier, even) == xp
+        }
+    }
+}
+
+test "shares stop at a quarter and at double" {
+    let total = realm.bossloot.score(1000, 0, 0, 0)
+    let small = realm.bossloot.multiplier(realm.bossloot.portion(realm.bossloot.score(1, 0, 0, 0), total, 4), 4, false)
+    let large = realm.bossloot.multiplier(realm.bossloot.portion(realm.bossloot.score(999, 0, 0, 0), total, 4), 4, false)
+    assert (realm.bossloot.experience(2, small), realm.bossloot.experience(2, large)) == (63, 500)
+    // The Champion bonus applies after the limits.
+    let small = realm.bossloot.multiplier(realm.bossloot.portion(realm.bossloot.score(1, 0, 0, 0), total, 4), 4, true)
+    let large = realm.bossloot.multiplier(realm.bossloot.portion(realm.bossloot.score(999, 0, 0, 0), total, 4), 4, true)
+    assert (realm.bossloot.experience(2, small), realm.bossloot.experience(2, large)) == (69, 550)
+}

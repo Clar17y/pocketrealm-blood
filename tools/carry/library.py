@@ -187,7 +187,10 @@ class Library:
             el = strip(a).a[0]
             if cat(el) == "own" and strip(el).d is strip(b).d:
                 return head("List", self.owned(v))
-            return head("List", f"{j}.list_of_{self.short_name(el)}({self.whole(v)})")
+            text = self.whole(v)
+            if text.startswith("Vec.filled("):
+                text = f"Vec.filled<{self.ty(el)}>" + text.removeprefix("Vec.filled")
+            return head("List", f"{j}.list_of_{self.short_name(el)}({text})")
         if x == "opt":
             el = short(strip(a)).a[0]
             if v.how == "temp" and brief(v.t) == ".None":
@@ -215,6 +218,8 @@ class Library:
     def shown(self, v, t, n=None, how=""):
         """A value as text, as Rust writes it."""
         c = cat(t)
+        if strip(t).k == "prim" and strip(t).d == "u128" and how == "":
+            return f"{self.base(v)}.text()"
         if how == "" or how == "?" and c in ("int", "bool"):
             if c == "str":
                 return self.lent(v)
@@ -257,7 +262,7 @@ class Library:
         if y is not None and y.k == "array" and cat(a) == "vec":
             if strip(x.a[0]).d != "u8":
                 return V(f"{KIT}.exactly({brief(self.owned(v))}, {y.d})", "fail", b, 20)
-            return V(f"{KIT}.bytes_{y.d}({brief(self.lent(v))})", "fail", b, 20)
+            return V(f"{KIT}.bytes_{y.d}({self.any_list(brief(self.lent(v)), y.a[0])})", "fail", b, 20)
         raise Stuck(n, f"{show(a)} try_into {show(b)}")
 
     def compared(self, n):
@@ -493,7 +498,7 @@ class Library:
         if name == "extend":
             self.pre += self.each(n.args[0], lambda x: [f"{b}.push_char({self.said(brief(self.lent(x)), x.ty)})" if cat(x.ty) == "char" else f"{b}.push({brief(self.lent(x))})"])
             return V("()", "temp", UNIT)
-        if name in ("chars", "bytes", "split", "lines", "char_indices", "split_whitespace", "rsplit", "splitn", "encode_utf16", "split_ascii_whitespace"):
+        if name in ("chars", "bytes", "split", "lines", "matches", "char_indices", "split_whitespace", "rsplit", "splitn", "encode_utf16", "split_ascii_whitespace"):
             return self.iterator(n)
         raise Stuck(n, f"str.{name}")
 
@@ -533,8 +538,8 @@ class Library:
         if name == "contains":
             return V(f"{b}.contains({self.a(n)})" if vec else f"{KIT}.contains({s}, {self.a(n)})", "temp", t)
         if name == "to_vec":
-            if v.how == "temp" and v.bare:
-                return V(v.t, "temp", t, v.p, bare=True)
+            if v.how == "temp" and (v.bare or v.t.startswith(f"{KIT}.sure(")):
+                return V(v.t, "temp", t, v.p, bare=v.bare)
             return V(f"{KIT}.list({s})" if not vec else f"{b}.clone()", "temp", t)
         if name in ("extend_from_slice", "extend"):
             q = self.bare(n.args[0])
@@ -554,6 +559,8 @@ class Library:
             return V(f"std.text.join({KIT}.list({s}), {self.a(n)})", "temp", t)
         if name == "concat":
             return V(f"{KIT}.concat({s})", "temp", t)
+        if name == "repeat":
+            return V(f"{KIT}.repeat({s}, {self.a(n, 0)})", "temp", t)
         if name in ("clear", "truncate", "reverse", "swap", "sort_unstable", "sort", "dedup"):
             args = ", ".join(self.a(n, i) for i in range(len(n.args)))
             if vec:
@@ -1046,7 +1053,7 @@ class Library:
             if v.bare and v.how == "temp" and c == "int" and re.fullmatch(r"\d+", v.t):
                 out.append(v.t)
                 continue
-            if c in SHOWN and how in ("", "?") and not (how == "?" and c == "str"):
+            if c in SHOWN and how in ("", "?") and not (how == "?" and c == "str") and strip(e.ty).d != "u128":
                 t = full(self.lent(v))
                 if v.how == "temp" and re.fullmatch(r'"[^"\\$]*"', t):
                     out.append(t[1:-1])
@@ -1110,7 +1117,8 @@ class Library:
                 return V(f"{KIT}.stop({self.format_text(n, n.holes)})", "never", t)
             return V(f'{KIT}.stop("this can not happen")', "never", t)
         if name in ("assert", "debug_assert"):
-            return V(f"assert {brief(self.lent(self.ex(n.items[0] if getattr(n, 'items', None) else n.e)))}", "temp", UNIT, 0)
+            text = brief(self.lent(self.ex(n.items[0] if getattr(n, "items", None) else n.e)))
+            return V("assert " + (f"({text})" if text.startswith("{") else text), "temp", UNIT, 0)
         if name in ("assert_eq", "debug_assert_eq", "assert_ne"):
             b = Node("binary", n.pos, op="==" if "eq" in name else "!=", l=n.items[0], r=n.items[1])
             b.ty = Ty("prim", [], "bool")
@@ -1129,6 +1137,11 @@ class Library:
             return V(quote("::".join(s for s, _ in n.items[0].segs)), "temp", t)
         if name == "include_str" and str(n.items[0].value).endswith(".sql"):
             return V(f"{ROOT}.app.statements.{os.path.basename(n.items[0].value)[:-4].upper()}", "place", t)
+        if name == "include_str":
+            with open(os.path.join(os.path.dirname(self.current.file), n.items[0].value), encoding="utf8") as f:
+                return V(quote(f.read()), "temp", t)
+        if name == "concat" and all(x.k == "str" for x in n.items):
+            return V(quote("".join(x.value for x in n.items)), "temp", t)
         raise Stuck(n, f"macro {name}!")
 
     def match_question(self, n):
@@ -1150,6 +1163,11 @@ class Library:
                 if lines:
                     raise Stuck(n, "matches! with lines")
                 conds.append(g)
+                if len(alts) == 1 and re.search(rf"\b{KIT}\.|\.to_f64\(", g):
+                    # A further question of `match` can't call a function for any type or turn a number into a fraction.
+                    if re.fullmatch(r"\w+", q):
+                        return V(braces([f"let {q} = {text}", " && ".join(conds)]), "temp", n.ty, 0)
+                    return V(f"{brief(full(self.paren(v, 4))) if v.t is not None else text} is {q} && {' && '.join(conds)}", "temp", n.ty, 2)
             rows.append(q + (" if " + " && ".join(conds) if conds else "") + " => true")
         return V(f"match {text} {{ {', '.join(rows)}, _ => false }}", "temp", n.ty, 0)
 

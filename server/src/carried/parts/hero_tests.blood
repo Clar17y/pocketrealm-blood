@@ -1,0 +1,23 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.hero.tests
+
+test "the part owns 25 routes" {
+    let count: u64 = 0
+    for route in realm.api.routes.ROUTES { if realm.parts.hero.handles(route) { count += 1 } }
+    assert count == 25
+}
+
+test "grants are positive and bounded" {
+    let (grant, _) = realm.carry.sure(realm.api.routes.find(.Post, "/api/v1/admin/turns/grant"))
+    for n in [0u32, 1, 1_000_000, 1_000_001] {
+        let call = realm.api.Call {
+            sender: .Admin, address: .Null, query: .Null, body: .Object([("amount", .Number(n.to_f64()))]),
+        }
+        let checked = try realm.api.routes.check(grant, call)
+        if n == 1 || n == 1_000_000 {
+            assert checked is .Ok(.Amount { amount }) && amount == n.to_f64()
+        } else {
+            assert match checked { .Err(error) if error.code == "VALIDATION_ERROR" => true, _ => false }
+        }
+    }
+}

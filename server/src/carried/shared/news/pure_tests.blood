@@ -1,0 +1,66 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.news.pure.tests
+
+test "sanitize strips c0 del c1 and keeps whitespace" {
+    assert realm.shared.news.pure.sanitize_user_text("a\0b\u{8}c\td\ne\rf\u{1f}g\u{7f}hij") == "abc\td\ne\rfghij"
+}
+
+test "truncate respects utf16 units" {
+    assert realm.shared.news.pure.truncate_utf16("hello", 3) == "hel"
+    assert realm.shared.news.pure.truncate_utf16("a😀b", 2) == "a"
+    assert realm.shared.news.pure.truncate_utf16("a😀b", 3) == "a😀"
+    assert realm.shared.news.pure.utf16_len("a😀b") == 4
+}
+
+test "escape like escapes wildcards" { assert realm.shared.news.pure.escape_like("a%b_c\\d") == "%a\\%b\\_c\\\\d%" }
+
+test "title display matches badges" {
+    assert realm.shared.news.pure.resolve_title_display("combat_kills_100") == .None
+    assert realm.shared.news.pure.resolve_title_display("combat_kills_500") == .Some(realm.shared.news.pure.TitleDisplay { title: "The Warrior", title_tier: .Some(2), title_style: .None })
+    assert realm.shared.news.pure.resolve_title_display("tutorial_complete") == .Some(realm.shared.news.pure.TitleDisplay { title: "The Graduate", title_tier: .None, title_style: .None })
+    assert realm.shared.news.pure.resolve_title_display("support_pocketrealm_title") == .Some(
+        realm.shared.news.pure.TitleDisplay { title: "Champion", title_tier: .Some(5), title_style: .Some("rainbow") },
+    )
+}
+
+test "activity messages and npc reactions match original" {
+    assert realm.shared.news.pure.format_activity_message(
+        "rare_loot", .Some("AmberOak"), .Some("Iron Sword"), .Some("epic"), .None,
+    ) == "AmberOak found an Epic Iron Sword."
+    assert realm.shared.news.pure.format_activity_message(
+        "rare_loot", .Some("AmberOak"), .Some("Iron Sword"), .Some("rare"), .None,
+    ) == "AmberOak found a Rare Iron Sword."
+    assert realm.shared.news.pure.format_activity_message(
+        "zone_discovery", .Some("AmberOak"), .Some("Deep Forest"), .None, .None,
+    ) == "AmberOak discovered a passage to the Deep Forest."
+    assert realm.shared.news.pure.format_activity_message(
+        "achievement", .Some("AmberOak"), .Some("Dedicated"), .None, .None,
+    ) == "AmberOak earned the achievement Dedicated."
+    assert realm.shared.news.pure.format_activity_message(
+        "boss_defeat", .Some("AmberOak"), .Some("Alpha Wolf"), .None, .Some("Forest Edge"),
+    ) == "Alpha Wolf in Forest Edge has been defeated. AmberOak dealt the final blow."
+    assert realm.shared.news.pure.format_activity_message("boss_defeat", .None, .Some("Alpha Wolf"), .None, .None) == "Alpha Wolf has been defeated."
+    assert realm.shared.news.pure.npc_relevance("millbrook-quest-board", "achievement", .None) == realm.shared.news.pure.Relevance { relevant: true, prefer_own: false }
+    assert realm.shared.news.pure.npc_reaction_line(
+        "millbrook-quest-board", "achievement", .Some("AmberOak"), .Some("Dedicated"), .None, "",
+    ) == .Some("AmberOak earned Dedicated? Good. I will update the ledger.")
+    assert realm.shared.news.pure.npc_reaction_line(
+        "town-guard", "zone_discovery", .Some("AmberOak"), .Some("Deep Forest"), .None, "",
+    ) == .Some("A new path to Deep Forest means new patrol routes. Naturally.")
+}
+
+test "channel parsing and rate limits" {
+    assert realm.shared.news.pure.parse_scoped_channel("zone", "zone:abc") == .Some("abc")
+    assert realm.shared.news.pure.parse_scoped_channel("zone", "zone:") == .None
+    assert realm.shared.news.pure.parse_scoped_channel("guild", "guild:g1") == .Some("g1")
+    assert realm.shared.news.pure.parse_scoped_channel("guild", "zone:g1") == .None
+    assert realm.shared.news.pure.infer_channel_type("world") == .Some("world")
+    assert realm.shared.news.pure.infer_channel_type("casino") == .Some("casino")
+    assert realm.shared.news.pure.infer_channel_type("zone:1") == .Some("zone")
+    assert realm.shared.news.pure.infer_channel_type("guild:2") == .Some("guild")
+    assert realm.shared.news.pure.infer_channel_type("other") == .None
+    assert realm.shared.news.pure.chat_rate_limit_ms("world") == 2000
+    assert realm.shared.news.pure.chat_rate_limit_ms("zone") == 1000
+    assert realm.shared.news.pure.rate_limit_cutoff(500, 2000) == 0
+    assert realm.shared.news.pure.rate_limit_cutoff(5000, 2000) == 3000
+}

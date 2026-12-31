@@ -1,0 +1,83 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.kit.tests
+
+test "functioning slot combinations" {
+    for (mask, attack, armour, health, dodge) in [
+        (0u32, 0u32, 0u32, 0u32, 0u32), (1, 2, 0, 0, 1), (2, 0, 0, 3, 2), (3, 2, 0, 3, 3), (4, 0, 2, 2, 0),
+        (5, 2, 2, 2, 1), (6, 0, 2, 5, 2), (7, 2, 2, 5, 3), (8, 10, 1, 0, 0), (9, 12, 1, 0, 1),
+        (10, 10, 1, 3, 2), (11, 12, 1, 3, 3), (12, 10, 3, 2, 0), (13, 12, 3, 2, 1), (14, 10, 3, 5, 2),
+        (15, 12, 3, 5, 3),
+    ] {
+        assert realm.kit.stats(mask) == realm.kit.Bonus { attack, armour, health, dodge }
+    }
+    assert 125 + realm.kit.stats(15).health == 130
+    // A broken belt stays in its slot but the caller clears bit 1.
+    assert 125 + realm.kit.stats(13).health == 127
+}
+
+test "requirements and turn costs" {
+    for kind in 1u32..4 {
+        assert realm.kit.eligible(kind, 1)
+        assert realm.kit.initial(kind) == 60
+        assert realm.kit.repair_cost(kind, false) == 50
+        assert realm.kit.repair_cost(kind, true) == 75
+    }
+    assert !realm.kit.eligible(4, 7)
+    assert realm.kit.eligible(4, 8)
+    assert realm.kit.eligible(4, std.u32.MAX)
+    assert realm.kit.initial(4) == 90
+    assert realm.kit.repair_cost(4, false) == 75
+    assert realm.kit.repair_cost(4, true) == 113
+}
+
+test "already advanced repair words and destruction" {
+    for (rarity, limit) in [(1u32, 5u32), (2, 4), (3, 3), (4, 2), (5, 1)] {
+        assert realm.kit.repaired(90, rarity, 0) == 89
+        assert realm.kit.repaired(60, rarity, std.u32.MAX) == 60 - limit
+        assert realm.kit.repaired(limit, rarity, std.u32.MAX) == 0
+        assert realm.kit.repaired(limit + 1, rarity, std.u32.MAX) == 1
+        assert realm.kit.repaired(1, rarity, std.u32.MAX) == 0
+    }
+    for (word, after) in [(1_431_655_766u32, 58u32), (2_147_483_648, 57), (2_863_311_531, 56), (3_579_139_414, 55)] {
+        assert realm.kit.repaired(60, 1, word - 1) == after + 1
+        assert realm.kit.repaired(60, 1, word) == after
+    }
+}
+
+test "wear rounds once per encounter then rounds the balance" {
+    for (hits, left) in [(0u32, 6000u32), (1, 5995), (3, 5986), (5, 5978), (11, 5951), (499, 3754), (500, 3750)] {
+        assert realm.kit.wear(6000, 60, hits, true) == realm.kit.Wear { remaining: left, warning: false, broken: false }
+    }
+    assert realm.kit.wear(9000, 90, 1, false).remaining == 8997
+    assert realm.kit.wear(9000, 90, 500, false).remaining == 7500
+}
+
+test "warning and breakage fire only on crossing" {
+    let above = realm.kit.wear(606, 60, 1, false)
+    assert above == realm.kit.Wear { remaining: 603, warning: false, broken: false }
+    let low = realm.kit.wear(above.remaining, 60, 1, false)
+    assert low == realm.kit.Wear { remaining: 600, warning: true, broken: false }
+    let below = realm.kit.wear(low.remaining, 60, 1, false)
+    assert below == realm.kit.Wear { remaining: 597, warning: false, broken: false }
+    let broken = realm.kit.wear(below.remaining, 60, 199, false)
+    assert broken == realm.kit.Wear { remaining: 0, warning: false, broken: true }
+    assert realm.kit.wear(broken.remaining, 60, 1, true) == realm.kit.Wear { remaining: 0, warning: false, broken: false }
+    assert realm.kit.wear(601, 60, 200, true) == broken
+    let cap = realm.kit.repaired(60, 1, std.u32.MAX)
+    assert realm.kit.wear(100 * cap, cap, 1, false).remaining == 5497
+    assert realm.kit.wear(555, cap, 1, true) == realm.kit.Wear { remaining: 550, warning: true, broken: false }
+    assert realm.kit.wear(33, 3, 1, false) == realm.kit.Wear { remaining: 30, warning: true, broken: false }
+}
+
+test "only the mace has a price and half is full price" {
+    for (rarity, full) in [(1u32, 20u32), (2, 40), (3, 80), (4, 160), (5, 320)] {
+        for kind in 1u32..4 { assert realm.kit.price(kind, rarity, 6000, 60) == 0 }
+        assert realm.kit.price(4, rarity, 9000, 90) == full
+        assert realm.kit.price(4, rarity, 4500, 90) == full
+        assert realm.kit.price(4, rarity, 4499, 90) == full / 2 - 1
+        assert realm.kit.price(4, rarity, 0, 90) == 1
+    }
+    // (0.15 / 3) * 320 is just below 16. Using 15 / 300 would give 16.
+    assert realm.kit.price(4, 5, 15, 3) == 15
+    assert realm.kit.price(4, 5, 16, 3) == 17
+}

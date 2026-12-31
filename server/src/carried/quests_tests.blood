@@ -1,0 +1,214 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.quests.tests
+
+const MONDAY: u64 = 946_857_600_000
+const LOCAL: realm.quests.Access = realm.quests.Access { level: 10, zones: 1, prefixed: false, pvp: false, casino: false }
+const FULL: realm.quests.Access = realm.quests.Access { level: 26, zones: 2, prefixed: true, pvp: true, casino: true }
+
+fn snapshot(b: realm.quests.Board) -> [(u32, u32, u32, u32); 4] {
+    [{
+        let r = b.rows[0]
+        (r.kind, r.target, r.reward, r.prefix)
+    }, {
+        let r = b.rows[1]
+        (r.kind, r.target, r.reward, r.prefix)
+    }, {
+        let r = b.rows[2]
+        (r.kind, r.target, r.reward, r.prefix)
+    }, {
+        let r = b.rows[3]
+        (r.kind, r.target, r.reward, r.prefix)
+    }]
+}
+
+test "catalogue and unlocks" {
+    assert realm.quests.data.title(1) == "Hunt the {prefix}"
+    assert realm.quests.data.description(1) == "Kill {target} {prefix} monsters"
+    assert realm.quests.data.key(14) == "weekly_craft"
+    assert realm.quests.data.category(15) == ""
+    for (level, expected) in [(1u32, 0u32), (10, 0), (11, 1), (25, 1), (26, 2), (100, 2)] {
+        assert realm.quests.band(level) == expected
+        for kind in 0u32..15 {
+            let local = realm.quests.Access { level, ..LOCAL }
+            let full = realm.quests.Access { level, ..FULL }
+            assert realm.quests.eligible(kind, level, local) == !(kind == 1 || kind == 4 || kind >= 7 && kind <= 10)
+            assert realm.quests.eligible(kind, level, full) == (level >= 10 || !(kind is 7 | 8))
+            assert realm.quests.event(kind) == [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 5, 2, 14][kind.to_u64()]
+        }
+    }
+    assert !realm.quests.eligible(7, 9, FULL)
+    assert !realm.quests.eligible(8, 9, FULL)
+    assert (try realm.quests.open(0, realm.quests.FIRST, realm.quests.Access { level: 0, ..FULL })).is_err()
+    assert (try realm.quests.open(0, realm.quests.FIRST, realm.quests.Access { level: 101, ..FULL })).is_err()
+}
+
+// Vectors from pinned selectWithCategorySpread and randomIntInclusive.
+test "exact assignment and replacement draws" {
+    let b = realm.carry.sure((try realm.quests.open(0, realm.quests.FIRST, LOCAL)).ok())
+    assert realm.carry.same(snapshot(b), [(0, 15, 4, 0), (5, 15, 4, 0), (3, 2, 5, 0), (13, 1000, 18, 0)])
+    assert (b.next, b.seed) == (5, 2_180_890_343)
+    realm.carry.sure((try realm.quests.reroll(mut b, realm.quests.FIRST, LOCAL, 1)).ok())
+    assert snapshot(b)[0] == (6, 8, 5, 0)
+    assert (b.rows[0].id, b.next, b.seed) == (5, 6, 3_421_909_937)
+    assert realm.quests.validate(b, LOCAL)
+
+    let b = realm.carry.sure((try realm.quests.open(1, realm.quests.FIRST, FULL)).ok())
+    assert realm.carry.same(snapshot(b), [(8, 2000, 6, 0), (1, 8, 10, 6), (6, 25, 8, 0), (11, 500, 30, 0)])
+    assert b.seed == 4_212_701_329
+    realm.carry.sure((try realm.quests.reroll(mut b, realm.quests.FIRST, FULL, 4)).ok())
+    assert snapshot(b)[3] == (14, 10, 24, 0)
+    assert b.seed == 1_403_919_595
+    realm.carry.sure((try realm.quests.progress(mut b, realm.quests.FIRST, 6, 25, 0)).ok())
+    assert b.rows[3].progress == 0
+    realm.carry.sure((try realm.quests.progress(mut b, realm.quests.FIRST, 14, 3, 0)).ok())
+    assert b.rows[3].progress == 3
+
+    let a = realm.quests.Access { level: 100, ..FULL }
+    let b = realm.carry.sure((try realm.quests.open(std.u32.MAX, realm.quests.FIRST, a)).ok())
+    assert realm.carry.same(snapshot(b), [(0, 60, 7, 0), (8, 2000, 6, 0), (3, 8, 9, 0), (14, 10, 29, 0)])
+    assert b.seed == 3_343_299_440
+    realm.carry.sure((try realm.quests.reroll(mut b, realm.quests.FIRST, a, 2)).ok())
+    assert snapshot(b)[1] == (1, 8, 11, 3)
+    assert b.seed == 1_273_349_913
+    assert realm.quests.validate(b, a)
+}
+
+test "local spread and prefix coverage" {
+    let seen: [bool; 10] = [false; 10]
+    let local = realm.quests.Access { pvp: false, casino: false, ..FULL }
+    for seed in 0u32..512 {
+        let b = realm.carry.sure((try realm.quests.open(seed, realm.quests.FIRST, local)).ok())
+        assert realm.quests.validate(b, local)
+        assert realm.quests.data.category(b.rows[0].kind) != realm.quests.data.category(b.rows[1].kind)
+        for row in b.rows[..3] {
+            assert row.kind <= 6
+            if row.kind == 1 { seen[(row.prefix - 1).to_u64()] = true }
+        }
+    }
+    assert realm.carry.same(seen, [true; 10])
+}
+
+test "utc edges shared progress and missed periods" {
+    assert realm.quests.week(realm.quests.FIRST) == 946_252_800_000
+    assert realm.quests.day(MONDAY - 1) == MONDAY - realm.quests.DAY
+    assert realm.quests.week(MONDAY - 1) == MONDAY - 7 * realm.quests.DAY
+    assert realm.quests.week(MONDAY) == MONDAY
+    assert realm.quests.week(MONDAY + 1) == MONDAY
+    assert realm.quests.day(realm.quests.END - 1) == 4_102_358_400_000
+    assert realm.quests.week(realm.quests.END - 1) == 4_102_099_200_000
+    assert (try realm.quests.open(0, realm.quests.FIRST - 1, LOCAL)) == .Err(realm.carry.Why { text: "CLOCK_RANGE" })
+    assert (try realm.quests.open(0, realm.quests.END, LOCAL)) == .Err(realm.carry.Why { text: "CLOCK_RANGE" })
+    let b = realm.carry.sure((try realm.quests.open(2, MONDAY - realm.quests.DAY - 1, LOCAL)).ok())
+    let t = b.updated
+    realm.carry.sure((try realm.quests.progress(mut b, t, 5, 20, 0)).ok())
+    assert (b.rows[1].progress, b.rows[3].progress) == (15, 20)
+    let forged = b
+    forged.rows[3].progress = 14
+    assert !realm.quests.validate(forged, LOCAL)
+    let prior = b
+    assert (try realm.quests.refresh(mut b, t - 1, LOCAL)) == .Err(realm.carry.Why { text: "CLOCK_RANGE" })
+    assert (try realm.quests.claim(mut b, t + 1, 2)) == .Err(realm.carry.Why { text: "CLOCK_RANGE" })
+    assert (try realm.quests.progress(mut b, t + 1, 5, 1, 0)) == .Err(realm.carry.Why { text: "CLOCK_RANGE" })
+    assert b == prior
+    realm.carry.sure((try realm.quests.refresh(mut b, t + 1, LOCAL)).ok())
+    assert b.rows[3] == prior.rows[3]
+    assert b.next == 8
+    assert (try realm.quests.claim(mut b, t + 1, 2)) == .Err(realm.carry.Why { text: "QUEST_NOT_CLAIMABLE" })
+    let direct = b
+    realm.carry.sure((try realm.quests.refresh(mut b, MONDAY - 1, LOCAL)).ok())
+    realm.carry.sure((try realm.quests.progress(mut b, MONDAY - 1, 5, 55, 0)).ok())
+    assert b.rows[3].completed == MONDAY - 1
+    realm.carry.sure((try realm.quests.refresh(mut b, MONDAY, LOCAL)).ok())
+    assert (try realm.quests.claim(mut b, MONDAY, 4)) == .Err(realm.carry.Why { text: "QUEST_NOT_CLAIMABLE" })
+    assert (b.next, b.tokens, b.past) == (12, 0, 0)
+    realm.carry.sure((try realm.quests.refresh(mut direct, realm.quests.END - 1, LOCAL)).ok())
+    assert realm.carry.same(snapshot(b), snapshot(direct))
+    assert (b.next, b.seed) == (direct.next, direct.seed)
+    assert realm.quests.validate(direct, LOCAL)
+    assert (try realm.quests.refresh(mut direct, realm.quests.END, LOCAL)) == .Err(realm.carry.Why { text: "CLOCK_RANGE" })
+}
+
+test "weekly replacement keeps monday expiry and uses current level" {
+    let b = realm.carry.sure((try realm.quests.open(0, MONDAY, LOCAL)).ok())
+    let grown = realm.quests.Access { level: 11, zones: 2, prefixed: true, ..LOCAL }
+    let old = b
+    realm.carry.sure((try realm.quests.refresh(mut b, MONDAY, grown)).ok())
+    assert b == old
+    let t = MONDAY + realm.quests.DAY
+    realm.carry.sure((try realm.quests.refresh(mut b, t, grown)).ok())
+    assert realm.carry.same(snapshot(b), [(1, 4, 9, 8), (5, 30, 4, 0), (0, 30, 5, 0), (13, 1000, 18, 0)])
+    let word = old.seed
+    for x in 0i32..10 { word = realm.wilds.next(word) }
+    assert b.seed == word
+    realm.carry.sure((try realm.quests.reroll(mut b, t, grown, 4)).ok())
+    assert (b.rows[3].id, b.rows[3].level) == (8, 11)
+    assert b.rows[3].kind != 13
+    assert (try realm.quests.reroll(mut b, t, grown, 5)) == .Err(realm.carry.Why { text: "NO_REROLLS" })
+    let held = b.rows[3]
+    realm.carry.sure((try realm.quests.refresh(mut b, t + realm.quests.DAY, grown)).ok())
+    assert b.rows[3] == held
+    let later = realm.quests.Access { level: 26, ..grown }
+    realm.carry.sure((try realm.quests.refresh(mut b, t + realm.quests.DAY + 1, later)).ok())
+    realm.carry.sure((try realm.quests.reroll(mut b, t + realm.quests.DAY + 1, later, 10)).ok())
+    assert b.rows[1].level == 26
+    assert realm.quests.validate(b, later)
+    realm.carry.sure((try realm.quests.refresh(mut b, MONDAY + 7 * realm.quests.DAY, later)).ok())
+    assert b.rows[3].id == 16
+    assert realm.quests.validate(b, later)
+}
+
+test "reject impossible records before mutating" {
+    let good = realm.carry.sure((try realm.quests.open(1, MONDAY, FULL)).ok())
+    assert !realm.quests.validate(good, realm.quests.Access { pvp: false, ..FULL })
+    assert !realm.quests.validate(good, realm.quests.Access { prefixed: false, ..FULL })
+    let bad = good
+    bad.rows[0].id = 2
+    assert !realm.quests.validate(bad, FULL)
+    bad = good
+    std.slice.swap(mut bad.rows, 0, 1)
+    assert !realm.quests.validate(bad, FULL)
+    bad = good
+    bad.next += 1
+    assert !realm.quests.validate(bad, FULL)
+    bad = good
+    bad.rows[3].kind = 1
+    assert !realm.quests.validate(bad, FULL)
+    bad = good
+    bad.rows[1].prefix = 11
+    assert !realm.quests.validate(bad, FULL)
+    bad = good
+    bad.rows[1].reward = 13
+    assert !realm.quests.validate(bad, FULL)
+    bad = good
+    bad.rows[1].level = 25
+    assert !realm.quests.validate(bad, FULL)
+    bad = good
+    bad.rows[1].target += 1
+    assert !realm.quests.validate(bad, FULL)
+    bad = good
+    bad.rows[0].progress = 2000
+    assert !realm.quests.validate(bad, FULL)
+    bad.rows[0].completed = MONDAY + 1
+    assert !realm.quests.validate(bad, FULL)
+    bad.rows[0].completed = MONDAY
+    bad.rows[0].progress += 1
+    assert !realm.quests.validate(bad, FULL)
+    bad = good
+    bad.rerolled = MONDAY
+    assert !realm.quests.validate(bad, FULL)
+    bad = good
+    bad.past = 3
+    bad.tokens = 3
+    assert !realm.quests.validate(bad, FULL)
+    bad = good
+    bad.rows[0].claimed = MONDAY
+    bad.tokens = bad.rows[0].reward
+    assert !realm.quests.validate(bad, FULL)
+    let prior = bad
+    assert (try realm.quests.refresh(mut bad, MONDAY + realm.quests.DAY, FULL)) == .Err(realm.carry.Why { text: "INVALID_STATE" })
+    assert bad == prior
+    let replaced = good
+    realm.carry.sure((try realm.quests.reroll(mut replaced, MONDAY, FULL, 1)).ok())
+    replaced.rerolled = 0
+    assert !realm.quests.validate(replaced, FULL)
+}

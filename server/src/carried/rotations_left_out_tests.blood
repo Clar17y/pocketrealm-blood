@@ -1,0 +1,81 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rotations
+
+// The server leaves this out, but tests need it.
+
+const LIGHT_ATTACK: u32 = 0
+const DEFEND: u32 = 3
+
+/// Matches for the selected actor and slot. A positive match sets both
+/// named and buff. The named debuff conditions use named alone.
+@derive(Copy, Default)
+struct Flags { named: bool, buff: bool, debuff: bool, dot: bool, pinned: bool }
+
+@derive(Copy)
+struct Choice { index: u32, intended: u32, actual: u32, reason: u32, pinned: bool, alternate: u32 }
+
+fn validate(slots: [Slot], book: [u32; 4]) fails { realm.carry.Why } {
+    if slots.len() == 0 { fail realm.carry.Why { text: "EMPTY_TEMPLATE" } }
+    for slot in slots { check(slot, .Some(book))? }
+}
+
+fn create(count: u32, champion: bool, slots: [Slot], book: [u32; 4]) fails { realm.carry.Why } {
+    if count >= limit(champion) { fail realm.carry.Why { text: "TEMPLATE_LIMIT" } }
+    validate(slots, book)?
+}
+
+fn deletion(found: bool, active: bool) -> u32 { if !found { 1 } else if active { 2 } else { 0 } }
+
+fn removal(found: bool, active: bool) fails { realm.carry.Why } {
+    match deletion(found, active) {
+        0 => ()
+        1 => fail realm.carry.Why { text: "NOT_FOUND" }
+        _ => fail realm.carry.Why { text: "ACTIVE_TEMPLATE" }
+    }
+}
+
+fn position(round: u32, count: u32) -> u32 { (round - 1) % count }
+
+// The resolver uses different branch codes for the selected and alternate
+// actions. Translate them back to registry indices before exposing a choice.
+fn picked(branch: u32, normal: u32, other: u32) -> u32 { if branch == 0 { normal } else if branch == 1 { other } else { DEFEND } }
+
+fn alternate(branch: u32, normal: u32, other: u32) -> u32 {
+    if branch == 1 { normal } else if branch == 2 { other } else { realm.rotations.data.COUNT }
+}
+
+fn flag(value: bool) -> u32 { if value { 1 } else { 0 } }
+
+/// One-based round and pools in HP, stamina, mana order. An empty list
+/// represents a character with no active template.
+fn choose(
+    slots: [Slot], book: [u32; 4], round: u32, current: [u32; 3], maximum: [u32; 3], flags: Flags,
+) -> Choice fails { realm.carry.Why } {
+    if round == 0 { fail realm.carry.Why { text: "INVALID_ROUND" } }
+    for slot in slots { check(slot, .None)? }
+
+    // No u32 round can reach a slot beyond the first u32::MAX entries.
+    let count: u32 = if slots.len() == 0 { 1 } else {
+        std.num.min(slots.len(), 4_294_967_295).to_u32()
+    }
+    let index = position(round, count)
+    let default_slot = plain(LIGHT_ATTACK)
+    let slot: Slot = if slots.len() == 0 { default_slot.clone() } else { slots[index.to_u64()].clone() }
+    if slot.resource >= 3 { fail realm.carry.Why { text: "INVALID_SLOT" } }
+    let pool = slot.resource.to_u64()
+    let met = realm.actions.condition(
+        slot.condition, current[pool], maximum[pool], slot.threshold, flag(flags.named), flag(flags.buff),
+        flag(flags.debuff), flag(flags.dot),
+    )
+    let (ak, asc, amc) = costs(slot.normal, book)
+    let (bk, bsc, bmc) = costs(slot.then, book)
+    let decision = realm.actions.choose(
+        round, count, slot.condition, met, flag(flags.pinned), flag(slot.then != realm.rotations.data.COUNT),
+        current[1], current[2], ak, asc, amc, bk, bsc, bmc,
+    )
+    Choice {
+        index: decision.index, intended: picked(decision.intended, slot.normal, slot.then),
+        actual: picked(decision.actual, slot.normal, slot.then), reason: decision.reason,
+        pinned: decision.forced != 0, alternate: alternate(decision.alternate, slot.normal, slot.then),
+    }
+}

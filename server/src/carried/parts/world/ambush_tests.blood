@@ -1,0 +1,41 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.world.ambush.tests
+
+test "tracking shifts only families and only towards one that is there" {
+    let each: [Option<str>; 3] = [.Some("wolves"), .Some("bears"), .None]
+    let r#all: [realm.parts.world.ambush.Candidate; 3] = [{
+        let f = each[0].clone()
+        realm.parts.world.ambush.Candidate {
+            mob: realm.rows.world.mob_templates.MobTemplate.default(),
+            family: match f {
+                .Some(x) => .Some(x.clone())
+                .None => .None
+            },
+            weight: 10.0,
+        }
+    }, {
+        let f = each[1].clone()
+        realm.parts.world.ambush.Candidate {
+            mob: realm.rows.world.mob_templates.MobTemplate.default(),
+            family: match f {
+                .Some(it) => .Some(it.clone())
+                .None => .None
+            },
+            weight: 10.0,
+        }
+    }, {
+        let f = each[2].clone()
+        realm.parts.world.ambush.Candidate {
+            mob: realm.rows.world.mob_templates.MobTemplate.default(),
+            family: match f {
+                .Some(item) => .Some(item.clone())
+                .None => .None
+            },
+            weight: 10.0,
+        }
+    }]
+    let options = realm.carry.list(r#all)
+    assert realm.carry.same(realm.parts.world.ambush.shift(options, .Some("wolves")), [40.0, 3.5, 10.0])
+    assert realm.carry.same(realm.parts.world.ambush.shift(options, .Some("mice")), [10.0; 3])
+    assert realm.carry.same(realm.parts.world.ambush.shift(options, .None), [10.0; 3])
+}

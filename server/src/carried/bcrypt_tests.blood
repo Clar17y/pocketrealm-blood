@@ -1,0 +1,80 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.bcrypt.tests
+
+// Published with jBCrypt's tests, apart from the last two: the first of those is an account of the yardstick, which the
+// original's own package wrote, the other stands in crypt_blowfish's tests.
+const PUBLISHED: [(str, str); 8] = [
+    ("", "$2a$06$$DCq7YPn5Rq63x1Lad4cll.TV4S6ytwfsfvkgY8jIucDrjc8deX1s."),
+    ("", "$2a$08$$HqWuK6/Ng6sg9gQzbLrgb.Tl.ZHfXLhvt/SgVyWhQqgqcZ7ZuUtye"),
+    ("a", "$2a$06$$m0CrhHm10qJ3lXRY.5zDGO3rS2KdeeWLuGmsfGlMfOxih58VYVfxe"),
+    ("abc", "$2a$06$$If6bvum7DFjUnE9p2uDeDu0YHzrHM6tf.iqN8.yx.jNN1ILEf7h0i"),
+    ("abcdefghijklmnopqrstuvwxyz", "$2a$06$.rCVZVOThsIa97pEDOxvGuRRgzG64bvtJ0938xuqzv18d3ZpQhstC"),
+    ("~!@#$%^&*()      ~!@#$%^&*()PNBFRD", "$2a$06$$fPIsBO8qRqkjj273rfaOI.HtSV9jLDpTbZn782DC6/t7qT67P6FfO"),
+    ("Sample-Only-4567", "$2b$10$$HvtzO1L6F685/VYqqKbz5e9d.baehTfzpJUQzwvqGcDC.kJFdIsaG"),
+    ("U*U", "$2a$05$$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW"),
+]
+
+// The server's own bound for a password. It has to be enough for both functions, also one after the other.
+const LONGEST: u64 = 1_048_576
+
+fn signs_in(password: str, stored: [u8]) -> bool {
+    let password = realm.carry.bytes(password)
+    password.len() < LONGEST && realm.bcrypt.text.matches(password, stored)
+}
+
+fn changed(old: str, new: str, stored: [u8]) -> Option<Vec<u8>> {
+    let old = realm.carry.bytes(old)
+    if old.len() >= LONGEST || !realm.bcrypt.text.matches(old, stored) { return .None }
+    let new = realm.carry.bytes(new)
+    if new.len() >= LONGEST { return .None }
+    .Some(realm.bcrypt.text.hash(new, [7; 16], 4))
+}
+
+test "published hashes match" {
+    for (password, stored) in PUBLISHED {
+        assert signs_in(password, realm.carry.bytes(stored))
+        assert !signs_in("${password}x", realm.carry.bytes(stored))
+    }
+}
+
+test "a new password replaces the old one" {
+    let old = PUBLISHED[7].0
+    let stored = PUBLISHED[7].1
+    assert changed("U*V", "new", realm.carry.bytes(stored)).is_none()
+    let new = realm.carry.sure(changed(old, "new", realm.carry.bytes(stored)))
+    assert signs_in("new", new)
+    assert !signs_in(old, new)
+}
+
+test "a new hash matches its password only" {
+    let stored = realm.bcrypt.text.hash(b"correct horse", [7; 16], 4)
+    assert stored.len() == 60
+    assert realm.carry.list_starts_with(stored, b"$2b$04$")
+    assert realm.bcrypt.text.matches(b"correct horse", stored)
+    assert !realm.bcrypt.text.matches(b"correct horse ", stored)
+}
+
+test "only 72 bytes count" {
+    let stored = realm.bcrypt.text.hash(['x'; 72], [1; 16], 4)
+    assert realm.bcrypt.text.matches(['x'; 100], stored)
+    assert !realm.bcrypt.text.matches(['x'; 71], stored)
+}
+
+test "a zero byte does not end the password" {
+    let stored = realm.bcrypt.text.hash(b"a\x00b", [7; 16], 4)
+    assert realm.bcrypt.text.matches(b"a\x00b", stored)
+    assert !realm.bcrypt.text.matches(b"a", stored)
+    assert !realm.bcrypt.text.matches(b"a\x00c", stored)
+}
+
+test "what is no hash matches nothing" {
+    let stored = realm.bcrypt.text.hash(b"a", [7; 16], 4)
+    let text = realm.carry.sure((try std.text.from_utf8_slice(stored)).ok())
+    let items: Vec<str> = [
+        "", text[..59].clone(), "${text}.", text.replace("$2b$04$", "$2b$03$"),
+        text.replace("$2b$04$", "$2b$32$"), text.replace("$2b$04$", "$2x$04$"),
+        text.replace("$2b$04$", "$2y$04$"), text.replace("$2b$04$", "$2b$+4$"), "${text[..10]}!${text[11..]}",
+        "${text[..28]}B${text[29..]}", "${text[..59]}B",
+    ]
+    for other in move items { assert !realm.bcrypt.text.matches(b"a", realm.carry.bytes(other)) }
+}

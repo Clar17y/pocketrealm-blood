@@ -1,0 +1,71 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.awards.kept.tests
+
+fn board(name: u64) -> realm.parts.awards.leaderboard.Board { .Category { category: "$name", period: "alltime", season: .None } }
+
+fn new(name: u64, began: realm.carry.Instant) -> realm.parts.awards.kept.Kept {
+    realm.parts.awards.kept.Kept { board: board(name), week: 1, began, page: .Number(name.to_f64()) }
+}
+
+test "last weeks scores do not stand for this week" {
+    provide { std.sys.Clock.Live } {
+        let items: Vec<(realm.parts.awards.leaderboard.Board, bool)> = [
+            ({
+                let period = "alltime"
+                realm.parts.awards.leaderboard.Board.Category { category: "kills", period: period.clone(), season: .None }
+            }, true),
+            (.Crowns, true),
+            ({
+                let period = "weekly"
+                .Category { category: "kills", period: period.clone(), season: .None }
+            }, false),
+            (.Summary, false),
+        ]
+        for (board, stays) in move items {
+            let kept = realm.parts.awards.kept.Kept { board: move board, ..new(1, realm.carry.Instant.now()) }
+            assert kept.serves(1)
+            assert kept.serves(2) == stays
+        }
+    }
+}
+
+test "an expired page remains only for failed reads" {
+    provide { std.sys.Clock.Live } {
+        let start = realm.carry.Instant.now()
+        let shelf = realm.parts.awards.kept.Shelf { stay: realm.carry.Span.from_secs(60), round: 0, pages: [] }
+        shelf.put(0, new(1, start))
+        assert shelf.find(board(1), start.plus(realm.carry.Span.from_millis(59_999))) is .Some(page) && page == .Number(1.0)
+        assert shelf.find(board(1), start.plus(realm.carry.Span.from_secs(60))).is_none()
+        assert shelf.last(board(1)).is_some()
+        assert shelf.find(board(2), start).is_none()
+        shelf.stay = realm.carry.Span { ns: 0 }
+        assert shelf.last(board(1)).is_none()
+        assert shelf.find(board(1), start).is_none()
+        shelf.put(0, new(2, start))
+        assert shelf.pages.len() == 1
+    }
+}
+
+test "the newest pages stay within the bound" {
+    provide { std.sys.Clock.Live } {
+        let start = realm.carry.Instant.now()
+        let shelf = realm.parts.awards.kept.Shelf { stay: realm.carry.Span.from_secs(60), round: 0, pages: [] }
+        for name in 0..realm.parts.awards.kept.PAGES + 5 { shelf.put(0, new(name, start)) }
+        shelf.put(0, new(realm.parts.awards.kept.PAGES, start))
+        assert shelf.pages.len() == realm.parts.awards.kept.PAGES
+        assert shelf.find(board(4), start).is_none() && shelf.find(board(5), start).is_some()
+    }
+}
+
+test "a calculation from before a payout does not stay" {
+    provide { std.sys.Clock.Live } {
+        let start = realm.carry.Instant.now()
+        let shelf = realm.parts.awards.kept.Shelf { stay: realm.carry.Span.from_secs(60), round: 0, pages: [] }
+        shelf.put(0, new(1, start))
+        shelf.forget()
+        shelf.put(0, new(2, start))
+        assert shelf.pages.is_empty()
+        shelf.put(1, new(2, start))
+        assert shelf.find(board(2), start).is_some()
+    }
+}

@@ -1,0 +1,141 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.hand.tests
+
+const SUMS: [u32; 8] = [10, 50, 120, 4, 300, 20, 138, 7]
+
+fn real(n: f64) -> f64 { std.f64.from_bits(n.to_bits()) }
+
+test "sums arrive as they were" {
+    for (weapon, critical) in [(0u32, [0.0f64, 0.0]), (1, [0.1 + 0.2, 1.0 / 3.0]), (2, [-0.0, std.f64.MAX]), (3, [0.05, 0.7])] {
+        let (mask, worn) = realm.shared.hand.packed(weapon, SUMS, [critical[0], critical[1]])
+        assert (try realm.outfit.working(mask, worn)).is_err()
+        let g = realm.carry.sure((try realm.shared.hand.awarded(mask, worn)).ok())
+        assert realm.carry.same([g.attack, g.ranged_power, g.magic_power, g.accuracy, g.armour, g.magic_defence, g.health, g.dodge], SUMS)
+        let each: [f64; 2] = [g.crit_chance, g.crit_damage]
+        assert realm.carry.same([{
+            let n = each[0]
+            n.to_bits()
+        }, {
+            let n = each[1]
+            n.to_bits()
+        }], [critical[0].to_bits(), critical[1].to_bits()])
+    }
+}
+
+test "the sums of every piece fight like its number" {
+    let form = realm.styles.Form { ranged: 100, magic: 100, broken: 0 }
+    for kind in 5..=realm.wardrobe.data.COUNT {
+        let piece = realm.carry.sure(realm.wardrobe.data.piece(kind))
+        let worn: [u32; 12] = [0; 12]
+        // A crafted piece without bonuses has a code of its own in the forge.
+        let found: Option<realm.outfit.Stats> = for code in [kind, 0xFF00 + kind] {
+            worn[realm.wardrobe.data.slot(kind).to_u64() - 1] = code
+            if (try realm.outfit.awarded(0, worn)).ok() is .Some(hit) { break .Some(hit) }
+        } else { .None }
+        let g = realm.carry.sure(found)
+        let weapon: u32 = match piece.skill {
+            "melee" => 0
+            "ranged" => 1
+            "magic" => 2
+            _ => 3
+        }
+        let (mask, sums) = realm.shared.hand.packed(
+            weapon,
+            [g.attack, g.ranged_power, g.magic_power, g.accuracy, g.armour, g.magic_defence, g.health, g.dodge],
+            [g.crit_chance, g.crit_damage],
+        )
+        for room in [false, true] {
+            let each: [(u32, [u32; 12]); 2] = [(0, worn), (mask, sums)]
+            let list: [([u32; 13], [u64; 2]); 2] = [{
+                let mask = each[0].0
+                let worn = each[0].1
+                let p = realm.carry.sure((try realm.shared.hand.rewarded(realm.attributes.starter(), 50, 100, mask, worn, form, room)).ok())
+                let all_of: [f64; 2] = [p.crit_chance, p.crit_damage]
+                ([
+                    p.skill, p.hp, p.cap, p.attack, p.accuracy, p.defence, p.magic_defence, p.dodge, p.evasion, p.low,
+                    p.high, p.speed, p.magical,
+                ], [{
+                    let n = all_of[0]
+                    n.to_bits()
+                }, {
+                    let n = all_of[1]
+                    n.to_bits()
+                }])
+            }, {
+                let mask = each[1].0
+                let worn = each[1].1
+                let p = realm.carry.sure((try realm.shared.hand.rewarded(realm.attributes.starter(), 50, 100, mask, worn, form, room)).ok())
+                let each2: [f64; 2] = [p.crit_chance, p.crit_damage]
+                ([
+                    p.skill, p.hp, p.cap, p.attack, p.accuracy, p.defence, p.magic_defence, p.dodge, p.evasion, p.low,
+                    p.high, p.speed, p.magical,
+                ], [{
+                    let n = each2[0]
+                    n.to_bits()
+                }, {
+                    let n = each2[1]
+                    n.to_bits()
+                }])
+            }]
+            let rule = list[0]
+            let ours = list[1]
+            assert rule == ours
+        }
+    }
+}
+
+test "sums above every piece of the catalogue fight with the real skill" {
+    let s = realm.attributes.starter()
+    let form = realm.styles.Form { ranged: 40, magic: 50, broken: 0 }
+    for (weapon, style) in [(0u32, 0u32), (1, 1), (2, 2)] {
+        let each: [f64; 2] = [0.3, 0.2]
+        let (mask, worn) = realm.shared.hand.packed(weapon, SUMS, [each[0], each[1]])
+        let cap = 100 + 5 * s.vitality + 138
+        assert realm.shared.hand.rewarded_maximum(s, mask, worn) == cap
+        for room in [false, true] {
+            assert (try realm.shared.hand.chosen(10, form, mask, worn, room)) == .Ok(style)
+            let p = realm.carry.sure((try realm.shared.hand.rewarded(s, 50, 10, mask, worn, form, room)).ok())
+            let attack = [10u32 + 10 + s.strength, 40 + 50 + s.dexterity, 50 + 120 + s.intelligence][style.to_u64()]
+            assert (p.skill, p.attack, p.low, p.high) == (style, attack, 1 + attack / 5, 5 + attack / 2)
+            assert p.hp == 50 && p.cap == cap && p.defence == 300 && p.magic_defence == 20 && p.dodge == 7
+            assert (real(p.crit_chance), real(p.crit_damage)) == (0.3, 0.2)
+        }
+    }
+}
+
+test "an empty hand takes the best skill but melee in a room" {
+    let (mask, worn) = realm.shared.hand.packed(3, [0; 8], [0.0; 2])
+    let form = realm.styles.Form { ranged: 40, magic: 50, broken: 0 }
+    let each: [bool; 2] = [false, true]
+    assert realm.carry.same([{
+        let room = each[0]
+        try realm.shared.hand.chosen(10, form, mask, worn, room)
+    }, {
+        let room = each[1]
+        try realm.shared.hand.chosen(10, form, mask, worn, room)
+    }], [.Ok(2), .Ok(0)])
+    let all_of: [bool; 2] = [false, true]
+    assert realm.carry.same([{
+        let room = all_of[0]
+        try realm.styles.chosen(10, form, 0, [0; 12], room)
+    }, {
+        let room = all_of[1]
+        try realm.styles.chosen(10, form, 0, [0; 12], room)
+    }], [.Ok(2), .Ok(0)])
+}
+
+test "numbers of the catalogue and refusals stay" {
+    let s = realm.attributes.starter()
+    let form = realm.styles.Form { ranged: 1, magic: 1, broken: 0 }
+    let hat: [u32; 12] = [0, 136, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let ours = realm.carry.sure((try realm.shared.hand.rewarded(s, 50, 10, 0, hat, form, false)).ok())
+    let rule = realm.carry.sure((try realm.styles.rewarded(s, 50, 10, 0, hat, form, false)).ok())
+    assert (ours.cap, ours.defence) == (rule.cap, rule.defence)
+    assert realm.shared.hand.rewarded_maximum(s, 0, hat) == rule.cap
+    let (mask, worn) = realm.shared.hand.packed(0, SUMS, [0.0; 2])
+    let cap = realm.shared.hand.rewarded_maximum(s, mask, worn)
+    for (hp, melee) in [(0u32, 10u32), (cap + 1, 10), (50, 0), (50, 101)] {
+        assert (try realm.shared.hand.rewarded(s, hp, melee, mask, worn, form, false)).err().map({ move e => e.text }) == .Some("invalid combat stats")
+    }
+    assert (try realm.shared.hand.awarded(20, worn)).is_err()
+}

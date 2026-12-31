@@ -1,0 +1,311 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.api.tests
+
+fn refused(method: realm.api.routes.Method, path: str, sender: realm.api.Sender, body: str) -> Option<str> {
+    let (route, address) = realm.carry.sure(realm.api.routes.find(method, path))
+    let call = realm.api.Call {
+        sender, address: move address, query: .Object([]),
+        body: realm.carry.sure(realm.json.read(realm.carry.bytes(body))),
+    }
+    match error(try realm.api.routes.check(route, call)) {
+        .Some(it) => .Some("${it.status} ${it.code} ${it.message}")
+        .None => .None
+    }
+}
+
+// Also a refusal that the route's part has to give back later.
+fn error(move checked: Result<realm.api.input.Input, realm.api.Refusal>) -> Option<realm.api.Refusal> {
+    match move checked {
+        .Err(it) | .Ok(.Refused(it)) => .Some(move it)
+        .Ok(_) => .None
+    }
+}
+
+test "no route hides another" {
+    assert realm.api.routes.ROUTES.len() == 278
+    for route in realm.api.routes.ROUTES {
+        let path = route.path.replace(":", "")
+        let (found, _) = realm.carry.sure(realm.api.routes.find(route.method, path))
+        assert found.path == route.path
+    }
+    assert realm.api.routes.find(.Get, "/api/v1/nowhere").is_none()
+    assert realm.api.routes.find(.Get, "/api/v1/zones/").is_none()
+    assert realm.api.routes.find(.Post, "/api/v1/guild//requests/r/accept").is_none()
+    assert realm.api.routes.find(.Post, "/api/v1/guild/g/requests//accept").is_none()
+    assert realm.api.routes.find(.Post, "/api/v1/guild/g/requests/r/other").is_none()
+    let result = try request(.Post, "guild/g/requests/r/reject", "{}", "{}")
+    assert match result { .Ok(.GuildRequest { id, request_id }) if id == "g" && request_id == "r" => true, _ => false }
+}
+
+test "guards come before fields" {
+    let travel = "/api/v1/zones/travel"
+    let refusal = realm.carry.sure(refused(.Post, travel, .Nobody, "{}"))
+    assert refusal == "401 UNAUTHORIZED Missing or invalid authorization header"
+    let refusal = realm.carry.sure(refused(.Post, travel, .Player, "{}"))
+    assert refusal == "400 VALIDATION_ERROR zoneId: Required"
+    let zone = "{\"zoneId\":\"49b2bb4e-0000-4000-8000-000000000002\"}"
+    assert refused(.Post, travel, .Player, zone).is_none()
+}
+
+test "all wrong fields are named in order" {
+    let refusal = refused(.Post, "/api/v1/auth/register", .Nobody, "{\"username\":\"a!\",\"password\":7}")
+    assert realm.carry.sure(move refusal) == "400 VALIDATION_ERROR username: String must contain at least 3 character(s); username: Invalid; email: Required; password: Expected string, received number"
+    let refusal = refused(.Post, "/api/v1/zones/travel", .Player, "[]")
+    assert realm.carry.sure(move refusal) == "400 VALIDATION_ERROR : Expected object, received array"
+}
+
+test "nine routes look at the state before they refuse the fields" {
+    let marked: Vec<str> = [route.path.clone() for route in realm.api.routes.ROUTES if route.state_first]
+    assert realm.carry.same(marked, [
+        "/api/v1/boss/:id", "/api/v1/boss/:id/signup", "/api/v1/combat/start", "/api/v1/expedition/history",
+        "/api/v1/exploration/start", "/api/v1/guild/:id/log", "/api/v1/pvp/challenge", "/api/v1/pvp/scout",
+        "/api/v1/training/fight",
+    ])
+    // Their part gets the refusal, but a guard still ends the request. All other routes refuse at once.
+    let start = try request(.Post, "exploration/start", "{}", "{}")
+    assert match start { .Ok(.Refused(it)) if it.status == 400 && it.message == "zoneId: Required; turns: Required" => true, _ => false }
+    let (route, address) = realm.carry.sure(realm.api.routes.find(.Post, "/api/v1/exploration/start"))
+    let call = realm.api.Call { sender: .Nobody, address: move address, query: .Null, body: .Null }
+    assert match try realm.api.routes.check(route, call) { .Err(it) if it.status == 401 => true, _ => false }
+    assert (try request(.Post, "zones/travel", "{}", "{}")).is_err()
+}
+
+// zod asks a rule about several fields only if each of them has the right type.
+test "a wrong type silences the rules about several fields" {
+    let id = "49b2bb4e-0000-4000-8000-000000000002"
+    let both = "\"trackingFamilyId\":\"$id\",\"prospectingResourceNodeId\":\"$id\""
+    assert ({
+        let body = "{\"zoneId\":\"$id\",\"turns\":1.5,$both}"
+        realm.carry.sure(refused(.Post, "/api/v1/exploration/start", .Player, body))
+    }) == "400 VALIDATION_ERROR turns: Expected integer, received float; prospectingResourceNodeId: Choose either mob tracking or resource prospecting."
+    assert ({
+        let body = "{\"zoneId\":\"$id\",\"turns\":\"1\",$both}"
+        realm.carry.sure(refused(.Post, "/api/v1/exploration/start", .Player, body))
+    }) == "400 VALIDATION_ERROR turns: Expected number, received string"
+}
+
+test "addresses of mail" {
+    for text in ["a@b.cd", "A.b+c'd-e_f@x-y.example.com", "+@a.bc", "a-@0.zz"] { assert realm.api.text.is_email(text) }
+    for text in [
+        "", "a", "a@b", "@b.cd", "a@b.c", ".a@b.cd", "a.@b.cd", "a..b@c.de", "a@.cd", "a@-b.cd", "a@b..cd",
+        "a b@c.de", "a@b.c1", "a@b@c.de", "é@b.cd",
+    ] { assert !realm.api.text.is_email(text) }
+}
+
+test "moments" {
+    for text in ["2026-06-17T12:00:00.000Z", "2024-02-29T23:59Z", "2000-02-29T00:00:00Z"] { assert realm.api.text.is_date_time(text) }
+    for text in [
+        "2026-06-17", "2026-02-29T12:00:00Z", "1900-02-29T12:00:00Z", "2026-13-01T00:00:00Z",
+        "2026-06-17T24:00:00Z", "2026-06-17T12:00:00", "2026-06-17T12:00:00.Z", "2026-06-17T12:00.5Z",
+    ] { assert !realm.api.text.is_date_time(text) }
+}
+
+fn request(
+    method: realm.api.routes.Method, suffix: str, query: str, body: str,
+) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let path = "/api/v1/$suffix"
+    let (route, address) = realm.carry.sure(realm.api.routes.find(method, path))
+    let query = realm.carry.sure(realm.json.read(realm.carry.bytes(query)))
+    let body = realm.carry.sure(realm.json.read(realm.carry.bytes(body)))
+    realm.api.routes.check(
+        route,
+        realm.api.Call { sender: .Admin, address: move address, query: move query, body: move body },
+    )?
+}
+
+fn invalid(method: realm.api.routes.Method, path: str, query: str, body: str, message: str) {
+    let error = realm.carry.sure(realm.api.tests.error(try request(method, path, query, body)))
+    assert error.status == 400
+    assert error.code == "VALIDATION_ERROR"
+    assert error.message == message
+}
+
+test "optional bodies still check the supplied fields" {
+    invalid(
+        .Put, "achievements/title", "{}", "{\"achievementId\":1}",
+        "achievementId: Expected string, received number",
+    )
+    let title = try request(.Put, "achievements/title", "{}", "{\"achievementId\":null}")
+    assert title is .Ok(.Title { achievement_id: .Some(.None) })
+    assert (try request(.Put, "achievements/title", "{}", "{}")) is .Ok(.Title { achievement_id: .None })
+    invalid(.Post, "combat/sites/abandon", "{}", "{\"zoneId\":null}", "zoneId: Expected string, received null")
+    invalid(
+        .Post, "pvp/notifications/read", "{}", "{\"matchIds\":[\"x\",3]}",
+        "matchIds.0: Invalid uuid; matchIds.1: Expected string, received number",
+    )
+    invalid(.Post, "pvp/notifications/scouts/read", "{}", "{\"ids\":{}}", "ids: Expected array, received object")
+    invalid(.Post, "vex/exchanges/basic/purchase", "{}", "{\"targetItemId\":\"x\"}", "targetItemId: Invalid uuid")
+    let logout = try request(.Post, "auth/logout", "{}", "{\"refreshToken\":9}")
+    assert logout is .Ok(.Logout { refresh_token: .None })
+}
+
+test "pagination and filter order" {
+    for path in ["boss/history", "expedition/history", "pvp/history"] {
+        invalid(
+            .Get, path, "{\"page\":\" \",\"pageSize\":\"51\"}", "{}",
+            "page: Number must be greater than or equal to 1; pageSize: Number must be less than or equal to 50",
+        )
+        let result = try request(.Get, path, "{\"page\":\"0x10\"}", "{}")
+        assert match result { .Ok(.Pagination { page, page_size }) if page == 16.0 && page_size == 10.0 => true, _ => false }
+    }
+    for path in ["friends/mail/inbox", "friends/mail/sent", "guild/search", "guild/g/log"] {
+        invalid(.Get, path, "{\"page\":\"bad\"}", "{}", "page: Expected number, received nan")
+    }
+    invalid(
+        .Get, "combat/logs", "{\"page\":\"1.2\",\"zoneId\":\"x\",\"search\":\"  \"}", "{}",
+        "page: Expected integer, received float; zoneId: Invalid uuid; search: String must contain at least 1 character(s)",
+    )
+    invalid(
+        .Get, "gathering/nodes", "{\"resourceType\":\"-\",\"skillRequired\":\"melee\",\"pageSize\":\"-2\"}",
+        "{}",
+        "resourceType: Invalid; skillRequired: Invalid gathering skill; pageSize: Number must be greater than or equal to 1",
+    )
+    let nodes = try request(.Get, "gathering/nodes", "{\"skillRequired\":\" MINING \",\"resourceType\":\" Ore \"}", "{}")
+    assert match nodes { .Ok(.Nodes { resource_type: .Some(a), skill_required: .Some(b), .. }) if a == "ore" && b == "mining" => true, _ => false }
+}
+
+test "analytics periods and nested records" {
+    invalid(
+        .Get, "admin/analytics/balance", "{\"period\":\"6h\"}", "{}",
+        "period: Invalid enum value. Expected '1h' | '24h' | '7d' | '30d', received '6h'",
+    )
+    for path in ["admin/analytics/latency", "admin/analytics/latency/actions"] {
+        invalid(
+            .Get, path, "{\"period\":false}", "{}",
+            "period: Expected '1h' | '6h' | '24h' | '7d' | '30d', received boolean",
+        )
+    }
+    invalid(
+        .Post, "admin/player/attributes", "{}",
+        "{\"attributePoints\":-1,\"attributes\":{\"bad\":null,\"luck\":-1}}",
+        "attributePoints: Number must be greater than or equal to 0; attributes.bad: Invalid enum value. Expected 'vitality' | 'strength' | 'dexterity' | 'intelligence' | 'luck' | 'evasion', received 'bad'; attributes.bad: Expected number, received null; attributes.luck: Number must be greater than or equal to 0",
+    )
+    invalid(
+        .Post, "admin/seasons", "{}",
+        "{\"name\":\"S\",\"startsAt\":\"2024-02-29T00:00Z\",\"endsAt\":\"2025-02-29T00:00Z\",\n        \"constantOverrides\":{\"game\":{\"cap\":false}},\"features\":[false]}",
+        "endsAt: Invalid datetime; constantOverrides.game.cap: Expected number, received boolean; features.0: Expected string, received boolean",
+    )
+}
+
+test "permissive filters and unconstrained addresses" {
+    for path in ["admin/mob-families", "admin/resource-nodes"] {
+        let result = try request(.Get, path, "{\"zoneId\":[\"x\",\"y\"]}", "{}")
+        assert result is .Ok(.ZoneFilter { zone_id: .None })
+    }
+    let result = try request(.Get, "admin/items/templates", "{\"search\":\" x \",\"type\":false}", "{}")
+    assert match result { .Ok(.ItemFilter { search: .Some(s), kind: .None }) if s == " x " => true, _ => false }
+    let result = try request(.Get, "leaderboard/crowns", "{\"around_me\":\"true\",\"limit\":\"+1\"}", "{}")
+    assert result is .Ok(.Crowns { around_me: true, limit: .None })
+    for path in ["guild/g/requests/r/accept", "guild/g/requests/r/reject"] {
+        let result = try request(.Post, path, "{}", "{}")
+        assert match result { .Ok(.GuildRequest { id, request_id }) if id == "g" && request_id == "r" => true, _ => false }
+    }
+    // Some groups use text IDs. Exercise every path-only operation with a non-UUID.
+    let accepted: i32 = 0
+    for route in realm.api.routes.ROUTES {
+        if !route.path.contains(":id") { continue }
+        let path = route.path.replace(":id", "opaque")
+        let (found, address) = realm.carry.sure(realm.api.routes.find(route.method, path))
+        assert found.path == route.path
+        let call = realm.api.Call { sender: .Admin, address: move address, body: .Null, query: .Null }
+        if (try realm.api.routes.check(found, call)) is .Ok(.Id { id }) {
+            assert id == "opaque"
+            accepted += 1
+        }
+    }
+    assert accepted == 28
+}
+
+test "conversions keep the values the rules use" {
+    let id = "00000000-0000-0000-0000-000000000000"
+    for quantity in ["true", "\"0b1\"", "[\" 1 \"]", "1e0"] {
+        let body = "{\"itemId\":\"$id\",\"quantity\":$quantity}"
+        let stack = try request(.Post, "inventory/sell", "{}", body)
+        assert match stack { .Ok(.Stack { quantity: .Some(n), .. }) if n == 1.0 => true, _ => false }
+    }
+    let guild = try request(.Post, "guild", "{}", "{\"name\":\" xyz \",\"tag\":\" ab \",\"extra\":1}")
+    assert match guild { .Ok(.FoundGuild { name, tag, .. }) if name == "xyz" && tag == "AB" => true, _ => false }
+    let body = "{\"name\":\"x\",\"slots\":[{\"actionId\":\"a\",\"sortOrder\":1,\"condition\":{\"type\":\"any_debuff\"},\"thenActionId\":\"b\"}]}"
+    let template = try request(.Post, "templates", "{}", body)
+    assert template is .Ok(.CreateTemplate { slots, .. }) && realm.carry.sure(realm.carry.first(slots).cloned()).condition.is_some()
+    let ticket = try request(.Get, "support/tickets", "{\"status\":\"new, closed,\",\"limit\":\"20\"}", "{}")
+    assert ticket is .Ok(.Tickets { status: .Some(values), .. }) && realm.carry.same(values, ["new", "closed"])
+}
+
+test "mixed source errors keep the first parse and the route envelope" {
+    let signup = realm.carry.sure(error(try request(.Post, "boss/bad/signup", "{}", "[]")))
+    assert signup.status == 500
+    assert signup.code == "BOSS_SIGNUP_FAILED"
+    invalid(.Post, "shop/purchase/x", "{}", "[]", "itemId: Invalid uuid")
+    invalid(.Post, "auth/switch-player", "{}", "{}", "playerId: Invalid input")
+    invalid(.Post, "auth/switch-player", "{}", "{\"playerId\":\"\"}", "playerId: Invalid uuid")
+    invalid(
+        .Patch, "support/tickets/SUP-A", "{}", "{\"unknown\":1}",
+        ": Unrecognized key(s) in object: 'unknown'; : At least one update field is required",
+    )
+    let chat = realm.carry.sure((try request(.Get, "chat/history", "{}", "{}")).err())
+    assert !chat.with_request_id
+    assert chat.message == "Invalid query"
+}
+
+test "multiples require a zero remainder" {
+    for (value, step, expected) in [
+        (100.0f64, 25i32, true), (-0.0, 25, true), (101.0, 25, false), (std.f64.INFINITY, 25, false),
+        (100.0, 0, false),
+    ] {
+        let body: realm.json.Json = .Object([("n", .Number(value))])
+        let fields = realm.api.check.Fields.new(body)
+        let _ = fields.at("n").decimal(mut fields).multiple_of(mut fields, step)
+        assert (try fields.end()).is_ok() == expected
+    }
+}
+
+test "optional object lists preserve order and report each bad item" {
+    assert (try {
+        let body = "{}"
+        request(.Patch, "templates/example", "{}", body)?
+    }) is .Ok(.EditTemplate { slots: .None, .. })
+    let body = "{\"slots\":[{\"actionId\":\"b\",\"sortOrder\":2},{\"actionId\":\"a\",\"sortOrder\":1}]}"
+    assert (try request(.Patch, "templates/example", "{}", body)) is .Ok(.EditTemplate { slots: .Some(slots), .. }) && slots.len() == 2 && realm.carry.sure(realm.carry.first(slots).cloned()).action_id == "b" && realm.carry.sure(realm.carry.last(slots).cloned()).action_id == "a"
+    invalid(.Patch, "templates/example", "{}", "{\"slots\":[]}", "slots: Array must contain at least 1 element(s)")
+    invalid(
+        .Patch, "templates/example", "{}", "{\"slots\":[null,{\"sortOrder\":1}]}",
+        "slots.0: Expected object, received null; slots.1.actionId: Required",
+    )
+}
+
+test "support urls and strict attachments" {
+    for url in ["mailto:a", "data:,x", "ftp://a", "HTTPS://a:443/a b", "http://[::1]", "https://u:p@x/?k=1"] { assert realm.api.text.is_url(url) }
+    for url in ["relative/path", "1:a", "https://", "https://a:65536", "http://[::", "http://x%20y", "https://a b"] { assert !realm.api.text.is_url(url) }
+    invalid(
+        .Post, "support/tickets", "{}",
+        "{\"privacy\":\"private\",\"category\":\"bug\",\"area\":\"other\",\n        \"title\":\"valid\",\"description\":\"description\",\"attachments\":[{\"url\":\"bad\",\"x\":true}],\"other\":1}",
+        "attachments.0.name: Required; attachments.0.url: Invalid url; attachments.0: Unrecognized key(s) in object: 'x'; : Unrecognized key(s) in object: 'other'",
+    )
+}
+
+test "object order and repeated keys" {
+    let valid = try request(.Patch, "support/tickets/SUP-X", "{}", "{\"note\":false,\"note\":\"ok\"}")
+    assert match valid { .Ok(.UpdateTicket { note: .Some(note), .. }) if note == "ok" => true, _ => false }
+    invalid(
+        .Patch, "support/tickets/SUP-X", "{}", "{\"x\":1,\"11\":1,\"2\":1,\"a\":1,\"x\":2,\"note\":\"ok\"}",
+        ": Unrecognized key(s) in object: '2', '11', 'x', 'a'",
+    )
+    let body = "{\"attributes\":{\"luck\":false,\"strength\":1,\"luck\":2}}"
+    let result = try request(.Post, "admin/player/attributes", "{}", body)
+    assert result is .Ok(.Attributes { attributes: .Some(entries), .. }) && realm.carry.same(entries, [("luck", 2.0), ("strength", 1.0)])
+}
+
+test "bot fields and guards" {
+    let path = "/api/v1/discord/link-codes"
+    assert realm.carry.sure(refused(.Post, path, .Player, "{}")) == "401 BOT_UNAUTHORIZED Bot API key missing or invalid"
+    let valid = "{\"discordUserId\":\"12345678901234567\",\"discordGuildId\":\"12345678901234567890\"}"
+    assert refused(.Post, path, .Bot, valid).is_none()
+    assert refused(.Post, path, .Bot, valid.replace("1234", "123")).is_some()
+    assert refused(.Post, path, .Bot, valid.replace("1234", "12345")).is_some()
+    assert refused(.Post, path, .Bot, valid.replace("{", "{\"extra\":1,")).is_some()
+    let ack = "/api/v1/discord/notifications/ack"
+    let both = "{\"deliveredIds\":[\"49b2bb4e-0000-4000-8000-000000000002\"],\"failedIds\":[\"49b2bb4e-0000-4000-8000-000000000002\"]}"
+    assert realm.carry.sure(refused(.Post, ack, .Bot, both)).contains("must not overlap")
+    assert refused(.Post, ack, .Bot, "{\"deliveredIds\":[],\"failedIds\":[]}").is_none()
+}

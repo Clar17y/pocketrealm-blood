@@ -1,0 +1,112 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.online.words.tests
+
+test "methods and head boundaries" {
+    for verb in ["GET", "POST", "HEAD", "PATCH", "DELETE", "PUT", "OPTIONS"] {
+        let text = "$verb /path?x=1 HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\nmore"
+        let end = text.len() - 4
+        for split in 0..end {
+            let r#from: u64 = 0
+            assert realm.carry.sure((try realm.online.words.scan(realm.carry.bytes(text)[..split], mut r#from)).ok()).is_none()
+            let (h, used) = realm.carry.sure(realm.carry.sure((try realm.online.words.scan(realm.carry.bytes(text), mut r#from)).ok()))
+            assert used == end && h.last && h.request.path == "/path" && h.request.query == "x=1"
+        }
+    }
+    let h = realm.carry.sure((try realm.online.words.head(
+        b"PATCH / HTTP/1.1\x0d\x0aHost: a\x0d\x0aContent-Length: 7\x0d\x0acontent-type: application/json; charset=utf-8\x0d\x0aAuthorization: Bearer abc\x0d\x0ax-request-id: 00000000-0000-4000-8000-000000000001",
+    )).ok())
+    assert h.request.method == .Patch && h.length == 7 && h.request.json && !h.last
+    assert h.request.token == .Some("abc") && h.request.id.is_some()
+    let bot = realm.carry.sure((try realm.online.words.head(
+        b"POST / HTTP/1.1\x0d\x0aHost: a\x0d\x0aX-PocketRealm-Bot-Key: abc\x0d\x0aStripe-Signature: t=1\x0d\x0astripe-signature: v1=x",
+    )).ok())
+    assert bot.request.bot_key == .Some("abc") && bot.request.signature == .Some("t=1, v1=x")
+    assert (try realm.online.words.body.Body.new(h, 6)).err().map({ move e => e.code }) == .Some(413)
+    assert realm.carry.sure((try realm.online.words.head(b"GET / HTTP/1.0")).ok()).last
+    assert (try realm.online.words.head(realm.carry.bytes("GET / HTTP/1.1\r\nhost: a\r\nx-title: café"))).is_ok()
+    assert (try realm.online.words.head(b"GET / HTTP/1.1\x0d\x0ahost: a\x0d\x0ax-title: \x7f")).err().map({ move e => e.code }) == .Some(400)
+    assert (try realm.online.words.head(b"BREW / HTTP/1.1\x0d\x0ahost: a")).err().map({ move e => e.code }) == .Some(400)
+    assert (try {
+        let scratch: u64 = 0
+        realm.online.words.scan(Vec.filled<u8>(16384, 'x'), mut scratch)?
+    }).err().map({ move e => e.code }) == .Some(431)
+    let part: str = std.text.repeat("a", 16384)
+    let large = "GET / HTTP/1.1\r\nhost: a\r\nx: $part\r\n\r\n"
+    assert (try {
+        let scratch2: u64 = 0
+        realm.online.words.scan(realm.carry.bytes(large), mut scratch2)?
+    }).err().map({ move e => e.code }) == .Some(431)
+}
+
+test "no ambiguous heads" {
+    for line in [
+        "GET / HTTP/1.1", "GET / HTTP/1.1\nhost: a", "GET / HTTP/1.1\r\nhost : a",
+        "GET /a\tb HTTP/1.1\r\nhost: a", "BREW / HTTP/1.1\r\nhost: a", "GET  / HTTP/1.1\r\nhost: a",
+        "GET / HTTP/2\r\nhost: a", "GET x HTTP/1.1\r\nhost: a",
+    ] { assert (try realm.online.words.head(realm.carry.bytes(line))).is_err() }
+    for extra in [
+        "host: b", "content-length: +1", "transfer-encoding: chunked\r\ncontent-length: 2",
+        "transfer-encoding: gzip, chunked", "transfer-encoding: chunked\r\ntransfer-encoding: chunked",
+        "content-length: 1\r\ncontent-length: 1", " folded: b", "x: bad\r", "x: a\nb: c", "x: \0",
+        "expect: other", "upgrade: websocket",
+        "connection: upgrade\r\nupgrade: websocket\r\nsec-websocket-key: invalid",
+    ] {
+        let text = "GET / HTTP/1.1\r\nhost: a\r\n$extra"
+        assert (try realm.online.words.head(realm.carry.bytes(text))).is_err()
+    }
+}
+
+// A usual setting of proxies sends the word with every request.
+test "upgrade without an offer is nothing" {
+    let text = "POST /a HTTP/1.1\r\nhost: a\r\ncontent-length: 2\r\nconnection: upgrade"
+    let h = realm.carry.sure((try realm.online.words.head(realm.carry.bytes(text))).ok())
+    assert !h.request.upgrade && !h.last && h.length == 2
+    let key = "sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ=="
+    for extra in ["upgrade: websocket", "sec-websocket-version: 13", key.clone()] {
+        assert (try realm.online.words.head(realm.carry.bytes("GET / HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\n$extra"))).is_err()
+    }
+    let offer = "GET / HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\n$key"
+    assert realm.carry.sure((try realm.online.words.head(realm.carry.bytes(offer))).ok()).request.upgrade
+}
+
+test "split at every byte and leave the pipeline" {
+    for (field, wire) in [("Content-Length: 5", "hello"), ("Transfer-Encoding: chunked", "2;x=a\r\nhe\r\n3\r\nllo\r\n0\r\nX: y\r\n\r\n")] {
+        let h = realm.carry.sure((try realm.online.words.head(realm.carry.bytes("POST / HTTP/1.1\r\nhost: a\r\n$field"))).ok())
+        for split in 0..=wire.len() {
+            let body = realm.carry.sure((try realm.online.words.body.Body.new(h, 5)).ok())
+            let out: Vec<u8> = []
+            let text = "${wire}GET / HTTP/1.1"
+            assert (try body.feed(realm.carry.bytes(text)[..split], mut out)) == .Ok((split, split == wire.len()))
+            assert (try body.feed(realm.carry.bytes(text)[split..], mut out)) == .Ok((wire.len() - split, true))
+            assert realm.carry.same(out, b"hello")
+        }
+    }
+}
+
+test "malicious chunks" {
+    let h = realm.carry.sure((try realm.online.words.head(b"POST / HTTP/1.1\x0d\x0ahost: a\x0d\x0atransfer-encoding: chunked")).ok())
+    for bad in [
+        "-1\r\n", "+1\r\n", "0x1\r\n", "ffffffffffffffffffff\r\n", "6\r\n", "5\r\nhello\r\n1\r\n", "1\nx\r\n",
+        "1\r\nx!!", "0\r\ncontent-length: 1\r\n\r\n", "0\r\n bad: x\r\n\r\n", "1;bad\rx\r\n",
+    ] {
+        let body = realm.carry.sure((try realm.online.words.body.Body.new(h, 5)).ok())
+        assert (try {
+            let scratch: Vec<u8> = []
+            body.feed(realm.carry.bytes(bad), mut scratch)?
+        }).is_err()
+    }
+}
+
+test "strict json before routing" {
+    for good in [" {\"a\":[null,true,false,-1.01e+20,\"\\ud83c\\udf0d\"],\"b\":{}} ", "[]", "[0,-0,0e0]", "[\"\\t\\n\\\"\"]"] { assert realm.online.words.json.valid_json(realm.carry.bytes(good)) }
+    for bad in [
+        "null", "1", " ", "[1.]", "[01]", "[+1]", "[-]", "[0x10]", "[1e]", "[]x", "[[]", "[1,]", "{,}", "{1:2}",
+        "{\"a\" 3}", "[\"\\u-000\"]", "[\"\\ud800\"]", "[\"\\udfff\"]", "[\"\\x\"]", "[\"\n\"]",
+    ] { assert !realm.online.words.json.valid_json(realm.carry.bytes(bad)) }
+    for depth in [32u64, 33] {
+        let part: str = std.text.repeat("[", depth)
+        let piece: str = std.text.repeat("]", depth)
+        let text = "$part$piece"
+        assert realm.online.words.json.valid_json(realm.carry.bytes(text)) == (depth == 32)
+    }
+}

@@ -1,0 +1,237 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.outfit.tests
+
+fn item(kind: u32) -> realm.outfit.Item {
+    realm.outfit.Item {
+        kind, rarity: 1, working: realm.carry.sure(realm.wardrobe.data.piece(kind)).durability > 0,
+        bonus: realm.outfit.no_bonus(),
+    }
+}
+
+fn whole(s: realm.outfit.Stats) -> [u32; 10] {
+    [
+        s.attack, s.ranged_power, s.magic_power, s.accuracy, s.armour, s.magic_defence, s.health, s.dodge,
+        s.luck, s.inventory_slots,
+    ]
+}
+
+fn zero(s: realm.outfit.Stats) {
+    assert realm.carry.same(whole(s), [0; 10])
+    assert (s.crit_chance.to_bits(), s.crit_damage.to_bits()) == (0, 0)
+}
+
+test "thresholds and first failure for every template" {
+    let names: [str; 13] = [
+        "", "main_hand", "off_hand", "head", "chest", "legs", "boots", "gloves", "belt", "ring", "neck",
+        "charm", "backpack",
+    ]
+    let seen: [bool; 12] = [false; 12]
+    for kind in 1..=realm.wardrobe.data.COUNT {
+        let p = realm.carry.sure(realm.wardrobe.data.piece(kind))
+        let slot = realm.wardrobe.data.slot(kind)
+        assert names[slot.to_u64()] == p.slot
+        seen[(slot - 1).to_u64()] = true
+        assert (try realm.outfit.eligible(
+            kind, slot,
+            {
+                let required = p.required
+                let other: u32 = 1
+                realm.outfit.Levels {
+                    character: if p.skill == "" { required } else { other },
+                    melee: if p.skill == "melee" { required } else { other },
+                    ranged: if p.skill == "ranged" { required } else { other },
+                    magic: if p.skill == "magic" { required } else { other },
+                }
+            },
+            true, 1,
+        )) == .Ok(())
+        let low: realm.outfit.Levels = {
+            let required: u32 = 1
+            let other: u32 = 1
+            realm.outfit.Levels {
+                character: if p.skill == "" { required } else { other },
+                melee: if p.skill == "melee" { required } else { other },
+                ranged: if p.skill == "ranged" { required } else { other },
+                magic: if p.skill == "magic" { required } else { other },
+            }
+        }
+        let wrong = slot % 12 + 1
+        assert (try realm.outfit.eligible(kind, wrong, low, false, 2)) == .Err(realm.carry.Why { text: "NOT_FOUND" })
+        assert (try realm.outfit.eligible(kind, wrong, low, true, 2)) == .Err(realm.carry.Why { text: "INVALID_SLOT" })
+        assert (try realm.outfit.eligible(kind, slot, low, true, 2)) == .Err(realm.carry.Why { text: "INVALID_STACK" })
+        if p.required > 1 {
+            assert (try realm.outfit.eligible(
+                kind, slot,
+                {
+                    let required = p.required - 1
+                    let other: u32 = 100
+                    realm.outfit.Levels {
+                        character: if p.skill == "" { required } else { other },
+                        melee: if p.skill == "melee" { required } else { other },
+                        ranged: if p.skill == "ranged" { required } else { other },
+                        magic: if p.skill == "magic" { required } else { other },
+                    }
+                },
+                true, 1,
+            )) == .Err(realm.carry.Why { text: "INSUFFICIENT_LEVEL" })
+        }
+    }
+    assert realm.carry.same(seen, [true; 12])
+}
+
+test "pristine and broken catalog" {
+    for kind in 1..=realm.wardrobe.data.COUNT {
+        let p = realm.carry.sure(realm.wardrobe.data.piece(kind))
+        let index = (realm.wardrobe.data.slot(kind) - 1).to_u64()
+        let slots = realm.outfit.empty()
+        let gear = item(kind)
+        slots[index] = .Some(gear)
+        let (s, _) = realm.carry.sure((try realm.outfit.loadout(slots, false, 0)).ok())
+        if gear.working {
+            let fields: [u32; 10] = [
+                p.attack, p.ranged_power, p.magic_power, p.accuracy, p.armour, p.magic_defence, p.health, p.dodge,
+                p.luck, realm.wardrobe.data.inventory_slots(kind),
+            ]
+            assert realm.carry.same(whole(s), fields)
+            for field in fields { assert field <= std.u32.MAX / 12 - 50 }
+            assert s.crit_chance.to_bits() == (realm.outfit.fp(p.crit_chance_percent) / realm.outfit.fp(100)).to_bits()
+            assert s.crit_damage.to_bits() == (realm.outfit.fp(p.crit_damage_percent) / realm.outfit.fp(100)).to_bits()
+        } else { zero(s) }
+        gear.working = false
+        gear.bonus = realm.outfit.Bonus {
+            attack: 50, ranged_power: 50, magic_power: 50, accuracy: 50, armour: 50, magic_defence: 50, health: 50,
+            dodge: 50, luck: 50, crit_chance_percent: 50, crit_damage_percent: 50, inventory_slots: 8,
+        }
+        slots[index] = .Some(gear)
+        zero(realm.carry.sure((try realm.outfit.loadout(slots, false, 0)).ok()).0)
+    }
+}
+
+test "full loadout in slot then source order" {
+    let slots = realm.outfit.empty()
+    for kind in [148u32, 138, 55, 56, 63, 3, 1, 2, 133, 134, 135, 143] {
+        let gear = item(kind)
+        gear.rarity = 5
+        if kind == 148 {
+            gear.bonus = realm.outfit.Bonus {
+                attack: 1, ranged_power: 2, magic_power: 3, accuracy: 4, armour: 5, magic_defence: 6, health: 7,
+                dodge: 8, luck: 9, crit_chance_percent: 1, crit_damage_percent: 1, inventory_slots: 8,
+            }
+        } else if kind == 133 {
+            gear.bonus.crit_chance_percent = 2
+            gear.bonus.crit_damage_percent = 4
+        } else if kind == 135 {
+            gear.bonus.crit_chance_percent = 4
+            gear.bonus.crit_damage_percent = 9
+        }
+        slots[(realm.wardrobe.data.slot(kind) - 1).to_u64()] = .Some(gear)
+    }
+    let (s, c) = realm.carry.sure((try realm.outfit.loadout(slots, false, 72)).ok())
+    assert realm.carry.same(whole(s), [15, 2, 3, 26, 28, 14, 40, 16, 28, 8])
+    // (.05 + .01) + .04 + .02 + .03 + .04 and .01 + .10 + .04 + .10 + .09.
+    // Adding per-item subtotals instead gives the bits for .19 and .34.
+    assert s.crit_chance.to_bits() == 4596013491724138579
+    assert s.crit_damage.to_bits() == 4599796515411129794
+    assert (c.slots, c.available, c.blocked) == (72, 0, 0)
+}
+
+test "capacity ignores wear and non belt instance slots" {
+    let slots = realm.outfit.empty()
+    let (s, c) = realm.carry.sure((try realm.outfit.loadout(slots, false, 23)).ok())
+    zero(s)
+    assert (c.backpack, c.slots, c.available, c.blocked) == (0, 24, 1, 0)
+    let belt = item(2)
+    belt.bonus.inventory_slots = 6
+    belt.working = false
+    slots[7] = .Some(belt)
+    for tier in 1u32..=5 {
+        for rarity in 1u32..=5 {
+            let pack = item(138 + tier)
+            pack.rarity = rarity
+            pack.bonus.inventory_slots = 8
+            slots[11] = .Some(pack)
+            for champion in [false, true] {
+                let bag = 8 * tier + 2 * (rarity - 1)
+                let limit = 24 + bag + 6 + (if champion { 8 } else { 0 })
+                let (s, c) = realm.carry.sure((try realm.outfit.loadout(slots, champion, limit + 1)).ok())
+                zero(s)
+                assert (c.backpack, c.slots, c.available, c.blocked) == (bag, limit, 0, 1)
+            }
+        }
+    }
+    slots[11] = .None
+    belt.working = true
+    slots[7] = .Some(belt)
+    let (s, c) = realm.carry.sure((try realm.outfit.loadout(slots, true, 0)).ok())
+    assert (s.health, s.dodge, s.inventory_slots, c.slots) == (3, 2, 6, 38)
+}
+
+test "reject bad identity position and instance fields" {
+    let levels = realm.outfit.Levels { character: 1, melee: 1, ranged: 1, magic: 1 }
+    for kind in [0u32, realm.wardrobe.data.COUNT + 1, std.u32.MAX] {
+        assert (try realm.outfit.eligible(kind, 1, levels, true, 1)) == .Err(realm.carry.Why { text: "NOT_FOUND" })
+    }
+    assert (try realm.outfit.eligible(37, 0, levels, true, 1)) == .Err(realm.carry.Why { text: "INVALID_SLOT" })
+    assert (try realm.outfit.eligible(37, 1, realm.outfit.Levels { magic: 101, ..levels }, true, 1)) == .Err(realm.carry.Why { text: "INVALID_LEVEL" })
+    let slots = realm.outfit.empty()
+    slots[0] = .Some(item(37))
+    slots[1] = slots[0]
+    assert (try realm.outfit.loadout(slots, false, 0)).is_err()
+    slots[1] = .None
+    for bad in [
+        realm.outfit.Item { kind: 0, ..item(37) }, realm.outfit.Item { rarity: 0, ..item(37) },
+        realm.outfit.Item { rarity: 6, ..item(37) },
+        realm.outfit.Item { bonus: realm.outfit.Bonus { health: 51, ..realm.outfit.no_bonus() }, ..item(37) },
+        realm.outfit.Item { bonus: realm.outfit.Bonus { inventory_slots: 9, ..realm.outfit.no_bonus() }, ..item(37) },
+    ] {
+        slots[0] = .Some(bad)
+        assert (try realm.outfit.loadout(slots, false, 0)).is_err()
+    }
+    slots[0] = .None
+    slots[11] = .Some(realm.outfit.Item { working: true, ..item(139) })
+    assert (try realm.outfit.loadout(slots, false, 0)).is_err()
+}
+
+test "add repeated critical picks per item before combining slots" {
+    let worn: [u32; 12] = [0; 12]
+    worn[0] = 0xa5a4_a300 | 29
+    // Sabre, +3%, +4%, +5% chance.
+    worn[6] = 0xbbbb_bb00 | 1
+    // Gloves, +20% damage three times.
+    worn[8] = 0xbab9_b100 | 133
+    // Ring, +10%, +18%, +19% damage.
+    let g = realm.carry.sure((try realm.outfit.equipped(0, worn)).ok())
+    // .03 + (.03 + .04 + .05) + .04
+    assert g.crit_chance.to_bits() == 0x3fc8_51eb_851e_b853
+    // (.20 + .20 + .20) + .10 + (.10 + .18 + .19)
+    assert g.crit_damage.to_bits() == 0x3ff2_b851_eb85_1eb9
+    assert (g.attack, g.luck, g.accuracy) == (26, 7, 5)
+}
+
+test "slot bonuses and backpack do not confuse capacity with combat" {
+    let worn: [u32; 12] = [0; 12]
+    worn[1] = 136
+    worn[3] = 0x9494_9400 | 116
+    worn[5] = 0x6181_4100 | 3
+    worn[7] = 0xc1c1_c100 | 2
+    worn[9] = 0x7181_5100 | 122
+    worn[11] = 0x8181_8100 | 143
+    assert realm.carry.same(whole(realm.carry.sure((try realm.outfit.equipped(0, worn)).ok())), [0, 0, 0, 8, 9, 27, 13, 8, 3, 3])
+    worn[11] = 0xcccc_cc00 | 143
+    assert realm.carry.sure((try realm.outfit.equipped(0, worn)).ok()).inventory_slots == 3
+    assert (try realm.outfit.equipped(2, worn)).is_err()
+    assert realm.outfit.expanded_maximum(realm.attributes.starter(), 4, worn) == 0
+    assert realm.outfit.expanded_health(104, 137) == 757
+}
+
+test "malformed or misplaced codes are not plain templates" {
+    for code in [
+        0xff00u32 | 41, 0xff00 | 55, 0x5100 | 37, 0x1200 | 37, 0x00a3_0000 | 37, 0x00ff_ff00 | 37, 0xa600 | 37,
+        std.u32.MAX,
+    ] {
+        let worn: [u32; 12] = [0; 12]
+        worn[0] = code
+        assert (try realm.outfit.equipped(0, worn)).is_err()
+        assert realm.outfit.expanded_maximum(realm.attributes.starter(), 0, worn) == 0
+    }
+}

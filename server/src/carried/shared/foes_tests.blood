@@ -1,0 +1,235 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.foes.tests
+
+test "journey journal" {
+    let seed = realm.wilds.next(0x79a34c3f)
+    let prefix = realm.prefixes.roll(realm.wilds.draw(seed))
+    let worn: [u32; 12] = [0; 12]
+    worn[1] = 136
+    let stats = realm.carry.sure((try realm.shared.growth.normalize(.Object([]))).ok())
+    let mouse = realm.carry.sure(realm.roster.data.mob(1))
+    let battle = realm.carry.sure((try realm.shared.hand.tactics.hunt_detail(
+        stats, 84, 91, 53, 1, 0, worn, realm.styles.PLAIN, mouse, prefix, 0, 0, seed,
+        [realm.rotations.plain(0)], realm.talents.EMPTY, [0; 17], realm.shared.hand.tactics.alone(), true,
+    )).ok())
+    assert prefix == 6
+    assert (battle.hp_cap, battle.fight.hp, battle.fight.maximum) == (104, 68, 9)
+    let log = realm.carry.sure((try realm.shared.foes.journal.render(battle, "FirstTraveller", "Ferocious Field Mouse", [])).ok())
+    assert log.len() == 24
+    let first = realm.carry.sure(realm.carry.first(log).cloned())
+    assert realm.carry.sure((try realm.shared.foes.text(first, "message")).ok()) == "Ferocious Field Mouse uses Normal Attack but misses FirstTraveller!"
+    assert match first.get("hitRollValue") { .Some(.Number(n)) if n == 0.9210519730113447 => true, _ => false }
+    assert first.get("manaAfter") is .Some(.Null)
+    assert realm.carry.sure(log.get_view(2).cloned()).get("actionName").is_none()
+    assert realm.carry.sure((try realm.shared.foes.text(realm.carry.sure(realm.carry.last(log).cloned()), "message")).ok()) == "Ferocious Field Mouse falls defeated!"
+}
+
+test "a stored amount gives the kind of a potion" {
+    // The bag of a world seeded before 21 June 2026, then the potions of today.
+    let old: [(str, f64, u32); 3] = [("Minor Stamina Potion", 30.0, 15), ("Stamina Potion", 60.0, 16), ("Greater Stamina Potion", 100.0, 10)]
+    let new: [(str, f64, u32); 3] = [("Minor Stamina Potion", 75.0, 1), ("Stamina Potion", 100.0, 10), ("Greater Stamina Potion", 150.0, 11)]
+    for bag in [old.clone(), new.clone()] {
+        let items: Vec<realm.json.Json> = []
+        for (name, amount, _) in bag {
+            items.push({
+                let kind = "stamina"
+                .Object([
+                    ("templateId", .Text(std.text.ascii_lower_str(name))), ("name", .Text(name.clone())),
+                    ("healAmount", .Number(amount)), ("potionType", .Text(kind.clone())),
+                ])
+            })
+        }
+        items.push({
+            let name = "Stamina Potion"
+            let kind = "stamina"
+            let amount = bag[1].1
+            .Object([
+                ("templateId", .Text(std.text.ascii_lower_str(name))), ("name", .Text(name.clone())),
+                ("healAmount", .Number(amount)), ("potionType", .Text(kind.clone())),
+            ])
+        })
+        let (stock, bottles) = realm.carry.sure((try realm.shared.foes.stock(items)).ok())
+        let sum: u32 = 0
+        for x in stock { sum += x }
+        assert sum == 4
+        for i in 0..bag.len() {
+            let name = bag[i].0
+            let amount = bag[i].1
+            let index = bag[i].2
+            assert stock[index.to_u64()] == (if i == 1 { 2 } else { 1 })
+            assert realm.shared.hand.tactics.data.potion(index) == (7, amount.to_u32(), 0)
+            let found: Option<view realm.shared.foes.Bottle> = for b in bottles { if b.index == index { break .Some(b) } } else { .None }
+            let kept = realm.carry.sure(found.cloned())
+            assert kept.name == name && kept.id == std.text.ascii_lower_str(name)
+        }
+    }
+    let odd: realm.json.Json = {
+        let name = "Stamina Potion"
+        let kind = "stamina"
+        let amount: f64 = 61.0
+        .Object([
+            ("templateId", .Text(std.text.ascii_lower_str(name))), ("name", .Text(name.clone())),
+            ("healAmount", .Number(amount)), ("potionType", .Text(kind.clone())),
+        ])
+    }
+    assert realm.carry.sure((try realm.shared.foes.kind(odd)).ok()).is_none() && (try realm.shared.foes.stock([move odd])).is_err()
+    // The sums of these depend on no stored amount.
+    assert realm.carry.sure((try realm.shared.foes.kind({
+        let name = "Cleansing Potion"
+        let kind = "cleanse"
+        let amount: f64 = 0.0
+        .Object([
+            ("templateId", .Text(std.text.ascii_lower_str(name))), ("name", .Text(name.clone())),
+            ("healAmount", .Number(amount)), ("potionType", .Text(kind.clone())),
+        ])
+    })).ok()) == .Some(9)
+}
+
+test "only a potion as the rules have it is known" {
+    let items: Vec<(realm.json.Json, bool)> = [
+        ({
+            let kind = "hp"
+            let amount: f64 = 50.0
+            realm.json.Json.Object([("healAmount", .Number(amount)), ("potionType", .Text(kind.clone()))])
+        }, true),
+        ({
+            let kind = "hp"
+            let amount: f64 = 0.0
+            .Object([("healAmount", .Number(amount)), ("potionType", .Text(kind.clone()))])
+        }, false),
+        ({
+            let kind = "stamina"
+            let amount: f64 = 61.0
+            .Object([("healAmount", .Number(amount)), ("potionType", .Text(kind.clone()))])
+        }, false),
+        ({
+            let kind = "cleanse"
+            let amount: f64 = 0.0
+            .Object([("healAmount", .Number(amount)), ("potionType", .Text(kind.clone()))])
+        }, true),
+        ({
+            let kind = "cleanse"
+            let value: f64 = 1.0
+            .Object([("healAmount", .Number(0.0)), ("potionType", .Text(kind.clone())), ("buffValue", .Number(value))])
+        }, true),
+        ({
+            let kind = "cleanse"
+            let value: f64 = 0.0
+            .Object([("healAmount", .Number(0.0)), ("potionType", .Text(kind.clone())), ("buffValue", .Number(value))])
+        }, false),
+        ({
+            let kind = "cleanse"
+            let value: f64 = 2.0
+            .Object([("healAmount", .Number(0.0)), ("potionType", .Text(kind.clone())), ("buffValue", .Number(value))])
+        }, false),
+        ({
+            let kind = "buff_defence"
+            let value: f64 = 15.0
+            let rounds: f64 = 5.0
+            .Object([
+                ("healAmount", .Number(0.0)), ("potionType", .Text(kind.clone())), ("buffValue", .Number(value)),
+                ("buffDuration", .Number(rounds)),
+            ])
+        }, true),
+        ({
+            let kind = "buff_defence"
+            let value: f64 = 20.0
+            let rounds: f64 = 5.0
+            .Object([
+                ("healAmount", .Number(0.0)), ("potionType", .Text(kind.clone())), ("buffValue", .Number(value)),
+                ("buffDuration", .Number(rounds)),
+            ])
+        }, false),
+        ({
+            let kind = "buff_defence"
+            let value: f64 = 15.0
+            .Object([("healAmount", .Number(0.0)), ("potionType", .Text(kind.clone())), ("buffValue", .Number(value))])
+        }, true),
+        ({
+            let kind = "buff_attack"
+            let value: f64 = 0.25
+            let rounds: f64 = 5.0
+            .Object([
+                ("healAmount", .Number(0.0)), ("potionType", .Text(kind.clone())), ("buffValue", .Number(value)),
+                ("buffDuration", .Number(rounds)),
+            ])
+        }, true),
+        ({
+            let kind = "buff_attack"
+            let value: f64 = 0.25
+            let rounds: f64 = 4.0
+            .Object([
+                ("healAmount", .Number(0.0)), ("potionType", .Text(kind.clone())), ("buffValue", .Number(value)),
+                ("buffDuration", .Number(rounds)),
+            ])
+        }, false),
+        ({
+            let kind = "buff_attack"
+            let amount: f64 = 0.0
+            .Object([("healAmount", .Number(amount)), ("potionType", .Text(kind.clone()))])
+        }, false),
+    ]
+    for (potion, expected) in move items {
+        assert realm.carry.sure((try realm.shared.foes.known(potion)).ok()) == expected
+    }
+}
+
+test "equal potions go in the order of the bag" {
+    // A season's copy lies between two stacks of the ordinary one.
+    let each: [str; 4] = ["own", "season", "season", "own"]
+    let bag: [realm.json.Json; 4] = [{
+        let id = each[0]
+        {
+            let amount: f64 = 75.0
+            .Object([
+                ("templateId", .Text(id.clone())), ("name", .Text("Potion $id")), ("healAmount", .Number(amount)),
+                ("potionType", .Text("stamina")),
+            ])
+        }
+    }, {
+        let id = each[1]
+        {
+            let amount: f64 = 75.0
+            .Object([
+                ("templateId", .Text(id.clone())), ("name", .Text("Potion $id")), ("healAmount", .Number(amount)),
+                ("potionType", .Text("stamina")),
+            ])
+        }
+    }, {
+        let id = each[2]
+        {
+            let amount: f64 = 75.0
+            .Object([
+                ("templateId", .Text(id.clone())), ("name", .Text("Potion $id")), ("healAmount", .Number(amount)),
+                ("potionType", .Text("stamina")),
+            ])
+        }
+    }, {
+        let id = each[3]
+        {
+            let amount: f64 = 75.0
+            .Object([
+                ("templateId", .Text(id.clone())), ("name", .Text("Potion $id")), ("healAmount", .Number(amount)),
+                ("potionType", .Text("stamina")),
+            ])
+        }
+    }]
+    let (stock, bottles) = realm.carry.sure((try realm.shared.foes.stock(realm.carry.concat([realm.carry.list(bag[..]), [{
+        let id = "strong"
+        let amount: f64 = 150.0
+        .Object([
+            ("templateId", .Text(id.clone())), ("name", .Text("Potion $id")), ("healAmount", .Number(amount)),
+            ("potionType", .Text("stamina")),
+        ])
+    }]]))).ok())
+    assert (stock[1], stock[11]) == (4, 1)
+    let order: Vec<Option<str>> = []
+    for n in 0u32..5 {
+        order.push(match (try realm.shared.foes.dose(bottles, 1, n)).ok() {
+            .Some(b) => .Some(b.name.clone())
+            .None => .None
+        })
+    }
+    assert realm.carry.same(order, [.Some("Potion own"), .Some("Potion season"), .Some("Potion season"), .Some("Potion own"), .None])
+    assert realm.carry.sure((try realm.shared.foes.dose(bottles, 11, 0)).ok()).id == "strong" && (try realm.shared.foes.dose(bottles, 10, 0)).is_err()
+}

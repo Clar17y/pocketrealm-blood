@@ -1,0 +1,70 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.tactics.tests
+
+test "cleanse spares other targets physical damage and weaker magic" {
+    // The direct roster supplies stat debuffs only. Exercise the effect
+    // filter separately with player definitions on both sides.
+    let active: Vec<realm.tactics.Active> = [
+        {
+            let id: u32 = 35
+            let enemy = false
+            let damage: u32 = 0
+            realm.tactics.Active {
+                effect: realm.carry.sure(realm.tactics.data.effect(id)), enemy, damage, left: 2, skill: 0,
+            }
+        },
+        {
+            let id: u32 = 25
+            let enemy = false
+            let damage: u32 = 0
+            realm.tactics.Active {
+                effect: realm.carry.sure(realm.tactics.data.effect(id)), enemy, damage, left: 2, skill: 0,
+            }
+        },
+        {
+            let id: u32 = 35
+            let enemy = true
+            let damage: u32 = 0
+            realm.tactics.Active {
+                effect: realm.carry.sure(realm.tactics.data.effect(id)), enemy, damage, left: 2, skill: 0,
+            }
+        },
+        {
+            let id: u32 = 33
+            let enemy = false
+            let damage: u32 = 5
+            realm.tactics.Active {
+                effect: realm.carry.sure(realm.tactics.data.effect(id)), enemy, damage, left: 2, skill: 0,
+            }
+        },
+        {
+            let id: u32 = 13
+            let enemy = false
+            let damage: u32 = 12
+            realm.tactics.Active {
+                effect: realm.carry.sure(realm.tactics.data.effect(id)), enemy, damage, left: 2, skill: 0,
+            }
+        },
+        {
+            let id: u32 = 30
+            let enemy = false
+            let damage: u32 = 8
+            realm.tactics.Active {
+                effect: realm.carry.sure(realm.tactics.data.effect(id)), enemy, damage, left: 2, skill: 0,
+            }
+        },
+        {
+            let id: u32 = 30
+            let enemy = true
+            let damage: u32 = 9
+            realm.tactics.Active {
+                effect: realm.carry.sure(realm.tactics.data.effect(id)), enemy, damage, left: 2, skill: 0,
+            }
+        },
+    ]
+    let removed: [str; 4] = ["", "", "", ""]
+    realm.tactics.cleanse(mut active, mut removed)
+    assert realm.carry.same(removed, ["Enfeeble", "Suppressed", "Burn", ""])
+    let out: Vec<(str, bool)> = [(a.effect.name.clone(), a.enemy) for a in active]
+    assert realm.carry.same(out, [("Enfeeble", true), ("Death Mark", false), ("Bleed", false), ("Burn", true)])
+}

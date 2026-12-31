@@ -1,0 +1,29 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.app.chat
+
+fn actor() -> realm.jwt.Claims {
+    realm.jwt.Claims { player: "p", account: "a", role: "admin", username: "Name", season: .None, name: .None }
+}
+
+test "a channel rests for one player only" {
+    let rates: Rates = Rates.default()
+    assert rates.admits("a", "world", 0) && rates.admits("a", "zone", 0) && rates.admits("b", "world", 0)
+    assert !rates.admits("a", "zone", 999) && rates.admits("a", "zone", 1000)
+    assert !rates.admits("a", "world", 1999) && rates.admits("a", "world", 2000)
+}
+
+test "a pin needs the role of the database" {
+    provide { std.sys.Random.Live } {
+        let value: realm.json.Json = .Object([("channelId", .Text("guild:g")), ("message", .Text("Hello"))])
+        // The token says that this one is an administrator.
+        let refused = realm.carry.sure(pinned("s", actor(), "chat:unpin", value, false))
+        assert (match refused.to { .Socket(id) if id == "s" => true, _ => false }) && refused.event == "chat:error"
+        assert realm.carry.sure(realm.json.read(realm.carry.bytes(refused.json))) == .Object([("code", .Text("FORBIDDEN")), ("message", .Text("Only admins can unpin messages."))])
+        let done = realm.carry.sure(pinned("s", actor(), "chat:pin", value, true))
+        assert (match done.to { .Room(id) if id == "chat:guild:g" => true, _ => false }) && done.event == "chat:pinned"
+        assert realm.carry.sure(realm.json.read(realm.carry.bytes(done.json))).get("message").cloned() == .Some(.Text("Hello")) && (realm.carry.sure(realm.json.read(realm.carry.bytes(done.json))).get("id") is .Some(id) && id != .Null)
+        let gone = realm.carry.sure(pinned("s", actor(), "chat:unpin", value, true))
+        assert realm.carry.sure(realm.json.read(realm.carry.bytes(gone.json))).get("message").cloned() == .Some(.Null) && realm.carry.sure(realm.json.read(realm.carry.bytes(gone.json))).get("id").cloned() == .Some(.Null)
+        assert pinned("s", actor(), "chat:pin", .Object([("channelId", .Text("world"))]), true).is_none()
+    }
+}

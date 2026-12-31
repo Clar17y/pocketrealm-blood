@@ -1,0 +1,105 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.outfit.vex_tests
+
+const PLAIN: [(u32, u32); 4] = [(0, 0); 4]
+
+fn at(kind: u32) -> u64 { (realm.wardrobe.data.slot(kind) - 1).to_u64() }
+
+// A forged code with the first bonuses that this template can have.
+fn forged(kind: u32, count: u32) -> u32 {
+    let picks = PLAIN
+    for n in 1..=count {
+        picks[(n - 1).to_u64()] = realm.carry.sure(realm.forge.decode(n * 65536 + 0xd000 + kind)).picks[0]
+    }
+    realm.carry.sure(realm.forge.encode(realm.forge.Details { kind, rarity: count + 1, picks }))
+}
+
+fn alone(code: u32) -> [u32; 12] {
+    let worn: [u32; 12] = [0; 12]
+    worn[at(realm.vex.split(code).0 % 256)] = code
+    worn
+}
+
+test "shields give their listed stats in the off hand only" {
+    for (kind, stats) in [(137u32, [10u32, 4, 0, 8]), (138, [14, 5, 8, 12])] {
+        let (s, hand) = realm.carry.sure((try realm.outfit.working(0, alone(kind))).ok())
+        assert ([s.accuracy, s.armour, s.magic_defence, s.health], hand) == (stats, 0)
+        assert s.attack == 0 && s.magic_power == 0 && s.ranged_power == 0 && s.dodge == 0 && s.luck == 0
+        for i in 0u64..12 {
+            let worn: [u32; 12] = [0; 12]
+            worn[i] = kind
+            assert (try realm.outfit.awarded(0, worn)).is_ok() == (i == 1)
+        }
+        // The Forge can add bonuses to a shield like to any other piece.
+        let armour = realm.carry.sure(realm.forge.encode(realm.forge.Details { kind, rarity: 2, picks: [(4, 1), (0, 0), (0, 0), (0, 0)] }))
+        assert realm.carry.sure((try realm.outfit.awarded(0, alone(armour))).ok()).armour == stats[1] + 1
+    }
+}
+
+test "a stone adds to plain and forged pieces and keeps the weapon" {
+    for (kind, hand) in [(33u32, 33u32), (34, 0), (35, 35), (36, 0)] {
+        for code in [kind, forged(kind, 1), forged(kind, 4)] {
+            let (bare, before) = realm.carry.sure((try realm.outfit.working(0, alone(code))).ok())
+            let (s, after) = realm.carry.sure((try realm.outfit.working(0, alone(realm.vex.set(code)))).ok())
+            let add = realm.vex.stone(kind)
+            assert (before, after) == (hand, hand)
+            assert realm.carry.same([s.attack, s.magic_power, s.accuracy, s.armour, s.magic_defence, s.health], [
+                bare.attack + add.attack, bare.magic_power + add.magic_power, bare.accuracy + add.accuracy,
+                bare.armour + add.armour, bare.magic_defence + add.magic_defence, bare.health + add.health,
+            ])
+            assert (s.ranged_power, s.dodge, s.luck, s.inventory_slots) == (bare.ranged_power, bare.dodge, bare.luck, bare.inventory_slots)
+            assert (s.crit_chance.to_bits(), s.crit_damage.to_bits()) == (bare.crit_chance.to_bits(), bare.crit_damage.to_bits())
+        }
+    }
+}
+
+test "a stone never turns a wrong code into a piece" {
+    // An unknown pick, the wrong place and an occupied place.
+    for kind in 163u32..=166 {
+        let worn = alone(kind)
+        assert (try realm.outfit.awarded(0, worn)).is_ok()
+        worn[at(kind - 130)] = 0x00ff_ff00 | kind
+        assert (try realm.outfit.awarded(0, worn)).is_err()
+        let worn: [u32; 12] = [0; 12]
+        worn[1] = kind
+        assert (try realm.outfit.awarded(0, worn)).is_err()
+    }
+    assert (try realm.outfit.awarded(8, alone(163))).is_err()
+}
+
+// The best health of every slot, over all templates, picks and stones.
+test "the healthiest equipment reaches the limit exactly" {
+    let worn: [u32; 12] = [0; 12]
+    let best: [u32; 12] = [0; 12]
+    for kind in 5u32..=162 {
+        if realm.wardrobe.data.slot(kind) == 12 { continue }
+        let codes: Vec<u32> = [kind]
+        for n in 1u32..=50 {
+            for rarity in 2u32..=5 {
+                let picks = PLAIN
+                for i in 0..(rarity - 1).to_u64() { picks[i] = (5, n) }
+                if (realm.forge.encode(realm.forge.Details { kind, rarity, picks })) is .Some(x) { codes.push(x) }
+            }
+        }
+        for code in codes.clone() { codes.push(realm.vex.set(code)) }
+        for code in codes {
+            // Templates that are only crafted have no plain code.
+            let .Ok(realm.outfit.Stats { health, .. }) = try realm.outfit.awarded(0, alone(code)) else { continue }
+            if health > best[at(kind)] {
+                best[at(kind)] = health
+                worn[at(kind)] = code
+            }
+        }
+    }
+    // The third kit piece adds the last two points. No other piece in its slot gives health.
+    let kit: u32 = 1 << 2
+    assert (best[at(3)], realm.carry.sure(realm.wardrobe.data.piece(3)).health) == (0, 2)
+    let sum: u32 = 0
+    for it in best { sum += it }
+    assert sum + 2 == realm.outfit.MAX_HEALTH
+    assert realm.carry.sure((try realm.outfit.awarded(kit, worn)).ok()).health == 137
+    assert (worn[0] % 256, worn[1] % 256, worn[3] % 256) == (165, 138, 166)
+    let hero = realm.attributes.Stats { vitality: 160, ..realm.attributes.starter() }
+    assert realm.outfit.rewarded_maximum(hero, kit, worn) == 1037
+    assert realm.outfit.expanded_maximum(realm.attributes.Stats { vitality: 104, ..hero }, kit, worn) == 757
+}

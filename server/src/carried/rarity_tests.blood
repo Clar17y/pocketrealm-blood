@@ -1,0 +1,271 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rarity.tests
+
+fn f(bits: u64) -> f64 { std.f64.from_bits(bits) }
+
+fn assert_forge_outcome(
+    r: realm.rarity.Forge, status: u32, after: u32, sacrifice: u32, draws: u32, consumed: u32,
+    reported: u32,
+) {
+    assert r.status == status
+    assert r.after == after
+    assert r.sacrifice == sacrifice
+    assert r.draws == draws
+    assert r.consumed == consumed
+    assert r.reported == reported
+}
+
+test "rank tiers and slot saturation" {
+    assert realm.rarity.rank(0) == 0
+    assert realm.rarity.rank(1) == 1
+    assert realm.rarity.rank(2) == 2
+    assert realm.rarity.rank(3) == 3
+    assert realm.rarity.rank(4) == 4
+    assert realm.rarity.rank(5) == 4
+    assert realm.rarity.rank(100) == 4
+    assert realm.rarity.rank(std.u32.MAX) == 4
+}
+
+test "discounted surplus epsilon and high base" {
+    // Zero base always yields 0.
+    assert realm.rarity.discounted(0, 0, 0) == 0
+    assert realm.rarity.discounted(0, 10, 10) == 0
+    assert realm.rarity.discounted(0, 15, 10) == 0
+
+    // Skill below need saturates to surplus 0 (no discount).
+    assert realm.rarity.discounted(100, 0, 100) == 100
+    assert realm.rarity.discounted(250, 9, 10) == 250
+    assert realm.rarity.discounted(1000, 50, 99) == 1000
+
+    // +0..5 rule on exact upgrade base prices and small bases where +1e-9 rescues binary64 rounding.
+    assert realm.rarity.discounted(5, 10, 10) == 5
+    assert realm.rarity.discounted(5, 11, 10) == 4
+    assert realm.rarity.discounted(5, 12, 10) == 3
+    assert realm.rarity.discounted(5, 13, 10) == 2
+    // 5*(1-0.6) = 1.9999999999999996, +1e-9 -> 2
+    assert realm.rarity.discounted(5, 14, 10) == 1
+    // 5*(1-0.8) = 0.9999999999999998, +1e-9 -> 1
+    assert realm.rarity.discounted(5, 15, 10) == 0
+    assert realm.rarity.discounted(5, 100, 0) == 0
+
+    assert realm.rarity.discounted(1, 0, 0) == 1
+    assert realm.rarity.discounted(1, 1, 0) == 0
+    assert realm.rarity.discounted(1, 4, 0) == 0
+    assert realm.rarity.discounted(1, 5, 0) == 0
+
+    assert realm.rarity.discounted(100, 10, 10) == 100
+    assert realm.rarity.discounted(100, 11, 10) == 80
+    assert realm.rarity.discounted(100, 12, 10) == 60
+    assert realm.rarity.discounted(100, 13, 10) == 40
+    assert realm.rarity.discounted(100, 14, 10) == 20
+    assert realm.rarity.discounted(100, 15, 10) == 0
+
+    assert realm.rarity.discounted(250, 20, 20) == 250
+    assert realm.rarity.discounted(250, 21, 20) == 200
+    assert realm.rarity.discounted(250, 22, 20) == 150
+    assert realm.rarity.discounted(250, 23, 20) == 100
+    assert realm.rarity.discounted(250, 24, 20) == 50
+    assert realm.rarity.discounted(250, 25, 20) == 0
+
+    assert realm.rarity.discounted(500, 30, 30) == 500
+    assert realm.rarity.discounted(500, 33, 30) == 200
+    assert realm.rarity.discounted(500, 34, 30) == 100
+    assert realm.rarity.discounted(500, 35, 30) == 0
+
+    assert realm.rarity.discounted(1000, 40, 40) == 1000
+    assert realm.rarity.discounted(1000, 43, 40) == 400
+    assert realm.rarity.discounted(1000, 44, 40) == 200
+    assert realm.rarity.discounted(1000, 45, 40) == 0
+
+    // Medium base where epsilon still rescues exact integer.
+    assert realm.rarity.discounted(1_000_000, 3, 0) == 400_000
+    assert realm.rarity.discounted(1_000_000, 4, 0) == 200_000
+
+    // Maximum domain base (1,000,000,000): at surplus 3 and 4, binary64 rounding deficit exceeds 1e-9.
+    assert realm.rarity.discounted(1_000_000_000, 0, 0) == 1_000_000_000
+    assert realm.rarity.discounted(1_000_000_000, 1, 0) == 800_000_000
+    assert realm.rarity.discounted(1_000_000_000, 2, 0) == 600_000_000
+    assert realm.rarity.discounted(1_000_000_000, 3, 0) == 399_999_999
+    assert realm.rarity.discounted(1_000_000_000, 4, 0) == 199_999_999
+    assert realm.rarity.discounted(1_000_000_000, 5, 0) == 0
+}
+
+test "select order inclusivity consumption and clamping" {
+    let z: f64 = 0.0
+
+    // Zero total chooses common without consuming a draw regardless of supplied flag.
+    let zero_gen = realm.rarity.select(z, z, z, z, z, 0, 0.9)
+    assert zero_gen.total.to_bits() == 0x0000_0000_0000_0000
+    assert zero_gen.tier == 0
+    assert zero_gen.used == 0
+
+    let zero_sup = realm.rarity.select(z, z, z, z, z, 1, 0.9)
+    assert zero_sup.tier == 0
+    assert zero_sup.used == 0
+
+    // Negative total also chooses common and consumes 0 draws.
+    let neg_tot = realm.rarity.select(-5.0, z, z, z, z, 0, 0.5)
+    assert neg_tot.tier == 0
+    assert neg_tot.used == 0
+
+    // Draw 0 with zero first weight: equality belongs to the earlier rank (tier 0), still consumes draw.
+    let c0 = realm.rarity.select(z, 10.0, 20.0, 30.0, 40.0, 0, z)
+    assert c0.total.to_bits() == 0x4059_0000_0000_0000
+    // 100.0
+    assert c0.tier == 0
+    assert c0.used == 1
+
+    // Smallest positive subnormal draw (1 ULP above 0) moves past zero first weight to tier 1.
+    let c1 = realm.rarity.select(z, 10.0, 20.0, 30.0, 40.0, 0, f(1))
+    assert c1.tier == 1
+    assert c1.used == 1
+
+    // Zero middle and trailing weights (10, 0, 0, 10, 0):
+    // draw = 0.5 hits r0 = 0 <= 0 -> tier 0; draw = 0.5 + 1 ULP skips 0-weight tiers 1 and 2 -> tier 3;
+    // draw = 1.0 hits r3 = 0 <= 0 -> tier 3 (not 4).
+    let half_bits: u64 = 0x3fe0_0000_0000_0000
+    let w10: f64 = 10.0
+    assert realm.rarity.select(w10, z, z, w10, z, 0, f(half_bits)).tier == 0
+    assert realm.rarity.select(w10, z, z, w10, z, 0, f(half_bits + 1)).tier == 3
+    assert realm.rarity.select(w10, z, z, w10, z, 0, 1.0).tier == 3
+
+    // Supplied draw clamping at 0.999999999 vs generated draw left unchanged:
+    // weights (0, 0, 0, 999_999_999.2, 0.8), total = 1_000_000_000.0.
+    // draw = 0.999_999_999_5 -> generated gives 999_999_999.5 > d (tier 4, used 1),
+    // supplied clamps to 0.999_999_999 -> 999_999_999.0 <= d (tier 3, used 0).
+    let d_w = f(0x41cd_cd64_ff99_999a)
+    let e_w = f(0x3fe9_9999_9999_999a)
+    let draw_hi = f(0x3fef_ffff_ffbb_47d0)
+    // 0.9999999995
+    let gen_hi = realm.rarity.select(z, z, z, d_w, e_w, 0, draw_hi)
+    assert gen_hi.total.to_bits() == 0x41cd_cd65_0000_0000
+    assert gen_hi.tier == 4
+    assert gen_hi.used == 1
+
+    let sup_hi = realm.rarity.select(z, z, z, d_w, e_w, 1, draw_hi)
+    assert sup_hi.total.to_bits() == 0x41cd_cd65_0000_0000
+    assert sup_hi.tier == 3
+    assert sup_hi.used == 0
+
+    // Supplied draw = 1.0 also clamps to 0.999999999.
+    let sup_one = realm.rarity.select(z, z, z, d_w, e_w, 1, 1.0)
+    assert sup_one.tier == 3
+    assert sup_one.used == 0
+
+    // Total IEEE behavior on NaN / infinities (no finiteness precondition required).
+    let nan = std.f64.NAN
+    let nan_res = realm.rarity.select(w10, w10, w10, w10, w10, 0, nan)
+    assert nan_res.tier == 4
+    assert nan_res.used == 1
+
+    let nan_w = realm.rarity.select(nan, z, z, z, z, 0, 0.5)
+    assert nan_w.tier == 4
+    assert nan_w.used == 1
+}
+
+test "forge quotes chances strict thresholds and legendary" {
+    let d0: f64 = 0.0
+
+    // Quote table across all 5 ranks without known recipe (known=0 ignores skill surplus).
+    let q0 = realm.rarity.forge(0, 0, 100, 0, 0, 0, 0, d0)
+    assert q0.slots == 0 && q0.next == 1 && q0.upgrade == 100 && q0.reroll == 0 && q0.price == 100
+    assert q0.chance.to_bits() == 0x3fe3_3333_3333_3333
+    // 0.6
+    assert q0.adjusted.to_bits() == 0x3fe3_3333_3333_3333
+
+    let q1 = realm.rarity.forge(1, 0, 100, 0, 0, 0, 0, d0)
+    assert q1.slots == 1 && q1.next == 2 && q1.upgrade == 250 && q1.reroll == 75 && q1.price == 250
+    assert q1.chance.to_bits() == 0x3fd6_6666_6666_6666
+
+    // 0.35
+    let q2 = realm.rarity.forge(2, 0, 100, 0, 0, 0, 0, d0)
+    assert q2.slots == 2 && q2.next == 3 && q2.upgrade == 500 && q2.reroll == 150 && q2.price == 500
+    assert q2.chance.to_bits() == 0x3fc3_3333_3333_3333
+
+    // 0.15
+    let q3 = realm.rarity.forge(3, 0, 100, 0, 0, 0, 0, d0)
+    assert q3.slots == 3 && q3.next == 4 && q3.upgrade == 1000 && q3.reroll == 300 && q3.price == 1000
+    assert q3.chance.to_bits() == 0x3fa9_9999_9999_999a
+
+    // 0.05
+
+    // Legendary (k=4) is unavailable: next=5, upgrade=0, reroll=600, price=0, probabilities=0, no effects.
+    let q4 = realm.rarity.forge(4, 1_000_000, 100, 0, 1, 1000, 1, d0)
+    assert q4.slots == 4 && q4.next == 5 && q4.upgrade == 0 && q4.reroll == 600 && q4.price == 0
+    assert q4.chance.to_bits() == 0x0000_0000_0000_0000
+    assert q4.adjusted.to_bits() == 0x0000_0000_0000_0000
+    assert_forge_outcome(q4, 0, 4, 0, 0, 0, 0)
+
+    // Free-priced available upgrade (known=1, surplus >= 5): price=0, yet sacrifice=1 and draws consumed.
+    let free_hit = realm.rarity.forge(2, 50, 25, 20, 1, 0, 0, d0)
+    assert (free_hit.upgrade, free_hit.reroll, free_hit.price) == (500, 150, 0)
+    assert_forge_outcome(free_hit, 1, 3, 1, 3, 0, 0)
+
+    let free_miss = realm.rarity.forge(2, 50, 25, 20, 1, 0, 0, 0.9)
+    assert free_miss.price == 0
+    assert_forge_outcome(free_miss, 3, 5, 1, 1, 0, 0)
+
+    // Luck cap at 100 (+0.10) across luck=99, 100, 101, 1_000_000.
+    assert realm.rarity.forge(0, 99, 0, 0, 0, 0, 0, d0).chance.to_bits() == 0x3fe6_5e35_3f7c_ed91
+    assert realm.rarity.forge(0, 100, 0, 0, 0, 0, 0, d0).chance.to_bits() == 0x3fe6_6666_6666_6666
+    assert realm.rarity.forge(0, 101, 0, 0, 0, 0, 0, d0).chance.to_bits() == 0x3fe6_6666_6666_6666
+    assert realm.rarity.forge(0, 1_000_000, 0, 0, 0, 0, 0, d0).chance.to_bits() == 0x3fe6_6666_6666_6666
+
+    // Buff multiplier < 100 lowers adjusted probability; large buff caps adjusted at 1.0.
+    let nerf = realm.rarity.forge(0, 50, 0, 0, 0, 50, 0, d0)
+    assert nerf.chance.to_bits() == 0x3fe4_cccc_cccc_cccd
+    // 0.65
+    assert nerf.adjusted.to_bits() == 0x3fd4_cccc_cccc_cccd
+
+    // 0.325
+    let cap1 = realm.rarity.forge(0, 50, 0, 0, 0, 200, 0, 0.999_999_999)
+    assert cap1.adjusted.to_bits() == 0x3ff0_0000_0000_0000
+    // 1.0
+    assert_forge_outcome(cap1, 1, 1, 1, 3, 1, 1)
+    // Strict < at adjusted=1.0: draw=1.0 misses.
+    let cap1_eq = realm.rarity.forge(0, 50, 0, 0, 0, 200, 0, 1.0)
+    assert_forge_outcome(cap1_eq, 3, 5, 1, 1, 1, 1)
+
+    // Binary64 rounding edge: k=1, luck=50, buff=125 -> chance=0.39999999999999997,
+    // adjusted = 0.49999999999999994 (1 ULP below 0.5).
+    let adj_bits: u64 = 0x3fdf_ffff_ffff_ffff
+    let below = realm.rarity.forge(1, 50, 10, 10, 1, 125, 0, f(adj_bits - 1))
+    assert below.chance.to_bits() == 0x3fd9_9999_9999_9999
+    assert below.adjusted.to_bits() == adj_bits
+    assert_forge_outcome(below, 1, 2, 1, 3, 1, 1)
+
+    let exact = realm.rarity.forge(1, 50, 10, 10, 1, 125, 0, f(adj_bits))
+    assert_forge_outcome(exact, 3, 5, 1, 1, 1, 1)
+
+    let half = realm.rarity.forge(1, 50, 10, 10, 1, 125, 1, 0.5)
+    assert_forge_outcome(half, 2, 1, 1, 1, 3, 2)
+}
+
+test "forge buff accounting and reporting matrix" {
+    let hit_draw: f64 = 0.0
+    let miss_draw: f64 = 0.99
+
+    // 1. Neither buff (buff=0, protected=0)
+    assert_forge_outcome(realm.rarity.forge(1, 0, 0, 0, 0, 0, 0, hit_draw), 1, 2, 1, 3, 0, 0)
+    assert_forge_outcome(realm.rarity.forge(1, 0, 0, 0, 0, 0, 0, miss_draw), 3, 5, 1, 1, 0, 0)
+    assert_forge_outcome(realm.rarity.forge(4, 0, 0, 0, 0, 0, 0, hit_draw), 0, 4, 0, 0, 0, 0)
+
+    // 2. Luck buff only (buff=125, protected=0)
+    assert_forge_outcome(realm.rarity.forge(1, 0, 0, 0, 0, 125, 0, hit_draw), 1, 2, 1, 3, 1, 1)
+    assert_forge_outcome(realm.rarity.forge(1, 0, 0, 0, 0, 125, 0, miss_draw), 3, 5, 1, 1, 1, 1)
+    assert_forge_outcome(realm.rarity.forge(4, 0, 0, 0, 0, 125, 0, hit_draw), 0, 4, 0, 0, 0, 0)
+
+    // 3. Protection only (buff=0, protected=1):
+    // On success: consumed=0 (not needed), yet reported=2!
+    assert_forge_outcome(realm.rarity.forge(1, 0, 0, 0, 0, 0, 1, hit_draw), 1, 2, 1, 3, 0, 2)
+    // On failure: protected failure (status 2, keeps tier), consumed=2, reported=2.
+    assert_forge_outcome(realm.rarity.forge(1, 0, 0, 0, 0, 0, 1, miss_draw), 2, 1, 1, 1, 2, 2)
+    assert_forge_outcome(realm.rarity.forge(4, 0, 0, 0, 0, 0, 1, hit_draw), 0, 4, 0, 0, 0, 0)
+
+    // 4. Both buffs combined (buff=125, protected=1):
+    // On success: only luck consumed (1), luck reported first (1).
+    assert_forge_outcome(realm.rarity.forge(1, 0, 0, 0, 0, 125, 1, hit_draw), 1, 2, 1, 3, 1, 1)
+    // On failure: both consumed (3), protection takes precedence in reporting (2).
+    assert_forge_outcome(realm.rarity.forge(1, 0, 0, 0, 0, 125, 1, miss_draw), 2, 1, 1, 1, 3, 2)
+    assert_forge_outcome(realm.rarity.forge(4, 0, 0, 0, 0, 125, 1, hit_draw), 0, 4, 0, 0, 0, 0)
+}

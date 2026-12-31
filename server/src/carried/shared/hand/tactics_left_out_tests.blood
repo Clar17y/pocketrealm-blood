@@ -1,0 +1,54 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.hand.tactics
+
+// The server leaves this out, but tests need it.
+
+/// Stock contains the fourteen carried quantities in the order of data::potion.
+/// A stale slot is valid after reset. Availability is checked on each branch.
+fn hunt(
+    s: realm.attributes.Stats, hp: u32, stamina: u32, mana: u32, melee: u32, mask: u32, worn: [u32; 12],
+    form: realm.styles.Form, mob: u32, prefix: u32, enemy: u32, seed: u32, slots: [realm.rotations.Slot],
+    book: [u32; 4], stock: [u32; 17], might: Might,
+) -> Battle fails { realm.carry.Why } {
+    let m = realm.roster.data.mob(mob) ?? fail realm.carry.Why { text: "invalid encounter" }
+    let (battle, _, _) = simulate(
+        s, hp, fp(stamina), fp(mana), melee, mask, worn, form, m, prefix, 0, enemy, 0,
+        realm.frontier.usual(mob), seed, slots, book, stock, might, true,
+    )?
+    battle
+}
+
+/// As [`hunt`], against an enemy that zone events have changed. An Iron Skin
+/// Scroll raises the player's physical defence.
+fn hunt_changed(
+    s: realm.attributes.Stats, hp: u32, stamina: u32, mana: u32, melee: u32, mask: u32, worn: [u32; 12],
+    form: realm.styles.Form, m: realm.roster.Mob, prefix: u32, enemy: u32, seed: u32,
+    slots: [realm.rotations.Slot], book: [u32; 4], stock: [u32; 17], might: Might,
+) -> Battle fails { realm.carry.Why } {
+    hunt_detail(
+        s, hp, stamina, mana, melee, mask, worn, form, m, prefix, enemy, 0, seed, slots, book, stock, might,
+        true,
+    )?
+}
+
+/// Fresh opponent and effects. Carry the returned pools unchanged and deduct
+/// battle.consumed from stock before the next fight. The round summary alone floors the pools.
+fn ambush(
+    s: realm.attributes.Stats, hp: u32, stamina: f64, mana: f64, melee: u32, mask: u32, worn: [u32; 12],
+    form: realm.styles.Form, mob: u32, prefix: u32, elite: u32, seed: u32, slots: [realm.rotations.Slot],
+    book: [u32; 4], stock: [u32; 17], might: Might,
+) -> (Battle, f64, f64) fails { realm.carry.Why } {
+    let m = realm.roster.data.mob(mob) ?? fail realm.carry.Why { text: "invalid encounter" }
+    ambush_changed(s, hp, stamina, mana, melee, mask, worn, form, m, prefix, elite, seed, slots, book, stock, might)?
+}
+
+/// As [`ambush`], with what [`hunt_changed`] adds.
+fn ambush_changed(
+    s: realm.attributes.Stats, hp: u32, stamina: f64, mana: f64, melee: u32, mask: u32, worn: [u32; 12],
+    form: realm.styles.Form, m: realm.roster.Mob, prefix: u32, elite: u32, seed: u32,
+    slots: [realm.rotations.Slot], book: [u32; 4], stock: [u32; 17], might: Might,
+) -> (Battle, f64, f64) fails { realm.carry.Why } {
+    ambush_detail(
+        s, hp, stamina, mana, melee, mask, worn, form, m, prefix, elite, seed, slots, book, stock, might, true,
+    )?
+}

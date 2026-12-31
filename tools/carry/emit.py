@@ -5,7 +5,7 @@ from contextlib import contextmanager, nullcontext
 
 from base import (
     KNOWN, NUMS, PLAIN, STORED, Apart, Early, Hidden, Lent, Stuck, V, apart, braces, brief, can_fail, cat, full, gives_names, group, indent, is_never,
-    is_param, is_ref, is_unit, nodes, notes, peel, plain, quote, variant, width, word,
+    is_param, is_ref, is_unit, nodes, notes, only_numbers, peel, plain, quote, variant, width, word,
 )
 from chains import Chains, leaves
 from change import DESK, Changes, Out
@@ -634,6 +634,9 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             text, how = self.owned(v), "mine"
         else:
             text, how = v.t, "mine"
+        same = re.fullmatch(r"\[([\w.]+); (\w+)\]", text) if strip(t).k == "slice" else None
+        if same:
+            text = f"Vec.filled({same.group(2)}, {same.group(1)})"
         if how == "mine" and is_ref(t):
             # Copied, and may be given away more than once.
             how = "lent"
@@ -650,21 +653,28 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
                 self.pre.append(f"let {n} = {brief(v.t)}")
                 v = V(n, "mine", v.ty)
             conds, binds = self.slice_parts(p, v)
-            return self.unless(conds, self.branch(s.other, "unit")) + binds
+            return self.unless(conds, self.way_out(s.other)) + binds
         if self.changing(p):
             conds, take, put = self.opened(s.init, p)
-            lines = self.unless(conds, self.branch(s.other, "unit"))
+            lines = self.unless(conds, self.way_out(s.other))
             if put:
                 self.open.append(Out(put))
             return lines + take
         v = self.scrutinee(s.init, p)
-        other = self.branch(s.other, "unit")
+        other = self.way_out(s.other)
         conds = []
         text = self.pattern(p, v.how in ("mine", "temp"), conds, v)
         after = self.take_after()
         how = "move " if v.how == "mine" and self.moves(p) else ""
         value = self.owned(v) if v.t is None else v.t
         return [f"let {text} = {how}{full(value)} else {other}"] + self.unless(conds, other) + after
+
+    def way_out(self, n):
+        """The branch behind `let … else`. Blood sees that `assert false` never comes back, but not that of a call."""
+        lines = self.lines(n, "unit")
+        if lines and lines[-1].startswith(f"{KIT}.stop("):
+            lines[-1] = "assert false"
+        return braces(lines, 76)
 
     def unless(self, conds, other):
         """Questions as statements that leave where one of them fails. The names they give are there afterwards."""
@@ -977,6 +987,8 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         if n.op == "=":
             return [f"{left} = {brief(self.owned(v))}"]
         op = n.op[:-1]
+        if is_adt(strip(n.l.ty), "Instant", "Duration"):
+            return [f"{left} = {left}.{'plus' if op == '+' else 'minus'}({brief(self.lent(v))})"]
         if cat(n.l.ty) == "bool" and op in ("|", "&"):
             # The right side is worked out in any case, and so it is here.
             cond = self.cond_text(v)
@@ -1276,7 +1288,8 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         if v.how in ("lent", "mine", "mut", "views") and re.fullmatch(r"[\w.#\[\]]+", brief(v.t)):
             return v
         name = self.fresh("items", "list", "part")
-        self.pre.append(f"let {name} = {brief(self.owned(v) if v.how in ('view', 'fail') else v.t)}")
+        mark = f": {self.ty(v.ty)}" if v.bare else ""
+        self.pre.append(f"let {name}{mark} = {brief(self.owned(v) if v.how in ('view', 'fail') else v.t)}")
         return V(name, "mine" if v.how in ("temp", "view", "fail") else v.how, v.ty)
 
     def scrutinee(self, n, p):
@@ -1545,7 +1558,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
 
     def x_num(self, n):
         if strip(n.ty).d == "u128":
-            raise Stuck(n, "128-bit numbers")
+            return V(f"{KIT}.wide({n.text})", "temp", n.ty)
         if n in self.loud:
             return V(self.suffixed(n), "temp", n.ty)
         text = self.number(n, n.ty)
@@ -1563,11 +1576,13 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         return None
 
     def say_types(self, n):
-        """The first item of a list says the types of its numbers, for a place that says nothing about them."""
-        first = peel(n.items[0]) if n.items else None
-        for x in [] if first is None else first.items if first.k == "tuple" else [first]:
-            x = peel(x)
-            x = peel(x.e) if x.k == "unary" and x.op == "-" else x
+        """The first item of a list says the types of all its values, for a place that says nothing about them."""
+        todo = [n]
+        while todo:
+            x = peel(todo.pop())
+            if x.k == "array":
+                self.loud.add(x)
+            todo += x.items[:1] if x.k == "array" else x.items if x.k == "tuple" else [x.e] if x.k == "repeat" or x.k == "unary" and x.op == "-" else [x.l] if x.k == "binary" else []
             if x.k == "num":
                 self.loud.add(x)
 
@@ -1638,13 +1653,28 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         if is_param(el):
             items = [self.param(self.ex(x), x.ty) for x in n.items]
         else:
-            items = [self.owned(self.ex(x)) for x in n.items]
+            values = [self.ex(x) for x in n.items]
+            if n in self.loud:
+                values = [self.any_length(v, el) for v in values]
+            items = [self.owned(v) for v in values]
+        if n in self.loud and items:
+            items[0] = full(items[0])
         return V(group("[", [brief(x) for x in items], "]"), "temp", n.ty, bare=True)
+
+    def any_length(self, v, t):
+        """A list or a text of bytes as a `Vec`, also inside a tuple, because the others in the list have another length."""
+        t = strip(t)
+        if t.k == "tup" and v.parts is not None and v.t is None:
+            return V(None, v.how, v.ty, v.p, [self.any_length(x, y) for x, y in zip(v.parts, t.a)], v.bare)
+        if t.k == "slice" and v.t is not None and v.t.startswith(("b\"", "[")):
+            return V(f"{KIT}.list<{self.ty(t.a[0])}>({brief(v.t)})", "temp", v.ty)
+        return v
 
     def x_repeat(self, n):
         x = brief(self.owned(self.ex(n.e)))
         if getattr(n, "vec", False):
-            return V(f"Vec.filled({self.arg(self.ex(n.n))}, {x})", "temp", n.ty, bare=True)
+            kind = f"<{self.ty(n.e.ty)}>" if n in self.loud else ""
+            return V(f"Vec.filled{kind}({self.arg(self.ex(n.n))}, {x})", "temp", n.ty, bare=True)
         if not self.blood_copy(n.e.ty):
             count = self.size(n.ty)
             if not isinstance(count, int):
@@ -1780,9 +1810,13 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         return self.part(b, word(name), t)
 
     def x_index(self, n):
+        i = peel(n.i)
+        if peel(n.e).k in ("array", "bytes"):
+            if i.k == "range" and i.lo is None and i.hi is None:
+                return V(self.ex(n.e).t, "temp", n.ty, bare=True)
+            self.say_types(n.e)
         b = self.ex(n.e)
         base = self.paren(V(self.owned(b), 'temp', b.ty, b.p), ATOM) if b.how in ("temp", "view", "fail") else self.paren(b, ATOM)
-        i = peel(n.i)
         if i.k == "range":
             lo = brief(self.paren(self.ex(i.lo), 8)) if i.lo is not None else ""
             hi = brief(self.paren(self.ex(i.hi), 8)) if i.hi is not None else ""
@@ -1790,6 +1824,8 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
                 hi = f"{hi} + 1"
             return V(f"{base}[{lo}..{hi}]", "mut" if b.how == "mut" else "lent", ref(n.ty, b.how == "mut"))
         at = brief(self.lent(self.ex(n.i)))
+        if cat(n.e.ty) == "map":
+            return V(f"{base}.vals[{base}.spot({at}) ?? {{ assert false }}]", "lent", n.ty)
         return V(f"{base}[{at}]", "mut" if b.how == "mut" else "lent", n.ty)
 
     def x_unary(self, n):
@@ -1825,6 +1861,8 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         if a.k != "prim" or b.k != "prim":
             raise Stuck(None, f"{show(a)} as {show(b)}")
         have = NUMS.get(a.d, a.d)
+        if name == "u128" and ca == "int" and have.startswith("u"):
+            return V(f"{KIT}.wide({brief(v.t) if v.bare or have == 'u64' else self.base(v) + '.to_u64()'})", "temp", to)
         if "128" in have or "128" in name:
             raise Stuck(None, "128-bit numbers")
         if have == name:
@@ -1844,11 +1882,18 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
     def x_binary(self, n):
         op = n.op
         p = PRIORITY[op]
-        if op not in ("==", "!=") and strip(n.l.ty).k == "prim" and strip(n.l.ty).d == "u128":
+        if p != COMPARED and strip(n.l.ty).k == "prim" and strip(n.l.ty).d == "u128":
             raise Stuck(n, "128-bit numbers")
         if op in ("&", "|", "^") and cat(n.l.ty) == "bool":
             raise Stuck(n, "a question that always works out both sides")
+        if p == COMPARED and only_numbers(n.l) and only_numbers(n.r):
+            x = peel(n.l)
+            while x.k in ("binary", "unary"):
+                x = peel(x.l if x.k == "binary" else x.e)
+            self.loud.add(x)
         a = self.ex(n.l)
+        if op in ("+", "-") and is_adt(strip(n.l.ty), "Instant", "Duration"):
+            return V(f"{self.paren(a, ATOM)}.{'plus' if op == '+' else 'minus'}({self.arg(self.ex(n.r))})", "temp", n.ty)
         if op in ("&&", "||"):
             if op == "&&" and self.holds_is(n):
                 cond, lines = self.condition(n)
@@ -1866,17 +1911,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             parts = [x.value if x.k == "str" else (x, "") for x in self.joined(n)]
             return V(self.format_text(n, parts), "temp", n.ty)
         if op in ("==", "!=", "<", ">", "<=", ">="):
-            x, y = brief(self.operand(a, 4)), self.operand(b, 4, True)
-            ca, cb = strip(n.l.ty), strip(n.r.ty)
-            if {ca.k, cb.k} & {"slice", "array"} or cat(ca) == "vec":
-                if op in ("==", "!="):
-                    x, y = (self.whole(v) if v.seen and v.how == "lent" else t for v, t in ((a, x), (b, y)))
-                    t = f"{KIT}.same({x}, {brief(y)})"
-                    return V(t if op == "==" else "!" + t, "temp", n.ty, ATOM if op == "==" else SIGN)
-            if (a.how == "views") != (b.how == "views"):
-                # A part that is looked at isn't comparable with a value.
-                x, y = (brief(self.paren(V(self.owned(v), "temp", v.ty), 4)) if v.how == "views" else t for v, t in ((a, x), (b, y)))
-            return V(f"{x} {op} {brief(y)}", "temp", n.ty, p)
+            return self.comparison(op, a, b, n.l.ty, n.r.ty, n.ty)
         mixed = op in ("&", "|", "^", "<<", ">>")
         x = self.paren(a, ATOM if mixed and a.p not in (p,) else p)
         y = self.paren(b, ATOM if mixed else p + 1)
@@ -1887,6 +1922,39 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             if have != want and ("i" in have[0] + want[0] or int(have[1:]) > int(want[1:]) or y.endswith(")") and not y.startswith("(")):
                 y = f"{y}.to_{want}()"
         return V(f"{brief(x)} {op} {brief(y)}", "temp", n.ty, p, bare=a.bare and b.bare)
+
+    def comparison(self, op, a, b, ta, tb, ty):
+        ca, cb = strip(ta), strip(tb)
+        if ca.k == "tup" and len(ca.a) > 4 and op in ("==", "!="):
+            # Blood compares up to four parts at once.
+            rows = [self.comparison("==", x, y, u, v, ty) for x, y, u, v in zip(self.apart(a), self.apart(b), ca.a, cb.a)]
+            text = " && ".join(brief(self.paren(x, 3)) for x in rows)
+            return V(text if op == "==" else f"!({text})", "temp", ty, 2 if op == "==" else SIGN)
+        x, y = brief(self.operand(a, 4)), self.operand(b, 4, True)
+        if {ca.k, cb.k} & {"slice", "array"} or cat(ca) == "vec":
+            if op in ("==", "!="):
+                x, y = (self.whole(v) if v.seen and v.how == "lent" else t for v, t in ((a, x), (b, y)))
+                t = f"{KIT}.same({x}, {brief(y)})"
+                el, other = strip(ca.a[0]), strip(cb.a[0])
+                if el.k == "tup" and len(el.a) > 4:
+                    names = self.fresh("a"), self.fresh("b")
+                    each = self.comparison("==", V(names[0], "lent", el), V(names[1], "lent", other), el, other, ty)
+                    t = f"{KIT}.same_by({x}, {brief(y)}, {{ {', '.join(names)} => {brief(each.t)} }})"
+                return V(t if op == "==" else "!" + t, "temp", ty, ATOM if op == "==" else SIGN)
+        if (a.how == "views") != (b.how == "views"):
+            # A part that is looked at isn't comparable with a value.
+            x, y = (brief(self.paren(V(self.owned(v), "temp", v.ty), 4)) if v.how == "views" else t for v, t in ((a, x), (b, y)))
+        return V(f"{x} {op} {brief(y)}", "temp", ty, PRIORITY[op])
+
+    def apart(self, v):
+        """The parts of a tuple."""
+        if v.parts is not None and v.t is None:
+            return v.parts
+        text, how = v.t, v.how
+        if v.how not in ("lent", "mine", "mut"):
+            text, how = self.fresh("both", "all"), "mine"
+            self.pre.append(f"let {text} = {brief(self.owned(v))}")
+        return [V(f"{full(self.paren(V(text, how, v.ty, v.p), ATOM))}.{i}", how, t) for i, t in enumerate(strip(v.ty).a)]
 
     def holds_is(self, n):
         n = peel(n)
@@ -1944,7 +2012,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             q = plain(p)
             how = self.conv(t)
             if q.k == "pwild":
-                names.append("_")
+                names.append("move _" if how == "move " else "_")
                 continue
             if q.k == "pbind" and q.sub is None:
                 name = self.let_name(q)
@@ -2149,11 +2217,19 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
                 self.pre.append(f"let {n}: {self.ty(v.ty)} = {brief(self.owned(v))}")
                 return "mut " + n
             return "mut " + brief(v.t)
+        q = peel(a)
+        if strip(t).k == "slice" and q.k == "repeat":
+            # `Vec.filled` learns nothing from a place that takes any list.
+            self.loud.add(q)
         v = self.ex(a)
         if self.conv(t) == "move " or v.seen in (True, "in") and v.how == "lent" and cat(v.ty) == "str":
             # A function that keeps the text it gets can't have a view of it.
             return brief(self.owned(v))
-        return self.whole(v) if strip(t).k == "slice" else self.arg(v)
+        return self.any_list(self.whole(v), strip(t).a[0]) if strip(t).k == "slice" else self.arg(v)
+
+    def any_list(self, text, item):
+        """The value of an `Option` with its type, because the place says only that it takes a list of any kind."""
+        return text.replace(".sure(", f".sure<Vec<{self.ty(item)}>>(", 1) if text.startswith(f"{KIT}.sure(") else text
 
     def before(self, n):
         """The type of an argument that the call turns into another one. A choice has it in its branches."""
@@ -2377,7 +2453,8 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             except Stuck as e:
                 out.append((name, item, e))
                 return
-        if any("cfg(test)" in a for a in getattr(item, "attrs", None) or []):
+        attrs = getattr(item, "attrs", None) or []
+        if any("cfg(test)" in a for a in attrs) and "test" not in attrs:
             return
         if name in skip:
             if item.k == "fn":

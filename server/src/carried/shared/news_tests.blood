@@ -1,0 +1,35 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.news.tests
+
+test "presence registry tracks online players" {
+    provide { realm.shared.news.Presence.Live } {
+        realm.shared.news.set_online_players(["p1", "p2"])
+        assert realm.shared.news.is_online("p1")
+        assert realm.shared.news.is_online("p2")
+        assert !realm.shared.news.is_online("p3")
+        realm.shared.news.set_online_players(["p3"])
+        assert realm.shared.news.is_online("p3")
+        assert !realm.shared.news.is_online("p2")
+        realm.shared.news.set_online_players([])
+        assert !realm.shared.news.is_online("p1")
+    }
+}
+
+test "live helpers encode targets and title fields" {
+    let live: Vec<realm.works.Live> = []
+    realm.shared.news.emit_room(
+        mut live, "player-1", "achievement_unlocked", .Object([("id", .Text("skill_any_10"))]),
+    )
+    realm.shared.news.emit_socket(mut live, "sock-1", "chat:error", .Object([("code", .Text("FORBIDDEN"))]))
+    assert live.len() == 2
+    assert live[0].to == .Room("player-1")
+    assert live[0].event == "achievement_unlocked"
+    assert live[1].to == .Socket("sock-1")
+
+    let fields: Vec<(str, realm.json.Json)> = []
+    realm.shared.news.push_title_fields(mut fields, .Some("support_pocketrealm_title"))
+    assert fields.len() == 3
+    assert fields[0].0 == "title"
+    assert fields[1].0 == "titleTier"
+    assert fields[2].0 == "titleStyle"
+}

@@ -1,0 +1,39 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.world.explore.tests
+
+test "recorded first turns after a recent scheduler tick" {
+    let items: Vec<(u32, u32, bool, Vec<(u32, u32)>)> = [
+        (0xffe29b51u32, 100u32, false, [(94, 1)]), (0x5f832d9a, 300, true, []),
+        (0xaec3a85f, 500, false, [(103, 2), (210, 1), (434, 1)]),
+    ]
+    for (seed, turns, prospect, expected) in move items {
+        let rng = realm.works.Draw { x: seed, count: 0 }
+        let masks = realm.carry.sure((try realm.parts.world.explore.tape(mut rng, turns, false, 1.0, prospect, false, 0.0001, 0.0)).ok())
+        let hits: Vec<(u32, u32)> = []
+        for i in 0..std.num.min((turns + 1 - 1).to_u64(), masks.len()) {
+            let pair: (u32, u32) = (1 + i.to_u32(), masks[i])
+            if pair.1 != 0 { hits.push((1 + i.to_u32(), masks[i])) }
+        }
+        assert realm.carry.same(hits, expected)
+        assert rng.count == turns.to_u64() * 6
+    }
+}
+
+test "guided and optional draws" {
+    let rng = realm.works.Draw { x: 3, count: 0 }
+    let guided = realm.carry.sure((try realm.parts.world.explore.tape(mut rng, 100, true, 1.0, false, false, 0.0, 0.0)).ok())
+    let count: u64 = 0
+    for m in guided { if m != 0 { count += 1 } }
+    assert count == 1
+    assert guided[49] == 1
+    assert rng.count == 0
+    let masks = realm.carry.sure((try realm.parts.world.explore.tape(mut rng, 100, false, 1.0, false, false, 1.0, 0.0)).ok())
+    let total: u64 = 0
+    for m in masks { if m & 16 != 0 { total += 1 } }
+    assert total == 1
+    let event: u64 = match (std.slice.find_index(masks, { m => m & 32 != 0 })) {
+        .Some(i) => i + 1
+        .None => 100
+    }
+    assert rng.count == 401 + event
+}

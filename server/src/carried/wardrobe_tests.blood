@@ -1,0 +1,82 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.wardrobe.tests
+
+test "complete catalog and bounds" {
+    assert (realm.relics.data.PIECE_COUNT, realm.wardrobe.data.COUNT) == (36, 162)
+    for id in [0u32, realm.wardrobe.data.COUNT + 1, std.u32.MAX] {
+        assert realm.wardrobe.data.piece(id).is_none()
+        assert (realm.wardrobe.data.slot(id), realm.wardrobe.data.skill(id), realm.wardrobe.data.inventory_slots(id)) == (0, 0, 0)
+    }
+    let slots: [str; 13] = [
+        "", "main_hand", "off_hand", "head", "chest", "legs", "boots", "gloves", "belt", "ring", "neck",
+        "charm", "backpack",
+    ]
+    let skills: [str; 4] = ["", "melee", "ranged", "magic"]
+    let counts: [i32; 13] = [0; 13]
+    let by_skill: [i32; 4] = [0; 4]
+    let keys: Vec<str> = []
+    for id in 1..=realm.wardrobe.data.COUNT {
+        let p = realm.carry.sure(realm.wardrobe.data.piece(id))
+        assert p.id == id
+        assert !keys.contains(p.key)
+        keys.push(p.key.clone())
+        assert !p.icon.is_empty() && p.required > 0
+        let position = realm.wardrobe.data.slot(id).to_u64()
+        let requirement = realm.wardrobe.data.skill(id).to_u64()
+        assert position != 0
+        assert (p.slot.clone(), p.skill.clone()) == (slots[position].clone(), skills[requirement].clone())
+        assert (position == 1) == (requirement != 0)
+        counts[position] += 1
+        by_skill[requirement] += 1
+        if id <= realm.relics.data.PIECE_COUNT {
+            let old = realm.carry.sure(realm.relics.data.piece(id))
+            assert (p.key.clone(), p.family) == (old.key.clone(), old.family)
+        } else { assert p.family == 19 }
+        assert (p.durability == 0) == (position == 12)
+        assert realm.wardrobe.data.inventory_slots(id) == (if position == 12 { 8 * p.tier } else { 0 })
+    }
+    assert realm.carry.same(counts, [0, 31, 6, 19, 20, 13, 13, 14, 11, 11, 8, 11, 5])
+    assert realm.carry.same(by_skill, [131, 12, 9, 10])
+}
+
+test "weapons and seed order" {
+    let mace = realm.carry.sure(realm.wardrobe.data.piece(4))
+    assert (mace.name.clone(), mace.required, mace.price) == ("Boar Tusk Mace", 8, 20)
+    assert (mace.attack, mace.armour, mace.durability) == (10, 1, 90)
+    let bow = realm.carry.sure(realm.wardrobe.data.piece(30))
+    assert (bow.skill.clone(), bow.ranged_power, bow.magic_power) == ("ranged", 22, 4)
+    assert realm.carry.sure(realm.wardrobe.data.piece(36)).key == "bossGear.etherealRobes"
+    let sword = realm.carry.sure(realm.wardrobe.data.piece(37))
+    assert (sword.key.clone(), sword.required, sword.price) == ("wep.woodenSword", 1, 10)
+    for id in 41u32..=43 {
+        let starter = realm.carry.sure(realm.wardrobe.data.piece(id))
+        assert (starter.price, starter.required, starter.durability) == (0, 1, 70)
+        assert starter.icon == realm.carry.sure(realm.wardrobe.data.piece(id - 4)).icon
+    }
+    let blade = realm.carry.sure(realm.wardrobe.data.piece(148))
+    assert (blade.required, blade.attack, blade.crit_chance_percent) == (30, 12, 5)
+}
+
+test "armor jewelry and backpacks" {
+    assert realm.carry.sure(realm.wardrobe.data.piece(60)).key == "arm.t1_light_chest"
+    assert realm.carry.sure(realm.wardrobe.data.piece(61)).key == "arm.t2_heavy_head"
+    let robe = realm.carry.sure(realm.wardrobe.data.piece(116))
+    assert (robe.armour, robe.magic_defence, robe.dodge) == (6, 15, 5)
+    let ring = realm.carry.sure(realm.wardrobe.data.piece(133))
+    assert (ring.crit_chance_percent, ring.crit_damage_percent) == (4, 10)
+    assert (ring.required, ring.luck, ring.accuracy) == (28, 7, 5)
+    let shield = realm.carry.sure(realm.wardrobe.data.piece(138))
+    assert (shield.accuracy, shield.armour, shield.magic_defence, shield.health) == (14, 5, 8, 12)
+    for id in 139u32..=143 {
+        let pack = realm.carry.sure(realm.wardrobe.data.piece(id))
+        let tier = id - 138
+        assert (pack.tier, pack.required, pack.price) == (tier, 1, 15 * tier)
+        assert (realm.wardrobe.data.slot(id), pack.durability, realm.wardrobe.data.inventory_slots(id)) == (12, 0, 8 * tier)
+    }
+    let crown = realm.carry.sure(realm.wardrobe.data.piece(153))
+    assert crown.name == realm.carry.sure(realm.wardrobe.data.piece(28)).name
+    assert crown.key != realm.carry.sure(realm.wardrobe.data.piece(28)).key
+    assert (crown.required, crown.luck, crown.durability) == (1, 12, 200)
+    let vest = realm.carry.sure(realm.wardrobe.data.piece(realm.wardrobe.data.COUNT))
+    assert (vest.name.clone(), vest.required, vest.health) == ("Fleshknit Vest", 1, 20)
+}

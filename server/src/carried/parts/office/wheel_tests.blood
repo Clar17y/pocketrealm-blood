@@ -1,0 +1,116 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.office.wheel.tests
+
+const NOW: i64 = 1_781_697_600_000
+
+fn text(id: str, age: i64) -> str { round(id, age).text(.None) }
+
+fn round(id: str, age: i64) -> realm.parts.office.wheel.Round { realm.parts.office.wheel.Round { id: id.clone(), started: NOW - age } }
+
+test "texts are those of the original" {
+    assert text("r", 0) == "{\"roundId\":\"r\",\"startedAt\":1781697600000}"
+    assert round("r", 0).text(.Some(17)) == "{\"roundId\":\"r\",\"startedAt\":1781697600000,\"result\":17}"
+    assert realm.parts.office.wheel.Round.read(
+        b" {\"startedAt\":1781697600000,\"more\":[1],\"roundId\":\"r\",\"result\":0}",
+    ) == .Some((round("r", 0), .Some(0)))
+    for bad in [
+        realm.carry.list<u8>(b""), realm.carry.list<u8>(b"1"), realm.carry.list<u8>(b"{}"),
+        realm.carry.list<u8>(b"{\"roundId\":\"r\"}"), realm.carry.list<u8>(b"{\"roundId\":1,\"startedAt\":5}"),
+        realm.carry.list<u8>(b"{\"roundId\":\"r\",\"startedAt\":-1}"),
+        realm.carry.list<u8>(b"{\"roundId\":\"r\",\"startedAt\":1e300}"),
+        realm.carry.list<u8>(b"{\"roundId\":\"r\",\"startedAt\":\"5\"}"), realm.carry.list<u8>(b"\xff\xfe"),
+    ] { assert realm.parts.office.wheel.Round.read(bad) == .None }
+    let part: str = std.text.repeat("r", 1_000)
+    assert realm.parts.office.wheel.Round.read(realm.carry.bytes("{\"roundId\":\"$part\",\"startedAt\":5}")) == .None
+}
+
+test "bets close and are saved in time" {
+    let each: [i64; 4] = [49_999, 50_000, 59_999, 60_000]
+    assert realm.carry.same([{
+        let age = each[0]
+        round("r", age).phase(NOW)
+    }, {
+        let age = each[1]
+        round("r", age).phase(NOW)
+    }, {
+        let age = each[2]
+        round("r", age).phase(NOW)
+    }, {
+        let age = each[3]
+        round("r", age).phase(NOW)
+    }], [1, 2, 2, 3])
+    let all_of: [i64; 4] = [0, 53_999, 54_000, 61_000]
+    assert realm.carry.same([{
+        let age = all_of[0]
+        round("r", age).too_late(NOW)
+    }, {
+        let age = all_of[1]
+        round("r", age).too_late(NOW)
+    }, {
+        let age = all_of[2]
+        round("r", age).too_late(NOW)
+    }, {
+        let age = all_of[3]
+        round("r", age).too_late(NOW)
+    }], [false, false, true, true])
+}
+
+test "a slower clock leaves the next phase" {
+    let each: [i64; 3] = [48_999, 49_000, 49_999]
+    assert realm.carry.same([{
+        let age = each[0]
+        {
+            let last = b"spinning"
+            round("r", age).is_ahead(NOW, .Some(realm.carry.list(last)))
+        }
+    }, {
+        let age = each[1]
+        {
+            let last = b"spinning"
+            round("r", age).is_ahead(NOW, .Some(realm.carry.list(last)))
+        }
+    }, {
+        let age = each[2]
+        {
+            let last = b"spinning"
+            round("r", age).is_ahead(NOW, .Some(realm.carry.list(last)))
+        }
+    }], [false, true, true])
+    let all_of: [i64; 3] = [58_999, 59_000, 59_999]
+    assert realm.carry.same([{
+        let age = all_of[0]
+        {
+            let last = b"result"
+            round("r", age).is_ahead(NOW, .Some(realm.carry.list(last)))
+        }
+    }, {
+        let age = all_of[1]
+        {
+            let last = b"result"
+            round("r", age).is_ahead(NOW, .Some(realm.carry.list(last)))
+        }
+    }, {
+        let age = all_of[2]
+        {
+            let last = b"result"
+            round("r", age).is_ahead(NOW, .Some(realm.carry.list(last)))
+        }
+    }], [false, true, true])
+    // The last result is still there when a new round begins, also if this clock is behind. It makes room for the first phase.
+    let found: bool = for age in [-900i64, 0] {
+        if !((!({
+            let last = b"result"
+            round("r", age).is_ahead(NOW, .Some(realm.carry.list(last)))
+        }))) { break false }
+    } else { true }
+    assert found
+    assert !({
+        let age: i64 = 49_500
+        let last = b"betting"
+        round("r", age).is_ahead(NOW, .Some(realm.carry.list(last)))
+    }) && !({
+        let age: i64 = 59_500
+        let last = b"spinning"
+        round("r", age).is_ahead(NOW, .Some(realm.carry.list(last)))
+    }) && !round("r", 49_500).is_ahead(NOW, .None)
+}

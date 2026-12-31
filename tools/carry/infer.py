@@ -492,6 +492,12 @@ class Local:
 
 
 ORD = ("max", "min", "clamp")
+
+
+def is_text(t):
+    return t.k == "prim" and t.d == "str" or is_adt(t, "String", "Cow")
+
+
 COMPARE = ("eq", "ne", "lt", "le", "gt", "ge")
 
 
@@ -504,7 +510,7 @@ class Infer:
         self.ret = UNIT
         self.loops = []
         self.where = None
-        self.vars = []
+        self.vars, self.casts, self.comparing = [], [], False
 
     def error(self, node, text):
         self.w.errors.append((self.mod, getattr(node, "pos", 0), self.where, text))
@@ -567,6 +573,10 @@ class Infer:
         self.finish()
 
     def finish(self):
+        for s, t in self.casts:
+            # A number that only a cast says something about.
+            if short(s).k == "var":
+                self.w.unify(short(s), t)
         for v in self.vars:
             s = short(v)
             if s.k == "var" and s.kind:
@@ -708,7 +718,7 @@ class Infer:
         """Lets a value stand where another type is expected."""
         w = self.w
         have, want = w.norm(have), w.norm(want)
-        if have.k in ("never", "unknown") or want.k == "unknown":
+        if have.k in ("never", "unknown") or want.k == "unknown" or self.comparing and is_text(strip(have)) and is_text(strip(want)):
             return True
         if want.k == "ref" and have.k == "ref":
             target = w.norm(want.a[0])
@@ -1322,6 +1332,13 @@ class Infer:
 
     m_get_mut = m_get
 
+    def m_map(self, e, step, params, out, names, want):
+        if step.k != "array":
+            return None
+        e.params = params
+        self.args(e.args, params)
+        return Ty("array", [self.settle(out).a[0]], step.d)
+
     def m_collect(self, e, step, params, out, names, want):
         w = self.w
         b = w.norm(out)
@@ -1519,8 +1536,8 @@ class Infer:
         e.to = t
         got = self.expr(e.e, None)
         s = short(got)
-        if s.k == "var" and s.kind and short(t).k == "prim" and (short(t).d in INTS and s.kind == "int"):
-            self.w.unify(s, t)
+        if s.k == "var" and s.kind == "int" and short(t).k == "prim" and short(t).d in INTS:
+            self.casts.append((s, t))
         return t
 
     def x_binary(self, e, want):
@@ -1532,7 +1549,10 @@ class Infer:
             return BOOL
         if op in ("==", "!=", "<", ">", "<=", ">="):
             a = self.expr(e.l, None)
+            # Texts of any kind may be compared, also inside lists.
+            old, self.comparing = self.comparing, True
             b = self.expr(e.r, a)
+            self.comparing = old
             x, y = strip(a), strip(b)
             if not self.text_like(x, y):
                 w.unify(x, y)
@@ -1556,16 +1576,14 @@ class Infer:
         return x
 
     def text_like(self, a, b):
-        def text(t):
-            return t.k == "prim" and t.d == "str" or is_adt(t, "String", "Cow")
-
         def seq(t):
             return t.k in ("slice", "array") or is_adt(t, "Vec")
 
         if seq(a) and seq(b):
-            self.w.unify(a.a[0], b.a[0])
+            if not (is_text(strip(a.a[0])) and is_text(strip(b.a[0]))):
+                self.w.unify(a.a[0], b.a[0])
             return True
-        return text(a) and text(b)
+        return is_text(a) and is_text(b)
 
     def x_assign(self, e, want):
         t = self.expr(e.l, None)
@@ -1809,7 +1827,9 @@ class Infer:
                 return ref(STR)
             if n in ("assert_eq", "assert_ne", "debug_assert_eq"):
                 a = self.expr(e.items[0], None)
+                old, self.comparing = self.comparing, True
                 b = self.expr(e.items[1], a)
+                self.comparing = old
                 x, y = strip(a), strip(b)
                 if not self.text_like(x, y):
                     w.unify(x, y)
@@ -1818,7 +1838,7 @@ class Infer:
                 rest = e.items
             for x in rest:
                 self.expr(x, BOOL if n in ("assert", "debug_assert") and x is e.items[0] else None)
-            e.holes = self.holes(rest)
+            e.holes = self.holes(rest) if n not in ("concat", "include_str", "stringify", "env") else None
             if n == "format":
                 return w.string
             if n in ("panic", "unreachable", "todo"):

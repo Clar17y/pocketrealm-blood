@@ -1,0 +1,69 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.operations.tests
+
+test "only a host with token and fresh form passes" {
+    for host in [false, true] {
+        for token in [false, true] {
+            for fresh in [false, true] {
+                let code = realm.operations.gate(host, token, fresh)
+                assert (code == 0) == (host && token && fresh)
+                if !host || !token { assert code == 1 }
+            }
+        }
+    }
+    assert realm.operations.gate(true, true, false) == 2
+}
+
+test "limits of every host action" {
+    let table: [(u32, u64, u64); 9] = [
+        (realm.operations.TURNS, 1, 1_000_000), (realm.operations.LEVEL, 1, 100),
+        (realm.operations.SKILL, 1, 100), (realm.operations.TOKENS, 1, 100_000),
+        (realm.operations.DAYS, 1, 3650), (realm.operations.QUANTITY, 1, 1000),
+        (realm.operations.CAPACITY, 1, 10_000), (realm.operations.TREASURY, 1, 10_000_000),
+        (realm.operations.MINUTES, 6, 10_080),
+    ]
+    for (kind, low, high) in table {
+        assert !realm.operations.admits(kind, low - 1)
+        assert realm.operations.admits(kind, low)
+        assert realm.operations.admits(kind, high)
+        assert !realm.operations.admits(kind, high + 1)
+        assert !realm.operations.admits(kind, std.u64.MAX)
+    }
+    for value in [0u64, 1, std.u64.MAX] {
+        assert !realm.operations.admits(9, value)
+        assert !realm.operations.admits(std.u32.MAX, value)
+    }
+}
+
+test "levels experience and champion time" {
+    assert realm.operations.points(5, 9) == 4
+    assert realm.operations.points(9, 5) == 0
+    assert realm.operations.points(100, 100) == 0
+    assert (realm.operations.balance(5, 9, 3), realm.operations.balance(9, 5, 4), realm.operations.balance(9, 5, 9), realm.operations.balance(7, 7, 0)) == (.Some(7), .Some(0), .Some(5), .Some(0))
+    assert (realm.operations.balance(9, 5, 3), realm.operations.balance(100, 1, 98), realm.operations.balance(100, 1, 99)) == (.None, .None, .Some(0))
+    assert (realm.operations.balance(1, 2, std.u32.MAX), realm.operations.balance(1, 2, std.u32.MAX - 1)) == (.None, .Some(std.u32.MAX))
+    assert realm.operations.experience(10, 0) == .None
+    assert realm.operations.experience(10, 5) == .Some(15)
+    assert realm.operations.experience(std.u32.MAX - 1, 1) == .Some(std.u32.MAX)
+    assert realm.operations.experience(std.u32.MAX, 1) == .None
+    assert realm.operations.experience(0, std.u64.MAX) == .None
+    let now: u64 = 1_800_000_000_000
+    assert !realm.operations.champion(0, now)
+    assert !realm.operations.champion(now, now)
+    assert realm.operations.champion(now + 1, now)
+    assert realm.operations.extended(0, now, 1) == now + realm.operations.DAY
+    assert realm.operations.extended(now, now, 30) == now + 30 * realm.operations.DAY
+    assert realm.operations.extended(now + 5, now, 30) == now + 5 + 30 * realm.operations.DAY
+    assert realm.operations.extended(realm.operations.TIME_END, realm.operations.TIME_END, 3650) == realm.operations.TIME_END + 3650 * realm.operations.DAY
+}
+
+test "a stored decision is applied once" {
+    assert realm.operations.accepts(0, 1)
+    assert !realm.operations.accepts(0, 0)
+    assert !realm.operations.accepts(1, 1)
+    assert !realm.operations.accepts(1, 3)
+    assert realm.operations.resume(true, false) == 0
+    assert realm.operations.resume(true, true) == 0
+    assert realm.operations.resume(false, true) == 1
+    assert realm.operations.resume(false, false) == 2
+}

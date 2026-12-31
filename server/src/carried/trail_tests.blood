@@ -1,0 +1,88 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.trail.tests
+
+test "refund stops at the inclusive aborting turn" {
+    assert realm.trail.refund(0, 100, 1) == 99
+    assert realm.trail.refund(0, 100, 100) == 0
+    assert realm.trail.refund(92_540, 2_500, 1) == 95_039
+    assert realm.trail.refund(62_300, 2_500, 2_499) == 62_301
+    assert realm.trail.refund(62_300, 2_500, 2_500) == 62_300
+}
+
+test "departure tier and actual spend" {
+    assert realm.trail.unlocked(0) == 1
+    assert realm.trail.unlocked(7_499) == 1
+    assert realm.trail.unlocked(7_500) == 2
+    assert realm.trail.unlocked(14_999) == 2
+    assert realm.trail.unlocked(15_000) == 3
+    assert realm.trail.unlocked(22_499) == 3
+    assert realm.trail.unlocked(22_500) == 4
+    assert realm.trail.unlocked(30_000) == 4
+    assert realm.trail.advance(7_499, 1, 100) == 7_599
+    assert realm.trail.advance(7_500, 1, 100) == 7_500
+    assert realm.trail.advance(14_999, 2, 1) == 15_000
+    assert realm.trail.advance(22_499, 4, 1) == 22_499
+    assert realm.trail.advance(22_499, 3, 0) == 22_499
+    assert realm.trail.advance(29_999, 4, std.u32.MAX) == 30_000
+    assert realm.trail.advance(30_000, 4, 100) == 30_000
+}
+
+fn check_tape(
+    progress: u32, exits: u32, champion: bool, seed: u32, hits: [(u64, u32)], used: u32, end: u32,
+) {
+    let tape = realm.carry.sure((try realm.trail.roll(progress, exits, champion, 100, seed)).ok())
+    let expected: Vec<u32> = Vec.filled(100, 0)
+    for (turn, mask) in hits {
+        assert turn > 0 && turn <= expected.len()
+        expected[turn - 1] = mask
+    }
+    assert realm.carry.same(tape.masks, expected)
+    assert tape.used == used
+    assert tape.seed == end
+}
+
+test "chronological masks and one shot cursors" {
+    check_tape(0, 0, false, 0, [], 600, 3_512_527_160)
+    check_tape(0, 0, false, 1_513, [(16, 4), (18, 3), (72, 1), (91, 4)], 600, 3_031_995_265)
+    // The same fifth draw tests exit before eligibility, or event if both exits are known.
+    check_tape(0, 0, false, 253, [(1, 16), (51, 1), (68, 1)], 501, 2_682_144_668)
+    check_tape(0, 3, false, 253, [(1, 32), (5, 4), (94, 1)], 401, 2_647_103_496)
+    check_tape(29_999, 1, false, 663, [(28, 16), (46, 32), (53, 2)], 474, 282_706_169)
+    check_tape(25_000, 2, false, 2_646, [(11, 32), (86, 16)], 497, 2_753_297_453)
+    check_tape(30_000, 0, false, 3_411_497_133, [(1, 48)], 402, 1_892_705_015)
+}
+
+test "champion override and full length" {
+    // Draw four is 900000 / 2^32, between the free and Champion rates.
+    check_tape(0, 0, false, 709_108_652, [(30, 2), (40, 1)], 600, 2_648_131_940)
+    check_tape(0, 0, true, 709_108_652, [(1, 8), (30, 2), (40, 1)], 600, 2_648_131_940)
+    let tape = realm.carry.sure((try realm.trail.roll(22_500, 0, false, 2_500, 42)).ok())
+    assert tape.masks.len() == 2_500
+    assert tape.masks[1_824] == 16
+    assert tape.masks[2_092] == 1
+    assert tape.used == 14_325
+    assert tape.seed == 2_248_705_717
+}
+
+test "resource order and inclusive capacity" {
+    assert realm.trail.node(4_150_723_358) == (0, 15, 0)
+    assert realm.trail.node(2_480_864_133) == (0, 80, std.u32.MAX)
+    assert realm.trail.node(2_003_239_710) == (1, 48, 2_147_483_648)
+    assert realm.trail.node(1_270_366_776) == (2, 15, 42)
+}
+
+test "exit selection and settlement are separate" {
+    assert realm.trail.exit(11_999, 0, 0) == (0, 0)
+    assert realm.trail.exit(12_000, 0, 0) == (1, 1_013_904_223)
+    assert realm.trail.exit(12_000, 2, 0) == (3, 1_013_904_223)
+    assert realm.trail.exit(17_999, 1, 0) == (1, 0)
+    assert realm.trail.exit(18_000, 1, 0) == (3, 1_013_904_223)
+    assert realm.trail.exit(18_000, 0, 2_801_121_056) == (1, 2_147_483_647)
+    assert realm.trail.exit(18_000, 0, 2_782_269_413) == (2, 2_147_483_648)
+    assert realm.trail.exit(30_000, 3, 42) == (3, 42)
+    assert realm.trail.exit(30_000, 0, 0) == (1, 1_013_904_223)
+    assert realm.trail.finish_exits(29_999, realm.trail.advance(29_999, 3, 1), 1) == 1
+    assert realm.trail.finish_exits(29_999, realm.trail.advance(29_999, 4, 1), 1) == 3
+    assert realm.trail.finish_exits(29_900, 30_000, 0) == 3
+    assert realm.trail.finish_exits(30_000, 30_000, 2) == 2
+}

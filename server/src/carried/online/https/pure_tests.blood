@@ -1,0 +1,29 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.online.https.pure.tests
+
+test "bounds and fields" {
+    assert realm.online.https.pure.room(255, 256) && !realm.online.https.pure.room(256, 256) && !realm.online.https.pure.room(std.u64.MAX, std.u64.MAX)
+    assert realm.online.https.pure.remaining(65536, 65535) == 1
+    assert realm.online.https.pure.remaining(65536, 65536) == 0
+    assert realm.online.https.pure.remaining(1048576, 65536) == 983040
+    assert realm.online.https.pure.remaining(0, std.u64.MAX) == 0
+    assert realm.online.https.pure.line("key") && !realm.online.https.pure.line("k\rey") && !realm.online.https.pure.line("k\ney")
+    assert !realm.online.https.pure.header("Host", "elsewhere") && !realm.online.https.pure.header("X", "abc\r\nX: b") && !realm.online.https.pure.header("X:", "x")
+    assert realm.online.https.pure.header("Authorization", "Bearer value")
+    assert realm.online.https.pure.endpoint("http://local/emails").is_none()
+    assert realm.online.https.pure.endpoint("https://local/emails\r\nHost: wrong").is_none()
+    assert realm.online.https.pure.endpoint("https://name@host/").is_none()
+    assert realm.carry.sure(realm.online.https.pure.endpoint("https://local:444/a?q=x")).3 == "/a?q=x"
+    assert realm.carry.sure(realm.online.https.pure.endpoint("https://local")).3 == "/"
+    assert realm.carry.sure(realm.online.https.pure.endpoint("https://[::1]:444?q=x")).3 == "/?q=x"
+}
+
+test "authority ports" {
+    for host in ["local", "[::1]"] {
+        assert realm.carry.sure(realm.online.https.pure.endpoint("https://$host")).2 == 443
+        assert realm.carry.sure(realm.online.https.pure.endpoint("https://$host:65535")).2 == 65535
+        for port in ["", "0", "65536", "+443", "44:3"] { assert realm.online.https.pure.endpoint("https://$host:$port").is_none() }
+    }
+    assert realm.online.https.pure.endpoint("https://[::1]443").is_none()
+    assert realm.online.https.pure.endpoint("https://:443").is_none()
+}
