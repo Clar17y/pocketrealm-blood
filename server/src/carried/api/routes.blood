@@ -1125,20 +1125,6 @@ const ROUTES: Vec<Route> = [
     },
 ]
 
-fn fits(form: str, path: str) -> bool {
-    let items: Vec<str> = [x.clone() for x in std.text.split(path, "/")]
-    let parts = realm.carry.walk(move items)
-    for wanted in std.text.split(form, "/") {
-        let .Some(part) = parts.next() else { return false }
-        if wanted.starts_with(":") {
-            if part.is_empty() { return false }
-        } else if wanted != part {
-            return false
-        }
-    }
-    parts.next().is_none()
-}
-
 /// Only the first match needs to own its address fields.
 fn find(method: Method, path: str) -> Option<(Route, realm.json.Json)> {
     for route in ROUTES {
@@ -1165,4 +1151,27 @@ fn check(route: Route, call: realm.api.Call) -> realm.api.input.Input fails { re
         .Err(refusal) if route.state_first => .Refused(move refusal)
         checked => checked?
     }
+}
+
+// By hand, from tools/carry/by_hand.
+
+/// Whether a path has the form of a route. A part that begins with a colon stands for any part that isn't empty.
+/// Every request asks this for nearly all routes, so it reads both texts in place instead of cutting them into parts.
+fn fits(form: str, path: str) -> bool {
+    let wanted: [u8] = form
+    let given: [u8] = path
+    let (i, k) = (0u64, 0u64)
+    while i < wanted.len() {
+        if wanted[i] == ':' && (i == 0 || wanted[i - 1] == '/') {
+            let start = k
+            while k < given.len() && given[k] != '/' { k += 1 }
+            if k == start { return false }
+            while i < wanted.len() && wanted[i] != '/' { i += 1 }
+        } else {
+            if k == given.len() || given[k] != wanted[i] { return false }
+            i += 1
+            k += 1
+        }
+    }
+    k == given.len()
 }

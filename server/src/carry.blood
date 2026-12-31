@@ -606,20 +606,38 @@ const LONGER: str = """
     ﬖՎՆ ﬗՄԽ
     """
 
+/// The same as a list, in the order of the letters.
+const LONG: Vec<(u32, str)> = long_forms()
+
+fn long_forms() -> Vec<(u32, str)> {
+    let out: Vec<(u32, str)> = []
+    for word in words(LONGER) {
+        for (i, _) in word.char_indices() {
+            if i > 0 {
+                out.push((std.text.scalar_at(word, 0), word[i..].clone()))
+                break
+            }
+        }
+    }
+    out
+}
+
+fn long_form(c: std.text.Char) -> Option<u64> {
+    let (from, to) = (0u64, LONG.len())
+    while from < to {
+        let middle = (from + to) / 2
+        if LONG[middle].0 < c { from = middle + 1 } else { to = middle }
+    }
+    if from < LONG.len() && LONG[from].0 == c { .Some(from) } else { .None }
+}
+
 /// Everything that is longer in capitals included.
 fn upper(s: str) -> str {
     if s.is_ascii() { return s.upper() }
-    let table = words(LONGER)
     let out = ""
     for c in s.chars() {
-        let long: Option<str> = .None
-        if c >= 0x80 && std.text.upper_char(c) == c {
-            for word in table {
-                let key = std.text.scalar_at(word, 0)
-                if key == c { long = .Some(word[char_len_utf8(c)..].clone()) }
-            }
-        }
-        if long is .Some(text) { out.push(text) } else { out.push_char(std.text.upper_char(c)) }
+        let large = std.text.upper_char(c)
+        if large == c && c >= 0x80 && long_form(c) is .Some(i) { out.push(LONG[i].1) } else { out.push_char(large) }
     }
     out
 }
