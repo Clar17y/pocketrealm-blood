@@ -102,7 +102,8 @@ fn realm.parts.world.World.mine(
     if level < node.level {
         return me.error(400, "INSUFFICIENT_LEVEL", "Insufficient level to gather this resource")
     }
-    if offer < 30 { return me.error(400, "INVALID_TURNS", "Minimum is 30 turns") }
+    let cost = (realm.shared.numbers.table.read(mut tx)?).cost(.Gathering)
+    if offer < cost { return me.error(400, "INVALID_TURNS", "Minimum is $cost turns") }
     let .Some((resource, stackable)) = template(mut tx, node.kind)? else {
         let message = "No resource item template found for resourceType=${node.kind}"
         return me.error(400, "MISSING_TEMPLATE", message)
@@ -142,7 +143,7 @@ fn realm.parts.world.World.mine(
     }
     let rate = realm.shared.tax.rate(mut tx, player)?
     let turns = realm.shared.tax.effective_turns(offer, rate.percent)?
-    let plan = realm.events.gather(turns, left.to_u32(), base * total, multiplier)
+    let plan = realm.shared.numbers.gather(cost, turns, left.to_u32(), base * total, multiplier)
     let actions = plan.actions
     if actions == 0 { return me.error(400, "INSUFFICIENT_TURNS", "Not enough turns after guild tax") }
     let actual = realm.shared.tax.inflated_cost(realm.carry.u64_to_u32(plan.spent) ?? fail .BadRow, rate.percent)?

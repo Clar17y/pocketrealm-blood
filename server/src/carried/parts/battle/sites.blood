@@ -109,10 +109,11 @@ fn list(mut tx: realm.works.Tx, player: str, q: Query) -> realm.works.Done
     let page = realm.parts.battle.history.pagination(q.page, q.size, active.len().to_f64())
     let items: Vec<realm.json.Json> = []
     let offset = q.page.to_u64().saturating_sub(1).saturating_mul(q.size.to_u64())
+    let cost = (realm.shared.numbers.table.read(mut tx)?).cost(.Fight)
     let some: u64 = q.size.to_u64()
     for i in 0..std.num.min(active.len().saturating_sub(offset), some) {
         let pair = active[i + offset]
-        items.push(preview(mut tx, pair.0.clone(), pair.1.clone(), pair.2.clone(), pair.3.clone())?)
+        items.push(preview(mut tx, pair.0.clone(), pair.1.clone(), pair.2.clone(), pair.3.clone(), cost)?)
     }
     realm.parts.json(
         200,
@@ -145,7 +146,7 @@ fn vitals(
 
 fn preview(
     mut tx: realm.works.Tx, move row: realm.rows.world.encounter_sites.EncounterSite,
-    move state: realm.shared.ground.Site, move zone: str, move family: str,
+    move state: realm.shared.ground.Site, move zone: str, move family: str, cost: u32,
 ) -> realm.json.Json needs { realm.sql.Database } fails { realm.works.Fault } {
     let (effects, _) = realm.parts.battle.wild.modifiers(mut tx, row.zone_id, .Some(row.mob_family_id.clone()))?
     let rooms: realm.carry.TreeMap<i32, (u32, u32)> = realm.carry.TreeMap.new()
@@ -236,6 +237,6 @@ fn preview(
         ("totalRooms", .Number(row.total_rooms.to_f64())), ("currentRoom", .Number(row.current_room.to_f64())),
         ("roomMobCounts", .List(move counts)), ("currentRoomMobs", .List(move current)),
         ("eventModifiers", .List(move effects.badges)),
-        ("totalTurnCost", .Number(n.alive.saturating_mul(50).to_f64())),
+        ("totalTurnCost", .Number(n.alive.saturating_mul(cost.to_u64()).to_f64())),
     ])
 }

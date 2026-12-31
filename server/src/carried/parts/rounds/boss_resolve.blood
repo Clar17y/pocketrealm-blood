@@ -215,7 +215,7 @@ fn play(
         let t = result.turns[j]
         if save_turn(mut tx, signup, t, mob_id, !all_dead && !boss_defeated)? is .Some(x2) { renewals.push(move x2) }
     }
-    renew(mut tx, renewals)?
+    renew(mut tx, move renewals)?
     awards.round(mut tx, move ids)?
     if all_dead {
         for i2 in 0..std.num.min(signups.len(), fighters.len()) {
@@ -330,7 +330,7 @@ fn play(
 
 }
 
-/// Returns the place that a survivor with automatic renewal takes in the next round.
+/// Returns the place that a survivor with automatic renewal takes in the next round, still without its price.
 fn save_turn(
     mut tx: realm.works.Tx, signup: realm.rows.events.boss_participants.BossParticipant,
     t: realm.bossfight.Turn, mob: str, continuing: bool,
@@ -359,20 +359,21 @@ fn save_turn(
     if !continuing || !signup.auto_sign_up { return .None }
     .Some(realm.rows.events.boss_participants.BossParticipant {
         encounter_id: signup.encounter_id.clone(), player_id: player.clone(),
-        round_number: signup.round_number.checked_add(1) ?? fail .BadRow,
-        turns_committed: realm.parts.rounds.boss.BOSS_SIGNUP_TURN_COST.to_i32(),
-        current_hp: t.after.hp.to_i32(), current_stamina: stamina, current_mana: mana, threat,
-        template_round: t.after.turn.to_i32(), auto_sign_up: true,
-        ..realm.rows.events.boss_participants.BossParticipant.default(),
+        round_number: signup.round_number.checked_add(1) ?? fail .BadRow, current_hp: t.after.hp.to_i32(),
+        current_stamina: stamina, current_mana: mana, threat, template_round: t.after.turn.to_i32(),
+        auto_sign_up: true, ..realm.rows.events.boss_participants.BossParticipant.default(),
     })
 }
 
 /// One savepoint serves all renewals. Only after a refusal does each of them get its own.
 fn renew(
-    mut tx: realm.works.Tx, renewals: [realm.rows.events.boss_participants.BossParticipant],
+    mut tx: realm.works.Tx, move renewals: Vec<realm.rows.events.boss_participants.BossParticipant>,
 )
     needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
-    if (renewals.is_empty() || (tx.aside({ mut tx => try { for next in renewals { renew_one(mut tx, next)? } } })?).is_some()) {
+    if renewals.is_empty() { return }
+    let cost = (realm.shared.numbers.table.read(mut tx)?).cost(.Boss)
+    for next in mut renewals { next.turns_committed = cost.to_i32() }
+    if (tx.aside({ mut tx => try { for next in renewals { renew_one(mut tx, next)? } } })?).is_some() {
         return
     }
     for next in renewals { let _ = tx.aside({ mut tx => try { renew_one(mut tx, next)? } })? }
@@ -381,7 +382,7 @@ fn renew(
 fn renew_one(
     mut tx: realm.works.Tx, next: realm.rows.events.boss_participants.BossParticipant,
 ) needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
-    match try realm.shared.pools.debit(mut tx, next.player_id, realm.parts.rounds.boss.BOSS_SIGNUP_TURN_COST) {
+    match try realm.shared.pools.debit(mut tx, next.player_id, next.turns_committed.to_u32()) {
         .Ok(.Ok(_)) => {
             let _ = realm.rows.common.create(
                 next, mut tx, ["current_stamina", "current_mana", "threat", "template_round", "auto_sign_up"],

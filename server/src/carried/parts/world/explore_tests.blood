@@ -8,7 +8,8 @@ test "recorded first turns after a recent scheduler tick" {
     ]
     for (seed, turns, prospect, expected) in move items {
         let rng = realm.works.Draw { x: seed, count: 0 }
-        let masks = realm.carry.sure((try realm.parts.world.explore.tape(mut rng, turns, false, 1.0, prospect, false, 0.0001, 0.0)).ok())
+        let finds = realm.shared.numbers.table.Numbers.default().finds(1.0, prospect, false)
+        let masks = realm.carry.sure((try realm.parts.world.explore.tape(mut rng, turns, .Some(finds), 0.0001, 0.0)).ok())
         let hits: Vec<(u32, u32)> = []
         for i in 0..std.num.min(turns.to_u64(), masks.len()) {
             let pair: (u32, u32) = (1 + i.to_u32(), masks[i])
@@ -21,13 +22,13 @@ test "recorded first turns after a recent scheduler tick" {
 
 test "guided and optional draws" {
     let rng = realm.works.Draw { x: 3, count: 0 }
-    let guided = realm.carry.sure((try realm.parts.world.explore.tape(mut rng, 100, true, 1.0, false, false, 0.0, 0.0)).ok())
+    let guided = realm.carry.sure((try realm.parts.world.explore.tape(mut rng, 100, .None, 0.0, 0.0)).ok())
     let count: u64 = 0
     for m in guided { if m != 0 { count += 1 } }
     assert count == 1
     assert guided[49] == 1
     assert rng.count == 0
-    let masks = realm.carry.sure((try realm.parts.world.explore.tape(mut rng, 100, false, 1.0, false, false, 1.0, 0.0)).ok())
+    let masks = realm.carry.sure((try realm.parts.world.explore.tape(mut rng, 100, .Some([0.0; 4]), 1.0, 0.0)).ok())
     let total: u64 = 0
     for m in masks { if m & 16 != 0 { total += 1 } }
     assert total == 1
@@ -36,4 +37,17 @@ test "guided and optional draws" {
         .None => 100
     }
     assert rng.count == 401 + event
+}
+
+/// Each chance decides over its own mark: 1 ambush, 2 site, 4 node and 8 cache.
+test "each chance moves its own finds" {
+    for find in 0u64..4 {
+        let finds: [f64; 4] = [0.0; 4]
+        finds[find] = 1.0
+        let rng = realm.works.Draw { x: 9, count: 0 }
+        let masks = realm.carry.sure((try realm.parts.world.explore.tape(mut rng, 200, .Some(finds), 0.0, 0.0)).ok())
+        assert std.slice.all(masks, { mask => mask & 15 == 1u32 << find.to_u32() })
+    }
+    let rng = realm.works.Draw { x: 9, count: 0 }
+    assert (try realm.parts.world.explore.tape(mut rng, 200, .Some([std.f64.NAN, 0.0, 0.0, 0.0]), 0.0, 0.0)).is_err()
 }

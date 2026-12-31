@@ -1,8 +1,6 @@
 // Carried over from the Rattle server by tools/carry. Change the rules there, not here.
 namespace realm.parts.rounds.boss
 
-const BOSS_SIGNUP_TURN_COST: u32 = 200
-
 fn iso_opt(ms: Option<i64>) -> realm.json.Json fails { realm.works.Fault } {
     match ms {
         .Some(v) => .Text(realm.online.turns.iso(realm.carry.i64_to_u64(v) ?? fail .BadRow))
@@ -475,15 +473,16 @@ fn signup(
         }
 
         let (max_stamina, max_mana) = realm.parts.rounds.expedition.pools(mut tx, player_id)?
-        if realm.shared.pools.debit(mut tx, player_id, BOSS_SIGNUP_TURN_COST)? is .Err(err) {
+        let cost = (realm.shared.numbers.table.read(mut tx)?).cost(.Boss)
+        if realm.shared.pools.debit(mut tx, player_id, cost)? is .Err(err) {
             return realm.parts.refused(err, request_id)
         }
 
         realm.rows.common.create(
             realm.rows.events.boss_participants.BossParticipant {
                 encounter_id: encounter_id.clone(), player_id: player_id.clone(), round_number: next_round,
-                turns_committed: BOSS_SIGNUP_TURN_COST.to_i32(), current_hp: hp_state.current.to_i32(),
-                current_stamina: max_stamina, current_mana: max_mana, status: "alive", auto_sign_up,
+                turns_committed: cost.to_i32(), current_hp: hp_state.current.to_i32(), current_stamina: max_stamina,
+                current_mana: max_mana, status: "alive", auto_sign_up,
                 ..realm.rows.events.boss_participants.BossParticipant.default(),
             },
             mut tx, ["current_stamina", "current_mana", "status", "auto_sign_up"],

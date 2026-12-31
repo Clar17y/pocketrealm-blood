@@ -18,6 +18,7 @@ import gc
 import json
 import os
 import re
+import shutil
 import sys
 import time
 
@@ -48,6 +49,8 @@ MEMORY = ROOT + ".memory.Memory"
 # Statements that Rattle keeps in files of their own, for example those that create the tables which all servers of this
 # kind share. Each becomes a constant with the name of its file.
 STATEMENTS = "realm/online/app/src/sql"
+# What the original writes into its mails, recorded by Rattle. server/src/letters_tests.blood compares ours with it.
+LETTERS = "realm/online/mail/letters.json.gz"
 # Rattle tries these parts with small programs of their own. How each of them begins is written by hand, in tools/lab/helper.
 TRIED = ("rows", "works", "parts/goods", "shared/events", "shared/fighters", "shared/ground", "shared/progress", "shared/settle", "shared/tax")
 BEGINNINGS = {"main", "run", "run_phase", "report"}
@@ -347,6 +350,7 @@ def write_tests(a, writer, rules, theirs, mods, strange, stuck):
     theirs = {space: re.sub(r"^// BY HAND: .*\n+", "", text, flags=re.M) for space, text in theirs.items()}
     files, out = Choice(theirs, every, rules, list(hand_files(SERVER)), calls, lost).files()
     put_down(os.path.abspath(a.out), files, a.names, "_tests.blood")
+    shutil.copyfile(os.path.join(a.rattle, LETTERS), os.path.join(SERVER, "..", "letters.json.gz"))
     print(f"wrote {len(files)} files with {len(every) - len(out)} of {len(every)} tests")
     rows = [f"{name} | {why}" for name, why in sorted(out.items())]
     if a.list:

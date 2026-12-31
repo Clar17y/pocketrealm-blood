@@ -74,18 +74,19 @@ fn prospect(
     for (node, weight) in mut nodes { weight = if node.id == id { fraction } else { others } }
 }
 
+/// What each turn finds. An exploration of the tutorial has one ambush and draws nothing.
 fn tape(
-    mut rng: realm.works.Draw, turns: u32, guided: bool, spawn: f64, prospect: bool, champion: bool,
-    exit: f64, percent: f64,
+    mut rng: realm.works.Draw, turns: u32, finds: Option<[f64; 4]>, exit: f64, percent: f64,
 ) -> Vec<u32> fails { realm.works.Fault } {
-    if turns > 2500 || !spawn.is_finite() { fail .BadRow }
+    if turns > 2500 { fail .BadRow }
     let masks: Vec<u32> = Vec.filled(turns.to_u64(), 0)
-    if guided {
+    let .Some(finds) = finds else {
         let at: u64 = 49
         if !(at < masks.len()) { fail .BadRow }
         masks[at] = 1
         return masks
     }
+    if (std.slice.any(finds, { chance => !chance.is_finite() })) { fail .BadRow }
     let cursor = rng.x
     let draws: Vec<f64> = []
     for x in 0..turns.saturating_mul(6) {
@@ -93,11 +94,15 @@ fn tape(
         draws.push(realm.wilds.draw(cursor))
     }
     if draws.len() / 6 < masks.len() { fail .BadRow }
-    let (site, node): (f64, f64) = if prospect { (1.0 / 3.0, 3.0) } else { (1.0, 1.0) }
-    let end = realm.traversal.simulate(
-        spawn, site, node, if champion { 1 } else { 0 }, realm.land.champion_cache(), exit, percent, draws,
-        mut masks,
-    )
+    let one: f64 = 1.0
+    // Only the way out of the zone. The other chances are those of the shared numbers.
+    let way = realm.exploration.rates(turns, one, one, one, 0, one, exit, percent)
+    let list: [f64; 4] = [finds[0], finds[1], finds[2], finds[3]]
+    let ambush = list[0]
+    let site = list[1]
+    let node = list[2]
+    let cache = list[3]
+    let end = realm.traversal.resume((ambush, site, node, cache, way.exit), way.active, 1, draws, mut masks)
     for it in 0..end.used { let _ = rng.unit() }
     masks
 }
@@ -358,7 +363,10 @@ fn realm.parts.world.World.start(
     if area.tracking.is_some() { spawn *= 0.75 }
     let premium = realm.shared.growth.premium(mut tx, player)?
     let exit: f64 = if area.exits.is_empty() { 0.0 } else { area.zone.zone_exit_chance ?? 0.0 }
-    let masks = tape(mut tx.rng, turns, guided, spawn, target.is_some(), premium, exit, area.progress.percent)?
+    let finds: Option<[f64; 4]> = if guided { .None } else {
+        .Some((realm.shared.numbers.table.read(mut tx)?).finds(spawn, target.is_some(), premium))
+    }
+    let masks = tape(mut tx.rng, turns, finds, exit, area.progress.percent)?
     let found: Discoveries = Discoveries.default()
     let battle = realm.parts.world.ambush.Party.new(move prepared, hp, .Some(buffs))
     for index in 0..masks.len() {

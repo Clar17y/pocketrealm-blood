@@ -308,6 +308,32 @@ fn wait(is_done: () -> bool) needs { std.sys.Clock } {
     assert false
 }
 
+// In place of Rattle's realm.board.tests.a_worker_without_a_connection_stays_while_something_waits.
+test "the workers stay until everybody has an answer, also when the database doesn't come back" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, Working, realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("test"),
+        Board.Live(Settings { workers: 2, patience: SECOND }),
+    } {
+        let nobody = realm.pretend.port()?
+        let nowhere = realm.pretend.way(nobody) ?? { assert false }
+        std.sys.Net.close_quiet(move nobody)
+        assert put(named(["a"]), to(1))
+        Board.close()
+        provide { realm.sql.Database.Live(nowhere) } {
+            scope {
+                let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+                for _ in 0..2 { workers.push_linear(fork { work() }) }
+                // They move the clock when they rest between two tries.
+                wait({ => std.sys.Clock.now() > 5 * SECOND })
+                assert !Board.finished() && Notebook.read().is_empty()
+                sweep()
+                for worker in move workers { worker.join_ok() }
+            }
+        }
+        assert Board.finished() && Notebook.read() == [(1, 503, true)]
+    }
+}
+
 test "whoever still waits when the server stops gets an answer as soon as the database is back" {
     provide {
         std.tasks.Tasks = std.tasks.PoolTasks, Working, realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("test"),
@@ -384,6 +410,7 @@ test "without a connection the end waits only for what somebody would miss" {
     }
 }
 
+// In place of Rattle's realm.board.tests.only_the_database_can_say_that_it_is_alive.
 test "only an answer shows that the database is there" {
     provide {
         std.tasks.Tasks = std.tasks.PoolTasks, Working, realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("test"),

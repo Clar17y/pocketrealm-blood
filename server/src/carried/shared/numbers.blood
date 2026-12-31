@@ -41,3 +41,33 @@ fn road(turns: u32, bar: u32, seed: u32) -> (Vec<u32>, u32) {
     }
     (move hits, word)
 }
+
+/// The turns for one action of gathering. Events with a factor below 1 leave the yield and raise this price.
+fn unit_cost(base: u32, event: f64) -> u32 {
+    let base: f64 = base.to_f64()
+    let one: f64 = 1.0
+    let cost: f64 = if event < one { (base / event).ceil() } else { base }
+    cost.to_u32()
+}
+
+/// `events::gather` for a price of `base` turns. That rule has the original's 30 turns built in, so it gets the turns
+/// that buy as many actions at that price.
+fn gather(base: u32, turns: u32, capacity: u32, per_action: f64, event: f64) -> realm.events.Plan {
+    let unit = unit_cost(base, event)
+    let affordable: u32 = if unit == 0 { 0 } else { turns / unit }
+    let plan = realm.events.gather(affordable.saturating_mul(unit_cost(30, event)), capacity, per_action, event)
+    plan.unit_cost = unit
+    plan.spent = plan.actions.to_u64() * unit.to_u64()
+    plan
+}
+
+/// What an Arena fight adds to the attacker's rating, and what it takes away. Halves are rounded up.
+fn swing(k: u32, score: f64, expected: f64) -> (u32, u32) {
+    let scale: f64 = k.to_f64()
+    let one: f64 = 1.0
+    let two: f64 = 2.0
+    // f64::round takes halves away from zero, so a loss rounds down instead.
+    let up: u32 = (scale * (score - expected)).round().to_u32()
+    let down: u32 = (scale * (expected - score) - one / two).ceil().to_u32()
+    (std.num.min(up, k), std.num.min(down, k))
+}

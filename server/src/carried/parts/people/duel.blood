@@ -97,9 +97,8 @@ fn spar(
     }
     let other = player(mut tx, target)? ?? fail .BadRow
     if !tx.players.contains(target) { fail .Replan }
-    if realm.shared.pools.debit(mut tx, actor, realm.shared.hand.pvp.SPAR)? is .Err(r) {
-        return realm.parts.refused(r, req)
-    }
+    let cost = (realm.shared.numbers.table.read(mut tx)?).cost(.Spar)
+    if realm.shared.pools.debit(mut tx, actor, cost)? is .Err(r) { return realm.parts.refused(r, req) }
     let bout = Bout.prepare(mut tx, actor, target, name, other.name, hp)?
     let (fight, combat, winner) = bout.play(mut tx, true)?
     let left = fight.hp[0]
@@ -153,9 +152,8 @@ fn scout(
     mut tx: realm.works.Tx, actor: str, name: str, target: str, level: u32, req: str,
 ) -> realm.works.Done
     needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
-    if realm.shared.pools.debit(mut tx, actor, realm.shared.hand.pvp.SCOUT)? is .Err(r) {
-        return realm.parts.refused(r, req)
-    }
+    let cost = (realm.shared.numbers.table.read(mut tx)?).cost(.Scout)
+    if realm.shared.pools.debit(mut tx, actor, cost)? is .Err(r) { return realm.parts.refused(r, req) }
     let gear = tx.ask(
         "SELECT max(t.weight_class) FILTER (WHERE e.slot='chest'),\n        max(t.required_skill) FILTER (WHERE e.slot='main_hand' AND t.required_skill IN ('melee','ranged','magic'))\n        FROM player_equipment e JOIN items i ON e.item_id=i.id JOIN item_templates t ON t.id=i.template_id\n        WHERE e.player_id=$1::text AND e.slot IN ('chest','main_hand')",
         [.Some(target.clone())],
@@ -336,11 +334,19 @@ fn attempt(
     if !close {
         return keep(realm.parts.people.err_done(req, 409, "OUT_OF_BRACKET", "Target moved outside your rating bracket"))
     }
-    let price = realm.shared.hand.pvp.price(revenge)
+    let numbers = realm.shared.numbers.table.read(mut tx)?
+    let price = realm.parts.people.duel.price(numbers, revenge)
     if realm.shared.pools.debit(mut tx, actor, price)? is .Err(r) {
         return keep(realm.parts.refused(r, req))
     }
-    challenge(mut tx, bout, a, b, me.admin, other, revenge)?
+    challenge(mut tx, bout, a, b, me.admin, other, revenge, numbers)?
+}
+
+fn price(numbers: realm.shared.numbers.table.Numbers, revenge: bool) -> u32 { numbers.cost(if revenge { .Revenge } else { .Challenge }) }
+
+/// Points for and against the attacker. At most one of them is positive.
+fn points(numbers: realm.shared.numbers.table.Numbers, outcome: u32, own: u32, other: u32) -> (u32, u32) {
+    numbers.swing(realm.shared.hand.pvp.score(outcome), realm.shared.hand.pvp.expected(own, other))
 }
 
 fn update(
@@ -402,20 +408,19 @@ fn wear(
 fn challenge(
     mut tx: realm.works.Tx, bout: Bout, a: realm.rows.events.pvp_ratings.PvpRating,
     b: realm.rows.events.pvp_ratings.PvpRating, admin: bool, other: Player, revenge: bool,
+    numbers: realm.shared.numbers.table.Numbers,
 ) -> realm.works.Done
     needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     let (fight, combat, winner) = bout.play(mut tx, false)?
     let x = a.rating.to_u32()
     let y = b.rating.to_u32()
-    let (up, down): (u32, u32) = if admin || other.admin { (0, 0) } else {
-        realm.shared.hand.pvp.points(fight.outcome, x, y)
-    }
+    let (up, down): (u32, u32) = if admin || other.admin { (0, 0) } else { points(numbers, fight.outcome, x, y) }
     let (new_a, new_b) = realm.shared.hand.pvp.ratings(x, y, up, down)
     let delta = up.to_i32().saturating_sub(down.to_i32())
     let opposite = std.num.max(realm.carry.saturating_neg_i32(delta), realm.carry.saturating_neg_i32(b.rating))
     update(mut tx, a, fight.outcome, new_a)?
     update(mut tx, b, realm.shared.hand.pvp.mirrored(fight.outcome), new_b)?
-    let price = realm.shared.hand.pvp.price(revenge)
+    let price = realm.parts.people.duel.price(numbers, revenge)
     let saved = realm.rows.common.create(
         realm.rows.events.pvp_matches.PvpMatch {
             attacker_id: bout.actor.clone(), defender_id: bout.target.clone(), attacker_rating: a.rating,

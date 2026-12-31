@@ -1,0 +1,24 @@
+/// The mails, compared with those that the original's own code has written. Rattle has recorded them, and `tools/carry` copies
+/// the file.
+namespace realm.letters
+
+fn word(letter: realm.json.Json, key: str) -> str { match letter.get(key) { .Some(.Text(text)) => text.clone(), _ => "" } }
+
+test "every mail is the original's" {
+    provide { std.sys.SystemFs } {
+        let bytes = std.compress.gzip.decompress(std.sys.Fs.read("letters.json.gz")?, 1_000_000)?
+        let .Some(.List(letters)) = realm.json.read(bytes) else { assert false }
+        assert letters.len() == 48
+        for letter in letters {
+            let kind: realm.online.mail.pure.Kind = match word(letter, "kind") {
+                "welcome" => .Verify { reward: true }
+                "verify" => .Verify { reward: false }
+                _ => .Reset
+            }
+            let ours = realm.online.mail.pure.Letter.new(
+                [0; 16], kind, word(letter, "email"), word(letter, "token"), word(letter, "name"),
+            ).body(word(letter, "from"), word(letter, "app"))
+            assert realm.json.read(ours) == letter.get("letter").cloned()
+        }
+    }
+}

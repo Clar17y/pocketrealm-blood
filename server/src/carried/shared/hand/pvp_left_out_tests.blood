@@ -3,6 +3,9 @@ namespace realm.shared.hand.pvp
 
 // The server leaves this out, but tests need it.
 
+const SCOUT: u32 = 100
+const SPAR: u32 = 200
+
 /// Fights and unread scouting notices that each member keeps.
 const FIGHTS: u32 = 100
 
@@ -14,6 +17,8 @@ fn waiting(last: u64, now: u64) -> bool { last != 0 && now < last + COOLDOWN }
 
 /// The opponent attacked during the last seven days, whoever won.
 fn owed(last: u64, now: u64) -> bool { last != 0 && now <= last + REVENGE }
+
+fn price(revenge: bool) -> u32 { if revenge { 250 } else { 500 } }
 
 /// Zero admits. Otherwise the number of the first failed check.
 fn scouting(site: bool, away: bool, down: bool, town: bool, known: bool, turns: u32) -> u32 {
@@ -79,6 +84,16 @@ fn sparring(friends: bool, down: bool, blocked: bool, turns: u32) -> u32 {
     if down { return 2 }
     if blocked { return 3 }
     if turns < SPAR { 4 } else { 0 }
+}
+
+/// Points for and against the attacker. At most one of them is positive.
+fn points(outcome: u32, own: u32, other: u32) -> (u32, u32) {
+    let score = realm.shared.hand.pvp.score(outcome)
+    let chance = expected(own, other)
+    // f64::round takes halves away from zero, so a loss rounds down instead.
+    let up: u32 = (fp(32) * (score - chance)).round().to_u32()
+    let down: u32 = (fp(32) * (chance - score) - frac(1, 2)).ceil().to_u32()
+    (std.num.min(up, 32), std.num.min(down, 32))
 }
 
 const NEW: Standing = Standing { rating: 1000, wins: 0, losses: 0, draws: 0, streak: 0, best_streak: 0, best_rating: 1000 }
