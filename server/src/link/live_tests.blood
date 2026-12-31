@@ -609,6 +609,27 @@ test "notices keep their order and a key counts once" {
     }
 }
 
+// A wait until the next look at the connections would take ten real seconds.
+@timeout(ms: 5000)
+test "the sending task doesn't wait longer than the silence may last" {
+    provide { World } {
+        let pool = new_pool()
+        defer end_pool(move pool)
+        let queue = new_queue()
+        let news = new_news()
+        defer end_news(move news)
+        // Each look at the clock takes a millisecond, and five are left.
+        std.sys.Clock.Test.advance(std.time.nanos(SILENCE))
+        std.sys.Clock.Test.set_step(std.time.millis(1))
+        let heard: std.sync.Atomic<u64> = std.sync.Atomic.new(5 * MILLI)
+        let said: u64 = 0
+        assert work(pool, queue, news, heard, mut said, "own") == .Some(false)
+        assert SILENCE + 5 * MILLI <= said && said < SILENCE + 20 * MILLI
+        assert queue.with_mutex({ mut queue => queue.waiting.len() }) == 1
+        std.sync.Shared.release_mutex<realm.link.queue.Queue>(move queue)
+    }
+}
+
 test "before the server stops there is one more try" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, World } {
         let listener = realm.pretend.port()?
@@ -678,13 +699,13 @@ test "a listener that has lost its connection begins again" {
                 assert inbox() == ["joined", "1024", "1024", "joined"]
                 // The break before the new try was short.
                 assert std.sys.Clock.Test.reading() < 400_000_000
-                // The second connection says nothing for more than half a minute, so it counts as lost.
+                // The second connection says nothing for more than a minute, so it counts as lost.
                 let since = std.sys.Clock.Test.reading()
                 let nobody = new_news()
                 let told = told_later(nobody, back)
                 end_news(move nobody)
                 assert told == "No messages come from Redis. There was no answer in time., $joins, $back"
-                assert std.sys.Clock.Test.reading() >= since + 35 * SECOND
+                assert std.sys.Clock.Test.reading() >= since + (DEAF_MS - 1_000) * MILLI
                 realm.link.Redis.stop()
                 ear.join_ok()
                 assert realm.pretend.told() == ""

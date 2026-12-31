@@ -6,7 +6,7 @@ It follows the [Rattle server](https://github.com/Clar17y/PocketRealm-Rattle): t
 PostgreSQL tables, the same Redis keys and the same live messages. Several servers can therefore run one world together,
 each behind its own address and each in its own language: the original in TypeScript, the one in Rattle and this one.
 
-**State:** the whole server works and passes all [tests](#tests). Nothing is hosted yet.
+**State:** the whole server works and passes all [tests](#tests). It isn't open to players yet.
 
 ## What is where
 
@@ -55,7 +55,8 @@ Encrypted connections speak TLS 1.3 only, like those of the Rattle server. The p
 audited the package itself yet, and the same holds for the P-256 code that push messages need.
 
 The server listens to Redis on a connection of its own. After 50 silent seconds it sends itself a message there instead of a
-`PING`, and after 80 it connects again. That is all it asks Redis while nobody plays, about 52,000 messages in a month.
+`PING`, and after 80 it connects again. While nobody plays, that is nearly all it asks Redis, about 52,000 messages in a month.
+Now and then a line of the world chat joins, when an event begins or a boss appears.
 
 `realm check` looks at the database and at Redis without changing anything. The other commands are `health`, `tickets` and
 `link verify NAME` or `link reset NAME`.
@@ -95,7 +96,7 @@ python -B tools/lab/replay.py server/standstill OUT ordinary later tickets servi
 python -B tools/lab/judge.py OUT
 # Two servers on one world. Each is a program, or the word `original`, or `later` for a newer version of it.
 python -B tools/lab/together.py server/realm original
-python -B tools/lab/together.py server/realm later --later 480e2d9622a0d24a49dc837c586c9545fcd144cc
+python -B tools/lab/together.py server/realm later --later 6f1f06a31dbf1476d23539ad28f830222d954085
 ```
 
 A step is right if it equals the original, or if it differs exactly where the Rattle server differs on purpose. `later` is what

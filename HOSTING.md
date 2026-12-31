@@ -1,7 +1,8 @@
 # Host this server
 
-**No server has run this outside of our tests yet.** There the image below played on a network without internet, with an
-encrypted PostgreSQL 16 and an encrypted Redis 7.4, beside a Rattle server on the same world.
+**It isn't open to players anywhere yet.** In our tests the image below played on a network without internet, with an encrypted
+PostgreSQL 16 and an encrypted Redis 7.4, beside a Rattle server on the same world. On 31 December 2026 it also played beside
+one [at Render, on a copy of a world at Neon](#at-render-and-neon).
 
 This page has only what is special here. The [page of the Rattle server](https://github.com/Clar17y/PocketRealm-Rattle/blob/main/realm/online/HOSTING.md)
 has the rest: the database with its roles, every setting, the proxy, payments, mail, the bot and the log. This server takes the
@@ -16,7 +17,7 @@ docker build -t realm-blood .
 ```
 
 This fetches the compiler, builds the server and needs nothing else, so a host that builds from Git can do it too. With two
-processors the server alone took three minutes and 1.4 GB of memory. We haven't tried it at any host yet.
+processors the server alone took three minutes and 1.4 GB of memory.
 
 The image holds the program, the C library, the public certificates of the base image and the licences, together 25 MB. It has no
 shell. Build it again from a newer base image now and then, because the certificates get old.
@@ -65,6 +66,23 @@ They share the database and the Redis. Accounts, items, chat and fights are the 
    most. Then it exits with 0.
 5. Say something in the world chat on both websites. Both have to show it. If they don't, compare the `REDIS_URL` of both. A
    Rattle server also needs `SHARED_WORLD=1`.
+
+## At Render and Neon
+
+What we saw on 31 December 2026:
+
+- Render built the image from Git in about two minutes on its free plan and ran it. With one player the server took 14 MB of
+  memory. Set `/health/live` as the health check, or Render restarts the server when the database is away.
+- `TRUST_PROXY` has to be 3 there. With 1 or 2 the limits count Render's own proxies, whose addresses change.
+- Neon shows its addresses with `channel_binding=require`. Take the one without `-pooler` in its host and set
+  `ALLOW_UNBOUND_DATABASE=1`.
+- The server asks the database something twice a second. So a database at Neon doesn't go to sleep while the server runs.
+
+While somebody is online, each server asks the others twice a minute how many people they have. If that is always the case, two
+servers send Redis about 520,000 commands in a month, and three with the TypeScript server about 690,000. The free plan of
+Upstash ends at 500,000, and after that commands fail.
+
+## What it keeps for itself
 
 It keeps up to 4,096 visitors, each with an open file, and has about 20 threads, or 37 with browser push and up to 93 while a
 name server doesn't answer. A pinned note is forgotten when a server restarts. The page
