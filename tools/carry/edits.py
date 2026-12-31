@@ -21,6 +21,12 @@ EDITS = {
             let sender = a.claims.as_ref().ok_or_else(internal)?;
             return Ok(Dispatch::Do(onlinehall::refused_log(sender, &guild,"""),
     ],
+    # Blood's package for PostgreSQL has no channel binding.
+    ONLINE + "app/src/settings.rt": [
+        ("sslrootcert and channel_binding, each once.", "sslrootcert and channel_binding=prefer, each once."),
+        ("letters, digits, dots and hyphens. Write special characters of the password as %XX. channel_binding=require needs TLS.",
+         "letters, digits, dots and hyphens. Write special characters of the password as %XX."),
+    ],
     ONLINE + "parts/office/src/admin.rt": [
         # The answers of the last ten minutes belong to a service.
         ("""        if let Ok(cache) = BALANCES.lock() {

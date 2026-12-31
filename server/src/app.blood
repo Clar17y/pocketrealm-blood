@@ -50,6 +50,7 @@ fn prepared(config: realm.app.settings.Config, services: Services, fixed: bool) 
     needs { Program, realm.door.System, realm.https.Trust, std.sys.Host, std.tasks.Tasks, crypto.Crypto, tls.Tls }
     fails { realm.carry.Why } {
     realm.parts.awards.kept.keep(config.rankings)
+    let duties = duties(config, services, fixed)?
     let limits = room(config)?
     let source = source(config.address, config.kept)?
     let shared = realm.link.live.config(config.shared)
@@ -78,7 +79,7 @@ fn prepared(config: realm.app.settings.Config, services: Services, fixed: bool) 
                 realm.board.Board.Live(realm.board.Settings { workers: config.workers, places: config.places }),
                 realm.app.passwords.Passwords.Live(config.hashes), realm.app.payments.Payments.Live, realm.post.Post.Live,
                 realm.push.Push.Live(key),
-            } { serve(config, limits, shared, services, fixed)? }
+            } { serve(config, limits, duties, shared, services, fixed)? }
         } catch {
             std.os.Errno { .. } => fail realm.carry.Why { text: "The door doesn't open." }
             _ => ?
@@ -191,7 +192,9 @@ fn source(address: realm.storage.client.address.Address, kept: u64) -> realm.sql
     }
 }
 
-fn serve(config: realm.app.settings.Config, move limits: realm.door.Limits, shared: redis.Config, services: Services, fixed: bool) -> u8
+fn serve(
+    config: realm.app.settings.Config, move limits: realm.door.Limits, duties: [Duty], shared: redis.Config, services: Services, fixed: bool,
+) -> u8
     needs { Program, realm.door.System, realm.sql.Database, realm.link.Redis, realm.door.Bell, realm.app.inbox.Inbox, realm.board.Board,
         realm.app.passwords.Passwords, realm.app.payments.Payments, realm.post.Post, realm.push.Push, realm.https.Trust, realm.names.Names,
         std.sys.Host, std.tasks.Tasks, tls.Tls }
@@ -214,18 +217,6 @@ fn serve(config: realm.app.settings.Config, move limits: realm.door.Limits, shar
     let live = realm.online.live.bridge.Bridge.new(streams, std.bytes.of_str(config.secret))
     let messages = realm.app.messages.Messages.new()
     messages.join(mut live)
-    let duties: Vec<Duty> = Vec.filled(config.workers, Duty.Work)
-    for _ in 0..config.hashes { duties.push(.Hash) }
-    duties.push(.Watch)
-    duties.push(.Ask)
-    duties.push(.Send)
-    duties.push(.Listen)
-    if !fixed { duties.push(if config.trial { .Sweep } else { .Tick }) }
-    for _ in 0..names(config, services) { duties.push(.Find) }
-    if services.mail.is_some() { duties.push(.Letters) }
-    if services.notes.is_some() { duties.push(.Notes) }
-    if services.stripe.is_some() { for _ in 0..realm.app.payments.TASKS { duties.push(.Pay) } }
-    if services.push.is_some() { for _ in 0..realm.push.pure.wire.THREADS { duties.push(.Push) } }
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for i in 0u64..duties.len() {
@@ -248,6 +239,30 @@ fn serve(config: realm.app.settings.Config, move limits: realm.door.Limits, shar
 /// What a task does as long as the program runs.
 @derive(Copy)
 enum Duty { Work, Hash, Watch, Ask, Send, Listen, Tick, Sweep, Find, Letters, Notes, Pay, Push }
+
+/// The duties of all tasks. A task keeps its thread while it waits, so with too few threads some would never begin.
+fn duties(config: realm.app.settings.Config, services: Services, fixed: bool) -> Vec<Duty>
+    needs { std.tasks.Tasks } fails { realm.carry.Why } {
+    let duties: Vec<Duty> = Vec.filled(config.workers, Duty.Work)
+    for _ in 0..config.hashes { duties.push(.Hash) }
+    duties.push(.Watch)
+    duties.push(.Ask)
+    duties.push(.Send)
+    duties.push(.Listen)
+    if !fixed { duties.push(if config.trial { .Sweep } else { .Tick }) }
+    for _ in 0..names(config, services) { duties.push(.Find) }
+    if services.mail.is_some() { duties.push(.Letters) }
+    if services.notes.is_some() { duties.push(.Notes) }
+    if services.stripe.is_some() { for _ in 0..realm.app.payments.TASKS { duties.push(.Pay) } }
+    if services.push.is_some() { for _ in 0..realm.push.pure.wire.THREADS { duties.push(.Push) } }
+    let (needed, allowed) = (duties.len() + 1, std.tasks.Tasks.carrier_limit())
+    if needed > allowed {
+        fail realm.carry.Why {
+            text: "The server needs $needed threads, but the system gives it only $allowed. Lower WORKERS or PASSWORD_THREADS."
+        }
+    }
+    duties
+}
 
 /// So many tasks speak with services outside at most.
 const OUTSIDE: u64 = 14
