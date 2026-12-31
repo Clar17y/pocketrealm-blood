@@ -4,9 +4,11 @@
 
 FIRST and SECOND are `original` or the path of a Linux program that takes the settings of the Rattle server, such as the
 one of `realm.main`. FIRST is site `a` on port 4000 and SECOND site `b` on port 4001. The scenes treat every program like
-a Rattle server. All of them take about ten minutes.
+a Rattle server. All of them take about ten minutes. The scene `week` also looks into private tables. They lie in the
+schema `blood`, or in the one of `--schema`. More scenes can come from the folder of `--more`. With `--statements` the
+folder of `--logs` also gets what PostgreSQL has written, with every statement.
 """
-import argparse, os, pathlib, sys
+import argparse, contextlib, os, pathlib, subprocess, sys
 
 sys.dont_write_bytecode = True
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -14,11 +16,16 @@ parser.add_argument("first")
 parser.add_argument("second")
 parser.add_argument("scenes", nargs="*")
 parser.add_argument("--logs", type=pathlib.Path)
+parser.add_argument("--schema", default="blood")
+parser.add_argument("--more", type=pathlib.Path)
+parser.add_argument("--statements", action="store_true")
 parser.add_argument("--public", type=pathlib.Path, default=pathlib.Path("C:/dev/PocketRealm-Rattle/public"))
 parser.add_argument("--game", default="C:/dev/PocketRealm-Rattle/experiment/turns-lab")
 args = parser.parse_args()
 programs = {port: pathlib.Path(name).resolve() for port, name in ((4000, args.first), (4001, args.second)) if name != "original"}
 logs = ["--logs", str(args.logs.resolve())] if args.logs else []
+more = args.more and args.more.resolve()
+folder = args.logs and args.logs.resolve()
 if args.logs:
     args.logs.mkdir(parents=True, exist_ok=True)
 os.chdir(args.public)
@@ -41,6 +48,33 @@ def server(docker, kind, port, network, opt):
         reference.IMAGE = plain
 
 
+def pack(files):
+    """The scenes on their way into the container."""
+    if any(name.startswith("together/") for name in files):
+        files = {name: text.replace(b"rattle.week_", b"%s.week_" % schema).replace(b"rattle.cooldowns", b"%s.cooldowns" % schema)
+                 for name, text in files.items()} | {f"together/scenarios/{path.name}": path.read_bytes() for path in more}
+    return tar(files)
+
+
+@contextlib.contextmanager
+def container(docker, image, options, command, **more):
+    """Lets PostgreSQL write down every statement with its time and its connection."""
+    is_database = args.statements and image == lab.PG_IMAGE
+    if is_database:
+        command = [*command, "-c", "log_statement=all", "-c", "log_line_prefix=%m %p "]
+    with plainly(docker, image, options, command, **more) as cid:
+        yield cid
+        if is_database:
+            said = subprocess.run([*docker, "logs", cid], capture_output=True, timeout=120)
+            (folder / "statements.log").write_bytes(said.stderr)
+
+
+plainly, lab.container = lab.container, container
+schema = args.schema.encode()
+more = sorted(more.glob("*.mjs")) if more else []
+tar, known = reference.tar, lab.scenarios()
+reference.tar = pack
+lab.scenarios = lambda: known if not args.scenes else sorted({*known, *(path.stem for path in more)})
 lab.server = server
 kinds = ["original" if name == "original" else "rattle" for name in (args.first, args.second)]
 some = ["--server", str(next(iter(programs.values())))] if programs else []
