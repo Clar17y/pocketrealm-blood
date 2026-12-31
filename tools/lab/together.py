@@ -7,6 +7,9 @@ one of `realm.main`. FIRST is site `a` on port 4000 and SECOND site `b` on port 
 a Rattle server. All of them take about ten minutes. The scene `week` also looks into private tables. They lie in the
 schema `blood`, or in the one of `--schema`. More scenes can come from the folder of `--more`. With `--statements` the
 folder of `--logs` also gets what PostgreSQL has written, with every statement.
+
+The scene `raid` can fail by chance: two Dire Wolves or three Corrupted Treants in the first room beat a healthy party of
+level 40 in one round, on the original too. Then the rest of the scene fails as well, so play it again.
 """
 import argparse, contextlib, os, pathlib, subprocess, sys
 
