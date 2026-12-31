@@ -346,6 +346,13 @@ pub struct Numbers {"""),
             "double precision" => if !s.parse::<f64>().map_err(|_| Fault::BadRow)?.is_finite() { return Err(Fault::BadRow); },
 """),
     ],
+    # `ref mut` below an owned value. The translation knows changes in place only behind `&mut`.
+    ONLINE + "parts/rounds/src/boss_loot.rt": [
+        ("if let Json::Object(ref mut fields) = reward {", "if let Json::Object(fields) = &mut reward {"),
+    ],
+    ONLINE + "shared/events/src/templates.rt": [
+        ("if let Json::Object(ref mut fields) = obj {", "if let Json::Object(fields) = &mut obj {"),
+    ],
     ONLINE + "shared/settle/src/lib.rt": [
         # The names lie in the same item as the book that is changed.
         ("    for (book, members) in &mut books {\n", "    for i in 0..books.len() {\n        let (book, members) = &mut books[i];\n"),

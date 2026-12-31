@@ -875,6 +875,8 @@ class Chains:
             lo, hi = (brief(x.t) for x in v.parts) if v.parts else (f"{brief(v.t)}.0", f"{brief(v.t)}.1")
             return Seq(t.a[0], f"{lo}..{hi}", None, None, None, "temp")
         if n.k == "ref":
+            if n.mut and cat(n.e.ty) == "map":
+                return self.pairs_seq(self.ex(n.e), *strip(n.e.ty).a[:2], True)
             inner = self.source(n.e) if cat(n.e.ty) != "iter" else None
             if inner is not None and inner.text is not None and inner.kind != "temp":
                 item = inner.item

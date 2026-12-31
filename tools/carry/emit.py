@@ -1336,7 +1336,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             if p.sub is not None:
                 conds.append(self.in_words(p.sub, name))
             how = "mine" if mine and not is_ref(t) and not self.rust_copy(t) else "lent"
-            if p.mode == "mut":
+            if p.mode == "mut" or p.mut and getattr(p, "ref", False):
                 raise Stuck(p, "changing through a pattern")
             v = V(name, how, t, seen="part" if self.from_view and how == "lent" else False)
             if p.mut:

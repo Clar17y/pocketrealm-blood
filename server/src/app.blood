@@ -121,7 +121,8 @@ fn serve(config: realm.app.settings.Config, move limits: realm.door.Limits, fixe
     // This has to come before the first task. A signal that has its own watcher doesn't end the program by itself.
     let signals = std.sys.Signals.open([.Int, .Term]) ?? fail realm.carry.Why { text: "The signals to stop can't be caught." }
     let game = realm.app.entry.Game {
-        mail: .None, secret: std.bytes.of_str(config.secret), bot: config.outside.bot, stripe: config.outside.key.is_some() ||
+        // In the comparison letters go to an address where nobody listens, so leaving them away is the same.
+        mail: if fixed && std.sys.Env.var("RESEND_API_KEY") is .Some(key) && !key.is_empty() { .Some(realm.post.Mailbox {}) } else { .None }, secret: std.bytes.of_str(config.secret), bot: config.outside.bot, stripe: config.outside.key.is_some() ||
             config.outside.webhook.is_some(), checkout: false, webhook: config.outside.webhook.clone(), ttl: config.ttl,
         stopping: fixed && realm.app.settings.says("REFERENCE_DRAINING", "1"), fixed, trial: config.trial, visitor: .None,
     }
