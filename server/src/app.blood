@@ -213,10 +213,11 @@ fn trusted(shared: realm.link.address.Address) -> Option<tls.TrustStore>
 }
 
 /// The database of these settings. It has its own list of those who may vouch for it.
-fn source(address: realm.storage.client.address.Address, kept: u64) -> realm.sql.Source needs { std.sys.Fs } fails { realm.carry.Why } {
-    if address.bound {
+fn source(address: realm.storage.client.address.Address, kept: u64) -> realm.sql.Source
+    needs { std.sys.Env, std.sys.Fs } fails { realm.carry.Why } {
+    if address.bound && !realm.app.settings.says(realm.app.settings.UNBOUND, "1") {
         fail realm.carry.Why {
-            text: "Leave channel_binding=require out of DATABASE_URL. The PostgreSQL package of this server can't do that. It always checks the certificate and the name of the host."
+            text: "DATABASE_URL asks for channel_binding=require. The PostgreSQL package of this server can't do that. Leave the option out, or set ${realm.app.settings.UNBOUND}=1. The server checks the certificate and the name of the host in any case."
         }
     }
     let roots = tls.TrustStore.new()

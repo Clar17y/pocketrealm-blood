@@ -75,7 +75,7 @@ fn reason_at(host: str, is_secure: bool, there: There) -> str
     let port = std.sys.Net.local_port(listener) ?? { assert false }
     let options = if is_secure { "sslmode=require&sslrootcert=$FILE" } else { "sslmode=disable" }
     let address = realm.storage.client.address.Address.read("postgres://u:p@$host:$port/d?$options") ?? { assert false }
-    let source = realm.app.source(address, 0) ?? { assert false }
+    let source = provide { std.sys.Env.Empty } { realm.app.source(address, 0) ?? { assert false } }
     source.place.connect_timeout_ms = 1_000
     provide { Database.Live(source) } {
         if there is .Nobody {

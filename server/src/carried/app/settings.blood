@@ -226,13 +226,16 @@ struct Config {
     trial: bool,
 }
 
+/// The only setting that a Rattle server doesn't have. With 1 it may ignore that DATABASE_URL asks for channel binding.
+const UNBOUND: str = "ALLOW_UNBOUND_DATABASE"
+
 fn names() needs { std.sys.Env, std.sys.Stdio } fails { realm.carry.Why } {
     for entry in std.sys.Env.vars_bytes() {
         let .Ok(name) = try std.text.from_utf8_slice(entry.key) else { continue }
-        if KEYS.contains(name) || name.len() > 64 || !std.text.is_ascii(name) { continue }
+        if KEYS.contains(name) || name == UNBOUND || name.len() > 64 || !std.text.is_ascii(name) { continue }
         let upper = std.text.ascii_upper_str(name)
-        let ours: Vec<str> = ["JWT_", "CORS_", "ONLINE_", "TRUST_PROXY", "ALLOW_INSECURE_"]
-        if (KEYS.any({ key => close(upper, key) }) || ours.any({ key => upper.starts_with(key) })) {
+        let ours: Vec<str> = ["JWT_", "CORS_", "ONLINE_", "TRUST_PROXY", "ALLOW_INSECURE_", "ALLOW_UNBOUND_"]
+        if (KEYS.any({ key => close(upper, key) }) || close(upper, UNBOUND) || ours.any({ key => upper.starts_with(key) })) {
             if (std.slice.all(realm.carry.bytes(upper), { c => std.text.is_ascii_alnum(c) || c == '_' })) { realm.app.log.say(name) }
             fail realm.carry.Why { text: "Unknown server setting." }
         }

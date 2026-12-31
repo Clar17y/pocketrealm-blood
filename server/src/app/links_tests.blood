@@ -1,4 +1,4 @@
-/// What the owner of the server has set for the bot and for the staff.
+/// What the owner of the server has set for the bot, for the staff and for the database.
 namespace realm.parts.discord.links
 
 test "the settings of the bot stay as they were at the start" {
@@ -16,5 +16,22 @@ test "the address for new tickets stays as it was at the start" {
         assert realm.online.triage.Triage.url() == .None
         for url in ["https://a", "https://b"] { realm.online.triage.configure(url) }
         assert realm.online.triage.Triage.url() == .Some("https://a")
+    }
+}
+
+test "an address that asks for channel binding is taken only on request" {
+    let address = realm.storage.client.address.Address.read("postgres://g:p@db.example.org/r?channel_binding=require") ?? { assert false }
+    // Without encryption it needs no list of authorities, and this computer may have none.
+    address.secure = false
+    for (value, is_taken) in [("", false), ("0", false), ("1", true)] {
+        let set = std.sys.EnvMap.from([("ALLOW_UNBOUND_DATABASE", value.clone())])?
+        provide { std.sys.Env.Fixed(move set), std.sys.SystemFs } { assert (try realm.app.source(address, 0)).is_ok() == is_taken }
+    }
+    for (name, is_known) in [
+        ("ALLOW_UNBOUND_DATABASE", true), ("ALLOW_UNBOUND_DATABSE", false), ("ALOW_UNBOUND_DATABASE", false), ("ALLOW_UNBOUND_REDIS", false),
+        ("ALLOW_OTHERS", true),
+    ] {
+        let set = std.sys.EnvMap.from([(name.clone(), "1")])?
+        provide { std.sys.Env.Fixed(move set), std.sys.Stdio.Null } { assert (try realm.app.settings.names()).is_ok() == is_known }
     }
 }

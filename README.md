@@ -43,8 +43,9 @@ threads. `blood check` finds nearly every mistake faster, but only the build che
 They are those of the Rattle server (`realm/online/HOSTING.md` there), with these differences:
 
 - `REDIS_URL` is always needed. This server is made for a shared world, so `SHARED_WORLD` may only be 1, and may be left out.
-- `channel_binding=require` in `DATABASE_URL` is refused, because Blood's package for PostgreSQL lacks it. Remove that option from
-  an address that Neon shows. The server still checks the certificate and the name of the host.
+- `channel_binding=require` in `DATABASE_URL` is refused, because Blood's packages lack it. Neon shows its addresses with this
+  option. Remove it, or set `ALLOW_UNBOUND_DATABASE=1` if you can't change the address. The server checks the certificate and the
+  name of the host in any case.
 - Each worker needs a thread of its own. If the system gives too few, the server says so and doesn't start. Browser push takes
   17 more threads, and up to 56 others while a name server doesn't answer.
 - The server keeps more open files for itself, about 190 with the usual settings and 128 more with browser push. Under a low
@@ -53,8 +54,8 @@ They are those of the Rattle server (`realm/online/HOSTING.md` there), with thes
 Encrypted connections speak TLS 1.3 only, like those of the Rattle server. The package behind them uses AWS-LC, but nobody has
 audited the package itself yet, and the same holds for the P-256 code that push messages need.
 
-The server listens to Redis on a connection of its own. After 20 silent seconds it sends itself a message there instead of a
-`PING`, and after 35 it connects again.
+The server listens to Redis on a connection of its own. After 50 silent seconds it sends itself a message there instead of a
+`PING`, and after 80 it connects again. That is all it asks Redis while nobody plays, about 52,000 messages in a month.
 
 `realm check` looks at the database and at Redis without changing anything. The other commands are `health`, `tickets` and
 `link verify NAME` or `link reset NAME`.
