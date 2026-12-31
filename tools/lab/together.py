@@ -4,9 +4,8 @@
 
 FIRST and SECOND are `original` or the path of a Linux program that takes the settings of the Rattle server, such as the
 one of `realm.main`. FIRST is site `a` on port 4000 and SECOND site `b` on port 4001. The scenes treat every program like
-a Rattle server. All of them take about ten minutes. The scene `week` also looks into private tables. They lie in the
-schema `blood`, or in the one of `--schema`. More scenes can come from the folder of `--more`. With `--statements` the
-folder of `--logs` also gets what PostgreSQL has written, with every statement.
+a Rattle server. All of them take about ten minutes. More scenes can come from the folder of `--more`. With `--statements`
+the folder of `--logs` also gets what PostgreSQL has written, with every statement.
 
 The scene `raid` can fail by chance: two Dire Wolves or three Corrupted Treants in the first room beat a healthy party of
 level 40 in one round, on the original too. Then the rest of the scene fails as well, so play it again.
@@ -19,7 +18,6 @@ parser.add_argument("first")
 parser.add_argument("second")
 parser.add_argument("scenes", nargs="*")
 parser.add_argument("--logs", type=pathlib.Path)
-parser.add_argument("--schema", default="blood")
 parser.add_argument("--more", type=pathlib.Path)
 parser.add_argument("--statements", action="store_true")
 parser.add_argument("--public", type=pathlib.Path, default=pathlib.Path("C:/dev/PocketRealm-Rattle/public"))
@@ -54,8 +52,7 @@ def server(docker, kind, port, network, opt):
 def pack(files):
     """The scenes on their way into the container."""
     if any(name.startswith("together/") for name in files):
-        files = {name: text.replace(b"rattle.week_", b"%s.week_" % schema).replace(b"rattle.cooldowns", b"%s.cooldowns" % schema)
-                 for name, text in files.items()} | {f"together/scenarios/{path.name}": path.read_bytes() for path in more}
+        files = files | {f"together/scenarios/{path.name}": path.read_bytes() for path in more}
     return tar(files)
 
 
@@ -73,7 +70,6 @@ def container(docker, image, options, command, **more):
 
 
 plainly, lab.container = lab.container, container
-schema = args.schema.encode()
 more = sorted(more.glob("*.mjs")) if more else []
 tar, known = reference.tar, lab.scenarios()
 reference.tar = pack

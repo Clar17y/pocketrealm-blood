@@ -315,14 +315,14 @@ fn clock() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns 
 // Both counts force the complete lock sets, including the case of no players. Read data in later statements so a wait
 // cannot leave us with a stale snapshot.
 const HOLD: str = """
-    WITH receipt AS (INSERT INTO blood.receipts DEFAULT VALUES RETURNING action),
+    WITH receipt AS (INSERT INTO rattle.receipts DEFAULT VALUES RETURNING action),
         held AS MATERIALIZED (SELECT id FROM players WHERE id = ANY ($1::text[]) ORDER BY id COLLATE "C" FOR NO KEY UPDATE),
         banks AS (SELECT player_id FROM turn_banks WHERE player_id IN (SELECT id FROM held)
             ORDER BY player_id COLLATE "C" FOR NO KEY UPDATE)
     SELECT action::text, (SELECT count(*) FROM held), (SELECT count(*) FROM banks) FROM receipt
     """
 const GUILDS: str = "SELECT id FROM guilds WHERE id = ANY ($1::text[]) ORDER BY id COLLATE \"C\" FOR NO KEY UPDATE"
-const FIND: str = "INSERT INTO blood.receipts(action) VALUES ($1::uuid) ON CONFLICT(action) DO NOTHING RETURNING action::text"
+const FIND: str = "INSERT INTO rattle.receipts(action) VALUES ($1::uuid) ON CONFLICT(action) DO NOTHING RETURNING action::text"
 /// PostgreSQL takes this only before the first read, or from a transaction that is strict already.
 const STRICT: str = "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"
 const MEMBERS: str = "SELECT player_id FROM guild_members WHERE guild_id = ANY ($1::text[])"

@@ -1,134 +1,24 @@
-/// The tables that only this server has, and two indexes that it shares with the Rattle server. A start creates what is
-/// missing.
+/// The tables that this server has beside those of the game. They are Rattle's, in its schema `rattle`: a manual fight, loot
+/// that waits for space and the ranks at the end of a season have to be the same on every website of this kind. A start
+/// creates what is missing.
 namespace realm.app.tables
-
-const PRIVATE: str = """
--- Private state and two nonunique indexes for season merges. No public rows change.
-CREATE SCHEMA IF NOT EXISTS blood;
-
--- Every action that changes something leaves one row in the same transaction. If the answer to
--- a COMMIT gets lost, its row says whether the action is saved. Cleanup removes rows older than one hour.
-CREATE TABLE IF NOT EXISTS blood.receipts (
-    action uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    made timestamptz NOT NULL DEFAULT now()
-);
-
--- Fixed windows per account for login and per email digest for password reset.
-CREATE TABLE IF NOT EXISTS blood.attempts (
-    subject text PRIMARY KEY,
-    until_ms bigint NOT NULL,
-    tries integer NOT NULL
-);
-
--- Who may speak or train again at which time of the server's clock. The original keeps these keys in Redis.
--- The chat uses chat_activity:PLAYER:KIND, a practice fight training:cooldown:PLAYER.
-CREATE TABLE IF NOT EXISTS blood.cooldowns (
-    subject text PRIMARY KEY,
-    until_ms bigint NOT NULL
-);
-
--- A manual room fight can outlive its site.
-CREATE TABLE IF NOT EXISTS blood.room_fights (
-    player_id text NOT NULL,
-    site_id text NOT NULL,
-    expires_ms bigint NOT NULL,
-    state jsonb NOT NULL,
-    PRIMARY KEY (player_id, site_id)
-);
-
-CREATE TABLE IF NOT EXISTS blood.expedition_fights (
-    expedition_id text NOT NULL,
-    player_id text NOT NULL,
-    room integer NOT NULL,
-    expires_ms bigint NOT NULL,
-    state jsonb NOT NULL,
-    PRIMARY KEY (expedition_id, player_id)
-);
-
--- Only the latest committed phase can suppress another announcement.
-CREATE TABLE IF NOT EXISTS blood.roulette_phase (
-    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
-    round_id text NOT NULL,
-    phase text NOT NULL
-);
-
--- CREATE INDEX IF NOT EXISTS asks for the owner of the table and waits for all open writes to it
--- before it looks for the index. So look first. Then a start beside a running server holds up nobody.
-DO $$indexes$$ BEGIN
-    IF to_regclass('blood.receipts_made') IS NULL THEN
-        CREATE INDEX receipts_made ON blood.receipts (made);
-    END IF;
-    IF to_regclass('rattle_encounter_sites_source_log_id') IS NULL THEN
-        CREATE INDEX rattle_encounter_sites_source_log_id ON encounter_sites(source_log_id);
-    END IF;
-    IF to_regclass('rattle_player_equipment_item_id') IS NULL THEN
-        CREATE INDEX rattle_player_equipment_item_id ON player_equipment(item_id);
-    END IF;
-END $$indexes$$;
-
-CREATE TABLE IF NOT EXISTS blood.merge_failures (
-    season_id text NOT NULL, player_id text NOT NULL, failed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-    PRIMARY KEY (season_id,player_id)
-);
-
--- End-time ranks outlive the seasonal characters. Never cascade a player deletion here.
-CREATE TABLE IF NOT EXISTS blood.season_board (
-    season_id text NOT NULL,
-    category text NOT NULL,
-    place bigint NOT NULL,
-    player_id text NOT NULL,
-    account_id text NOT NULL,
-    username text NOT NULL,
-    score bigint NOT NULL,
-    PRIMARY KEY (season_id, player_id, category),
-    UNIQUE (season_id, category, place)
-);
-
--- Weekly leaderboards. NULL earned means that the piece still needs a transaction.
-CREATE TABLE IF NOT EXISTS blood.week_jobs (
-    job bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    monday bigint NOT NULL,
-    realm text NOT NULL,
-    category text NOT NULL,
-    earned integer,
-    UNIQUE (monday, realm, category)
-);
-CREATE TABLE IF NOT EXISTS blood.week_scores (
-    monday bigint NOT NULL,
-    realm text NOT NULL,
-    category text NOT NULL,
-    id text NOT NULL,
-    points bigint NOT NULL,
-    bot boolean NOT NULL,
-    PRIMARY KEY (monday, realm, category, id)
-);
-
--- Overflow that has not yet been claimed.
-CREATE TABLE IF NOT EXISTS blood.pending_loot (
-    player_id text NOT NULL,
-    session_id text NOT NULL,
-    items jsonb NOT NULL,
-    expires_at bigint NOT NULL,
-    PRIMARY KEY (player_id, session_id)
-);
-"""
 
 /// Statements that the database refuses if a table lacks a column or a key which this program needs, each behind the
 /// name of what is wrong then.
 const CHECKS: Vec<(str, str)> = [
-    ("blood.week_jobs", "week_jobs (monday, realm, category, earned) VALUES (0, '', '', NULL) ON CONFLICT (monday, realm, category) DO NOTHING RETURNING job"),
-    ("the job key of blood.week_jobs", "week_jobs (monday, realm, category) VALUES (0, '', '') ON CONFLICT (job) DO NOTHING"),
-    ("blood.week_scores", "week_scores (monday, realm, category, id, points, bot) VALUES (0, '', '', '', 0, false) ON CONFLICT (monday, realm, category, id) DO NOTHING"),
-    ("blood.pending_loot", "pending_loot (player_id, session_id, items, expires_at) VALUES ('', '', '[]'::jsonb, 0) ON CONFLICT (player_id, session_id) DO NOTHING"),
-    ("blood.attempts", "attempts (subject, until_ms, tries) VALUES ('', 0, 0) ON CONFLICT (subject) DO NOTHING"),
-    ("blood.cooldowns", "cooldowns (subject, until_ms) VALUES ('', 0) ON CONFLICT (subject) DO NOTHING"),
-    ("blood.room_fights", "room_fights (player_id, site_id, expires_ms, state) VALUES ('', '', 0, '{}'::jsonb) ON CONFLICT (player_id, site_id) DO NOTHING"),
-    ("blood.expedition_fights", "expedition_fights (expedition_id, player_id, room, expires_ms, state) VALUES ('', '', 0, 0, '{}'::jsonb) ON CONFLICT (expedition_id, player_id) DO NOTHING"),
-    ("blood.roulette_phase", "roulette_phase (round_id, phase) VALUES ('', '') ON CONFLICT (singleton) DO NOTHING"),
-    ("blood.season_board", "season_board (season_id, category, place, player_id, account_id, username, score) VALUES ('', '', 1, '', '', '', 0) ON CONFLICT (season_id, player_id, category) DO NOTHING"),
-    ("the place key of blood.season_board", "season_board (season_id, category, place, player_id, account_id, username, score) VALUES ('', '', 1, '', '', '', 0) ON CONFLICT (season_id, category, place) DO NOTHING"),
-    ("blood.merge_failures", "merge_failures (season_id, player_id, failed_at) VALUES ('', '', now()) ON CONFLICT (season_id, player_id) DO NOTHING"),
-    ("blood.receipts, its action UUID primary key and made column", "receipts (action) VALUES (gen_random_uuid()) ON CONFLICT (action) DO NOTHING RETURNING action, made"),
+    ("rattle.week_jobs", "week_jobs (monday, realm, category, earned) VALUES (0, '', '', NULL) ON CONFLICT (monday, realm, category) DO NOTHING RETURNING job"),
+    ("the job key of rattle.week_jobs", "week_jobs (monday, realm, category) VALUES (0, '', '') ON CONFLICT (job) DO NOTHING"),
+    ("rattle.week_scores", "week_scores (monday, realm, category, id, points, bot) VALUES (0, '', '', '', 0, false) ON CONFLICT (monday, realm, category, id) DO NOTHING"),
+    ("rattle.pending_loot", "pending_loot (player_id, session_id, items, expires_at) VALUES ('', '', '[]'::jsonb, 0) ON CONFLICT (player_id, session_id) DO NOTHING"),
+    ("rattle.attempts", "attempts (subject, until_ms, tries) VALUES ('', 0, 0) ON CONFLICT (subject) DO NOTHING"),
+    ("rattle.cooldowns", "cooldowns (subject, until_ms) VALUES ('', 0) ON CONFLICT (subject) DO NOTHING"),
+    ("rattle.room_fights", "room_fights (player_id, site_id, expires_ms, state) VALUES ('', '', 0, '{}'::jsonb) ON CONFLICT (player_id, site_id) DO NOTHING"),
+    ("rattle.expedition_fights", "expedition_fights (expedition_id, player_id, room, expires_ms, state) VALUES ('', '', 0, 0, '{}'::jsonb) ON CONFLICT (expedition_id, player_id) DO NOTHING"),
+    ("rattle.roulette_phase", "roulette_phase (round_id, phase) VALUES ('', '') ON CONFLICT (singleton) DO NOTHING"),
+    ("rattle.season_board", "season_board (season_id, category, place, player_id, account_id, username, score) VALUES ('', '', 1, '', '', '', 0) ON CONFLICT (season_id, player_id, category) DO NOTHING"),
+    ("the place key of rattle.season_board", "season_board (season_id, category, place, player_id, account_id, username, score) VALUES ('', '', 1, '', '', '', 0) ON CONFLICT (season_id, category, place) DO NOTHING"),
+    ("rattle.merge_failures", "merge_failures (season_id, player_id, failed_at) VALUES ('', '', now()) ON CONFLICT (season_id, player_id) DO NOTHING"),
+    ("rattle.receipts, its action UUID primary key and made column", "receipts (action) VALUES (gen_random_uuid()) ON CONFLICT (action) DO NOTHING RETURNING action, made"),
 ]
 
 // Indexes that are missing on tables of the game, if this role cannot act for their owner.
@@ -153,16 +43,16 @@ fn checked(mut base: realm.works.Tx) needs { realm.sql.Database, std.sys.Stdio }
     base.connect() catch {
         error => fail realm.carry.Why { text: "Cannot connect to DATABASE_URL for the schema check. ${reason(error)}" }
     }
-    // One round trip and one implicit transaction, including the lock, even on a remote database.
-    let install = "DO $$install$$ BEGIN PERFORM pg_advisory_xact_lock(73829105::bigint);\n${PRIVATE}\nEND; $$install$$"
+    // One round trip and one implicit transaction, including the lock, even on a remote database. Rattle takes the same lock.
+    let install = "DO $$install$$ BEGIN PERFORM pg_advisory_xact_lock(73829104::bigint);\n${realm.app.receipts.TABLES}\nEND; $$install$$"
     if (try base.ask(install, [])).is_err() {
         fail realm.carry.Why {
-            text: unbuilt(mut base) ?? "Cannot install missing private tables. Their statements are in server/src/app/tables.blood."
+            text: unbuilt(mut base) ?? "Cannot install missing private tables. Their statements are in server/src/app/receipts.blood."
         }
     }
     for (what, rest) in CHECKS {
-        if (try base.ask("EXPLAIN INSERT INTO blood.$rest", [])).is_err() {
-            fail realm.carry.Why { text: "Check $what. The right form is in server/src/app/tables.blood." }
+        if (try base.ask("EXPLAIN INSERT INTO rattle.$rest", [])).is_err() {
+            fail realm.carry.Why { text: "Check $what. The right form is in server/src/app/receipts.blood." }
         }
     }
     let differences = realm.rows.catalog.check(mut base) ?? fail realm.carry.Why { text: "Cannot check the game tables." }
@@ -188,5 +78,5 @@ fn unbuilt(mut base: realm.works.Tx) -> Option<str> needs { realm.sql.Database, 
     let missing = (try base.ask(UNBUILT, [])).ok()?
     if missing.is_empty() { return .None }
     for row in missing.list { realm.app.log.say("Missing index ${((try row.get_text(0)).ok() ?? .None)?}.") }
-    .Some("Only the owner of a table can build its index. Have the owner of the game tables build these two, as in server/src/app/tables.blood.")
+    .Some("Only the owner of a table can build its index. Have the owner of the game tables build these two, as in server/src/app/receipts.blood.")
 }

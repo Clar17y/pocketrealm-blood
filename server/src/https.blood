@@ -1,25 +1,425 @@
-/// The addresses of services outside. The calls to them follow with the first area that needs one.
+/// Requests to services outside. Each has a connection of its own, always encrypted, and an end by which it is over.
 namespace realm.https
+
+/// So many bytes an answer may have, together with its headers.
+const LARGEST: u64 = 65_536
+/// So many short answers may come before the real one.
+const INTERIM: u64 = 4
 
 /// Where a service may live. A browser names its push service itself, so that has to be a public place.
 @derive(Copy, Eq)
 enum Reach { Any, Public }
 
 /// An address, or a name that a certificate can have.
-fn valid_host(host: str) -> bool {
-    if (try std.sys.IpAddr.parse(host)).is_ok() { return true }
-    let name = realm.carry.bytes(host)
-    if name.is_empty() || name.len() > 253 { return false }
-    if !std.slice.all(name, { c => std.text.is_ascii_alnum(c) || c == '-' || c == '.' || c == '_' }) { return false }
-    // An address in one of its short forms is not a name.
-    if host.contains(".") && std.slice.all(name, { c => std.text.is_ascii_digit(c) || c == '.' }) { return false }
-    for label in std.text.split(host, ".") { if label.is_empty() || label.len() > 63 { return false } }
-    true
-}
+fn valid_host(host: str) -> bool { (try tls.ServerName.parse(host)).is_ok() }
 
 fn valid_url(url: str) -> bool {
     match realm.online.https.pure.endpoint(url) {
         .Some(place) => valid_host(place.1)
         .None => false
+    }
+}
+
+// The certificates that this server trusts
+
+/// The time at which a certificate has to be good. In the program for comparisons the clock of the game says something else.
+shareable service Calendar {
+    fn now() -> std.time.Timestamp;
+}
+
+layer Calendar.Live: Calendar needs { std.sys.Clock } {
+    fn now() -> std.time.Timestamp { std.sys.Clock.wall() }
+}
+
+shareable service Trust {
+    fn roots() -> std.sync.Shared<tls.TrustStore>;
+    fn now() -> std.time.Timestamp;
+}
+
+layer Trust.Live(store: tls.TrustStore): Trust needs { Calendar } {
+    let kept: std.sync.Shared<tls.TrustStore> = shared(store)
+    defer end_roots(move kept)
+    fn roots() -> std.sync.Shared<tls.TrustStore> { kept.share() }
+    fn now() -> std.time.Timestamp { Calendar.now() }
+}
+
+fn shared(store: tls.TrustStore) -> std.sync.Shared<tls.TrustStore> { std.sync.Shared.new<tls.TrustStore>(store.clone()) }
+
+fn end_roots(move roots: std.sync.Shared<tls.TrustStore>) { std.sync.Shared.release<tls.TrustStore>(move roots) }
+
+/// An own list of them for one of Blood's packages, or an empty one if its connection has no encryption.
+fn authorities(is_secure: bool) -> tls.TrustStore needs { Trust } {
+    if !is_secure { return tls.TrustStore.new() }
+    let roots = Trust.roots()
+    let copy = roots.with({ store => store.clone() })
+    end_roots(move roots)
+    copy
+}
+
+/// Reads the file with the certificates of a system. Kinds that nobody can use here are left out.
+fn read_authorities(path: str) -> Option<tls.TrustStore> needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text(path)).ok()?
+    let store = (try tls.TrustStore.from_pem(text)).ok()?
+    if store.len() == 0 { return .None }
+    .Some(move store)
+}
+
+// Questions and answers
+
+struct Ask { method: str, path: str, headers: Vec<(str, str)>, body: Vec<u8> }
+
+@derive(Eq, Show)
+struct Answer { status: u16, headers: Vec<(str, str)>, body: Vec<u8> }
+
+/// The answer is broken, too long or none at all.
+struct Broken {}
+
+/// Which part of an answer comes next.
+@derive(Copy)
+enum Stage { Status, Header, Size, Piece(u64), Gap, Trailer, Whole(u64), Open, Done }
+
+/// An answer on its way.
+struct Reading {
+    limit: u64,
+    bytes: Vec<u8>,
+    /// Everything before this place has been read.
+    at: u64,
+    /// The end of the line that begins at `at` is not before this place.
+    seen: u64,
+    stage: Stage,
+    interim: u64,
+    status: u16,
+    headers: Vec<(str, str)>,
+    length: Option<u64>,
+    is_chunked: bool,
+    body: Vec<u8>,
+}
+
+fn Reading.new(limit: u64) -> Reading {
+    Reading {
+        limit, bytes: [], at: 0, seen: 0, stage: .Status, interim: 0, status: 0, headers: [], length: .None, is_chunked: false, body: [],
+    }
+}
+
+/// Takes what has arrived. Nothing counts beyond the limit.
+fn Reading.put(mut me: Reading, more: [u8]) {
+    me.bytes.push_bytes(more[..std.num.min(more.len(), me.limit.saturating_sub(me.bytes.len()))])
+}
+
+fn Reading.is_full(me: Reading) -> bool { me.bytes.len() >= me.limit }
+
+/// A whole line, or `.None` if its end has not arrived yet.
+fn Reading.line(mut me: Reading) -> Option<str> fails { Broken } {
+    let end = std.bytes.find_byte(me.bytes, me.seen, me.bytes.len(), '\n')
+    if end >= me.bytes.len() {
+        me.seen = me.bytes.len()
+        return .None
+    }
+    if end == me.at || me.bytes[end - 1] != '\r' { fail Broken {} }
+    let text = std.bytes.to_str(me.bytes[me.at..end - 1]) ?? fail Broken {}
+    me.at = end + 1
+    me.seen = me.at
+    .Some(move text)
+}
+
+/// Moves the next bytes to the body, at most `count`. Gives how many there were.
+fn Reading.piece(mut me: Reading, count: u64) -> u64 {
+    let n = std.num.min(count, me.bytes.len() - me.at)
+    me.body.push_bytes(me.bytes[me.at..me.at + n])
+    me.at += n
+    me.seen = me.at
+    n
+}
+
+fn status(line: str) -> u16 fails { Broken } {
+    let fields = std.text.split(line, " ")
+    if fields.len() < 2 || !(fields[0] == "HTTP/1.1" || fields[0] == "HTTP/1.0") { fail Broken {} }
+    let digits = realm.carry.bytes(fields[1])
+    if digits.len() != 3 || !std.slice.all(digits, { c => std.text.is_ascii_digit(c) }) { fail Broken {} }
+    std.num.parse_u16(fields[1]) ?? fail Broken {}
+}
+
+fn Reading.header(mut me: Reading, line: str) fails { Broken } {
+    let (key, value) = realm.carry.split_once(line, ":") ?? fail Broken {}
+    let key = std.text.ascii_lower_str(key)
+    let value = realm.carry.trim(value)
+    if key == "content-length" {
+        if me.length.is_some() { fail Broken {} }
+        me.length = .Some(std.num.parse_u64(value) ?? fail Broken {})
+    } else if key == "transfer-encoding" {
+        if me.is_chunked || !value.eq_ignore_ascii_case("chunked") { fail Broken {} }
+        me.is_chunked = true
+    }
+    me.headers.push((move key, move value))
+}
+
+/// What follows the headers.
+fn Reading.next(mut me: Reading) -> Stage fails { Broken } {
+    if me.status >= 100 && me.status < 200 {
+        if me.status == 101 || me.interim >= INTERIM || me.is_chunked || me.length.is_some() { fail Broken {} }
+        me.interim += 1
+        me.headers = []
+        return .Status
+    }
+    match me.length {
+        .Some(_) if me.is_chunked => fail Broken {}
+        .Some(length) => .Whole(length)
+        .None => if me.is_chunked { .Size } else if me.status == 204 { .Done } else { .Open }
+    }
+}
+
+/// Reads as far as possible. True if the answer is complete.
+fn Reading.go(mut me: Reading) -> bool fails { Broken } {
+    loop {
+        match me.stage {
+            .Status => {
+                let .Some(line) = me.line()? else { return false }
+                me.status = status(line)?
+                me.stage = .Header
+            }
+            .Header => {
+                let .Some(line) = me.line()? else { return false }
+                if line.is_empty() { me.stage = me.next()? } else { me.header(line)? }
+            }
+            .Size => {
+                let .Some(line) = me.line()? else { return false }
+                let digits = std.text.split(line, ";")
+                let size = std.num.parse_u64_radix(digits[0], 16) ?? fail Broken {}
+                me.stage = if size == 0 { .Trailer } else { .Piece(size) }
+            }
+            .Piece(left) => {
+                let left = left - me.piece(left)
+                me.stage = if left == 0 { .Gap } else { .Piece(left) }
+                if left > 0 { return false }
+            }
+            .Gap => {
+                let .Some(line) = me.line()? else { return false }
+                if !line.is_empty() { fail Broken {} }
+                me.stage = .Size
+            }
+            .Trailer => {
+                let .Some(line) = me.line()? else { return false }
+                if line.is_empty() { me.stage = .Done }
+            }
+            .Whole(left) => {
+                let left = left - me.piece(left)
+                me.stage = if left == 0 { .Done } else { .Whole(left) }
+                if left > 0 { return false }
+            }
+            .Open => {
+                let _ = me.piece(std.u64.MAX)
+                return false
+            }
+            .Done => return true
+        }
+    }
+}
+
+/// Nothing more comes. Only an answer without a length ends like this, and whoever has filled the limit can't know
+/// whether that was the end.
+fn Reading.is_over(me: Reading) -> bool { me.stage is .Done || me.stage is .Open && !me.is_full() }
+
+fn Reading.answer(move me: Reading) -> Answer {
+    let Reading { status, headers, body, .. } = move me
+    Answer { status, headers: move headers, body: move body }
+}
+
+// A service
+
+struct Host { reach: Reach, is_own: bool, host: str, port: u16, authority: str, name: tls.ServerName }
+
+/// The host and the path of an address in the settings.
+fn Host.own(url: str) -> Option<(Host, str)> { made(url, .Any, true) }
+
+/// The host and the path of an address that a player has brought.
+fn Host.foreign(url: str, reach: Reach) -> Option<(Host, str)> { made(url, reach, false) }
+
+fn made(url: str, reach: Reach, is_own: bool) -> Option<(Host, str)> {
+    let (authority, host, port, path) = realm.online.https.pure.endpoint(url)?
+    let name = (try tls.ServerName.parse(host)).ok()?
+    .Some((Host { reach, is_own, host: move host, port, authority: move authority, name: move name }, move path))
+}
+
+/// All that a request asks the system for.
+layer Road = { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live }
+
+fn is_public(address: std.sys.IpAddr) -> bool {
+    match address {
+        .V4(ip) => realm.online.https.pure.public_v4(realm.carry.to_be_bytes_u32(ip.bits()))
+        .V6(ip) => {
+            let parts: [u16; 8] = [
+                (ip.hi >> 48).to_u16(), (ip.hi >> 32).to_u16(), (ip.hi >> 16).to_u16(), ip.hi.to_u16(),
+                (ip.lo >> 48).to_u16(), (ip.lo >> 32).to_u16(), (ip.lo >> 16).to_u16(), ip.lo.to_u16(),
+            ]
+            realm.online.https.pure.public_v6(parts)
+        }
+    }
+}
+
+/// One address elsewhere is enough to stay away from all of them.
+fn fits(reach: Reach, addresses: [std.sys.IpAddr]) -> bool {
+    reach == .Any || std.slice.all(addresses, { address => is_public(address) })
+}
+
+fn Host.addresses(me: Host, end: u64) -> Option<Vec<std.sys.IpAddr>> needs { Road, realm.names.Names } {
+    if (try std.sys.IpAddr.parse(me.host)).ok() is .Some(address) { return .Some([address]) }
+    // Nobody keeps the answers for names that players bring. They have workers of their own.
+    let found: Vec<str> = if me.is_own { realm.names.Names.find(me.host, end)? } else { std.sys.Dns.resolve(me.host) ?? [] }
+    let addresses: Vec<std.sys.IpAddr> = []
+    for text in found { if (try std.sys.IpAddr.parse(text)).ok() is .Some(address) { addresses.push(address) } }
+    .Some(move addresses)
+}
+
+fn timespec(ns: u64) -> std.os.Timespec { std.os.Timespec { sec: (ns / 1_000_000_000).to_i64(), nsec: (ns % 1_000_000_000).to_i64() } }
+
+/// The first address that answers gets the connection.
+fn Host.dial(me: Host, end: u64) -> Option<std.os.Fd> needs { Road, realm.names.Names } {
+    let addresses = me.addresses(end)?
+    if !fits(me.reach, addresses) { return .None }
+    for address in addresses {
+        let left = end.saturating_sub(std.sys.Clock.now())
+        if left == 0 { return .None }
+        match move try std.sys.Net.connect(std.sys.SocketAddr.from_ip(address, me.port), .Some(timespec(left))) {
+            .Ok(fd) => return .Some(move fd)
+            .Err(_) => ()
+        }
+    }
+    .None
+}
+
+/// Waits until the socket is ready. False if the time is over.
+fn wait(mut poller: std.sys.Poller, fd: i32, writes: bool, end: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let interest = std.sys.Interest.of(.Readable)
+    if writes { interest = interest.with(.Writable) }
+    let left = end.saturating_sub(std.sys.Clock.now())
+    if left == 0 { return false }
+    let events: Vec<std.sys.PollEvent> = []
+    try {
+        std.sys.Poll.modify(mut poller, fd, std.sys.Token { raw: 0 }, interest)?
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(left))?
+        true
+    } catch { _ => false }
+}
+
+/// A socket that never holds anybody up, and what watches it.
+fn watch(fd: std.os.Fd) -> Option<std.sys.Poller> needs { std.sys.Net, std.sys.Poll } {
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() { return .None }
+    let poller = (try std.sys.Poll.open()).ok()?
+    let is_watched = (try std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))).is_ok()
+    if is_watched { return .Some(move poller) }
+    let _ = try std.sys.Poll.close(mut poller)
+    .None
+}
+
+/// The certificate of the other side has to be for this name.
+fn Host.shake(me: Host, move fd: std.os.Fd, mut poller: std.sys.Poller, end: u64) -> Option<tls.io.Stream>
+    needs { Road, tls.Tls, Trust } {
+    let raw = fd.borrow().raw_fd()
+    let seed = realm.crypto.array_32() catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        }
+    }
+    let client = tls.Client.from_shared(me.name.clone(), Trust.roots(), [], [])
+    let begun = try tls.io.Handshake.from_client_manual(client, move fd, seed, Trust.now())
+    client.close()
+    match move begun {
+        .Err(_) => .None
+        .Ok(first) => loop (shake: tls.io.Handshake = move first) {
+            match move try shake.advance() {
+                .Err(_) => break .None
+                .Ok(.Open { stream }) => break .Some(move stream)
+                .Ok(.Waiting { hs }) => {
+                    if !wait(mut poller, raw, hs.wants_write(), end) {
+                        hs.close()
+                        break .None
+                    }
+                    continue(move hs)
+                }
+            }
+        }
+    }
+}
+
+/// Sends everything and reads the answer.
+fn talk(move stream: tls.io.Stream, mut poller: std.sys.Poller, head: str, body: [u8], end: u64) -> Option<Answer>
+    needs { Road, tls.Tls } {
+    let raw = stream.borrow_fd().raw_fd()
+    let reading = Reading.new(LARGEST)
+    let (line, sent) = stream.write_pair(head, body)
+    let is_sent = sent is .Moved { .. }
+    let (line, is_read): (tls.io.Stream, bool) = if !is_sent { (move line, false) } else {
+        loop (line: tls.io.Stream = move line) {
+            if line.wants_write() {
+                match line.flush() {
+                    .Done => continue(move line)
+                    .Pending => if wait(mut poller, raw, true, end) { continue(move line) } else { break (move line, false) }
+                    .Failed { .. } => break (move line, false)
+                }
+            }
+            let plain = std.bytes.Bytes.new()
+            let (line, flow) = line.read(mut plain)
+            match flow {
+                .Moved { .. } => {
+                    reading.put(plain.into_vec())
+                    match try reading.go() {
+                        .Ok(true) => break (move line, true)
+                        .Ok(false) if !reading.is_full() => continue(move line)
+                        _ => break (move line, false)
+                    }
+                }
+                .Blocked => if wait(mut poller, raw, false, end) { continue(move line) } else { break (move line, false) }
+                .Ended => break (move line, reading.is_over())
+                .Failed { .. } => break (move line, false)
+            }
+        }
+    }
+    let _ = line.shutdown_write().close()
+    if is_read { .Some(reading.answer()) } else { .None }
+}
+
+fn Ask.head(me: Ask, authority: str) -> Option<str> {
+    if !realm.online.https.pure.line(me.method) || !me.path.starts_with("/") || !realm.online.https.pure.line(me.path) { return .None }
+    let head = "${me.method} ${me.path} HTTP/1.1\r\nHost: $authority\r\n"
+    for (name, value) in me.headers {
+        if !realm.online.https.pure.header(name, value) { return .None }
+        head.push("$name: $value\r\n")
+    }
+    head.push("Connection: close\r\nContent-Length: ${me.body.len()}\r\n\r\n")
+    .Some(move head)
+}
+
+/// `.None` if there is no whole answer in time.
+fn Host.send(me: Host, ask: Ask, limit: realm.carry.Span) -> Option<Answer>
+    needs { Road, tls.Tls, Trust, realm.names.Names } {
+    me.exchange(ask, limit, .None)
+}
+
+/// Mail has a separate time for everything after the handshake.
+fn Host.exchange(me: Host, ask: Ask, limit: realm.carry.Span, transfer: Option<realm.carry.Span>) -> Option<Answer>
+    needs { Road, tls.Tls, Trust, realm.names.Names } {
+    let end = std.sys.Clock.now().saturating_add(limit.ns)
+    let head = ask.head(me.authority)?
+    let fd = me.dial(end)?
+    match move watch(fd) {
+        .None => {
+            std.sys.Net.close_quiet(move fd)
+            .None
+        }
+        .Some(poller) => {
+            let answer: Option<Answer> = match move me.shake(move fd, mut poller, end) {
+                .Some(stream) => {
+                    let end = match transfer {
+                        .Some(time) => std.sys.Clock.now().saturating_add(time.ns)
+                        .None => end
+                    }
+                    talk(move stream, mut poller, head, ask.body, end)
+                }
+                .None => .None
+            }
+            let _ = try std.sys.Poll.close(mut poller)
+            answer
+        }
     }
 }

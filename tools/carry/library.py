@@ -4,7 +4,7 @@ import re
 
 from base import NUMS, Stuck, V, braces, brief, cat, full, group, is_param, is_ref, is_unit, notes, peel, plain, quote, variant
 from infer import INTS, UNIT, Ty, is_adt, ref, short, show, strip
-from spell import ATOMS, KIT, ONCE, ROOT, SLOTS, ours
+from spell import ATOMS, KIT, ONCE, ROOT, SLOTS
 from syntax import Node
 
 SHOWN = {"str", "int", "bool"}
@@ -1048,7 +1048,7 @@ class Library:
         for i, h in enumerate(holes):
             if isinstance(h, str):
                 # A dollar sign is written twice where something other than a digit comes after it.
-                out.append(quote(ours(h))[1:-1] + ("$" if h.endswith("$") and i + 1 < len(holes) else ""))
+                out.append(quote(h)[1:-1] + ("$" if h.endswith("$") and i + 1 < len(holes) else ""))
                 continue
             e, how = h
             how = how[1:] if how.startswith(":") else how

@@ -35,6 +35,8 @@ KINDS = re.compile(r"^(?:@\S+\s+)*(?:pub |priv )*(?:fn|struct|enum|const|type|tr
 PLACE = re.compile(r"^// In place of Rattle's ([^\n]+)\.$", re.M)
 CALL = re.compile(r"\brealm\.[\w.#]+(?=\()")
 MEMORY = ROOT + ".memory.Memory"
+# The tables that the servers of this kind have beside those of the game. They share them, so there is only one text.
+TABLES = "realm/online/app/src/sql/receipts.sql"
 
 
 def by_hand(mod):
@@ -284,6 +286,8 @@ def main():
     print(f"read {len(mods)} modules in {time.time() - t:.0f} s", flush=True)
     t = time.time()
     writer, texts, stuck, _ = write_all(world, mods, a.stubs, a.notes)
+    tables = read(os.path.join(a.rattle, TABLES)).replace("$", "$$").rstrip()
+    texts[ROOT + ".app.receipts"] = f'const TABLES: str = """\n{tables}\n"""\n'
     for space, text in texts.items():
         if a.names and not named(space, a.names):
             continue

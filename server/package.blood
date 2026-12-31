@@ -2,15 +2,16 @@ Package {
     name: "realm"
     src: "src"
     entry: "realm.main"
-    // For the web server, which asks Linux for its sockets and events directly.
-    ffi: Ffi {}
+    // For the web server, which asks Linux for its sockets and events directly. `time` is for comparisons.
+    ffi: Ffi { symbols: ["time"] }
     deps: [
         Dep { name: "crypto", source: .Blood }
+        // The encryption itself comes from AWS-LC, a library in C.
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
         Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "redis", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
-    ]
-    grants: [
-        Grant { via: ["pg", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
     ]
 }

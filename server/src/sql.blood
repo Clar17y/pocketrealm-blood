@@ -153,7 +153,7 @@ shareable service Database {
 
 layer Database.Live(source: Source): Database
 needs {
-    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, realm.https.Trust, realm.names.Names, crypto.Crypto, tls.Tls
 } {
     fn open(end: Option<u64>) -> Link fails { Trouble } { connect(source, end)? }
     fn ask(mut link: Link, statement: str, values: [Option<str>]) -> Rows fails { Trouble } {
@@ -199,7 +199,7 @@ const SETTINGS: str = """
 
 fn connect(source: Source, end: Option<u64>) -> Link
     needs {
-        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, realm.https.Trust, realm.names.Names, crypto.Crypto, tls.Tls
     } fails { Trouble } {
     let Limits { statement, lock, idle } = source.limits
     let place = source.place.clone()
@@ -212,7 +212,10 @@ fn connect(source: Source, end: Option<u64>) -> Link
         place.connect_timeout_ms = std.num.min(place.connect_timeout_ms, left / 3 / MS)
         timeout = std.num.min(timeout, left / 2)
     }
-    let line = try { pg.connect(place)? } catch { e => fail trouble(e) }
+    let roots = realm.https.authorities(!(place.sslmode is .Disable))
+    let line = provide { realm.names.Known(std.sys.Clock.now() + place.connect_timeout_ms * MS) } {
+        try { pg.connect_with_roots(place, move roots)? } catch { e => fail trouble(e) }
+    }
     let link = Link { line: move line, timeout, end: end ?? std.u64.MAX, lasting: timeout == full, said: "" }
     let ready = try say(mut link, SETTINGS, [.Some("$statement"), .Some("$lock"), .Some("$idle")])
     if ready is .Err(e) {

@@ -1,4 +1,142 @@
-/// Purchases through Stripe.
+/// Purchases through Stripe. All questions to Stripe are over before anything is written down, so no transaction waits for
+/// them.
 namespace realm.app.payments
 
+const TASKS: u64 = 4
+/// From the arrival of a request to the end of all questions, in nanoseconds.
+const PATIENCE: u64 = 9_000_000_000
+
 struct Payment { player: str, request: str, seed: u32, session: Option<str> }
+
+shareable service Payments {
+    fn put(move job: realm.app.passwords.Job<Payment>) -> bool
+    fn take() -> (realm.app.passwords.Key, realm.app.passwords.Job<Payment>)
+    fn finish(key: realm.app.passwords.Key, move ready: realm.app.passwords.Ready)
+    fn next() -> Option<realm.app.passwords.Ready>
+    /// Whether the main loop has seen every answer.
+    fn is_idle() -> bool
+}
+
+layer Payments.Live: Payments {
+    let pool: realm.app.passwords.Pool<Payment> = no_jobs()
+    defer end_jobs(move pool)
+
+    fn put(move job: realm.app.passwords.Job<Payment>) -> bool {
+        let key = realm.app.passwords.Key { who: job.request.player.clone(), login: false }
+        pool.put(key, move job)
+    }
+    fn take() -> (realm.app.passwords.Key, realm.app.passwords.Job<Payment>) { pool.take() }
+    fn finish(key: realm.app.passwords.Key, move ready: realm.app.passwords.Ready) { pool.finish(key, move ready) }
+    fn next() -> Option<realm.app.passwords.Ready> { pool.next() }
+    fn is_idle() -> bool { pool.is_idle() }
+}
+
+fn no_jobs() -> realm.app.passwords.Pool<Payment> { realm.app.passwords.Pool.new<Payment>(.Payments, TASKS) }
+
+fn end_jobs(move pool: realm.app.passwords.Pool<Payment>) { pool.end() }
+
+/// Stripe, and how the server signs in there.
+struct Client { host: realm.https.Host, base: str, app: str, bearer: str }
+
+fn Client.new(url: str, key: str, app: str) -> Option<Client> {
+    let (host, path) = realm.https.Host.own(url)?
+    let base = realm.carry.trim_end_matches(path, { c => c == '/' })
+    .Some(Client { host: move host, base: "$base/v1/checkout/sessions", app: app.clone(), bearer: "Bearer $key" })
+}
+
+/// One task. It ends with the program.
+fn work(client: Client)
+    needs { Payments, realm.door.Bell, realm.sql.Database, realm.https.Road, realm.https.Trust, realm.names.Names, tls.Tls } {
+    while true {
+        let (key, job) = Payments.take()
+        let realm.app.passwords.Job { ticket, since, trace, request } = move job
+        let result: Result<realm.app.entry.Dispatch, realm.parts.entry.Stop> =
+            if since.elapsed().ns >= realm.app.passwords.PATIENCE { .Ok(.Busy(realm.app.late())) } else { try client.prepare(request, since.ns) }
+        Payments.finish(key, realm.app.passwords.Ready { ticket, since, trace: move trace, result: move result })
+        realm.door.Bell.ring()
+    }
+}
+
+fn internal() -> realm.api.Refusal { realm.app.entry.internal() }
+
+fn failed(cause: str) -> realm.parts.entry.Stop {
+    realm.parts.entry.Stop { error: internal(), failure: .Some(realm.works.Failure.new(.Broken, cause, "")) }
+}
+
+/// What the player hears, and for the log the part that failed on our side.
+fn stop(move error: realm.api.Refusal, cause: str) -> realm.parts.entry.Stop {
+    if error.status == 500 { failed(cause) } else { realm.parts.entry.Stop.from_refusal(move error) }
+}
+
+fn email(player: str, end: u64) -> str needs { realm.sql.Database } fails { realm.api.Refusal } {
+    let link = realm.sql.Database.open(.Some(end)) catch { _ => fail internal() }
+    let rows = try realm.sql.Database.ask(
+        mut link, "SELECT a.email FROM players p JOIN accounts a ON a.id=p.account_id WHERE p.id=$1::text", [.Some(player.clone())],
+    )
+    realm.sql.Database.close(move link)
+    let rows = rows.ok() ?? fail internal()
+    let .Some(row) = rows.get(0) else { fail realm.api.refusal(404, "NOT_FOUND", "Player not found") }
+    ((try row.get_text(0)).ok() ?? .None).cloned() ?? fail internal()
+}
+
+fn Client.prepare(me: Client, payment: Payment, since: u64) -> realm.app.entry.Dispatch
+    needs { realm.sql.Database, realm.https.Road, realm.https.Trust, realm.names.Names, tls.Tls } fails { realm.parts.entry.Stop } {
+    let end = since.saturating_add(PATIENCE)
+    if payment.session is .Some(session) {
+        let value = me.call("GET", "${me.base}/${realm.shared.champion.pure.component(session)}", [], end)?
+        let delivery = realm.shared.champion.confirm(value, payment.player, payment.request, payment.seed) catch {
+            error => fail stop(move error, "answer")
+        }
+        return .Confirm(
+            move delivery, realm.shared.champion.Status { player: payment.player.clone(), request: payment.request.clone() },
+        )
+    }
+    let email = email(payment.player, end) catch { error => fail stop(move error, "database") }
+    let form = realm.shared.champion.pure.checkout(me.app, payment.player, email)
+    let value = me.call("POST", me.base, form, end)?
+    let url = realm.shared.champion.pure.text(value, "url") ?? ""
+    if url.is_empty() {
+        fail realm.parts.entry.Stop.from_refusal(realm.api.refusal(
+            502, "STRIPE_CHECKOUT_URL_MISSING", "Stripe checkout session did not include a URL",
+        ))
+    }
+    let fields: Vec<(str, realm.json.Json)> = []
+    if value.get("id") is .Some(id) { fields.push(("id", id.to_owned())) }
+    fields.push(("url", .Text(move url)))
+    .Say(realm.parts.json(200, .Object(move fields)))
+}
+
+/// One question with up to three tries. Stripe carries out all tries of a purchase only once, because they have one key.
+fn Client.call(me: Client, method: str, path: str, body: [u8], end: u64) -> realm.json.Json
+    needs { realm.https.Road, realm.https.Trust, realm.names.Names, tls.Tls } fails { realm.parts.entry.Stop } {
+    let headers: Vec<(str, str)> = [
+        ("Authorization", me.bearer.clone()), ("Stripe-Version", "2025-08-27.basil"),
+        ("Content-Type", "application/x-www-form-urlencoded"),
+    ]
+    if method == "POST" {
+        let random = realm.crypto.array_16() catch { _ => fail realm.parts.entry.Stop.from_refusal(internal()) }
+        headers.push(("Idempotency-Key", "stripe-node-retry-${realm.jwt.names.uuid(random)}"))
+    }
+    let ask = realm.https.Ask { method: method.clone(), path: path.clone(), headers: move headers, body: body.to_vec() }
+    for tries in 0u8..3 {
+        let left = end.saturating_sub(std.sys.Clock.now())
+        if left == 0 { break }
+        let answer = me.host.send(ask, realm.carry.Span { ns: left })
+        let status: u16 = match answer {
+            .Some(answer) => answer.status
+            .None => 0
+        }
+        if realm.shared.champion.pure.retry(status, tries) {
+            let pause = realm.carry.Span.from_millis(if tries == 0 { 500 } else { 1000 })
+            if end.saturating_sub(std.sys.Clock.now()) <= pause.ns { break }
+            realm.carry.sleep(pause)
+            continue
+        }
+        let .Some(reply) = answer else { fail failed(if std.sys.Clock.now() >= end { "timeout" } else { "answer" }) }
+        if reply.status < 200 || reply.status >= 300 { fail failed("refused") }
+        let value = realm.json.read(reply.body) ?? fail failed("answer")
+        if value.get("error") is .Some(error) && !(error is .Null) { fail failed("refused") }
+        return value
+    }
+    fail failed("timeout")
+}

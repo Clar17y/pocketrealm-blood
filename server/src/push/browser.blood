@@ -1,0 +1,98 @@
+/// What the push service of a browser takes: a note that only this browser can read, and a signature that says who sends it.
+/// The arithmetic with keys is that of Blood's own packages.
+namespace realm.push.browser
+
+/// The keys of this server for notifications.
+struct Sender { public_key: str, key: [u8; 32], contact: str }
+
+fn bytes_32(b: [u8]) -> Option<[u8; 32]> {
+    if b.len() != 32 { return .None }
+    let out: [u8; 32] = [0; 32]
+    for i in 0u64..32 { out[i] = b[i] }
+    .Some(out)
+}
+
+fn bytes_65(b: [u8]) -> Option<[u8; 65]> {
+    if b.len() != 65 { return .None }
+    let out: [u8; 65] = [0; 65]
+    for i in 0u64..65 { out[i] = b[i] }
+    .Some(out)
+}
+
+fn point(key: [u8; 32]) -> [u8; 65] {
+    let out: [u8; 65] = [0; 65]
+    tls.p256_public_into(key, mut out)
+    out
+}
+
+fn Sender.new(public_key: str, private_key: str, contact: str) -> Sender fails { realm.carry.Why } {
+    if !realm.push.pure.wire.subject(contact) { fail realm.carry.Why { text: "Invalid VAPID_SUBJECT." } }
+    let bad = realm.carry.Why { text: "Invalid VAPID_PRIVATE_KEY." }
+    let bytes = realm.push.pure.wire.decode(private_key) ?? fail bad
+    let key = bytes_32(bytes) ?? fail bad
+    if !tls.p256_scalar_valid(key) { fail bad }
+    if realm.push.pure.wire.encode(point(key)) != .Some(public_key.clone()) {
+        fail realm.carry.Why { text: "VAPID_PUBLIC_KEY must match VAPID_PRIVATE_KEY." }
+    }
+    Sender { public_key: public_key.clone(), key, contact: contact.clone() }
+}
+
+/// Both numbers of a signature with their full length. The package writes them as DER, without zeros in front.
+fn plain(der: [u8]) -> Option<[u8; 64]> {
+    let out: [u8; 64] = [0; 64]
+    let at = 2u64
+    for half in 0u64..2 {
+        if at + 2 > der.len() || der[at] != 2 { return .None }
+        let size = der[at + 1].to_u64()
+        at += 2
+        if at + size > der.len() { return .None }
+        let number = der[at..at + size]
+        at += size
+        while number.len() > 32 && number[0] == 0 { number = number[1..] }
+        if number.len() > 32 { return .None }
+        let start = half * 32 + 32 - number.len()
+        for i in 0..number.len() { out[start + i] = number[i] }
+    }
+    if at == der.len() { .Some(out) } else { .None }
+}
+
+fn Sender.authorization(me: Sender, endpoint: str, seconds: u64) -> Option<str> {
+    let token = realm.push.pure.wire.token(realm.push.pure.wire.audience(endpoint)?, me.contact, seconds)?
+    let signature = plain(tls.ecdsa_p256_sign(me.key, std.crypto.sha256(token)))?
+    realm.push.pure.wire.authorization(token, signature, me.public_key)
+}
+
+fn encrypt(p256dh: str, auth: str, payload: [u8]) -> Option<Vec<u8>> needs { std.sys.Random } {
+    let receiver = bytes_65(realm.push.pure.wire.subscription(p256dh)?)?
+    let auth = realm.push.pure.wire.subscription(auth)?
+    if auth.len() < 16 { return .None }
+    // Only about one in four billion random numbers is no key.
+    let key = loop {
+        let key = (try realm.crypto.array_32()).ok()?
+        if tls.p256_scalar_valid(key) { break key }
+    }
+    let salt = (try realm.crypto.array_16()).ok()?
+    let secret = match move try tls.p256_shared(key, receiver) {
+        .Ok(secret) => {
+            let bytes = secret.expose()
+            secret.wipe()
+            bytes
+        }
+        .Err(_) => return .None
+    }
+    seal(secret, auth, receiver, point(key), salt, payload)
+}
+
+fn expand(prk: [u8; 32], info: [u8], size: u64) -> Option<Vec<u8>> { (try std.crypto.hkdf_sha256_expand(prk, info, size)).ok() }
+
+/// RFC 8291.
+fn seal(secret: [u8; 32], auth: [u8], receiver: [u8; 65], sender: [u8; 65], salt: [u8; 16], payload: [u8]) -> Option<Vec<u8>> {
+    let first = expand(std.crypto.hkdf_sha256_extract(auth, secret), realm.push.pure.wire.info(receiver, sender), 32)?
+    let prk = std.crypto.hkdf_sha256_extract(salt, first)
+    let key = expand(prk, b"Content-Encoding: aes128gcm\x00", 16)?
+    let nonce = expand(prk, b"Content-Encoding: nonce\x00", 12)?
+    let sealed = std.bytes.Bytes.new()
+    let is_sealed = try std.crypto.aes_gcm_seal(key, nonce, "", realm.push.pure.wire.plaintext(payload)?, mut sealed)
+    if is_sealed.is_err() { return .None }
+    realm.push.pure.wire.record(salt, sender, sealed.into_vec())
+}

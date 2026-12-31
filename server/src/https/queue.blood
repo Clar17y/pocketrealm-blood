@@ -1,0 +1,193 @@
+/// Jobs for services outside wait here, and workers of their own carry them out. No action ever waits for them.
+namespace realm.https.queue
+
+/// How a job goes together with the others.
+enum Turn {
+    Free,
+    /// One at a time for each player, and a few at a time for each service. Jobs of the same note belong together.
+    Keyed { player: str, service: str, note: u64 },
+    /// It waits as long as too many jobs of this note are left.
+    After(u64),
+}
+
+/// `each` is for a service, `behind` for a note.
+@derive(Copy)
+struct Limits { places: u64, each: u64 = 1, behind: u64 = 0 }
+
+@derive(Copy, Eq, Show)
+enum Put { Done, Full, Stopped }
+
+/// What waits and what runs.
+struct Line<T> {
+    limits: Limits,
+    waiting: Vec<(Turn, T)>,
+    running: Vec<Turn>,
+    is_over: bool,
+    full: u64,
+    discarded: u64,
+}
+
+fn Line.new<T>(limits: Limits) -> Line<T> {
+    Line<T> { limits, waiting: [], running: [], is_over: false, full: 0, discarded: 0 }
+}
+
+fn Line.put<T>(mut me: Line<T>, move turn: Turn, move job: T) -> Put {
+    if me.is_over {
+        me.discarded += 1
+        return .Stopped
+    }
+    if !realm.online.https.pure.room(me.waiting.len(), me.limits.places) {
+        me.full += 1
+        return .Full
+    }
+    me.waiting.push((move turn, move job))
+    .Done
+}
+
+fn belongs(turn: Turn, to: u64) -> bool {
+    match turn {
+        .Keyed { note, .. } => note == to
+        _ => false
+    }
+}
+
+/// How many jobs of a note nobody has finished.
+fn Line.left<T>(me: Line<T>, note: u64) -> u64 {
+    let count: u64 = me.running.count({ turn => belongs(turn, note) })
+    for job in me.waiting { if belongs(job.0, note) { count += 1 } }
+    count
+}
+
+fn Line.is_busy<T>(me: Line<T>, who: str, where_: str) -> bool {
+    let count = 0u64
+    for turn in me.running {
+        let .Keyed { player, service, .. } = turn else { continue }
+        if player == who { return true }
+        if service == where_ { count += 1 }
+    }
+    count >= me.limits.each
+}
+
+/// The oldest job that can begin now. While a player's job has to wait, all later ones of that player wait too.
+fn Line.take<T>(mut me: Line<T>) -> Option<(Turn, T)> {
+    let blocked: Set<str> = Set.new()
+    let found: Option<u64> = .None
+    for i in 0..me.waiting.len() {
+        let fits = match me.waiting[i].0 {
+            .Free => true
+            .After(note) => me.left(note) <= me.limits.behind
+            .Keyed { player, service, .. } => blocked.insert(player.clone()) && !me.is_busy(player, service)
+        }
+        if fits {
+            found = .Some(i)
+            break
+        }
+    }
+    let (turn, job) = realm.carry.remove(mut me.waiting, found?)
+    me.running.push(turn.clone())
+    .Some((move turn, move job))
+}
+
+fn same(a: Turn, b: Turn) -> bool {
+    match a {
+        .Free => b is .Free
+        .After(note) => b is .After(other) && note == other
+        .Keyed { player, .. } => match b {
+            .Keyed { player: other, .. } => player == other
+            _ => false
+        }
+    }
+}
+
+fn Line.done<T>(mut me: Line<T>, turn: Turn) {
+    if me.running.find_index({ other => same(other, turn) }) is .Some(i) { let _ = realm.carry.swap_remove(mut me.running, i) }
+}
+
+/// Nothing begins any more. What runs may end.
+fn Line.stop<T>(mut me: Line<T>) {
+    me.is_over = true
+    me.discarded += me.waiting.len()
+    me.waiting = []
+}
+
+/// A line that several tasks share.
+struct Desk<T> {
+    line: std.sync.Shared<std.sync.Mutex<Line<T>>>,
+    /// One signal wakes one task. A signal too many only makes somebody look once more.
+    news: std.sync.Channel<bool>,
+    over: std.sync.WaitFlag,
+}
+
+fn Desk.new<T: std.Portable + std.Storable>(tasks: u64, limits: Limits) -> Desk<T> {
+    let line: Line<T> = Line.new<T>(limits)
+    Desk<T> {
+        line: std.sync.Shared.new_mutex<Line<T>>(move line), news: std.sync.Channel.new<bool>(std.num.max(tasks, 1)),
+        over: std.sync.WaitFlag.new(),
+    }
+}
+
+fn Desk.end<T: std.Portable + std.Storable>(move me: Desk<T>) {
+    let Desk { line, news, over } = move me
+    std.sync.Shared.release_mutex<Line<T>>(move line)
+    std.sync.Channel.release<bool>(move news)
+    over.close()
+}
+
+fn Desk.put<T: std.Portable + std.Storable>(me: Desk<T>, move turn: Turn, move job: T) -> Put {
+    let hand: Option<(Turn, T)> = .Some((move turn, move job))
+    let put = me.line.with_mutex({ mut line =>
+        match move hand.take() {
+            .Some((turn, job)) => line.put(move turn, move job)
+            .None => .Stopped
+        }
+    })
+    if put == .Done { let _ = me.news.try_send(true) }
+    put
+}
+
+/// Waits for a job.
+fn Desk.take<T: std.Portable + std.Storable>(me: Desk<T>) -> (Turn, T) {
+    loop {
+        let found: Option<(Turn, T)> = .None
+        let more = me.line.with_mutex({ mut line =>
+            found = line.take()
+            !line.waiting.is_empty()
+        })
+        match move found {
+            .Some(found) => {
+                // Another one may be able to begin too.
+                if more { let _ = me.news.try_send(true) }
+                return found
+            }
+            .None => ()
+        }
+        let _ = try me.news.recv()
+    }
+}
+
+fn Desk.done<T: std.Portable + std.Storable>(me: Desk<T>, turn: Turn) {
+    me.line.with_mutex({ mut line => line.done(turn) })
+    // Others may have waited only for this one.
+    let _ = me.news.try_send(true)
+}
+
+/// A break between two tries. False if the server stops in the meantime.
+fn Desk.rest<T>(me: Desk<T>, seconds: u64) -> bool { !me.over.wait_timeout(seconds * 1_000_000_000) }
+
+fn Desk.stop<T: std.Portable + std.Storable>(me: Desk<T>) {
+    me.line.with_mutex({ mut line => line.stop() })
+    me.over.notify_all()
+}
+
+/// Whether the server has stopped this line and nobody works on it any more.
+fn Desk.is_finished<T: std.Portable + std.Storable>(me: Desk<T>) -> bool {
+    me.line.with_mutex({ mut line => line.is_over && line.running.is_empty() })
+}
+
+/// Everything that nobody has begun.
+fn Desk.dropped<T: std.Portable + std.Storable>(me: Desk<T>) -> u64 { me.line.with_mutex({ mut line => line.discarded + line.full }) }
+
+/// What the stop has cut off. Mail counts the letters without a place by itself.
+fn Desk.unfinished<T: std.Portable + std.Storable>(me: Desk<T>) -> u64 {
+    me.line.with_mutex({ mut line => line.discarded + line.running.len() })
+}

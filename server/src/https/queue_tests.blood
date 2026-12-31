@@ -1,0 +1,105 @@
+/// The cases of the Rattle server for jobs that wait.
+namespace realm.https.queue
+
+fn keyed(player: str, service: str) -> Turn { .Keyed { player: player.clone(), service: service.clone(), note: 0 } }
+
+/// Takes the job that everybody expects now.
+fn next(mut line: Line<str>, expected: str) -> Turn {
+    let .Some((turn, job)) = line.take() else { assert false }
+    assert job == expected
+    turn
+}
+
+test "a slow service holds up neither the others nor the order of a player" {
+    let line: Line<str> = Line.new<str>(Limits { places: 10, each: 5 })
+    let held: Vec<Turn> = []
+    for name in ["a", "b", "c", "d", "e"] {
+        assert line.put(keyed(name, "busy"), "$name busy") == .Done
+        held.push(next(mut line, "$name busy"))
+    }
+    assert line.put(keyed("f", "busy"), "f busy") == .Done
+    assert line.put(keyed("f", "other"), "f other") == .Done
+    assert line.put(keyed("a", "other"), "a other") == .Done
+    assert line.put(keyed("g", "other"), "g other") == .Done
+    held.push(next(mut line, "g other"))
+    assert line.take().is_none()
+    line.done(realm.carry.remove(mut held, 4))
+    let first = next(mut line, "f busy")
+    assert line.take().is_none()
+    line.done(first)
+    held.push(next(mut line, "f other"))
+    line.stop()
+    assert line.take().is_none()
+    assert line.running.len() == 6
+    for turn in held { line.done(turn) }
+    assert line.running.is_empty()
+    assert line.discarded == 1 && line.full == 0
+}
+
+test "a line has only so many places, and none after its end" {
+    let line: Line<u64> = Line.new<u64>(Limits { places: 2 })
+    for i in 0u64..2 {
+        assert line.put(.Free, i) == .Done
+        assert line.take().is_some()
+    }
+    assert line.put(.Free, 2) == .Done
+    assert line.put(.Free, 3) == .Done
+    assert line.put(.Free, 4) == .Full
+    line.stop()
+    line.stop()
+    assert line.put(.Free, 5) == .Stopped
+    assert line.discarded + line.full == 4
+    assert line.discarded + line.running.len() == 5
+}
+
+test "the next page comes with five hundred sends left" {
+    let line: Line<str> = Line.new<str>(Limits { places: 4096, each: 5, behind: 500 })
+    for i in 0u64..501 { assert line.put(.Keyed { player: "$i", service: "s$i", note: 7 }, "post") == .Done }
+    assert line.put(.After(7), "next") == .Done
+    assert line.put(.After(8), "another note") == .Done
+    assert line.put(.Free, "first page") == .Done
+    let held: Vec<Turn> = [next(mut line, "post") for _ in 0u64..501]
+    let other = next(mut line, "another note")
+    let page = next(mut line, "first page")
+    assert line.take().is_none()
+    line.done(held[0])
+    let last = next(mut line, "next")
+    for turn in [other, page, last] { line.done(turn) }
+    assert line.running.len() == 500
+}
+
+test "several workers share a line" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let desk: Desk<u64> = Desk.new<u64>(2, Limits { places: 4096 })
+        let sum = std.sync.Atomic.new<u64>(0)
+        scope {
+            let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for i in 0u64..3 {
+                let task: std.tasks.Task<(), std.tasks.NoError> = fork { work(i, desk, sum) }
+                workers.push_linear(move task)
+            }
+            for task in move workers { std.tasks.Task.join_ok<()>(move task) }
+        }
+        assert sum.load(.SeqCst) == 500500
+        assert !desk.is_finished()
+        let since = std.sys.Clock.now()
+        desk.stop()
+        assert !desk.rest(10)
+        assert std.sys.Clock.now() - since < 1_000_000_000
+        assert desk.is_finished() && desk.dropped() == 0 && desk.unfinished() == 0
+        desk.end()
+    }
+}
+
+/// The first one puts a thousand jobs in, the other two carry out 500 each.
+fn work(i: u64, desk: Desk<u64>, sum: std.sync.Atomic<u64>) {
+    if i == 0 {
+        for n in 1u64..=1000 { assert desk.put(.Free, n) == .Done }
+        return
+    }
+    for _ in 0..500 {
+        let (turn, n) = desk.take()
+        let _ = sum.fetch_add(n, .SeqCst)
+        desk.done(turn)
+    }
+}

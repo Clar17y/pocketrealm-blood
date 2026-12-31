@@ -32,9 +32,7 @@ const SHORTEST: u64 = 200_000_000
 const LONGEST_BREAK: u64 = 5_000_000_000
 
 /// All that a connection asks the system for.
-layer Wire = {
-    std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
-}
+layer Wire = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live }
 
 /// Why there is no answer. The words are for the log, so they have no value of a setting.
 @derive(Eq)
@@ -117,18 +115,21 @@ fn config(address: realm.link.address.Address) -> redis.Config {
 fn arguments(words: [Vec<u8>]) -> Vec<redis.Arg> { [redis.Arg.Bytes(word.clone()) for word in words] }
 
 /// A new connection that has signed in.
-fn open(config: redis.Config, end: u64) -> redis.Client needs { Wire, tls.Tls } fails { Trouble } {
+fn open(config: redis.Config, end: u64) -> redis.Client needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls } fails { Trouble } {
     let left = end.saturating_sub(std.sys.Clock.now()) / MILLI
     if left == 0 { fail .Late }
     let config = config.clone()
     config.connect_timeout_ms = left
-    redis.Client.connect(config) catch { error => fail trouble(error, true, std.sys.Clock.now() >= end) }
+    let roots = realm.https.authorities(!(config.tls is .Disable))
+    provide { realm.names.Known(end) } {
+        redis.Client.connect_with_roots(config, move roots) catch { error => fail trouble(error, true, std.sys.Clock.now() >= end) }
+    }
 }
 
 // The start
 
 /// A Redis that begins at the same time gets some time. Gives the secret for the names of locks.
-fn start(config: redis.Config) -> [u8; 32] needs { Wire, tls.Tls } fails { realm.carry.Why } {
+fn start(config: redis.Config) -> [u8; 32] needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls } fails { realm.carry.Why } {
     let secret = realm.crypto.array_32() catch { _ => fail cannot("The system has no random numbers.") }
     let end = std.sys.Clock.now().saturating_add(START)
     loop {
@@ -145,7 +146,7 @@ fn start(config: redis.Config) -> [u8; 32] needs { Wire, tls.Tls } fails { realm
 fn cannot(why: str) -> realm.carry.Why { realm.carry.Why { text: "Cannot use the Redis of REDIS_URL. $why" } }
 
 /// Its version, if this is a Redis that the server can use.
-fn greet(config: redis.Config, end: u64) -> (u32, u32) needs { Wire, tls.Tls } fails { Trouble } {
+fn greet(config: redis.Config, end: u64) -> (u32, u32) needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls } fails { Trouble } {
     provide { realm.sql.Until(end) } {
         let client = open(config, end)?
         let found = try hello(mut client, end)
@@ -259,7 +260,7 @@ fn is_quiet(mut client: redis.Client, waited: u64) -> bool needs { std.sys.Net, 
 
 /// `last` is for the server that stops. It has no time to rest.
 fn take(config: redis.Config, pool: std.sync.Shared<std.sync.Mutex<Pool>>, end: u64, last: bool) -> redis.Client
-    needs { Wire, tls.Tls } fails { Trouble } {
+    needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls } fails { Trouble } {
     loop {
         let now = std.sys.Clock.now()
         if end <= now { fail .Resting }
@@ -278,7 +279,7 @@ fn take(config: redis.Config, pool: std.sync.Shared<std.sync.Mutex<Pool>>, end: 
 
 /// Only after a complete answer somebody else gets the connection.
 fn give(pool: std.sync.Shared<std.sync.Mutex<Pool>>, move client: redis.Client)
-    needs { Wire, tls.Tls, realm.works.Log, std.sys.Stdio } {
+    needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls, realm.works.Log, std.sys.Stdio } {
     let now = std.sys.Clock.now()
     let slot: Option<redis.Client> = .Some(move client)
     let is_back = pool.with_mutex({ mut pool =>
@@ -295,7 +296,7 @@ fn give(pool: std.sync.Shared<std.sync.Mutex<Pool>>, move client: redis.Client)
 }
 
 fn lose(pool: std.sync.Shared<std.sync.Mutex<Pool>>, why: Trouble, short: bool)
-    needs { Wire, tls.Tls, realm.works.Log, std.sys.Stdio } {
+    needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls, realm.works.Log, std.sys.Stdio } {
     let now = std.sys.Clock.now()
     let (words, old) = pool.with_mutex({ mut pool => pool.lose(why, short, now) })
     close_all(move old)
@@ -305,7 +306,7 @@ fn lose(pool: std.sync.Shared<std.sync.Mutex<Pool>>, why: Trouble, short: bool)
 /// One question on one connection. After a refusal the connection ends too: a Redis that has handed its work to another
 /// one refuses every change, and a new connection finds the other.
 fn question(config: redis.Config, pool: std.sync.Shared<std.sync.Mutex<Pool>>, words: [Vec<u8>], within: u64) -> realm.link.Answer
-    needs { Wire, tls.Tls, realm.works.Log, std.sys.Stdio } fails { realm.link.Away } {
+    needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls, realm.works.Log, std.sys.Stdio } fails { realm.link.Away } {
     let end = std.sys.Clock.now().saturating_add(within)
     provide { realm.sql.Until(end) } {
         let client = take(config, pool, end, false) catch {
@@ -349,7 +350,7 @@ fn put(queue: std.sync.Shared<std.sync.Mutex<realm.link.queue.Queue>>, news: std
 fn publish(
     config: redis.Config, pool: std.sync.Shared<std.sync.Mutex<Pool>>, queue: std.sync.Shared<std.sync.Mutex<realm.link.queue.Queue>>,
     news: std.sync.Channel<()>, move words: Vec<Vec<u8>>,
-) needs { Wire, tls.Tls, realm.works.Log, std.sys.Stdio } {
+) needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls, realm.works.Log, std.sys.Stdio } {
     let end = std.sys.Clock.now().saturating_add(realm.link.PATIENCE)
     provide { realm.sql.Until(end) } {
         let client = take(config, pool, end, false) catch {
@@ -374,7 +375,7 @@ fn publish(
 fn work(
     pool: std.sync.Shared<std.sync.Mutex<Pool>>, queue: std.sync.Shared<std.sync.Mutex<realm.link.queue.Queue>>,
     news: std.sync.Channel<()>, heard: std.sync.Atomic<u64>, mut said: u64, own: str,
-) -> Option<bool> needs { Wire, tls.Tls } {
+) -> Option<bool> needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls } {
     loop {
         let now = std.sys.Clock.now()
         close_all(pool.with_mutex({ mut pool => pool.sweep(now) }))
@@ -398,7 +399,7 @@ fn work(
 fn post(
     config: redis.Config, pool: std.sync.Shared<std.sync.Mutex<Pool>>, queue: std.sync.Shared<std.sync.Mutex<realm.link.queue.Queue>>,
     last: bool, mut batch: Vec<Vec<Vec<u8>>>,
-) -> Option<Trouble> needs { Wire, tls.Tls, realm.works.Log, std.sys.Stdio } {
+) -> Option<Trouble> needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls, realm.works.Log, std.sys.Stdio } {
     let end = std.sys.Clock.now().saturating_add(NOTICES)
     provide { realm.sql.Until(end) } {
         let client = take(config, pool, end, last) catch {
@@ -440,7 +441,7 @@ fn post(
 fn send_all(
     config: redis.Config, pool: std.sync.Shared<std.sync.Mutex<Pool>>, queue: std.sync.Shared<std.sync.Mutex<realm.link.queue.Queue>>,
     news: std.sync.Channel<()>, heard: std.sync.Atomic<u64>, own: str,
-) needs { Wire, tls.Tls, realm.works.Log, std.sys.Stdio } {
+) needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls, realm.works.Log, std.sys.Stdio } {
     let (pause, hold) = (REST, REST)
     let said = std.sys.Clock.now()
     while work(pool, queue, news, heard, mut said, own) is .Some(last) {
@@ -492,7 +493,7 @@ fn finish(queue: std.sync.Shared<std.sync.Mutex<realm.link.queue.Queue>>, news: 
     while std.sys.Clock.now() < end && !(queue.with_mutex({ mut queue => queue.ended })) { std.sys.Clock.sleep(std.time.millis(5)) }
 }
 
-layer Live(config: redis.Config, secret: [u8; 32]): realm.link.Redis needs { Wire, tls.Tls, realm.works.Log, std.sys.Stdio } {
+layer Live(config: redis.Config, secret: [u8; 32]): realm.link.Redis needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls, realm.works.Log, std.sys.Stdio } {
     let pool: std.sync.Shared<std.sync.Mutex<Pool>> = new_pool()
     defer end_pool(move pool)
     let queue: std.sync.Shared<std.sync.Mutex<realm.link.queue.Queue>> = new_queue()
@@ -586,7 +587,7 @@ fn word(items: [redis.Value]) -> Option<Word> {
 }
 
 /// A connection that hears everything from now on.
-fn join(config: redis.Config, pattern: str, channels: [str]) -> redis.Client needs { Wire, tls.Tls } fails { Trouble } {
+fn join(config: redis.Config, pattern: str, channels: [str]) -> redis.Client needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls } fails { Trouble } {
     let end = std.sys.Clock.now().saturating_add(HEARING)
     provide { realm.sql.Until(end) } {
         let client = open(config, end)?
@@ -609,7 +610,7 @@ fn join(config: redis.Config, pattern: str, channels: [str]) -> redis.Client nee
 
 /// Hears until the connection ends, and says why it did.
 fn hear(mut client: redis.Client, mut ear: realm.app.messages.Ear) -> Trouble
-    needs { Wire, tls.Tls, realm.link.Redis, realm.app.inbox.Inbox, realm.door.Bell, realm.works.Log, std.sys.Stdio } {
+    needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls, realm.link.Redis, realm.app.inbox.Inbox, realm.door.Bell, realm.works.Log, std.sys.Stdio } {
     loop {
         match move try client.next_push() {
             .Ok(items) => {
@@ -629,7 +630,7 @@ fn hear(mut client: redis.Client, mut ear: realm.app.messages.Ear) -> Trouble
 
 /// The listening task. It ends when the server stops. `name` is what this server calls itself.
 fn listen(config: redis.Config, name: str)
-    needs { Wire, tls.Tls, realm.link.Redis, realm.app.inbox.Inbox, realm.door.Bell, realm.works.Log, std.sys.Stdio } {
+    needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls, realm.link.Redis, realm.app.inbox.Inbox, realm.door.Bell, realm.works.Log, std.sys.Stdio } {
     let (pattern, channels) = realm.online.live.others.channels(name)
     // The others tell over 1 KiB about each person in a room, all in one text.
     let config = config.clone()

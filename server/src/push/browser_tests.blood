@@ -1,0 +1,78 @@
+/// The cases of the Rattle server for encrypted notes.
+namespace realm.push.browser
+
+fn bytes(text: str) -> Vec<u8> { realm.push.pure.wire.decode(text) ?? { assert false } }
+
+fn word(bytes: [u8]) -> str { realm.push.pure.wire.encode(bytes) ?? { assert false } }
+
+test "the published record of RFC 8291" {
+    // Section 5. The shared secret comes from the side of the browser.
+    let expected = bytes(
+        "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN"
+    )
+    let private_key = bytes_32(bytes("q1dXpw3UpT5VOmu_cf_v6ih07Aems3njxI-JWgLcM94")) ?? { assert false }
+    let salt = realm.carry.bytes_16(expected[..16])?
+    let sender = bytes_65(expected[21..86]) ?? { assert false }
+    let secret = tls.p256_shared(private_key, sender)?
+    let shared = secret.expose()
+    secret.wipe()
+    let text = std.bytes.of_str("When I grow up, I want to be a watermelon")
+    assert seal(shared, bytes("BTBZMqHH6r4Tts7J_aSIgg"), point(private_key), sender, salt, text) == .Some(expected)
+}
+
+test "a signature for the origin, and both keys have to fit" {
+    let private_key: [u8; 32] = [7; 32]
+    let key = word(point(private_key))
+    let secret = word(private_key)
+    let contact = "mailto:push@example.com"
+    let other: [u8; 32] = [3; 32]
+    assert (try Sender.new(key, "!", contact)).is_err()
+    assert (try Sender.new(key, word(other), contact)).is_err()
+    assert (try Sender.new(key, secret, "http://example.org")).is_err()
+    for n in 0u64..40 {
+        let sender = Sender.new(key, secret, contact)?
+        let auth = sender.authorization("https://push.example.net/device?token", 1453480568 + n) ?? { assert false }
+        let (token, rest) = realm.carry.split_once(auth.strip_prefix("vapid t=")?, ", k=") ?? { assert false }
+        assert rest == key
+        let (text, signature) = realm.carry.rsplit_once(token, ".") ?? { assert false }
+        let raw = bytes(signature)
+        assert raw.len() == 64
+        tls.ecdsa_verify(tls.Curve.P256, point(private_key), std.crypto.sha256(text), der(raw))?
+    }
+}
+
+/// The form in which the package checks a signature.
+fn der(raw: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for half in [raw[..32], raw[32..]] {
+        let number = half[0..]
+        while number.len() > 1 && number[0] == 0 { number = number[1..] }
+        let sign = number[0] >= 0x80
+        body.push(2)
+        body.push((number.len() + if sign { 1 } else { 0 }).to_u8())
+        if sign { body.push(0) }
+        body.push_bytes(number)
+    }
+    let out: Vec<u8> = [0x30, body.len().to_u8()]
+    out.push_bytes(body)
+    out
+}
+
+test "a broken subscription, and never the same twice" {
+    provide { std.sys.Random.Live } {
+        let one: [u8; 32] = [1; 32]
+        let two: [u8; 16] = [2; 16]
+        let short: [u8; 15] = [2; 15]
+        let four: [u8; 65] = [4; 65]
+        let key = word(point(one))
+        let auth = word(two)
+        let text = std.bytes.of_str("text")
+        assert encrypt("!", auth, text).is_none()
+        assert encrypt(word(four), auth, text).is_none()
+        assert encrypt(key, word(short), text).is_none()
+        let first = encrypt(key, auth, text) ?? { assert false }
+        let next = encrypt(key, auth, text) ?? { assert false }
+        assert first[..16] != next[..16]
+        assert first[21..86] != next[21..86]
+    }
+}

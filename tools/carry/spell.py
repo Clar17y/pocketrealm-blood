@@ -47,16 +47,6 @@ PLAIN_ERRORS = {"str": (KIT + ".Why", "text"), "u16": (KIT + ".Code", "code"), "
                 "u64": (KIT + ".Place", "place")}
 
 
-# The tables that belong to one server and not to the game. The Rattle server keeps its own in the schema `rattle`.
-PRIVATE = re.compile(r"\brattle\.(?=(?:receipts|attempts|cooldowns|room_fights|expedition_fights|roulette_phase|merge_failures|"
-                     r"season_board|week_jobs|week_scores|pending_loot)\b)")
-
-
-def ours(text):
-    """A text of the program. Statements ask our own private tables."""
-    return PRIVATE.sub("blood.", text)
-
-
 def namespace(mod):
     """`realm/online/shared/settle` and its module `book` become `realm.shared.settle.book`."""
     d = mod.pkg.dir.replace("\\", "/")
@@ -296,4 +286,4 @@ def file_of(space):
     return os.path.join(*[x.replace("r#", "") for x in parts]) + ".blood"
 
 
-__all__ = ["Speller", "namespace", "file_of", "ours", "KIT", "ROOT", "INTS", "is_adt"]
+__all__ = ["Speller", "namespace", "file_of", "KIT", "ROOT", "INTS", "is_adt"]

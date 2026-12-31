@@ -13,7 +13,7 @@ from infer import FLOATS, INTS, UNIT, Scope, Ty, is_adt, ref, short, show, size,
 from lens import Lenses
 from library import Library
 from program import Def
-from spell import KIT, ROOT, Speller, ours
+from spell import KIT, ROOT, Speller
 from syntax import Node
 
 PRIORITY = {"||": 1, "&&": 2, "==": 3, "!=": 3, "<": 3, ">": 3, "<=": 3, ">=": 3, "|": 4, "^": 5, "&": 6, "<<": 7, ">>": 7,
@@ -1568,7 +1568,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         return re.sub(r"((?:\{|=>) -?[\d_.]+)(?= \}|\n| \})", lambda m: m.group(1) + name, text, count=1)
 
     def x_str(self, n):
-        return V(quote(ours(n.value)), "temp", n.ty)
+        return V(quote(n.value), "temp", n.ty)
 
     def x_bytes(self, n):
         v = n.value

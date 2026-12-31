@@ -1,4 +1,4 @@
-/// The server: one task for all clients, several workers for the database.
+/// The server: one task for all clients, several workers for the database, and a few for services outside.
 namespace realm.app
 
 /// How long everybody gets to finish after the signal to stop, in nanoseconds.
@@ -7,12 +7,15 @@ const FAREWELL: u64 = 20_000_000_000
 /// The only database on which the clock may stand still.
 const LAB: str = "pocketrealm_parity"
 
+/// Where a Linux system keeps the certificates that it trusts.
+const AUTHORITIES: str = "/etc/ssl/certs/ca-certificates.crt"
+
 /// What the program itself remembers from its beginning to its end.
 layer Program = { realm.memory.Memory, realm.app.entry.Visits.Live, realm.app.schedule.Notes.Live }
 
 /// Runs until somebody asks it to stop, and gives the exit code. With `fixed` all random numbers follow from the
 /// requests, and it refuses every database but the one for comparisons.
-fn run(fixed: bool) -> u8 needs { realm.door.System, std.sys.Host, std.tasks.Tasks, crypto.Crypto, tls.Tls } {
+fn run(fixed: bool) -> u8 needs { realm.door.System, realm.https.Calendar, std.sys.Host, std.tasks.Tasks, crypto.Crypto, tls.Tls } {
     provide { Program } {
         try { started(fixed)? } catch {
             why => {
@@ -24,38 +27,57 @@ fn run(fixed: bool) -> u8 needs { realm.door.System, std.sys.Host, std.tasks.Tas
 }
 
 fn started(fixed: bool) -> u8
-    needs { Program, realm.door.System, std.sys.Host, std.tasks.Tasks, crypto.Crypto, tls.Tls } fails { realm.carry.Why } {
+    needs { Program, realm.door.System, realm.https.Calendar, std.sys.Host, std.tasks.Tasks, crypto.Crypto, tls.Tls }
+    fails { realm.carry.Why } {
     realm.app.log.configure()?
     let version = realm.app.settings.version()?
     if realm.works.enabled(realm.works.INFO) { realm.app.log.say("PocketRealm $version") }
     let only: Option<str> = if fixed { .Some(LAB.clone()) } else { .None }
     if fixed { warn("The clock stands still. This program is only for comparisons.") }
     let config = realm.app.settings.load(only)?
-    if config.address.secure || config.shared.secure {
-        fail realm.carry.Why { text: "This program has no encrypted connections yet." }
+    // Only encrypted connections need them. Whoever has one complains if they are missing.
+    let trusted = realm.https.read_authorities(realm.app.settings.read("SSL_CERT_FILE", AUTHORITIES)?)
+    if trusted.is_none() && config.address.secure { fail realm.carry.Why { text: "Cannot read trusted authorities for DATABASE_URL." } }
+    if trusted.is_none() && config.shared.secure {
+        fail realm.link.live.cannot("Cannot read the trusted authorities of SSL_CERT_FILE.")
     }
-    unable(config.outside)
+    let services = services(config.outside, fixed, trusted.is_some())?
+    provide { realm.https.Trust.Live(trusted.clone() ?? tls.TrustStore.new()) } { prepared(config, services, fixed)? }
+}
+
+/// Looks at Redis and at the database first, and then begins to serve.
+fn prepared(config: realm.app.settings.Config, services: Services, fixed: bool) -> u8
+    needs { Program, realm.door.System, realm.https.Trust, std.sys.Host, std.tasks.Tasks, crypto.Crypto, tls.Tls }
+    fails { realm.carry.Why } {
     realm.parts.awards.kept.keep(config.rankings)
     let limits = room(config)?
     let source = source(config.address, config.kept)
     let shared = realm.link.live.config(config.shared)
-    // Before the first change of the database.
-    let secret = realm.link.live.start(shared)?
-    provide { realm.link.live.Live(shared.clone(), secret) } {
+    let secret = provide { realm.names.Names.Direct } {
+        // Before the first change of the database.
+        let secret = realm.link.live.start(shared)?
         provide { realm.sql.Database.Live(source.clone()) } { realm.app.tables.schema()? }
-        // After checking the disposable database, give every worker an unreachable address. So the comparison has the
-        // same health checks as an outage during play.
-        if fixed && realm.app.settings.says("REFERENCE_DEGRADED", "1") {
-            source.place.host = "127.0.0.1"
-            source.place.port = 1
-        }
+        secret
+    }
+    // After checking the disposable database, give every worker an unreachable address. So the comparison has the same
+    // health checks as an outage during play.
+    if fixed && realm.app.settings.says("REFERENCE_DEGRADED", "1") {
+        source.place.host = "127.0.0.1"
+        source.place.port = 1
+    }
+    let key: Option<str> = match services.push {
+        .Some(sender) => .Some(sender.public_key.clone())
+        .None => .None
+    }
+    provide { realm.names.Names.Live, realm.link.live.Live(shared.clone(), secret) } {
         let name: str = realm.link.Redis.token()[..16].clone()
         try {
             provide {
                 realm.sql.Database.Live(source), realm.door.Bell.Live, realm.app.inbox.Inbox.Live(name),
                 realm.board.Board.Live(realm.board.Settings { workers: config.workers, places: config.places }),
-                realm.app.passwords.Passwords.Live(config.hashes), realm.post.Post.None, realm.push.Push.None,
-            } { serve(config, limits, shared, fixed)? }
+                realm.app.passwords.Passwords.Live(config.hashes), realm.app.payments.Payments.Live, realm.post.Post.Live,
+                realm.push.Push.Live(key),
+            } { serve(config, limits, shared, services, fixed)? }
         } catch {
             std.os.Errno { .. } => fail realm.carry.Why { text: "The door doesn't open." }
             _ => ?
@@ -67,19 +89,64 @@ fn warn(text: str) needs { realm.works.Log, std.sys.Stdio } {
     if realm.works.enabled(realm.works.WARN) { realm.app.log.say(text) }
 }
 
-/// Says which services this program doesn't know yet, although somebody has set them.
-fn unable(outside: realm.app.settings.Outside) needs { realm.works.Log, std.sys.Env, std.sys.Stdio } {
-    if outside.key.is_some() || outside.webhook.is_some() { warn("This program takes no payments yet.") }
-    if outside.vapid.is_some() { warn("This program sends no notifications yet.") }
-    if outside.triage.is_some() { warn("This program sends no notes to a support channel yet.") }
-    if std.sys.Env.var_bytes("RESEND_API_KEY").is_some() { warn("This program sends no mail yet.") }
+fn error(text: str) needs { realm.works.Log, std.sys.Stdio } {
+    if realm.works.enabled(realm.works.ERROR) { realm.app.log.say(text) }
+}
+
+/// The services outside that the settings name.
+struct Services {
+    push: Option<realm.push.browser.Sender>,
+    reach: realm.https.Reach,
+    mail: Option<realm.post.Sender>,
+    stripe: Option<realm.app.payments.Client>,
+    /// Where notes for the staff go.
+    notes: Option<(realm.https.Host, str)>,
+}
+
+fn services(outside: realm.app.settings.Outside, fixed: bool, has_trust: bool) -> Services
+    needs { realm.works.Log, std.sys.Env, std.sys.Stdio } fails { realm.carry.Why } {
+    let push: Option<realm.push.browser.Sender> = .None
+    if outside.vapid is .Some(vapid) {
+        if !has_trust { fail realm.carry.Why { text: "Cannot load SSL_CERT_FILE for push." } }
+        push = .Some(realm.push.browser.Sender.new(vapid.0, vapid.1, vapid.2)?)
+    }
+    let key = realm.app.settings.read("RESEND_API_KEY", "")?
+    let mail: Option<realm.post.Sender> = if key.is_empty() { .None } else { realm.post.Sender.load(key, fixed) }
+    if !key.is_empty() && (mail.is_none() || !has_trust) { fail realm.carry.Why { text: "Invalid mail settings or certificate file." } }
+    if key.is_empty() && realm.works.enabled(realm.works.INFO) { realm.app.log.say("This server sends no mail.") }
+    let stripe: Option<realm.app.payments.Client> = .None
+    if outside.key is .Some(key) {
+        if !has_trust { fail realm.carry.Why { text: "Cannot load SSL_CERT_FILE for Stripe." } }
+        stripe = realm.app.payments.Client.new(outside.stripe_url, key, outside.app)
+        if stripe.is_none() { fail realm.carry.Why { text: "Invalid STRIPE_URL." } }
+        if outside.webhook.is_none() {
+            warn("Warning: without STRIPE_WEBHOOK_SECRET a customer who never returns is not credited until someone confirms the session.")
+        }
+    }
+    let notes: Option<(realm.https.Host, str)> = match outside.triage {
+        .Some(url) => realm.https.Host.own(url)
+        .None => .None
+    }
+    Services { push: move push, reach: outside.push_reach, mail: move mail, stripe: move stripe, notes: move notes }
+}
+
+/// How many different names these hosts have. Each gets a task that looks it up, so none waits for another.
+fn names(config: realm.app.settings.Config, services: Services) -> u64 {
+    let hosts: Vec<str> = [config.address.host.clone(), config.shared.host.clone()]
+    if services.mail is .Some(mail) { hosts.push(mail.host.host.clone()) }
+    if services.stripe is .Some(stripe) { hosts.push(stripe.host.host.clone()) }
+    if services.notes is .Some(notes) { hosts.push(notes.0.host.clone()) }
+    hosts.sort()
+    hosts.dedup()
+    hosts.count({ host => (try std.sys.IpAddr.parse(host)).is_err() })
 }
 
 /// At its limit of open files the server could not reach the database again. So the door takes fewer connections.
 fn room(config: realm.app.settings.Config) -> realm.door.Limits
     needs { realm.door.System, realm.works.Log, std.sys.Env, std.sys.Stdio } fails { realm.carry.Why } {
-    // Each of the tasks can have a connection to the database and one to Redis. The rest is for sending and listening.
-    let own = (config.workers + config.hashes) * 2 + 40
+    // Each of the tasks can have a connection to the database, one to Redis and one to a service outside. A connection has
+    // up to three files: the socket, and two that tell when something arrives. The rest is for sending and listening.
+    let own = (config.workers + config.hashes) * 6 + OUTSIDE * 6 + 40
     let clients = std.num.min(config.connections, realm.door.files().saturating_sub(own))
     if clients < realm.app.settings.FEWEST_CONNECTIONS {
         let needed = own + realm.app.settings.FEWEST_CONNECTIONS
@@ -103,25 +170,25 @@ fn source(address: realm.storage.client.address.Address, kept: u64) -> realm.sql
     }
 }
 
-fn serve(config: realm.app.settings.Config, move limits: realm.door.Limits, shared: redis.Config, fixed: bool) -> u8
+fn serve(config: realm.app.settings.Config, move limits: realm.door.Limits, shared: redis.Config, services: Services, fixed: bool) -> u8
     needs { Program, realm.door.System, realm.sql.Database, realm.link.Redis, realm.door.Bell, realm.app.inbox.Inbox, realm.board.Board,
-        realm.app.passwords.Passwords, realm.post.Post, realm.push.Push, std.sys.Host, std.tasks.Tasks, tls.Tls }
+        realm.app.passwords.Passwords, realm.app.payments.Payments, realm.post.Post, realm.push.Push, realm.https.Trust, realm.names.Names,
+        std.sys.Host, std.tasks.Tasks, tls.Tls }
     fails { realm.carry.Why } {
     let streams = limits.streams()
     let door = open(config, move limits, fixed)?
     // This has to come before the first task. A signal that has its own watcher doesn't end the program by itself.
     let signals = std.sys.Signals.open([.Int, .Term]) ?? fail realm.carry.Why { text: "The signals to stop can't be caught." }
-    // In the comparison letters go to an address where nobody listens, so leaving them away is the same.
-    let letters = fixed && std.sys.Env.var("RESEND_API_KEY") is .Some(key) && !key.is_empty()
+    let mails = services.mail.is_some()
     let game = realm.app.entry.Game {
-        mail: if letters { .Some(realm.post.Mailbox {}) } else { .None }, secret: std.bytes.of_str(config.secret), bot: config.outside.bot,
-        stripe: config.outside.key.is_some() || config.outside.webhook.is_some(), checkout: false, webhook: config.outside.webhook.clone(),
-        ttl: config.ttl,
+        mail: if mails { .Some(realm.post.Mailbox {}) } else { .None }, secret: std.bytes.of_str(config.secret), bot: config.outside.bot,
+        stripe: config.outside.key.is_some() || config.outside.webhook.is_some(), checkout: services.stripe.is_some(),
+        webhook: config.outside.webhook.clone(), ttl: config.ttl,
         stopping: fixed && realm.app.settings.says("REFERENCE_DRAINING", "1"), fixed, trial: config.trial, visitor: .None,
     }
     if game.stripe { door.enable_stripe() }
     realm.parts.discord.links.configure(
-        config.outside.link_secret, config.outside.web, config.rankings, config.outside.bot.is_some(), .None,
+        config.outside.link_secret, config.outside.web, config.rankings, config.outside.bot.is_some(), config.outside.triage,
     )
     let live = realm.online.live.bridge.Bridge.new(streams, std.bytes.of_str(config.secret))
     let messages = realm.app.messages.Messages.new()
@@ -133,14 +200,22 @@ fn serve(config: realm.app.settings.Config, move limits: realm.door.Limits, shar
     duties.push(.Send)
     duties.push(.Listen)
     if !fixed { duties.push(if config.trial { .Sweep } else { .Tick }) }
+    for _ in 0..names(config, services) { duties.push(.Find) }
+    if services.mail.is_some() { duties.push(.Letters) }
+    if services.notes.is_some() { duties.push(.Notes) }
+    if services.stripe.is_some() { for _ in 0..realm.app.payments.TASKS { duties.push(.Pay) } }
+    if services.push.is_some() { for _ in 0..realm.push.pure.wire.THREADS { duties.push(.Push) } }
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for i in 0u64..duties.len() {
-            let task: std.tasks.Task<(), std.tasks.NoError> = fork { attend(duties[i], shared) }
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { attend(duties[i], shared, services) }
             tasks.push_linear(move task)
         }
         let code = turns(mut game, mut door, mut live, mut messages, signals)
         realm.link.Redis.stop()
+        if mails { realm.app.error("Mail dropped: ${realm.post.Post.unfinished()}") }
+        let dropped = realm.push.Push.dropped()
+        if dropped > 0 { warn("Push dropped $dropped") }
         // Tasks that wait for something never come home, so the program ends without them.
         std.sys.Process.exit(code)
         for task in move tasks { std.tasks.Task.join_ok<()>(move task) }
@@ -151,12 +226,15 @@ fn serve(config: realm.app.settings.Config, move limits: realm.door.Limits, shar
 
 /// What a task does as long as the program runs.
 @derive(Copy)
-enum Duty { Work, Hash, Watch, Ask, Send, Listen, Tick, Sweep }
+enum Duty { Work, Hash, Watch, Ask, Send, Listen, Tick, Sweep, Find, Letters, Notes, Pay, Push }
 
-fn attend(duty: Duty, shared: redis.Config)
+/// So many tasks speak with services outside at most.
+const OUTSIDE: u64 = 14
+
+fn attend(duty: Duty, shared: redis.Config, services: Services)
     needs { Program, realm.sql.Database, realm.link.Redis, realm.door.Bell, realm.app.inbox.Inbox, realm.board.Board,
-        realm.app.passwords.Passwords, realm.post.Post, realm.push.Push, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio,
-        realm.link.live.Wire, tls.Tls } {
+        realm.app.passwords.Passwords, realm.app.payments.Payments, realm.post.Post, realm.push.Push, realm.https.Trust, realm.names.Names,
+        realm.https.Road, std.sys.Fs, std.sys.Stdio, tls.Tls } {
     match duty {
         .Work => realm.board.work()
         .Hash => realm.app.passwords.work()
@@ -166,6 +244,11 @@ fn attend(duty: Duty, shared: redis.Config)
         .Listen => realm.link.live.listen(shared, realm.app.inbox.Inbox.name())
         .Tick => tick(true)
         .Sweep => tick(false)
+        .Find => realm.names.Names.work()
+        .Letters => if services.mail is .Some(mail) { realm.post.letters(mail) }
+        .Notes => if services.notes is .Some(notes) { realm.post.notes(notes.0, notes.1) }
+        .Pay => if services.stripe is .Some(stripe) { realm.app.payments.work(stripe) }
+        .Push => if services.push is .Some(sender) { realm.push.work.work(sender, services.reach) }
     }
 }
 
@@ -215,7 +298,8 @@ fn turns(
     mut messages: realm.app.messages.Messages, signals: std.sys.SignalWatcher,
 ) -> u8
     needs { Program, realm.door.System, realm.link.Redis, realm.door.Bell, realm.app.inbox.Inbox, realm.board.Board,
-        realm.app.passwords.Passwords, realm.push.Push, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+        realm.app.passwords.Passwords, realm.app.payments.Payments, realm.post.Post, realm.push.Push, std.sys.Clock, std.sys.Poll,
+        std.sys.Random, std.sys.Signals, std.sys.Stdio } {
     let swept = std.sys.Clock.now()
     let end: Option<u64> = .None
     loop {
@@ -225,6 +309,8 @@ fn turns(
         if end.is_none() && ((try std.sys.Signals.try_recv(signals)).ok() ?? .None).is_some() {
             if realm.works.enabled(realm.works.INFO) { realm.app.log.say("Stopping.") }
             game.stopping = true
+            realm.push.Push.stop()
+            realm.post.Post.stop()
             door.shut()
             // Whoever only listens goes first. Everybody else still gets an answer.
             live.stop(mut door, mut requests, realm.works.clock())
@@ -245,9 +331,10 @@ fn turns(
             realm.board.sweep()
         }
         if end is .Some(since) {
-            if !door.under_way() && !messages.pending() { realm.board.Board.close() }
+            if !door.under_way() && realm.app.payments.Payments.is_idle() && !messages.pending() { realm.board.Board.close() }
             // The workers are done, and everybody has the answer.
-            if realm.board.Board.finished() && door.clients() == 0 || now.saturating_sub(since) >= FAREWELL { break }
+            let is_sent = realm.post.Post.is_finished() && realm.push.Push.is_finished()
+            if is_sent && realm.board.Board.finished() && door.clients() == 0 || now.saturating_sub(since) >= FAREWELL { break }
         }
     }
     // The last worker may have saved something after the last look, for example a new password that ends sessions elsewhere.
@@ -262,9 +349,11 @@ fn next(
     mut game: realm.app.entry.Game, mut door: realm.door.Door, mut live: realm.online.live.bridge.Bridge,
     mut requests: std.VecDeque<(realm.door.Ticket, realm.online.words.Request)>,
 ) -> Option<Turn>
-    needs { Program, realm.door.System, realm.app.inbox.Inbox, realm.board.Board, realm.app.passwords.Passwords, realm.push.Push,
-        std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    match move realm.app.passwords.Passwords.next() {
+    needs { Program, realm.door.System, realm.app.inbox.Inbox, realm.board.Board, realm.app.passwords.Passwords,
+        realm.app.payments.Payments, realm.push.Push, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let ready = realm.app.passwords.Passwords.next()
+    if ready.is_none() { ready = realm.app.payments.Payments.next() }
+    match move ready {
         .Some(ready) => {
             let realm.app.passwords.Ready { ticket, since, trace, result } = move ready
             return .Some(Turn { ticket, since, trace: move trace, result: move result })
@@ -311,8 +400,8 @@ fn next(
 
 /// Answers, or hands the request on. Gives the requests that waited behind this one on the same connection.
 fn serve_one(move turn: Turn, mut door: realm.door.Door) -> Vec<(realm.door.Ticket, realm.online.words.Request)>
-    needs { Program, realm.door.System, realm.app.inbox.Inbox, realm.board.Board, realm.app.passwords.Passwords, realm.door.Bell,
-        std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    needs { Program, realm.door.System, realm.app.inbox.Inbox, realm.board.Board, realm.app.passwords.Passwords,
+        realm.app.payments.Payments, realm.door.Bell, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let Turn { ticket, since, trace, result } = move turn
     let failure: Option<realm.works.Failure> = .None
     let id = trace.id.clone()
@@ -348,7 +437,8 @@ fn serve_one(move turn: Turn, mut door: realm.door.Door) -> Vec<(realm.door.Tick
 
 /// Gives a request to the tasks that can go on with it. False if they have no place for it.
 fn hand_on(ticket: realm.door.Ticket, since: realm.carry.Instant, trace: realm.app.log.Trace, move dispatch: realm.app.entry.Dispatch) -> bool
-    needs { Program, realm.app.inbox.Inbox, realm.board.Board, realm.app.passwords.Passwords, realm.door.Bell, std.sys.Clock } {
+    needs { Program, realm.app.inbox.Inbox, realm.board.Board, realm.app.passwords.Passwords, realm.app.payments.Payments,
+        realm.door.Bell, std.sys.Clock } {
     let trace = trace.clone()
     match move dispatch {
         .Do(act, catch_up) => {
@@ -373,7 +463,8 @@ fn hand_on(ticket: realm.door.Ticket, since: realm.carry.Instant, trace: realm.a
                 since.ns, ready, .Delivery(move delivery), .Confirm { ticket, trace: move trace, since: since.ns, ready, status: move status },
             )
         }
-        // Nobody takes payments yet, so there is no place for one.
+        .Payment(payment) => realm.app.payments.Payments.put(realm.app.passwords.Job { ticket, since, trace: move trace, request: move payment })
+        // The others already have their answer.
         _ => false
     }
 }

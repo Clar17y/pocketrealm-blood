@@ -1,16 +1,75 @@
 /// Notifications for devices that a player has registered. They leave after the commit.
 namespace realm.push
 
-/// `public_key` is `.None` on a server without keys of its own. Then all of this does nothing.
+const SECOND: u64 = 1_000_000_000
+
 shareable service Push {
+    /// `.None` on a server without keys of its own. Then all of this does nothing.
     fn public_key() -> Option<str>;
     /// False if there is no place left, or if the server stops.
     fn put(move job: Job) -> bool;
+    /// Waits for a job that can begin.
+    fn take() -> (realm.https.queue.Turn, Job);
+    fn done(turn: realm.https.queue.Turn);
+    /// Whether nobody should write to this device now.
+    fn is_resting(device: str, now: u64) -> bool;
+    /// How long its service took for the last answer.
+    fn record(device: str, took: u64, now: u64);
+    fn stop();
+    fn is_finished() -> bool;
+    fn dropped() -> u64;
 }
 
-layer Push.None: Push {
-    fn public_key() -> Option<str> { .None }
-    fn put(move job: Job) -> bool { false }
+layer Push.Live(key: Option<str>): Push {
+    let desk: realm.https.queue.Desk<Job> = no_jobs()
+    defer end_jobs(move desk)
+    let slow: std.sync.Shared<std.sync.Mutex<Slow>> = nobody()
+
+    fn public_key() -> Option<str> { key.clone() }
+    fn put(move job: Job) -> bool { key.is_some() && desk.put(job.turn(), move job) == .Done }
+    fn take() -> (realm.https.queue.Turn, Job) { desk.take() }
+    fn done(turn: realm.https.queue.Turn) { desk.done(turn) }
+    fn is_resting(device: str, now: u64) -> bool { slow.with_mutex({ mut slow => slow.is_resting(device, now) }) }
+    fn record(device: str, took: u64, now: u64) { slow.with_mutex({ mut slow => slow.record(device, took, now) }) }
+    fn stop() { desk.stop() }
+    fn is_finished() -> bool { desk.is_finished() }
+    fn dropped() -> u64 { desk.dropped() }
+}
+
+fn no_jobs() -> realm.https.queue.Desk<Job> {
+    realm.https.queue.Desk.new(realm.push.pure.wire.THREADS, realm.https.queue.Limits {
+        places: realm.push.pure.wire.WAITING, each: realm.push.pure.wire.PER_SERVICE, behind: realm.push.pure.wire.BEHIND,
+    })
+}
+
+fn end_jobs(move desk: realm.https.queue.Desk<Job>) { desk.end() }
+
+fn nobody() -> std.sync.Shared<std.sync.Mutex<Slow>> { std.sync.Shared.new_mutex(Slow { devices: Map.new<str, (u8, u64)>() }) }
+
+/// Devices whose last answers took too long: how many in a row, and when the last one came.
+struct Slow { devices: Map<str, (u8, u64)> }
+
+/// After three slow answers in a row a device rests for an hour. The count stays until it answers quickly.
+fn Slow.is_resting(me: Slow, device: str, now: u64) -> bool {
+    let (count, last) = me.devices.get_cloned_str(device) ?? return false
+    count >= 3 && now.saturating_sub(last) < 3600 * SECOND
+}
+
+fn Slow.record(mut me: Slow, device: str, took: u64, now: u64) {
+    let (count, _) = me.devices.remove(device) ?? (0u8, 0u64)
+    if took <= 5 * SECOND { return }
+    if me.devices.len() >= realm.push.pure.wire.WAITING {
+        let oldest: Option<(str, u64)> = .None
+        me.devices.for_each({ id, seen =>
+            let is_older = match oldest {
+                .Some(other) => seen.1 < other.1
+                .None => true
+            }
+            if is_older { oldest = .Some((id.clone(), seen.1)) }
+        })
+        if oldest is .Some(oldest) { let _ = me.devices.remove(oldest.0) }
+    }
+    me.devices.insert(device.clone(), (realm.carry.saturating_add_u8(count, 1), now))
 }
 
 enum Audience {
@@ -43,6 +102,14 @@ enum Job {
     /// The next page of players, behind this one.
     Select { note: Note, audience: Audience, cursor: str },
     Post { note: Note, device: Device },
+}
+
+/// A page of a note waits until the devices of the last one are nearly through. So one slow player can't hold up the others.
+fn Job.turn(me: Job) -> realm.https.queue.Turn {
+    match me {
+        .Select { note, cursor, .. } => if cursor.is_empty() { .Free } else { .After(note.number) }
+        .Post { note, device } => .Keyed { player: device.player.clone(), service: device.service.clone(), note: note.number }
+    }
 }
 
 fn public_key() -> Option<str> needs { Push } { Push.public_key() }
