@@ -129,13 +129,6 @@ fn critical(total: f64, base: u32, bonus: u32, working: bool) -> f64 {
 
 fn capacity(tier: u32, rank: u32, belt: u32, champion: bool, used: u32) -> realm.inventory.Capacity { realm.inventory.capacity(tier, rank, belt, if champion { 1 } else { 0 }, used) }
 
-/// Index by wardrobe slot minus one. A template can only occur in its own
-/// position. Accumulate in this array's order, base before instance each time.
-/// The second result is effective bag capacity, independent of broken stats.
-fn loadout(
-    slots: [Option<Item>; 12], champion: bool, used: u32,
-) -> (Stats, realm.inventory.Capacity) fails { realm.carry.Why } { calculate(slots, [(fp(0), fp(0)); 12], champion, used)? }
-
 // Legacy Item bonuses use whole percentage points. Crafted items instead
 // supply their already accumulated binary64 fractions in the same slot.
 fn calculate(
@@ -186,25 +179,6 @@ fn calculate(
     }
     if tier > 5 || rank > 4 || belt > 8 { fail realm.carry.Why { text: "INVALID_CAPACITY" } }
     (s, capacity(tier, rank, belt, champion, used))
-}
-
-/// Early fights only stored unmodified drops alongside the four kit bits.
-fn bonuses(mask: u32, extra: [u32; 12]) -> Stats fails { realm.carry.Why } {
-    // Earlier callers have only Melee, with no training weapon grants.
-    for kind in extra {
-        if kind > 36 || realm.wardrobe.data.skill(kind) > 1 {
-            fail realm.carry.Why { text: "INVALID_SLOT" }
-        }
-    }
-    equipped(mask, extra)?
-}
-
-/// Family awards and goods from Vex, which only later histories can contain.
-fn later(code: u32) -> bool { code >= 144 && code <= 162 || realm.vex.soulbound(code % 256) || realm.vex.split(code).1 }
-
-fn equipped(mask: u32, extra: [u32; 12]) -> Stats fails { realm.carry.Why } {
-    for code in extra { if later(code) { fail realm.carry.Why { text: "INVALID_SLOT" } } }
-    awarded(mask, extra)?
 }
 
 /// After the caller has established where family rewards and goods from Vex came from.
@@ -291,26 +265,7 @@ fn working(mask: u32, extra: [u32; 12]) -> (Stats, u32) fails { realm.carry.Why 
 
 fn health(vitality: u32, bonus: u32) -> u32 { 100 + vitality * 5 + bonus }
 
-/// Zero marks an invalid snapshot, including a collision with the original kit.
-fn maximum(s: realm.attributes.Stats, mask: u32, extra: [u32; 12]) -> u32 {
-    if realm.carry.same(extra, [0; 12]) && s.vitality >= 5 { return realm.attributes.maximum(s, mask) }
-    if !realm.attributes.valid_build(s) { return 0 }
-    for kind in extra {
-        // This earlier profile predates both rolls and family awards.
-        if kind > 143 { return 0 }
-    }
-    let .Ok(b) = try equipped(mask, extra) else { return 0 }
-    if b.health > 32 { return 0 }
-    health(s.vitality, b.health)
-}
-
 fn expanded_health(vitality: u32, bonus: u32) -> u32 { 100 + vitality * 5 + bonus }
-
-/// Like maximum, but accepts crafted history and its wider health range.
-fn expanded_maximum(s: realm.attributes.Stats, mask: u32, extra: [u32; 12]) -> u32 {
-    if !realm.attributes.valid_build(s) { return 0 }
-    equipped_health(s.vitality, mask, extra)
-}
 
 /// The caller checks the actual earned budget before using this wider range.
 fn rewarded_maximum(s: realm.attributes.Stats, mask: u32, extra: [u32; 12]) -> u32 {
@@ -322,27 +277,4 @@ fn equipped_health(vitality: u32, mask: u32, extra: [u32; 12]) -> u32 {
     let .Ok(b) = try awarded(mask, extra) else { return 0 }
     if b.health > MAX_HEALTH { return 0 }
     expanded_health(vitality, b.health)
-}
-
-/// Prepare the same Light Attack used in the current local game. Use the
-/// original damage kernel for skill selection, accuracy and attack range.
-fn combat(
-    s: realm.attributes.Stats, hp: u32, level: u32, mask: u32, extra: [u32; 12],
-) -> realm.damage.Player fails { realm.carry.Why } {
-    if realm.carry.same(extra, [0; 12]) { return realm.attributes.combat(s, hp, level, mask)? }
-    if !realm.attributes.valid(s) || level == 0 || level > 100 {
-        fail realm.carry.Why { text: "invalid combat stats" }
-    }
-    let b = bonuses(mask, extra)?
-    // Upper bounds from summing the largest eligible base bonus in each
-    // slot among the 36 drop templates, before applying level restrictions.
-    if b.health > 32 || b.attack > 43 || b.accuracy > 4 || b.armour > 30 || b.magic_defence > 26 || b.dodge > 23 {
-        fail realm.carry.Why { text: "invalid equipment" }
-    }
-    let cap = health(s.vitality, b.health)
-    if hp == 0 || hp > cap { fail realm.carry.Why { text: "invalid combat stats" } }
-    realm.damage.player(
-        0, 3, level, 1, 1, b.attack, 0, 0, s.strength, s.dexterity, s.intelligence, b.accuracy, hp, cap,
-        b.armour, b.magic_defence, b.dodge, s.evasion, b.crit_chance, b.crit_damage,
-    )
 }

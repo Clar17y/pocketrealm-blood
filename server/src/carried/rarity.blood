@@ -1,19 +1,6 @@
 // Carried over from the Rattle server by tools/carry. Change the rules there, not here.
 namespace realm.rarity
 
-struct Choice { total: f64, tier: u32, used: u32 }
-
-struct DropRoll {
-    common: f64,
-    uncommon: f64,
-    rare: f64,
-    epic: f64,
-    legendary: f64,
-    total: f64,
-    tier: u32,
-    used: u32,
-}
-
 struct Forge {
     slots: u32,
     next: u32,
@@ -33,62 +20,6 @@ struct Forge {
 fn fp(n: u32) -> f64 { n.to_f64() }
 
 fn frac(n: u32, d: u32) -> f64 { fp(n) / fp(d) }
-
-fn rank(slots: u32) -> u32 { std.num.min(slots, 4) }
-
-fn shift_amount(level: u32) -> u32 { if level < 326 { 2 * level.saturating_sub(1) } else { 650 } }
-
-fn weight(base: u32, share: f64, moved: u32, multiplier: u32) -> f64 {
-    let delta: f64 = fp(moved) * (share / fp(4))
-    let scaled: f64 = (fp(base) + delta) * frac(multiplier, 100)
-    fp(0).max(scaled)
-}
-
-fn total_weight(a: f64, b: f64, c: f64, d: f64, e: f64) -> f64 { a + b + c + d + e }
-
-fn unit_draw(supplied: u32, draw: f64) -> f64 {
-    if 0 < supplied {
-        frac(999_999_999, 1_000_000_000).min(draw)
-    } else { draw }
-}
-
-fn choose_tier(a: f64, b: f64, c: f64, d: f64, sum: f64, draw: f64) -> u32 {
-    let zero = fp(0)
-    if sum <= zero { 0 } else {
-        let r0 = draw * sum - a
-        if r0 <= zero { 0 } else {
-            let r1 = r0 - b
-            if r1 <= zero { 1 } else {
-                let r2 = r1 - c
-                if r2 <= zero { 2 } else {
-                    let r3 = r2 - d
-                    if r3 <= zero { 3 } else { 4 }
-                }
-            }
-        }
-    }
-}
-
-fn draws_used(supplied: u32, sum: f64) -> u32 { if 0 < supplied { 0 } else if sum <= fp(0) { 0 } else { 1 } }
-
-fn select(a: f64, b: f64, c: f64, d: f64, e: f64, supplied: u32, draw: f64) -> Choice {
-    let total = total_weight(a, b, c, d, e)
-    let used = draws_used(supplied, total)
-    let tier = choose_tier(a, b, c, d, total, unit_draw(supplied, draw))
-    Choice { total, tier, used }
-}
-
-fn drop_roll(level: u32, multiplier: u32, supplied: u32, draw: f64) -> DropRoll {
-    let moved = shift_amount(level)
-    let common = fp(650 - moved)
-    let uncommon = weight(250, fp(2), moved, multiplier)
-    let rare = weight(80, frac(6, 5), moved, multiplier)
-    let epic = weight(18, frac(3, 5), moved, multiplier)
-    let legendary = weight(2, frac(1, 5), moved, multiplier)
-    let choice = select(common, uncommon, rare, epic, legendary, supplied, draw)
-
-    DropRoll { common, uncommon, rare, epic, legendary, total: choice.total, tier: choice.tier, used: choice.used }
-}
 
 fn discounted(base: u32, skill: u32, need: u32) -> u32 {
     let surplus: u32 = skill.saturating_sub(need)

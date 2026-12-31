@@ -1,31 +1,8 @@
 // Carried over from the Rattle server by tools/carry. Change the rules there, not here.
 namespace realm.encounters
 
-fn deadline(now: u64, first: bool) -> u64 { if first { now + 900_000 } else { now + 300_000 } }
-
 /// The caller checks for signed-up players before resolving a due round.
 fn due(active: bool, at: u64, now: u64) -> bool { active && now >= at }
-
-fn scheduled(occupied: bool, attempt_age: u64, has_start: bool, start_age: u64) -> bool { !occupied && attempt_age >= 43_200_000 && (!has_start || start_age > 43_200_000) }
-
-/// Only code 0 creates a row. Code 1 updates its auto-signup preference.
-fn registration(same_zone: bool, recovering: bool, ended: bool, existing: bool, turns: u32) -> u32 {
-    if !same_zone { return 2 }
-    if recovering { return 3 }
-    if ended { return 4 }
-    if existing { return 1 }
-    if turns < 200 { 5 } else { 0 }
-}
-
-fn remaining(code: u32, turns: u32) -> u32 { if code == 0 { turns.saturating_sub(200) } else { turns } }
-
-fn renew(continuing: bool, alive: bool, opted: bool, turns: u32) -> bool { continuing && alive && opted && turns >= 200 }
-
-fn outcome(count: u32, defeated: bool, wiped: bool) -> u32 {
-    if count == 0 { return 0 }
-    if wiped { return 2 }
-    if defeated { 3 } else { 1 }
-}
 
 /// The maximum for this many fighters. The boss's current health follows by [`rescaled`].
 fn health(tier: u32, count: u32) -> u32 {
@@ -44,5 +21,3 @@ fn rescaled(hp: u32, cap: u32, scaled: u32) -> u32 {
     if cap == 0 { return scaled }
     (fp(scaled) * (fp(hp) / fp(cap))).round().to_u32()
 }
-
-fn trophies(won: bool, contributed: bool, draw: u32) -> u32 { if won && contributed { 2 + draw } else { 0 } }

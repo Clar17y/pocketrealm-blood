@@ -2,7 +2,7 @@
 
 import copy
 
-from program import Def, parser_for
+from program import parser_for
 from syntax import Bad, Node
 
 INTS = {"i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize"}
@@ -923,8 +923,6 @@ class Infer:
         ins = f.param_tys
         x = self.bind(f.name, Ty("fn", ins + [f.ret_ty], "fn"), False, f)
         x.node = f
-        for s in self.env:
-            pass
 
     def x_path(self, e, want):
         segs = e.segs
@@ -940,12 +938,12 @@ class Infer:
 
     def path_value(self, e, want):
         w = self.w
-        first = segs0 = e.segs[0][0]
+        first = e.segs[0][0]
         names = [s for s, _ in e.segs]
         gens = [t for _, a in e.segs if a for t in a if t.k != "const"]
         if not isinstance(first, str):
             owner = self.ty(first.ty)
-            return self.assoc_value(e, owner, names[1], gens, want)
+            return self.assoc_value(e, owner, names[1], gens)
         if first == "Self" and self.sc.me is not None:
             me = self.sc.me
             if len(names) == 1:
@@ -953,11 +951,11 @@ class Infer:
             m = short(me)
             if m.k == "adt" and m.d.k == "enum" and names[1] in m.d.extra["variants"]:
                 return self.variant_value(e, m.d.extra["variants"][names[1]], m)
-            return self.assoc_value(e, me, names[1], gens, want)
+            return self.assoc_value(e, me, names[1], gens)
         if first in self.sc.generics and len(names) == 2:
-            return self.assoc_value(e, self.sc.generics[first], names[1], gens, want)
+            return self.assoc_value(e, self.sc.generics[first], names[1], gens)
         if first in PRIMS and len(names) == 2 and not self.w.prog.find(self.mod, first, "type"):
-            return self.assoc_value(e, prim(first), names[1], gens, want)
+            return self.assoc_value(e, prim(first), names[1], gens)
         ds = w.prog.path(self.mod, names, "value")
         if not ds:
             self.error(e, f"unknown name {'::'.join(names)}")
@@ -986,7 +984,7 @@ class Infer:
                 names_ = {g[0]: Var() for g in item.node.gen}
                 sc = Scope(item.mod, names_, Var())
                 return self.signature(e, item.node, sc)
-            return self.assoc_value(e, w.make(o, args), d.name, fn_gens, want)
+            return self.assoc_value(e, w.make(o, args), d.name, fn_gens)
         self.error(e, f"path to {d}")
         return UNKNOWN
 
@@ -1022,7 +1020,7 @@ class Infer:
             return Ty("fn", list(self.w.fields(t).values()) + [t], "struct")
         return t
 
-    def assoc_value(self, e, owner, name, gens, want):
+    def assoc_value(self, e, owner, name, gens):
         """`Type::name` as a value."""
         w = self.w
         owner = w.norm(owner)
@@ -1123,7 +1121,7 @@ class Infer:
 
     # -- calls ---------------------------------------------------------------------------
 
-    def args(self, e, args, params):
+    def args(self, args, params):
         """Closures come last, when the other arguments have said what the generics are."""
         late = []
         for i, a in enumerate(args):
@@ -1163,7 +1161,7 @@ class Infer:
         if want is not None and t.a[-1].k in ("adt", "tup", "ref") and not self.is_coercing(want):
             if self.could(t.a[-1], want):
                 self.w.unify(t.a[-1], want)
-        self.args(e, e.args, params)
+        self.args(e.args, params)
         return t.a[-1]
 
     def is_coercing(self, want):
@@ -1246,7 +1244,6 @@ class Infer:
                         found = (None, item.node, item.mod)
                         e.trait = d
             elif step.k == "fn":
-                field = None
                 break
             else:
                 found = self.lookup(step, name)
@@ -1288,7 +1285,7 @@ class Infer:
             if o.k == "var":
                 if o.kind and w.norm(want).k == "prim":
                     w.unify(o, want)
-        self.args(e, e.args, params)
+        self.args(e.args, params)
         out = self.settle(out)
         return out
 
@@ -1355,7 +1352,7 @@ class Infer:
         w = self.w
         if want is not None:
             w.unify(out, want)
-        self.args(e, e.args, params)
+        self.args(e.args, params)
         for x in w.norm(out).a:
             if w.norm(x).k == "var":
                 w.unify(x, w.vec(step.a[0]))
@@ -1412,7 +1409,7 @@ class Infer:
         return self.w.iter(item if item is not None else UNKNOWN)
 
     def m_flat_map(self, e, step, params, out, names, want):
-        self.args(e, e.args, params)
+        self.args(e.args, params)
         item = self.w.item_of(names["U"])
         if item is None:
             self.error(e, f"flat_map to {show(names['U'])}")
@@ -1437,7 +1434,7 @@ class Infer:
         el = strip(step.a[0])
         if el.k == "prim" or is_adt(el, "String"):
             return None
-        t = self.expr(e.args[0], None)
+        self.expr(e.args[0], None)
         return self.w.vec(el.a[0])
 
     def m_replace(self, e, step, params, out, names, want):
@@ -1642,7 +1639,7 @@ class Infer:
         else:
             self.coerce(node, t, o)
 
-    def result_ty(self, want, used):
+    def result_ty(self, want):
         if want is not None and self.w.norm(want).k != "unknown":
             return want
         return Var()
@@ -1654,7 +1651,7 @@ class Infer:
             self.expr(e.then, UNIT)
             self.env.pop()
             return UNIT
-        out = self.result_ty(want, True)
+        out = self.result_ty(want)
         a = self.expr(e.then, want)
         self.env.pop()
         b = self.expr(e.other, want if want is not None else (a if self.w.norm(a).k != "never" else None))
@@ -1671,7 +1668,7 @@ class Infer:
 
     def x_match(self, e, want):
         t = self.expr(e.e, None)
-        out = self.result_ty(want, True)
+        out = self.result_ty(want)
         all_never = True
         for a in e.arms:
             self.env.append({})
@@ -1821,7 +1818,7 @@ class Infer:
                 rest = e.items
             for x in rest:
                 self.expr(x, BOOL if n in ("assert", "debug_assert") and x is e.items[0] else None)
-            e.holes = self.holes(e, rest)
+            e.holes = self.holes(rest)
             if n == "format":
                 return w.string
             if n in ("panic", "unreachable", "todo"):
@@ -1841,7 +1838,7 @@ class Infer:
         e.expanded = p.expr()
         return self.expr(e.expanded, want)
 
-    def holes(self, e, items):
+    def holes(self, items):
         """The parts of a format text: plain text and (expression, options)."""
         at = next((i for i, x in enumerate(items) if x.k == "str" or x.k == "mac" and x.name == "concat"), None)
         if at is None:

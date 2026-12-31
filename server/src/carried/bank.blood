@@ -11,9 +11,6 @@ struct Step {
     wait: Option<u64>,
 }
 
-/// Terminal outcome and read/update counts across up to three attempts.
-struct Decision { code: u32, reads: u32, updates: u32 }
-
 fn empty_step(code: u32) -> Step { Step { code, previous: 0, balance: 0, progress: 0, reported: 0, wait: .None } }
 
 fn display(tier: u32, stored: u64, carry: u64, elapsed: u64) -> u64 {
@@ -63,11 +60,4 @@ fn project(
     let progress: u64 = if balance == cap { 0 } else { raw_fraction(tier, carry, elapsed) }
     let wait = post_write_wait(tier, balance, progress)
     Step { code: 0, previous, balance, progress, reported: amount, wait }
-}
-
-/// Select the terminal outcome and exact read/update counts across up to three attempts.
-fn decide(a: u32, b: u32, c: u32) -> Decision {
-    let (code, reads): (u32, u32) = if a < 4 { if a == 1 { (1, 0) } else { (a, 1) } } else if b < 4 { (b, 2) } else { (c, 3) }
-    let updates: u32 = if code == 0 || code == 4 { reads } else { reads.saturating_sub(1) }
-    Decision { code, reads, updates }
 }

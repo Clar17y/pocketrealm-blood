@@ -411,7 +411,7 @@ class Changes:
             return out + put + tail
         name = self.fresh("result", "outcome", "value")
         kind = f": {self.ty(self.block_ty)}" if getattr(self, "block_ty", None) is not None else ""
-        return out[:-1] + [f"let {name}{kind} = {out[-1]}"] + put + tail + [name if kind and self.blood_copy(self.block_ty) else name]
+        return out[:-1] + [f"let {name}{kind} = {out[-1]}"] + put + tail + [name]
 
     def guarded(self, first, n, mode):
         """The lines behind a condition, with what the condition took apart put together at the end."""

@@ -1,11 +1,6 @@
 // Carried over from the Rattle server by tools/carry. Change the rules there, not here.
 namespace realm.rows.world.player_bestiary_prefixes
 
-const PLAYER_ID: str = "player_id"
-const MOB_TEMPLATE_ID: str = "mob_template_id"
-const PREFIX: str = "prefix"
-const KILLS: str = "kills"
-const FIRST_SEEN_AT: str = "first_seen_at"
 const COLUMNS: str = "player_id,mob_template_id,prefix,kills,(extract(epoch from first_seen_at)*1000)::bigint AS rattle_first_seen_at"
 
 const TABLE: realm.rows.common.Table = realm.rows.common.Table {
@@ -28,36 +23,4 @@ const TABLE: realm.rows.common.Table = realm.rows.common.Table {
             definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
         },
     ],
-}
-
-@derive(Default)
-struct PlayerBestiaryPrefix {
-    player_id: str,
-    mob_template_id: str,
-    prefix: str,
-    kills: i32,
-    first_seen_at: i64,
-}
-
-impl realm.rows.common.Record for PlayerBestiaryPrefix {
-    fn table() -> realm.rows.common.Table { TABLE.clone() }
-    fn read(row: realm.sql.Row) -> PlayerBestiaryPrefix fails { realm.works.Fault } {
-        if row.len() != TABLE.columns.len() { fail .BadRow }
-        PlayerBestiaryPrefix {
-            player_id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
-            mob_template_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
-            prefix: realm.rows.common.text(row, 2)? ?? fail .BadRow,
-            kills: realm.rows.common.int(row, 3)? ?? fail .BadRow,
-            first_seen_at: realm.rows.common.ms(row, 4)? ?? fail .BadRow,
-        }
-    }
-    fn values(me: PlayerBestiaryPrefix) -> Vec<Option<str>> {
-        let values: Vec<Option<str>> = []
-        values.push(.Some(me.player_id.clone()))
-        values.push(.Some(me.mob_template_id.clone()))
-        values.push(.Some(me.prefix.clone()))
-        values.push(.Some("${me.kills}"))
-        values.push(.Some("${me.first_seen_at}"))
-        values
-    }
 }

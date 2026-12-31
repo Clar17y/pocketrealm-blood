@@ -19,33 +19,6 @@ struct Player {
     crit_damage: f64,
 }
 
-struct Mob {
-    hp: u32,
-    cap: u32,
-    attack: u32,
-    accuracy: u32,
-    defence: u32,
-    magic_defence: u32,
-    dodge: u32,
-    evasion: u32,
-    low: u32,
-    high: u32,
-    speed: u32,
-    magical: u32,
-}
-
-struct Strike {
-    die: u64,
-    initiative: u64,
-    raw: u64,
-    critical: u32,
-    multiplier: f64,
-    reduction: f64,
-    avoid: u32,
-    normal: u32,
-    damage: u32,
-}
-
 fn fp_u32(n: u32) -> f64 { n.to_f64() }
 
 fn fp_u64(n: u64) -> f64 { n.to_f64() }
@@ -73,14 +46,6 @@ fn compute_high(attack: u32) -> u32 { 5 + attack / 2 }
 fn compute_accuracy(level: u32, equipment: u32, attribute: u32) -> u32 { level / 2 + equipment + attribute }
 
 fn is_magical(skill: u32) -> u32 { if skill == 2 { 1 } else { 0 } }
-
-fn override_hp(hp: u32, flag: u32, value: u32) -> u32 { if 0 < flag { value } else { hp } }
-
-fn roll_range(low: u32, high: u32, draw: f64) -> u64 {
-    let width: u32 = high - low + 1
-    let offset: u32 = (draw * fp_u32(width)).to_u32()
-    low.to_u64() + offset.to_u64()
-}
 
 fn compute_critical(bonus: f64, draw: f64) -> u32 {
     let chance: f64 = fp_u32(0).max(fp_u32(1).min(frac(1, 20) + bonus))
@@ -142,35 +107,4 @@ fn player(
         skill, hp: clamped_hp, cap, attack, accuracy, defence: armor, magic_defence, dodge, evasion, low, high,
         speed, magical, crit_chance, crit_damage,
     }
-}
-
-fn mob(
-    hp: u32, has_current: u32, current: u32, has_cap: u32, cap: u32, accuracy: u32, armour: u32,
-    magic_defence: u32, evasion: u32, low: u32, high: u32, magical: u32,
-) -> Mob {
-    let current_hp = override_hp(hp, has_current, current)
-    let max_hp = override_hp(hp, has_cap, cap)
-
-    Mob {
-        hp: current_hp, cap: max_hp, attack: accuracy, accuracy, defence: armour, magic_defence, dodge: evasion,
-        evasion: 0, low, high, speed: 0, magical,
-    }
-}
-
-fn strike(
-    low: u32, high: u32, speed: u32, dodge: u32, evasion: u32, defence: f64, chance_bonus: f64,
-    damage_bonus: f64, die_draw: f64, initiative_draw: f64, damage_draw: f64, crit_draw: f64,
-) -> Strike {
-    let die = roll_range(1, 20, die_draw)
-    let initiative = speed.to_u64() + roll_range(1, 20, initiative_draw)
-    let raw = roll_range(low, high, damage_draw)
-    let critical = compute_critical(chance_bonus, crit_draw)
-    let multiplier = compute_multiplier(critical, damage_bonus)
-    let reduction = compute_reduction(defence)
-    let avoid = dodge + evasion
-    let normal = mitigate_damage(fp_u64(raw), reduction)
-    let scaled = scale_raw(raw, critical, multiplier)
-    let damage = mitigate_damage(scaled, reduction)
-
-    Strike { die, initiative, raw, critical, multiplier, reduction, avoid, normal, damage }
 }

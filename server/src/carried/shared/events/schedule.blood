@@ -122,27 +122,6 @@ fn resolve_target(
     .None
 }
 
-/// eventSchedulerService.ts:208
-fn try_spawn_boss(
-    mut tx: realm.works.Tx, zone_id: str, zone_name: str, mut live: Vec<realm.works.Live>,
-) -> bool
-    needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
-    let active_rows = tx.ask("SELECT count(*) FROM boss_encounters WHERE status IN ('waiting', 'in_progress')", [])?
-    let active: i64 = match active_rows.get(0) {
-        .Some(r) => match (match (try r.get_i64(0)).ok() {
-            .Some(x) => x
-            .None => Option<i64>.None
-        }) {
-            .Some(it) => it
-            .None => fail .BadRow
-        }
-        .None => fail .BadRow
-    }
-    if active >= MAX_BOSS_ENCOUNTERS { return false }
-
-    spawn_boss(mut tx, zone_id, zone_name, mut live)?
-}
-
 fn spawn_boss(
     mut tx: realm.works.Tx, zone_id: str, zone_name: str, mut live: Vec<realm.works.Live>,
 ) -> bool

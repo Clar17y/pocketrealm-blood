@@ -311,8 +311,7 @@ fn open(config: realm.app.settings.Config, move limits: realm.door.Limits, fixed
 
 /// The jobs of the server itself, as long as the board is open.
 fn tick(production: bool)
-    needs { Program, realm.board.Board, realm.app.inbox.Inbox, realm.door.Bell, realm.push.Push, std.sys.Clock, std.sys.Fs, std.sys.Random,
-        std.sys.Stdio } {
+    needs { Program, realm.board.Board, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let schedule = realm.app.schedule.Schedule.default()
     while realm.board.Board.is_open() {
         schedule.tick(realm.works.clock(), production)
@@ -386,7 +385,7 @@ fn next(
     mut requests: std.VecDeque<(realm.door.Ticket, realm.online.words.Request)>,
 ) -> Option<Turn>
     needs { Program, realm.door.System, realm.app.inbox.Inbox, realm.board.Board, realm.app.passwords.Passwords,
-        realm.app.payments.Payments, realm.push.Push, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+        realm.app.payments.Payments, realm.push.Push, std.sys.Clock, std.sys.Random } {
     let ready = realm.app.passwords.Passwords.next()
     if ready.is_none() { ready = realm.app.payments.Payments.next() }
     match move ready {
@@ -437,7 +436,7 @@ fn next(
 /// Answers, or hands the request on. Gives the requests that waited behind this one on the same connection.
 fn serve_one(move turn: Turn, mut door: realm.door.Door) -> Vec<(realm.door.Ticket, realm.online.words.Request)>
     needs { Program, realm.door.System, realm.app.inbox.Inbox, realm.board.Board, realm.app.passwords.Passwords,
-        realm.app.payments.Payments, realm.door.Bell, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+        realm.app.payments.Payments, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let Turn { ticket, since, trace, result } = move turn
     let failure: Option<realm.works.Failure> = .None
     let id = trace.id.clone()
@@ -474,7 +473,7 @@ fn serve_one(move turn: Turn, mut door: realm.door.Door) -> Vec<(realm.door.Tick
 /// Gives a request to the tasks that can go on with it. False if they have no place for it.
 fn hand_on(ticket: realm.door.Ticket, since: realm.carry.Instant, trace: realm.app.log.Trace, move dispatch: realm.app.entry.Dispatch) -> bool
     needs { Program, realm.app.inbox.Inbox, realm.board.Board, realm.app.passwords.Passwords, realm.app.payments.Payments,
-        realm.door.Bell, std.sys.Clock } {
+        std.sys.Clock } {
     let trace = trace.clone()
     match move dispatch {
         .Do(act, catch_up) => {

@@ -1,107 +1,10 @@
 // Carried over from the Rattle server by tools/carry. Change the rules there, not here.
 namespace realm.parts.battle.siteplay
 
-/// Milliseconds after which an untouched fight is gone.
-const KEEP: u64 = 302_400_000
-
-/// Milliseconds between two training fights.
-const PAUSE: u64 = 60_000
-
-/// A manual fight and its settlement never use more words than this.
-const RESERVED: u32 = 65_536
-
 const AUTOMATIC_ROUNDS: u32 = 100
 const MANUAL_ROUNDS: u32 = 1_000
 
 fn fp(n: u32) -> f64 { n.to_f64() }
-
-/// Zero admits a new fight. The caller reads the bag and the site.
-fn gate(recovering: bool, heavy: bool, health: u32, here: bool, living: u32) -> u32 {
-    if recovering {
-        1
-    } else if heavy {
-        2
-    } else if health == 0 {
-        3
-    } else if !here {
-        4
-    } else if living == 0 {
-        5
-    } else {
-        0
-    }
-}
-
-fn admit(recovering: bool, heavy: bool, health: u32, here: bool, living: u32) fails { realm.carry.Why } {
-    match gate(recovering, heavy, health, here, living) {
-        0 => ()
-        1 => fail realm.carry.Why { text: "IS_RECOVERING" }
-        2 => fail realm.carry.Why { text: "OVER_ENCUMBERED" }
-        3 => fail realm.carry.Why { text: "NO_HP" }
-        4 => fail realm.carry.Why { text: "WRONG_ZONE" }
-        _ => fail realm.carry.Why { text: "SITE_DECAYED" }
-    }
-}
-
-/// Zero admits a training fight. The caller reads the bestiary.
-fn trainable(town: bool, wait: u64, creature: bool, variant: bool, health: u32) -> u32 {
-    if !town {
-        1
-    } else if wait != 0 {
-        2
-    } else if !creature {
-        3
-    } else if !variant {
-        4
-    } else if health == 0 {
-        5
-    } else {
-        0
-    }
-}
-
-fn train(town: bool, wait: u64, creature: bool, variant: bool, health: u32) fails { realm.carry.Why } {
-    match trainable(town, wait, creature, variant, health) {
-        0 => ()
-        1 => fail realm.carry.Why { text: "NOT_IN_TOWN" }
-        2 => fail realm.carry.Why { text: "TRAINING_COOLDOWN" }
-        3 => fail realm.carry.Why { text: "MOB_NOT_IN_BESTIARY" }
-        4 => fail realm.carry.Why { text: "PREFIX_NOT_IN_BESTIARY" }
-        _ => fail realm.carry.Why { text: "NO_HP" }
-    }
-}
-
-/// A hunt against a healthy creature, without potions and world events. The
-/// caller keeps the report and the last word, and nothing else.
-fn training(
-    s: realm.attributes.Stats, hp: u32, stamina: u32, mana: u32, melee: u32, mask: u32, worn: [u32; 12],
-    form: realm.styles.Form, mob: u32, prefix: u32, seed: u32, slots: [realm.rotations.Slot],
-    book: [u32; 4],
-) -> realm.shared.hand.tactics.Battle fails { realm.carry.Why } {
-    realm.shared.hand.tactics.hunt(
-        s, hp, stamina, mana, melee, mask, worn, form, mob, prefix, 0, seed, slots, book, [0; 17],
-        realm.shared.hand.tactics.alone(),
-    )?
-}
-
-/// Whole seconds until the next training fight.
-fn wait(last: u64, now: u64) -> u64 {
-    let left = last.saturating_add(PAUSE).saturating_sub(now)
-    left / 1000 + (if left % 1000 == 0 { 0 } else { 1 })
-}
-
-/// Zero lets the next round of a fight by hand begin.
-fn onward(fighting: bool, recovering: bool) -> u32 { if !fighting { 1 } else if recovering { 2 } else { 0 } }
-
-/// A world boss can knock the character out in the middle of a room. The
-/// fight then waits until the recovery is paid.
-fn proceed(fighting: bool, recovering: bool) fails { realm.carry.Why } {
-    match onward(fighting, recovering) {
-        0 => ()
-        1 => fail realm.carry.Why { text: "NO_COMBAT_SESSION" }
-        _ => fail realm.carry.Why { text: "IS_RECOVERING" }
-    }
-}
 
 /// 0 goes on, 1 cleared, 2 defeated, 3 cleared and knocked out together.
 fn verdict(by_hand: bool, living: u32, health: u32, rounds: u32) -> u32 {
@@ -112,30 +15,8 @@ fn verdict(by_hand: bool, living: u32, health: u32, rounds: u32) -> u32 {
 
 fn price(living: u32) -> u32 { 50 * living }
 
-fn expired(last: u64, now: u64) -> bool { now.saturating_sub(last) > KEEP }
-
-fn locked(fighting: bool, site: u32, here: u32) -> bool { fighting && site == here }
-
-/// The defeated enemies that the site records, as a mask over the fight.
-fn kept(outcome: u32, by_hand: bool, fallen: u32) -> u32 { if outcome == 2 && by_hand { 0 } else { fallen } }
-
 /// Rooms that improve the chest.
 fn bonus(cleared: u32, by_hand: u32) -> u32 { cleared.saturating_sub(by_hand) }
-
-/// A nonzero flag marks an enemy that the site still counted as living.
-fn earned(rewards: [u32], new: [u32]) -> u64 {
-    if rewards.len() >= 1 && new.len() >= 1 {
-        let xp = rewards[0]
-        let rest = rewards[1..]
-        let flag = new[0]
-        let more = new[1..]
-        let later = earned(rest, more)
-        if flag == 0 { later } else { xp.to_u64() + later }
-    } else { 0 }
-}
-
-/// The character's stream continues behind the words of a manual fight.
-fn reserve(seed: u32) -> u32 { ((seed.to_u64() * 1_338_245_121 + 3_903_127_552) % 4_294_967_296).to_u32() }
 
 fn turn(round: u32, size: u64) -> u64 { if size == 0 { 0 } else { round.saturating_sub(1).to_u64() % size } }
 

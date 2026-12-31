@@ -1,10 +1,6 @@
 // Carried over from the Rattle server by tools/carry. Change the rules there, not here.
 namespace realm.rows.events.player_npc_activity_reactions
 
-const PLAYER_ID: str = "player_id"
-const NPC_KEY: str = "npc_key"
-const ACTIVITY_ID: str = "activity_id"
-const REACTED_AT: str = "reacted_at"
 const COLUMNS: str = "player_id,npc_key,activity_id,(extract(epoch from reacted_at)*1000)::bigint AS rattle_reacted_at"
 
 const TABLE: realm.rows.common.Table = realm.rows.common.Table {
@@ -24,28 +20,4 @@ const TABLE: realm.rows.common.Table = realm.rows.common.Table {
             definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
         },
     ],
-}
-
-@derive(Default)
-struct PlayerNpcActivityReaction { player_id: str, npc_key: str, activity_id: str, reacted_at: i64 }
-
-impl realm.rows.common.Record for PlayerNpcActivityReaction {
-    fn table() -> realm.rows.common.Table { TABLE.clone() }
-    fn read(row: realm.sql.Row) -> PlayerNpcActivityReaction fails { realm.works.Fault } {
-        if row.len() != TABLE.columns.len() { fail .BadRow }
-        PlayerNpcActivityReaction {
-            player_id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
-            npc_key: realm.rows.common.text(row, 1)? ?? fail .BadRow,
-            activity_id: realm.rows.common.text(row, 2)? ?? fail .BadRow,
-            reacted_at: realm.rows.common.ms(row, 3)? ?? fail .BadRow,
-        }
-    }
-    fn values(me: PlayerNpcActivityReaction) -> Vec<Option<str>> {
-        let values: Vec<Option<str>> = []
-        values.push(.Some(me.player_id.clone()))
-        values.push(.Some(me.npc_key.clone()))
-        values.push(.Some(me.activity_id.clone()))
-        values.push(.Some("${me.reacted_at}"))
-        values
-    }
 }

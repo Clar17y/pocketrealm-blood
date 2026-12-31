@@ -180,7 +180,6 @@ fn push_title_fields(mut fields: Vec<(str, realm.json.Json)>, active_title_id: O
 }
 
 const FIND_ACCOUNT_ID: str = "SELECT account_id FROM players WHERE id = $1::text"
-const CHECK_BLOCK_ACCOUNTS: str = "SELECT 1 FROM player_blocks WHERE blocker_id = $1::text AND blocked_id = $2::text LIMIT 1"
 
 /// Resolve a player's `account_id`, or `None` if the player row does not exist.
 fn player_account(mut tx: realm.works.Tx, player_id: str) -> Option<str>
@@ -191,14 +190,6 @@ fn player_account(mut tx: realm.works.Tx, player_id: str) -> Option<str>
         .Some(x) => .Some(x.to_owned())
         .None => .None
     }
-}
-
-/// `apps/api/src/services/blockService.ts:15`
-fn is_blocked_accounts(
-    mut tx: realm.works.Tx, blocker_account_id: str, blocked_account_id: str,
-) -> bool needs { realm.sql.Database } fails { realm.works.Fault } {
-    let rows = tx.ask(CHECK_BLOCK_ACCOUNTS, [.Some(blocker_account_id.clone()), .Some(blocked_account_id.clone())])?
-    !rows.is_empty()
 }
 
 /// chatService.ts:21. The caller authorizes the channel before saving.

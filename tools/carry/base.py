@@ -2,7 +2,7 @@
 
 import re
 
-from infer import INTS, is_adt, short, show, strip
+from infer import INTS, short, show, strip
 from syntax import Node
 
 # Blood's own words. A name like these is written with `r#` in front.
@@ -384,10 +384,6 @@ def is_unit(t):
 
 def is_never(t):
     return short(t).k == "never"
-
-
-def one_of(t, *names):
-    return is_adt(t, *names)
 
 
 def peel(n):

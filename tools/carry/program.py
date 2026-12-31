@@ -6,7 +6,7 @@ import shutil
 import subprocess
 
 from edits import edited
-from syntax import Bad, Node, Parser, Tok, lex, parse
+from syntax import Bad, Parser, Tok, parse
 
 
 class Def:
@@ -193,7 +193,7 @@ def match_rule(pattern, trees, name):
     """Binds the variables of a rule, or raises NoMatch. Gives the entries that are left over."""
     binds = {}
     i = 0
-    for n, p in enumerate(pattern):
+    for p in pattern:
         if p[0] == "tok":
             if i >= len(trees) or isinstance(trees[i], tuple) or trees[i].t != p[1]:
                 raise NoMatch

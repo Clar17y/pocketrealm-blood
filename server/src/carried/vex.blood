@@ -1,19 +1,6 @@
 // Carried over from the Rattle server by tools/carry. Change the rules there, not here.
 namespace realm.vex
 
-const WAYFARER: u32 = 137
-const SPIRITBOUND: u32 = 138
-
-/// How the chosen piece stands, for refusal and buy.
-const ABSENT: u32 = 0
-
-const UNKNOWN: u32 = 1
-const STOWED: u32 = 2
-const CARRIED: u32 = 3
-
-/// The state of a stone that still gives its stats. Zero is none, two is spent.
-const ACTIVE: u32 = 1
-
 // Distance from a boss-crafted template to its number with a working stone.
 const MARK: u32 = 130
 
@@ -42,25 +29,6 @@ fn trophies(offer: u32) -> u32 {
 /// Zero for Alpha Wolf Fangs, one for Spirit Essences.
 fn trophy(offer: u32) -> u32 { offer % 2 }
 
-fn suits(offer: u32, kind: u32, tier: u32, durability: u32) -> bool {
-    match offer {
-        1 => kind == WAYFARER
-        2 => durability > 0 && tier >= 1 && tier <= 3
-        3 => durability > 0 && tier >= 4 && tier <= 5
-        4 => kind >= 33 && kind <= 34
-        5 => kind >= 35 && kind <= 36
-        _ => false
-    }
-}
-
-/// Whether the offer can use a piece of this template at all.
-fn fits(offer: u32, kind: u32) -> bool {
-    match realm.wardrobe.data.piece(kind) {
-        .Some(p) => suits(offer, kind, p.tier, p.durability)
-        .None => false
-    }
-}
-
 /// Whether the piece already had what this offer adds.
 fn taken(offer: u32, tempered: bool, stone: u32) -> bool {
     match offer {
@@ -88,61 +56,6 @@ fn blocked(offer: u32, purse: u32, held: u32, suitable: u32, fresh: u32) -> u32 
     }
 }
 
-fn target(offer: u32, choice: u32, suitable: bool, applied: bool) -> u32 {
-    if offer == 0 {
-        0
-    } else if choice == ABSENT {
-        3
-    } else if choice == UNKNOWN {
-        4
-    } else if choice == STOWED {
-        5
-    } else if !suitable {
-        6
-    } else if applied {
-        7
-    } else {
-        0
-    }
-}
-
-/// First failure in the order of the original service, or zero.
-fn refusal(
-    offer: u32, free: u32, choice: u32, suitable: bool, applied: bool, purse: u32, held: u32,
-) -> u32 {
-    if offer >= realm.vex.offers.COUNT { return 1 }
-    if offer == 0 && free == 0 { return 2 }
-    let piece = target(offer, choice, suitable, applied)
-    if piece != 0 { return piece }
-    if purse < gold(offer) { 8 } else if held < trophies(offer) { 9 } else { 0 }
-}
-
-fn debit(purse: u32, price: u32) -> u32 { purse - price }
-
-/// The gold and trophies that remain after a purchase. Free counts backpack
-/// slots before any trophy leaves.
-fn buy(
-    offer: u32, free: u32, choice: u32, suitable: bool, applied: bool, purse: u32,
-    stock: realm.artisan.Stack,
-) -> (u32, realm.artisan.Stack) fails { realm.carry.Why } {
-    let held = stock.carried.saturating_add(stock.stored)
-    match refusal(offer, free, choice, suitable, applied, purse, held) {
-        0 => ()
-        1 => fail realm.carry.Why { text: "INVALID_EXCHANGE" }
-        2 => fail realm.carry.Why { text: "BACKPACK_FULL" }
-        3 => fail realm.carry.Why { text: "TARGET_REQUIRED" }
-        4 => fail realm.carry.Why { text: "NOT_FOUND" }
-        5 => fail realm.carry.Why { text: "ITEM_STASHED" }
-        6 => fail realm.carry.Why { text: "INVALID_TARGET" }
-        7 => fail realm.carry.Why { text: "AUGMENT_ALREADY_APPLIED" }
-        8 => fail realm.carry.Why { text: "INSUFFICIENT_GOLD" }
-        9 => fail realm.carry.Why { text: "INSUFFICIENT_ITEMS" }
-        _ => fail realm.carry.Why { text: "INVALID_STATE" }
-    }
-    let left = realm.artisan.consume(stock, trophies(offer))?
-    (debit(purse, gold(offer)), left)
-}
-
 fn fp(n: u32) -> f64 { n.to_f64() }
 
 fn reinforced(durability: u32) -> u32 {
@@ -151,19 +64,6 @@ fn reinforced(durability: u32) -> u32 {
 }
 
 fn tempered(durability: u32, maximum: u32) -> u32 { std.num.max(maximum, reinforced(durability)) }
-
-/// The new maximum, to which the piece is also filled.
-fn temper(kind: u32, maximum: u32) -> Option<u32> {
-    let p = realm.wardrobe.data.piece(kind)?
-    if p.durability == 0 { return .None }
-    .Some(tempered(p.durability, maximum))
-}
-
-fn soulbound(kind: u32) -> bool { kind == WAYFARER || kind == SPIRITBOUND }
-
-/// The template whose level a worn piece once needed. An upgraded shield stays
-/// on the arm, even below its own level.
-fn worn_as(kind: u32) -> u32 { if kind == SPIRITBOUND { WAYFARER } else { kind } }
 
 @derive(Copy, Eq)
 struct Stone {
@@ -184,43 +84,11 @@ fn stone(kind: u32) -> Stone {
     }
 }
 
-/// The gear code recorded while a piece's stone works. Every other template
-/// keeps its code.
-fn set(code: u32) -> u32 {
-    let kind = code % 256
-    if kind >= 33 && kind <= 36 { code + MARK } else { code }
-}
-
 /// The code without its stone, and whether it had one.
 fn split(code: u32) -> (u32, bool) {
     let kind = code % 256
     if kind >= 163 && kind <= 166 { (code - MARK, true) } else { (code, false) }
 }
-
-/// What the Forge leaves of a stone. Zero is none, one works and two is spent.
-fn reworked(reroll: bool, stone: u32) -> u32 { if reroll && stone == ACTIVE { 2 } else { stone } }
-
-fn prices(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32) -> u64 {
-    750 * a.to_u64() + 2500 * b.to_u64() + 1000 * c.to_u64() + 3000 * d.to_u64() + 1500 * e.to_u64() + 3500 * f.to_u64()
-}
-
-fn fangs(a: u32, c: u32, e: u32) -> u64 { 4 * a.to_u64() + 2 * c.to_u64() + 3 * e.to_u64() }
-
-fn essences(b: u32, d: u32, f: u32) -> u64 { 6 * b.to_u64() + 2 * d.to_u64() + 3 * f.to_u64() }
-
-/// Gold, fangs and essences paid for all purchases of a character.
-fn paid(bought: [u32; 6]) -> (u64, u64, u64) {
-    let a = bought[0]
-    let b = bought[1]
-    let c = bought[2]
-    let d = bought[3]
-    let e = bought[4]
-    let f = bought[5]
-    (prices(a, b, c, d, e, f), fangs(a, c, e), essences(b, d, f))
-}
-
-/// Whether so many victories can have paid all trophies held and spent.
-fn earned(total: u64, wins: u32) -> bool { total <= 4 * wins.to_u64() }
 
 /// What a number of victories reveals, and how many more the next part needs.
 @derive(Copy, Eq)
@@ -240,6 +108,3 @@ fn page(wins: u32) -> Page {
         before_stats: 3u32.saturating_sub(wins), before_rotation: 5u32.saturating_sub(wins),
     }
 }
-
-/// Whether a monster's page names the boss move of this round, counted from one.
-fn shown(round: u32, survived: u32) -> bool { round > 0 && round <= survived }

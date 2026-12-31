@@ -43,10 +43,6 @@ fn received(amount: u32, level: u32, treasury: u64) -> u32 {
 // As the result of a call the number stays closed in the next proof.
 fn halvings() -> u32 { 25 }
 
-/// Experience for the step to the next level, floor(100 * level^1.8), found
-/// without roots or floating point.
-fn threshold(level: u32) -> u32 { halved(halvings(), 0, 25_118_865, reach(level)) }
-
 /// One level after the other while the experience lasts. Fuel counts the
 /// levels still ahead.
 fn climb(fuel: u32, halvings: u32, level: u32, have: u64) -> (u32, u64) {
@@ -71,31 +67,6 @@ fn step(tier: u32) -> u32 { if tier == 1 { 1 } else if tier == 10 { 2 } else if 
 /// Whole percents of an upgrade at full strength.
 fn strength(kind: u32, tier: u32) -> u32 { if kind == 1 { 10 * step(tier) } else { 5 * step(tier) } }
 
-fn price(kind: u32, tier: u32) -> u32 {
-    let dear = 2 <= kind && kind <= 3
-    if tier == 1 {
-        if dear { 8000 } else { 5000 }
-    } else if tier == 10 {
-        if dear { 15_000 } else { 10_000 }
-    } else if dear {
-        25_000
-    } else {
-        20_000
-    }
-}
-
-/// Buy an upgrade for two hours. Zero allows it.
-fn buying(kind: u32, tier: u32, role: u32, own: bool, level: u32, treasury: u64, running: bool) -> u32 {
-    if kind > 4 { return 31 }
-    if step(tier) == 0 { return 32 }
-    let rank = realm.guilds.officer(role)
-    if rank != 0 { return rank }
-    if !own { return 33 }
-    if level < tier { return 34 }
-    if treasury < price(kind, tier).to_u64() { return 35 }
-    if running { 36 } else { 0 }
-}
-
 /// A running upgrade counts a tenth per active member, at most in full.
 fn scale(members: u32) -> f64 { (fp(members) * percent(10)).min(fp(1)) }
 
@@ -117,22 +88,6 @@ fn boosted(value: u32, extra: f64) -> u32 {
         (fp(value) * (fp(1) + extra)).round().to_u32()
     } else { value }
 }
-
-/// Travel and single repairs. A reduced cost never falls below one turn.
-fn reduced(cost: u32, extra: f64) -> u32 {
-    if !positive(extra) { return cost }
-    let less: u32 = (fp(cost) * (fp(1) - extra)).round().to_u32()
-    std.num.max(less, 1)
-}
-
-/// Extra luck for crafted equipment.
-fn luck(guild: f64, scroll: u32) -> u32 {
-    let extra = guild + percent(scroll)
-    if positive(extra) { (extra / (fp(2) / fp(1000))).to_u32() } else { 0 }
-}
-
-/// The factor for a gathering yield, applied before a champion's.
-fn harvest(guild: f64, scroll: u32) -> f64 { fp(1) + (guild + percent(scroll)) }
 
 // ---- Contracts, in the original's order: 0 kill_count, 1 kill_family,
 // 2 boss_rounds, 3 craft_items, 4 craft_rare, 5 gather_actions,
@@ -249,9 +204,6 @@ fn weekly(seed: u32, level: u32) -> (Offer, Offer, Offer, u32) {
     (a, b, c, seed)
 }
 
-/// Spend a reroll on an open contract of the own guild. Zero allows it.
-fn rerolling(role: u32, found: bool) -> u32 { if role < 2 { 71 } else if found { 0 } else { 72 } }
-
 // Fuel counts the kinds still ahead.
 fn spare(fuel: u32, used: [u32]) -> u32 {
     if fuel == 0 { return 0 }
@@ -276,25 +228,6 @@ fn reroll(seed: u32, used: [u32], level: u32) -> Option<(Offer, u32)> {
     let (xp, seed) = draw(seed, 500, 2000)
     let (treasury, seed) = draw(seed, 5000, 15_000)
     .Some((Offer { kind, target: goal(kind, level), xp, treasury, renown: 0 }, seed))
-}
-
-/// Count progress. The surplus stays in the count, and a full contract is
-/// completed.
-fn advance(count: u32, amount: u32, target: u32) -> (u32, bool) {
-    let sum = count.saturating_add(amount)
-    (sum, target <= sum)
-}
-
-// ---- Projects, in the original's order: 0 Guild Forge, 1 War Room,
-// 2 Scout Network, 3 Advanced Forge, 4 Barracks, 5 Cartographer's Lodge,
-// 6 Apothecary, 7 Master Workshop, 8 Raid Hall, 9 Explorer's Guild.
-
-/// Turns that a project needs.
-fn effort(project: u32) -> u32 { if project < 3 { 150_000 } else if project < 7 { 500_000 } else { 1_000_000 } }
-
-/// Guild experience for a completed project.
-fn prize(project: u32) -> u32 {
-    if project < 3 { 500 } else if project < 6 { 1000 } else if project == 6 { 800 } else { 2000 }
 }
 
 /// Pieces of a material: 0 ore, 1 ingot, 2 log, 3 plank, 4 herb, 5 leather,
@@ -363,51 +296,6 @@ fn unlocked(built: [u32], project: u32) -> bool {
     has(built, project - 4) && has(built, 6)
 }
 
-/// Starting a project costs nothing.
-fn starting(project: u32, role: u32, own: bool, running: bool, completed: bool, ready: bool) -> u32 {
-    if project > 9 { return 41 }
-    let right = realm.guilds.officer(role)
-    if right != 0 { return right }
-    if !own { return 33 }
-    if running { return 42 }
-    if completed { return 43 }
-    if ready { 0 } else { 44 }
-}
-
-/// What the project still accepts of an amount.
-fn clipped(amount: u32, given: u32, needed: u32) -> u32 { std.num.min(amount, needed.saturating_sub(given)) }
-
-/// Give own turns. The member's limit refuses the clipped amount as a whole.
-fn funding(amount: u32, own: bool, running: bool, given: u32, needed: u32, mine: u32) -> u32 {
-    if amount == 0 { return 52 }
-    if !own { return 33 }
-    if !running { return 45 }
-    if given >= needed { return 47 }
-    if mine.saturating_add(clipped(amount, given, needed)) > 50_000 { 49 } else { 0 }
-}
-
-/// Give turns of the treasury. Only the War Room accepts them.
-fn endowing(
-    amount: u32, own: bool, running: bool, project: u32, given: u32, needed: u32, treasury: u64,
-) -> u32 {
-    if amount == 0 { return 52 }
-    if !own { return 33 }
-    if !running { return 45 }
-    if project != 1 { return 46 }
-    if given >= needed { return 47 }
-    if treasury < clipped(amount, given, needed).to_u64() { 48 } else { 0 }
-}
-
-/// Give materials of one category.
-fn supplying(amount: u32, own: bool, running: bool, given: u32, needed: u32, mine: u32) -> u32 {
-    if amount == 0 { return 52 }
-    if !own { return 33 }
-    if !running { return 45 }
-    if needed == 0 { return 50 }
-    if given >= needed { return 51 }
-    if mine.saturating_add(clipped(amount, given, needed)) > 200 { 49 } else { 0 }
-}
-
 // ---- Specialization: 0 none, 1 Warfare, 2 Industry, 3 Discovery
 
 /// The highest tier that a guild level opens.
@@ -438,28 +326,8 @@ fn gift(path: u32, tier: u32, effect: u32) -> u32 {
     } else { 0 }
 }
 
-/// The first choice is free.
-fn choosing(path: u32, role: u32, own: bool, level: u32, current: u32) -> u32 {
-    if path < 1 || path > 3 { return 61 }
-    let right = realm.guilds.leader(role)
-    if right != 0 { return right }
-    if !own { return 33 }
-    if level < 10 { return 62 }
-    if current != 0 { 63 } else { 0 }
-}
-
 /// Turns that the treasury pays for another path.
 const RESPEC: u32 = 500_000
-
-fn changing(path: u32, role: u32, own: bool, current: u32, treasury: u64) -> u32 {
-    if path < 1 || path > 3 { return 61 }
-    let right = realm.guilds.leader(role)
-    if right != 0 { return right }
-    if !own { return 33 }
-    if current == 0 { return 64 }
-    if current == path { return 65 }
-    if treasury < RESPEC.to_u64() { 66 } else { 0 }
-}
 
 // By hand, from tools/carry/by_hand.
 

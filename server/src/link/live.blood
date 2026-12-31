@@ -3,7 +3,6 @@
 namespace realm.link.live
 
 const MILLI: u64 = 1_000_000
-const SECOND: u64 = 1_000_000_000
 /// Until then the start needs an answer.
 const START: u64 = 10_000_000_000
 /// After a failure nobody asks for so long. Otherwise every request would wait for its own.
@@ -284,7 +283,7 @@ fn take(config: redis.Config, pool: std.sync.Shared<std.sync.Mutex<Pool>>, end: 
 
 /// Only after a complete answer somebody else gets the connection.
 fn give(pool: std.sync.Shared<std.sync.Mutex<Pool>>, move client: redis.Client)
-    needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls, realm.works.Log, std.sys.Stdio } {
+    needs { Wire, tls.Tls, realm.works.Log, std.sys.Stdio } {
     let now = std.sys.Clock.now()
     let slot: Option<redis.Client> = .Some(move client)
     let is_back = pool.with_mutex({ mut pool =>
@@ -301,7 +300,7 @@ fn give(pool: std.sync.Shared<std.sync.Mutex<Pool>>, move client: redis.Client)
 }
 
 fn lose(pool: std.sync.Shared<std.sync.Mutex<Pool>>, why: Trouble, short: bool)
-    needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls, realm.works.Log, std.sys.Stdio } {
+    needs { Wire, tls.Tls, realm.works.Log, std.sys.Stdio } {
     let now = std.sys.Clock.now()
     let (words, old) = pool.with_mutex({ mut pool => pool.lose(why, short, now) })
     close_all(move old)
@@ -380,7 +379,7 @@ fn publish(
 fn work(
     pool: std.sync.Shared<std.sync.Mutex<Pool>>, queue: std.sync.Shared<std.sync.Mutex<realm.link.queue.Queue>>,
     news: std.sync.Channel<()>, heard: std.sync.Atomic<u64>, mut said: u64, own: str,
-) -> Option<bool> needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls } {
+) -> Option<bool> needs { Wire, tls.Tls } {
     loop {
         let now = std.sys.Clock.now()
         close_all(pool.with_mutex({ mut pool => pool.sweep(now) }))
@@ -615,7 +614,7 @@ fn join(config: redis.Config, pattern: str, channels: [str]) -> redis.Client nee
 
 /// Hears until the connection ends, and says why it did.
 fn hear(mut client: redis.Client, mut ear: realm.app.messages.Ear) -> Trouble
-    needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls, realm.link.Redis, realm.app.inbox.Inbox, realm.door.Bell, realm.works.Log, std.sys.Stdio } {
+    needs { Wire, tls.Tls, realm.link.Redis, realm.app.inbox.Inbox, realm.door.Bell, realm.works.Log, std.sys.Stdio } {
     loop {
         match move try client.next_push() {
             .Ok(items) => {

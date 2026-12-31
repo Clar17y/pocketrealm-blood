@@ -32,25 +32,12 @@ const NPC_REACTION_PAGE_SIZE: i64 = 25
 const NPC_REACTION_MAX_PAGES: u64 = 8
 const SYSTEM_PLAYER_ID: str = "00000000-0000-0000-0000-000000000000"
 const SYSTEM_USERNAME: str = "System"
-const MIN_LOOT_RARITY: str = "rare"
-const MIN_CRAFT_RARITY: str = "rare"
 
 @derive(Eq)
 struct TitleDisplay { title: str, title_tier: Option<u32>, title_style: Option<str> }
 
 @derive(Copy, Eq)
 struct Relevance { relevant: bool, prefer_own: bool }
-
-/// JavaScript `String.prototype.trim`: strips Unicode whitespace plus U+FEFF, keeping U+0085.
-fn trimmed(text: str) -> str {
-    realm.carry.trim_matches(text, { letter =>
-        match letter {
-            '' => false
-            '﻿' => true
-            _ => std.text.is_whitespace(letter)
-        }
-    })
-}
 
 /// Strip C0 controls (except tab, LF, CR), DEL and C1 controls.
 fn sanitize_user_text(input: str) -> str {
@@ -106,20 +93,6 @@ fn parse_scoped_channel(kind: str, channel_id: str) -> Option<str> {
     if rest.is_empty() { .None } else { .Some(rest.clone()) }
 }
 
-fn infer_channel_type(channel_id: str) -> Option<str> {
-    if channel_id.starts_with("zone:") {
-        .Some("zone")
-    } else if channel_id.starts_with("guild:") {
-        .Some("guild")
-    } else if channel_id == "world" {
-        .Some("world")
-    } else if channel_id == "casino" {
-        .Some("casino")
-    } else {
-        .None
-    }
-}
-
 fn chat_rate_limit_ms(channel_type: str) -> u64 { if channel_type == "world" { WORLD_RATE_LIMIT_MS } else { ZONE_RATE_LIMIT_MS } }
 
 fn rate_limit_cutoff(now_ms: u64, window_ms: u64) -> u64 { now_ms.saturating_sub(window_ms) }
@@ -148,18 +121,6 @@ fn rarity_rank(rarity: str) -> Option<u32> {
         "legendary" => .Some(4)
         _ => .None
     }
-}
-
-fn is_rarity_at_least(rarity: Option<str>, min_rarity: str) -> bool {
-    let .Some(r) = match rarity {
-        .Some(x) => match rarity_rank(x) {
-            .Some(it) => Option<u32>.Some(it)
-            .None => Option<u32>.None
-        }
-        .None => Option<u32>.None
-    } else { return false }
-    let .Some(m) = rarity_rank(min_rarity) else { return false }
-    r >= m
 }
 
 fn is_activity_event_type(value: str) -> bool {

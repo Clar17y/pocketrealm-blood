@@ -3,7 +3,7 @@
 import re
 
 from base import (
-    LINE, PLAIN, STORED, Stuck, V, braces, brief, cat, full, indent, is_ref, is_unit, nodes, peel, plain, variant, width, word,
+    LINE, PLAIN, STORED, Stuck, V, braces, brief, cat, full, indent, is_ref, is_unit, nodes, plain, variant, width, word,
 )
 from infer import UNIT, Ty, is_adt, ref, short, strip
 from spell import KIT
@@ -123,7 +123,7 @@ class Chains:
                 lines += self.bind(p, a)
             value, error = self.result_of(f.ret_ty)
             if leaves(f.body, error is not None and mode != "try"):
-                v = self.at_once(f, mode)
+                v = self.at_once(f)
                 lines += self.pre
                 self.pre = old
                 return lines, v
@@ -162,7 +162,7 @@ class Chains:
             return lines, v
         raise Stuck(f, f"{f.k} as a function")
 
-    def at_once(self, f, mode):
+    def at_once(self, f):
         """A closure body that returns early, as a closure that is called at once."""
         value, error = self.result_of(f.ret_ty)
         keep = self.ret, self.fails, self.gives_result
@@ -467,7 +467,7 @@ class Chains:
             lines = lines + self.kept(w)
         return "{ " + self.row(name, lines) + " }"
 
-    def try_method(self, n, value, error):
+    def try_method(self, n, value):
         """Methods that give a Result, with failures raised. None: nothing special."""
         name = n.name
         if not self.is_library(n):
@@ -580,7 +580,7 @@ class Chains:
 
     def turned(self, n):
         """`Option<Result>` to `Result<Option>`: failures raised inside the match."""
-        value, error = self.result_of(n.ty)
+        value = self.result_of(n.ty)[0]
         none = lambda: [self.none(value)]
         inner = self.bare(n.e)
         if self.is_library(inner) and cat(inner.e.ty) == "opt" and inner.name == "map":
@@ -1107,7 +1107,7 @@ class Chains:
     def pressed(self, name, t, lines):
         """A list and the loop that fills it, as one line if that is possible."""
         text = "\n".join(lines)
-        m = re.fullmatch(r"for ([^\n]+?) in ([^\n]+?) \{\s+(?:if ([^\n]+?) \{ )?" + re.escape(name) + r"\.push\(([^\n]+)\)(?( 3) \}|)\s+\}".replace("( 3)", "(3)"), text)
+        m = re.fullmatch(r"for ([^\n]+?) in ([^\n]+?) \{\s+(?:if ([^\n]+?) \{ )?" + re.escape(name) + r"\.push\(([^\n]+)\)(?(3) \}|)\s+\}", text)
         if m and t.startswith("Vec<"):
             head, xs, cond, value = m.groups()
             one = f"[{value} for {head} in {xs}" + (f" if {cond}" if cond else "") + "]"

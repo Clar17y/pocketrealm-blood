@@ -6,7 +6,6 @@ nothing to copy.
 """
 
 import os
-import re
 
 from base import NUMS, Stuck, cat, word
 from infer import INTS, Scope, is_adt, short, show, size, strip

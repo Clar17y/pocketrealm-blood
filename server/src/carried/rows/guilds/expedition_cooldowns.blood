@@ -1,10 +1,6 @@
 // Carried over from the Rattle server by tools/carry. Change the rules there, not here.
 namespace realm.rows.guilds.expedition_cooldowns
 
-const ID: str = "id"
-const PLAYER_ID: str = "player_id"
-const TIER: str = "tier"
-const EXPIRES_AT: str = "expires_at"
 const COLUMNS: str = "id,player_id,tier,(extract(epoch from expires_at)*1000)::bigint AS rattle_expires_at"
 
 const TABLE: realm.rows.common.Table = realm.rows.common.Table {
@@ -22,28 +18,4 @@ const TABLE: realm.rows.common.Table = realm.rows.common.Table {
             definition: "timestamp(3) without time zone NOT NULL -",
         },
     ],
-}
-
-@derive(Default)
-struct ExpeditionCooldown { id: str, player_id: str, tier: i32, expires_at: i64 }
-
-impl realm.rows.common.Record for ExpeditionCooldown {
-    fn table() -> realm.rows.common.Table { TABLE.clone() }
-    fn read(row: realm.sql.Row) -> ExpeditionCooldown fails { realm.works.Fault } {
-        if row.len() != TABLE.columns.len() { fail .BadRow }
-        ExpeditionCooldown {
-            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
-            player_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
-            tier: realm.rows.common.int(row, 2)? ?? fail .BadRow,
-            expires_at: realm.rows.common.ms(row, 3)? ?? fail .BadRow,
-        }
-    }
-    fn values(me: ExpeditionCooldown) -> Vec<Option<str>> {
-        let values: Vec<Option<str>> = []
-        values.push(.Some(me.id.clone()))
-        values.push(.Some(me.player_id.clone()))
-        values.push(.Some("${me.tier}"))
-        values.push(.Some("${me.expires_at}"))
-        values
-    }
 }

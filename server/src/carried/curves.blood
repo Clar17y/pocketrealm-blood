@@ -7,18 +7,6 @@ struct Breakdown { hit: u64, avoid: u64, chance: u64, value: f64 }
 /// Complete hit breakdown, normalized roll, hit outcome, and RNG draw count.
 struct Hit { hit: u64, avoid: u64, chance: u64, roll: u64, landed: u32, used: u32 }
 
-/// Projected exploration cumulative probabilities and uncapped expected counts.
-struct Estimate {
-    turns: u32,
-    ambush: u64,
-    site: u64,
-    resource: u64,
-    cache: u64,
-    exit: u64,
-    expected_ambush: u64,
-    expected_site: u64,
-}
-
 fn fp(n: u32) -> f64 { n.to_f64() }
 
 fn finite(raw: u64, fallback: f64) -> f64 {
@@ -35,14 +23,6 @@ fn finite(raw: u64, fallback: f64) -> f64 {
 fn chosen(supplied: u32, draw: u64, generated: u64) -> u64 { if supplied == 0 { generated } else { draw } }
 
 fn draw_used(supplied: u32) -> u32 { if supplied == 0 { 1 } else { 0 } }
-
-fn factor(present: u32, value: f64) -> f64 { if present == 0 { fp(1) } else { value } }
-
-fn option_factor(numeric: u32, present: u32, value: f64) -> f64 { if numeric == 0 { factor(present, value) } else { fp(1) } }
-
-fn selected_cache(numeric: u32, object_flag: u32, legacy_flag: u32) -> u32 { if numeric == 0 { object_flag } else { legacy_flag } }
-
-fn cache_value(numeric: u32, object_value: f64, legacy_value: f64) -> f64 { if numeric == 0 { object_value } else { legacy_value } }
 
 /// Normalize encoded hit/avoid scores and compute the mode-clamped hit chance.
 fn chance(mode: u32, h: u64, a: u64) -> Breakdown {
@@ -67,35 +47,5 @@ fn hit(mode: u32, h: u64, a: u64, supplied: u32, draw: u64, generated: u64) -> H
     Hit {
         hit: breakdown.hit, avoid: breakdown.avoid, chance: breakdown.chance,
         roll: realm.power.key_bits(clamped), landed, used,
-    }
-}
-
-/// Compute cumulative probability over `turns` using the verified power only on the active branch.
-fn cumulative(turns: u32, rate: f64) -> u64 {
-    let pre = realm.exploration.preview(turns, rate)
-    let value: f64 = if pre.kind == 2 {
-        realm.power.evaluate(realm.power.key_bits(pre.base), realm.power.key_bits(pre.exponent))
-    } else { fp(0) }
-    realm.power.key_bits(realm.exploration.probability(pre.kind, value))
-}
-
-/// Project exploration cumulative probabilities and uncapped expected counts from raw options.
-fn estimate(
-    turns: u32, exit: f64, numeric: u32, sp: u32, spawn: f64, sip: u32, site: f64, rp: u32, resource: f64,
-    cp: u32, cache: f64, lp: u32, legacy: f64,
-) -> Estimate {
-    let spawn_factor = factor(sp, spawn)
-    let site_factor = option_factor(numeric, sip, site)
-    let resource_factor = option_factor(numeric, rp, resource)
-    let cache_present = selected_cache(numeric, cp, lp)
-    let cache_override = cache_value(numeric, cache, legacy)
-    let r = realm.exploration.rates(
-        turns, spawn_factor, site_factor, resource_factor, cache_present, cache_override, exit, fp(0),
-    )
-    Estimate {
-        turns, ambush: cumulative(turns, r.ambush), site: cumulative(turns, r.site),
-        resource: cumulative(turns, r.resource), cache: cumulative(turns, r.cache),
-        exit: cumulative(turns, r.exit), expected_ambush: realm.power.key_bits(r.expected_ambush),
-        expected_site: realm.power.key_bits(r.expected_site),
     }
 }

@@ -12,28 +12,7 @@ struct Details {
 @derive(Copy)
 struct Terms { cost: u32, chance: f64 }
 
-@derive(Copy, Eq)
-struct Outcome {
-    status: u32,
-    rarity: u32,
-    code: u32,
-    next: u32,
-    draws: u32,
-    consumed: u32,
-    reported: u32,
-}
-
 fn eligible(kind: u32) -> bool { kind >= 1 && kind <= 143 }
-
-/// Only the sacrificial match. Rarity limits on the action belong to quote.
-fn matches(reroll: bool, kind: u32, rarity: u32, other_kind: u32, other_rarity: u32) -> bool {
-    if !eligible(kind) || !eligible(other_kind) || rarity == 0 || rarity > 5 || rarity != other_rarity {
-        return false
-    }
-    same(reroll, kind, realm.wardrobe.data.slot(kind), other_kind, realm.wardrobe.data.slot(other_kind))
-}
-
-fn same(reroll: bool, kind: u32, slot: u32, other: u32, position: u32) -> bool { if reroll { kind == other } else { (slot == 1) == (position == 1) } }
 
 /// Marker recognition alone says nothing about the validity of the payload.
 fn forged(code: u32) -> bool {
@@ -75,39 +54,9 @@ fn options(kind: u32) -> Option<([(u32, u32); 25], u32)> {
     .Some((table, count))
 }
 
-fn digit(table: [(u32, u32); 25], pick: (u32, u32)) -> u32 {
-    for i in 0u32..25 {
-        let pair = table[i.to_u64()]
-        let key = pair.0
-        let amount = pair.1
-        if key == pick.0 && amount == pick.1 { return i }
-    }
-    25
-}
-
 fn length(a: u32, b: u32, c: u32, d: u32) -> u32 {
     if a == 0 || b == 0 && c != 0 || c == 0 && d != 0 { return 0 }
     if d != 0 { 4 } else if c != 0 { 3 } else if b != 0 { 2 } else { 1 }
-}
-
-fn payload(rarity: u32, a: u32, b: u32, c: u32, d: u32) -> u32 { a + 25 * b + 625 * c + 15625 * d + 390625 * (rarity - 2) }
-
-fn pack(kind: u32, value: u32) -> u32 { kind + 256 * (208 + value / 65536) + 65536 * (value % 65536) }
-
-fn encode(d: Details) -> Option<u32> {
-    if !eligible(d.kind) || d.rarity < 2 || d.rarity > 5 { return .None }
-    let (table, _): ([(u32, u32); 25], u32) = match options(d.kind) {
-        .Some(t) => t
-        .None => return .None
-    }
-    let a = digit(table, d.picks[0])
-    let b = digit(table, d.picks[1])
-    let c = digit(table, d.picks[2])
-    let e = digit(table, d.picks[3])
-    if a >= 25 || b >= 25 || c >= 25 || e >= 25 { return .None }
-    let n = length(a, b, c, e)
-    if n == 0 || n >= d.rarity { return .None }
-    .Some(pack(d.kind, payload(d.rarity, a, b, c, e)))
 }
 
 fn unpack(code: u32) -> (u32, u32, u32, u32, u32) {
@@ -166,88 +115,4 @@ fn r#quote(
     if rarity == 0 || rarity > 5 { fail realm.carry.Why { text: "INVALID_ITEM" } }
     available(reroll, rarity)?
     terms(reroll, rarity - 1, luck, skill, need, known, buff)
-}
-
-fn tape(seed: u32, count: u32) -> ((f64, f64, f64, f64, f64, f64, f64, f64), u32) {
-    let a = realm.wilds.next(seed)
-    let b = realm.wilds.next(a)
-    let c = realm.wilds.next(b)
-    let d = realm.wilds.next(c)
-    let e = realm.wilds.next(d)
-    let f = realm.wilds.next(e)
-    let g = realm.wilds.next(f)
-    let h = realm.wilds.next(g)
-    let end: u32 = match count {
-        1 => b
-        2 => d
-        3 => f
-        _ => h
-    }
-    ((realm.wilds.draw(a), realm.wilds.draw(b), realm.wilds.draw(c), realm.wilds.draw(d), realm.wilds.draw(e), realm.wilds.draw(f), realm.wilds.draw(g), realm.wilds.draw(h)), end)
-}
-
-// A zero mask selects the generated tape without clamping any supplied roll.
-// Preserve single amounts, even when all four picks have the same key.
-fn fresh(
-    item: u32, slot: u32, b: (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32), count: u32,
-    t: (f64, f64, f64, f64, f64, f64, f64, f64),
-) -> ((u32, u32), (u32, u32), (u32, u32), (u32, u32), u32) {
-    let r = realm.craft.bonus(item, slot, b, count, 0, t, t)
-    ((r.p0.key, realm.smith.points(r.p0.key, r.p0.value)), (r.p1.key, realm.smith.points(r.p1.key, r.p1.value)), (r.p2.key, realm.smith.points(r.p2.key, r.p2.value)), (r.p3.key, realm.smith.points(r.p3.key, r.p3.value)), r.used)
-}
-
-fn roll(kind: u32, count: u32, seed: u32) -> ([(u32, u32); 4], u32) fails { realm.carry.Why } {
-    let p = realm.wardrobe.data.piece(kind) ?? fail realm.carry.Why { text: "INVALID_ITEM" }
-    let b = realm.smith.bases(p, realm.wardrobe.data.inventory_slots(kind))
-    if !realm.smith.bounded(b) { fail realm.carry.Why { text: "INVALID_STATE" } }
-    let (item, slot) = realm.smith.category(realm.wardrobe.data.slot(kind))
-    let (t, end) = tape(seed, count)
-    let (first, second, third, fourth, used) = fresh(item, slot, b, count, t)
-    if used != 2 * count { fail realm.carry.Why { text: "INVALID_STATE" } }
-    ([first, second, third, fourth], end)
-}
-
-fn failed(status: u32, rarity: u32, code: u32, word: u32, consumed: u32, reported: u32) -> Outcome {
-    Outcome {
-        status, rarity: if status == 2 { rarity } else { 0 }, code: if status == 2 { code } else { 0 },
-        next: word, draws: 1, consumed, reported,
-    }
-}
-
-fn apply(
-    reroll: bool, kind: u32, rarity: u32, code: u32, luck: u32, skill: u32, need: u32, known: bool,
-    buff: u32, protected: bool, seed: u32,
-) -> Outcome fails { realm.carry.Why } {
-    if !eligible(kind) || rarity == 0 || rarity > 5 { fail realm.carry.Why { text: "INVALID_ITEM" } }
-    available(reroll, rarity)?
-    let old: [(u32, u32); 4] = [(0, 0); 4]
-    if code != 0 {
-        let d = decode(code) ?? fail realm.carry.Why { text: "INVALID_ITEM" }
-        if d.kind != kind || d.rarity != rarity { fail realm.carry.Why { text: "INVALID_ITEM" } }
-        old = d.picks
-    }
-    let k = rarity - 1
-    if reroll {
-        if k == 0 { fail realm.carry.Why { text: "MIN_RARITY_REQUIRED" } }
-        let (picks, end) = roll(kind, k, seed)?
-        let updated = encode(Details { kind, rarity, picks }) ?? fail realm.carry.Why { text: "INVALID_STATE" }
-        return Outcome { status: 4, rarity, code: updated, next: end, draws: 2 * k, consumed: 0, reported: 0 }
-    }
-    let word = realm.wilds.next(seed)
-    let q = decision(k, luck, skill, need, known, buff, protected, word)
-    if q.status == 2 || q.status == 3 {
-        return failed(q.status, rarity, code, word, q.consumed, q.reported)
-    }
-    if q.status != 1 || q.after > 4 { fail realm.carry.Why { text: "INVALID_STATE" } }
-    let (picks, end) = roll(kind, 1, word)?
-    // Inputs are already gap-free, but a drop can have fewer than k picks.
-    let n = length(old[0].0, old[1].0, old[2].0, old[3].0)
-    if n >= 4 { fail realm.carry.Why { text: "INVALID_STATE" } }
-    old[n.to_u64()] = picks[0]
-    let after = q.after + 1
-    let updated = encode(Details { kind, rarity: after, picks: old }) ?? fail realm.carry.Why { text: "INVALID_STATE" }
-    Outcome {
-        status: 1, rarity: after, code: updated, next: end, draws: q.draws, consumed: q.consumed,
-        reported: q.reported,
-    }
 }

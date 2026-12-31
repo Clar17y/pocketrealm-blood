@@ -1,20 +1,6 @@
 // Carried over from the Rattle server by tools/carry. Change the rules there, not here.
 namespace realm.rows.accounts.season_archives
 
-const ID: str = "id"
-const ACCOUNT_ID: str = "account_id"
-const SEASON_ID: str = "season_id"
-const USERNAME: str = "username"
-const CHARACTER_LEVEL: str = "character_level"
-const CHARACTER_XP: str = "character_xp"
-const ATTRIBUTES: str = "attributes"
-const SKILLS: str = "skills"
-const STATS: str = "stats"
-const COMBAT_TEMPLATES: str = "combat_templates"
-const LEADERBOARD_RANKS: str = "leaderboard_ranks"
-const REWARDS_EARNED: str = "rewards_earned"
-const MERGE_LOG: str = "merge_log"
-const CREATED_AT: str = "created_at"
 const COLUMNS: str = "id,account_id,season_id,username,character_level,character_xp,attributes::text AS attributes,skills::text AS skills,stats::text AS stats,combat_templates::text AS combat_templates,leaderboard_ranks::text AS leaderboard_ranks,rewards_earned::text AS rewards_earned,merge_log::text AS merge_log,(extract(epoch from created_at)*1000)::bigint AS rattle_created_at"
 
 const TABLE: realm.rows.common.Table = realm.rows.common.Table {
@@ -65,63 +51,4 @@ const TABLE: realm.rows.common.Table = realm.rows.common.Table {
             definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
         },
     ],
-}
-
-@derive(Default)
-struct SeasonArchive {
-    id: str,
-    account_id: str,
-    season_id: str,
-    username: str,
-    character_level: i32,
-    character_xp: i64,
-    attributes: str,
-    skills: str,
-    stats: str,
-    combat_templates: str,
-    leaderboard_ranks: str,
-    rewards_earned: str,
-    merge_log: str,
-    created_at: i64,
-}
-
-impl realm.rows.common.Record for SeasonArchive {
-    fn table() -> realm.rows.common.Table { TABLE.clone() }
-    fn read(row: realm.sql.Row) -> SeasonArchive fails { realm.works.Fault } {
-        if row.len() != TABLE.columns.len() { fail .BadRow }
-        SeasonArchive {
-            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
-            account_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
-            season_id: realm.rows.common.text(row, 2)? ?? fail .BadRow,
-            username: realm.rows.common.text(row, 3)? ?? fail .BadRow,
-            character_level: realm.rows.common.int(row, 4)? ?? fail .BadRow,
-            character_xp: realm.rows.common.big(row, 5)? ?? fail .BadRow,
-            attributes: realm.rows.common.text(row, 6)? ?? fail .BadRow,
-            skills: realm.rows.common.text(row, 7)? ?? fail .BadRow,
-            stats: realm.rows.common.text(row, 8)? ?? fail .BadRow,
-            combat_templates: realm.rows.common.text(row, 9)? ?? fail .BadRow,
-            leaderboard_ranks: realm.rows.common.text(row, 10)? ?? fail .BadRow,
-            rewards_earned: realm.rows.common.text(row, 11)? ?? fail .BadRow,
-            merge_log: realm.rows.common.text(row, 12)? ?? fail .BadRow,
-            created_at: realm.rows.common.ms(row, 13)? ?? fail .BadRow,
-        }
-    }
-    fn values(me: SeasonArchive) -> Vec<Option<str>> {
-        let values: Vec<Option<str>> = []
-        values.push(.Some(me.id.clone()))
-        values.push(.Some(me.account_id.clone()))
-        values.push(.Some(me.season_id.clone()))
-        values.push(.Some(me.username.clone()))
-        values.push(.Some("${me.character_level}"))
-        values.push(.Some("${me.character_xp}"))
-        values.push(.Some(me.attributes.clone()))
-        values.push(.Some(me.skills.clone()))
-        values.push(.Some(me.stats.clone()))
-        values.push(.Some(me.combat_templates.clone()))
-        values.push(.Some(me.leaderboard_ranks.clone()))
-        values.push(.Some(me.rewards_earned.clone()))
-        values.push(.Some(me.merge_log.clone()))
-        values.push(.Some("${me.created_at}"))
-        values
-    }
 }

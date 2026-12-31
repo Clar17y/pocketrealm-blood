@@ -1,12 +1,6 @@
 // Carried over from the Rattle server by tools/carry. Change the rules there, not here.
 namespace realm.rows.world.drop_tables
 
-const ID: str = "id"
-const MOB_TEMPLATE_ID: str = "mob_template_id"
-const ITEM_TEMPLATE_ID: str = "item_template_id"
-const DROP_CHANCE: str = "drop_chance"
-const MIN_QUANTITY: str = "min_quantity"
-const MAX_QUANTITY: str = "max_quantity"
 const COLUMNS: str = "id,mob_template_id,item_template_id,drop_chance::text AS rattle_drop_chance,min_quantity,max_quantity"
 
 const TABLE: realm.rows.common.Table = realm.rows.common.Table {
@@ -29,39 +23,4 @@ const TABLE: realm.rows.common.Table = realm.rows.common.Table {
             name: "max_quantity", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 1",
         },
     ],
-}
-
-@derive(Default)
-struct DropTable {
-    id: str,
-    mob_template_id: str,
-    item_template_id: str,
-    drop_chance: str,
-    min_quantity: i32,
-    max_quantity: i32,
-}
-
-impl realm.rows.common.Record for DropTable {
-    fn table() -> realm.rows.common.Table { TABLE.clone() }
-    fn read(row: realm.sql.Row) -> DropTable fails { realm.works.Fault } {
-        if row.len() != TABLE.columns.len() { fail .BadRow }
-        DropTable {
-            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
-            mob_template_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
-            item_template_id: realm.rows.common.text(row, 2)? ?? fail .BadRow,
-            drop_chance: realm.rows.common.decimal(row, 3)? ?? fail .BadRow,
-            min_quantity: realm.rows.common.int(row, 4)? ?? fail .BadRow,
-            max_quantity: realm.rows.common.int(row, 5)? ?? fail .BadRow,
-        }
-    }
-    fn values(me: DropTable) -> Vec<Option<str>> {
-        let values: Vec<Option<str>> = []
-        values.push(.Some(me.id.clone()))
-        values.push(.Some(me.mob_template_id.clone()))
-        values.push(.Some(me.item_template_id.clone()))
-        values.push(.Some(me.drop_chance.clone()))
-        values.push(.Some("${me.min_quantity}"))
-        values.push(.Some("${me.max_quantity}"))
-        values
-    }
 }

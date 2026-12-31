@@ -1,36 +1,6 @@
 // Carried over from the Rattle server by tools/carry. Change the rules there, not here.
 namespace realm.bossloot
 
-/// Everyone in a full local group can join the same fight.
-const ROSTER: u64 = 64
-
-/// Far above any real total, and small enough to add two of them.
-const LIMIT: u32 = 1_000_000_000
-
-/// One member's totals over every round of the won fight, in sign-up order.
-@derive(Copy)
-struct Effort {
-    damage: u32,
-    healed: u32,
-    /// Healing above a lowered cap removes health and counts against the healer.
-    lost: u32,
-    absorbed: u32,
-    /// Rounds this member ended alive.
-    rounds: u32,
-    champion: bool,
-    /// One bit for each learned recipe, from recipe 1 in the lowest bit.
-    known: u64,
-}
-
-struct Reward {
-    /// Roster items with their quantities, in drop table order.
-    items: Vec<(u32, u32)>,
-    trophies: u32,
-    xp: u32,
-    /// The newly learned recipe, or zero.
-    recipe: u32,
-}
-
 fn fp(n: u32) -> f64 { n.to_f64() }
 
 fn score(points: u32, lost: u32, absorbed: u32, rounds: u32) -> f64 { fp(points) - fp(lost) + fp(absorbed) * (fp(9) / fp(10)) + fp(rounds) * fp(10) }
@@ -48,59 +18,4 @@ fn base(tier: u32) -> u32 {
     if tier == 4 { 1000 } else { 2000 }
 }
 
-fn experience(tier: u32, multiplier: f64) -> u32 { (fp(base(tier)) * multiplier).round().to_u32() }
-
 fn lesson(word: u32) -> u32 { realm.rolls.hit(fp(15) / fp(100), realm.wilds.draw(word)) }
-
-/// The boss family's advanced recipes by required level, then in seed order.
-/// The original breaks a tie in level by random recipe ID.
-fn recipes(mob: u32) -> Vec<u32> fails { realm.carry.Why } {
-    match mob {
-        14 => [5, 33, 34, 17]
-        26 => [12, 35, 36]
-        _ => fail realm.carry.Why { text: "unknown boss" }
-    }
-}
-
-fn weigh(e: Effort) -> f64 fails { realm.carry.Why } {
-    if e.damage > LIMIT || e.healed > LIMIT { fail realm.carry.Why { text: "invalid effort" } }
-    score(e.damage + e.healed, e.lost, e.absorbed, e.rounds)
-}
-
-/// Settle a won fight from the word before the first draw. The reply keeps the
-/// order of `efforts` and ends with the last word drawn.
-fn share(
-    mob: u32, tier: u32, efforts: [Effort], seed: u32,
-) -> (Vec<Reward>, u32) fails { realm.carry.Why } {
-    let recipes = realm.bossloot.recipes(mob)?
-    if efforts.len() > ROSTER { fail realm.carry.Why { text: "invalid party size" } }
-    let count = efforts.len().to_u32()
-    let total = fp(0)
-    for e in efforts { total = total + weigh(e)? }
-
-    let seed = seed
-    let rewards: Vec<Reward> = []
-    for e in efforts {
-        let size = multiplier(portion(weigh(e)?, total, count), count, e.champion)
-        let (items, word) = realm.harvest.drops(mob, seed)?
-        let word = realm.wilds.next(word)
-        let trophies = realm.encounters.trophies(true, true, realm.wilds.roll(0, 2, word))
-        seed = realm.wilds.next(word)
-        let recipe: u32 = 0
-        if lesson(seed) == 1 {
-            let fresh: Vec<u32> = []
-            for code in recipes {
-                if (e.known >> std.num.min(code.saturating_sub(1), 63).to_u64()) & 1 == 0 { fresh.push(code) }
-            }
-            // Someone who knows them all makes no second draw.
-            if fresh.len() != 0 {
-                seed = realm.wilds.next(seed)
-                // No family has more than four.
-                let last = std.num.min(fresh.len().saturating_sub(1), 3).to_u32()
-                recipe = fresh.get_view(realm.wilds.roll(0, last, seed).to_u64()) ?? fail realm.carry.Why { text: "INVALID_STATE" }
-            }
-        }
-        rewards.push(Reward { items: move items, trophies, xp: experience(tier, size), recipe })
-    }
-    (move rewards, seed)
-}

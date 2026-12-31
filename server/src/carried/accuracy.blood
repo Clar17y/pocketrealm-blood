@@ -5,10 +5,6 @@ struct Prepared { hit: f64, avoid: f64, ratio: f64, exponent: f64 }
 
 struct Decision { chance: f64, roll: f64, landed: u32 }
 
-struct Guaranteed { hit: f64, avoid: f64, chance: f64, roll: f64, landed: u32 }
-
-struct Unit { value: f64, used: u32 }
-
 fn fp(n: u32) -> f64 { n.to_f64() }
 
 fn frac(n: u32, d: u32) -> f64 { fp(n) / fp(d) }
@@ -47,12 +43,6 @@ fn mode_exponent(mode: u32) -> f64 {
 
 fn clamp(x: f64, low: f64, high: f64) -> f64 { low.max(high.min(x)) }
 
-fn random_unit(supplied: u32, value: f64, generated: f64) -> Unit {
-    if 0 < supplied {
-        Unit { value: clamp(value, fp(0), frac(999999999, 1000000000)), used: 0 }
-    } else { Unit { value: generated, used: 1 } }
-}
-
 fn prepare(mode: u32, hit: f64, avoid: f64) -> Prepared {
     let safe_h = safe_hit(hit)
     let safe_a = safe_avoid(avoid)
@@ -61,8 +51,6 @@ fn prepare(mode: u32, hit: f64, avoid: f64) -> Prepared {
     Prepared { hit: safe_h, avoid: safe_a, ratio, exponent }
 }
 
-fn native_power(base: f64, exponent: f64) -> f64 { base.pow(exponent) }
-
 fn finish(mode: u32, power: f64, draw: f64) -> Decision {
     let one = fp(1)
     let raw_chance = one / (one + power)
@@ -70,8 +58,4 @@ fn finish(mode: u32, power: f64, draw: f64) -> Decision {
     let roll = clamp(draw, fp(0), one)
     let landed: u32 = if roll < chance { 1 } else { 0 }
     Decision { chance, roll, landed }
-}
-
-fn guaranteed(hit: f64, avoid: f64) -> Guaranteed {
-    Guaranteed { hit: safe_hit(hit), avoid: safe_avoid(avoid), chance: fp(1), roll: fp(0), landed: 1 }
 }

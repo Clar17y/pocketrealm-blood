@@ -25,6 +25,7 @@ from infer import World, infer_module  # noqa: E402
 from lost import lost  # noqa: E402
 from program import Program, read_builds  # noqa: E402
 from spell import CARRIED, HOMES, ROOT, file_of, namespace  # noqa: E402
+from used import used  # noqa: E402
 
 NOTE = "// Carried over from the Rattle server by tools/carry. Change the rules there, not here.\n"
 HAND = os.path.join(HERE, "by_hand")
@@ -106,16 +107,22 @@ def in_memory():
     return {x.strip().removesuffix(".Live") for x in names.split(",") if x.strip()}
 
 
+def hand_files(folder):
+    """The namespace and the text of each file here that a person wrote."""
+    for path, _, files in os.walk(folder):
+        for name in files:
+            text = read(os.path.join(path, name)) if name.endswith(".blood") else NOTE
+            space = re.search(r"^namespace ([\w.#]+)", text, re.M)
+            if space and not text.startswith(NOTE):
+                yield space.group(1), text
+
+
 def written_by_hand():
     """Every function that a person wrote, with its services."""
     out = {}
     for folder in (SERVER, HAND):
-        for path, _, files in os.walk(folder):
-            for name in files:
-                text = read(os.path.join(path, name)) if name.endswith(".blood") else NOTE
-                space = re.search(r"^namespace ([\w.#]+)", text, re.M)
-                if space and not text.startswith(NOTE):
-                    out.update(services_of(space.group(1), text))
+        for space, text in hand_files(folder):
+            out.update(services_of(space, text))
     return out
 
 
@@ -192,7 +199,7 @@ def joined(parts, text):
     """Constants stay together, everything else has an empty line around it."""
     out = ""
     last = None
-    for (name, item, _), t in zip(parts, text):
+    for (_, item, _), t in zip(parts, text):
         small = "\n" not in t and item.k == "constdef"
         if out and not (small and last):
             out += "\n"
@@ -316,8 +323,9 @@ def main():
     t = time.time()
     writer, texts, stuck, _ = write_all(world, mods, a.stubs, a.notes)
     texts[ROOT + ".app.statements"] = statements(os.path.join(a.rattle, STATEMENTS))
+    texts, saved = used(texts, list(hand_files(SERVER)))
     put_down(os.path.abspath(a.out), texts, a.names)
-    print(f"wrote {len(texts)} files in {time.time() - t:.0f} s, {len(stuck)} pieces left for a person")
+    print(f"wrote {len(texts)} files in {time.time() - t:.0f} s without {saved} lines that nothing uses, {len(stuck)} pieces left for a person")
     rows = [f"{s[0]} {s[1]} {s[2].replace(chr(92), '/').split('/public/')[-1]} | {s[3]}" for s in stuck]
     for here, fn, name, other in sorted(set(writer.renamed)):
         print(f"renamed: {here} {fn}: {name} -> {other}")

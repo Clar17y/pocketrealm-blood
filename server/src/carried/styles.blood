@@ -6,32 +6,7 @@ namespace realm.styles
 @derive(Copy, Eq)
 struct Form { ranged: u32, magic: u32, broken: u32 }
 
-const PLAIN: Form = Form { ranged: 1, magic: 1, broken: 0 }
-
-fn starter(kind: u32) -> bool { kind >= 41 && kind <= 43 }
-
-/// The route tests ownership, including stowed and broken items.
-fn claim(style: u32, owned: bool) -> u32 { if style > 2 || owned { 0 } else { 41 + style } }
-
 fn levels(melee: u32, form: Form) -> realm.outfit.Levels { realm.outfit.Levels { character: 100, melee, ranged: form.ranged, magic: form.magic } }
-
-// Earlier histories cannot contain a family award, working or broken, or
-// anything from Vex.
-fn legacy(worn: [u32; 12], main: u32) fails { realm.carry.Why } {
-    if main == 148 { fail realm.carry.Why { text: "INVALID_SLOT" } }
-    for code in worn {
-        if realm.outfit.later(code) { fail realm.carry.Why { text: "INVALID_SLOT" } }
-    }
-}
-
-fn hand(mask: u32, worn: [u32; 12], form: Form) -> u32 fails { realm.carry.Why } {
-    legacy(worn, form.broken)?
-    award_hand(mask, worn, form)?
-}
-
-/// The caller checks where awards and goods from Vex came from, for both
-/// working and broken gear.
-fn award_hand(mask: u32, worn: [u32; 12], form: Form) -> u32 fails { realm.carry.Why } { resolve((realm.outfit.working(mask, worn)?).1, form.broken)? }
 
 fn resolve(working: u32, broken: u32) -> u32 fails { realm.carry.Why } {
     if broken == 0 { return working }
@@ -41,26 +16,6 @@ fn resolve(working: u32, broken: u32) -> u32 fails { realm.carry.Why } {
         fail realm.carry.Why { text: "INVALID_SLOT" }
     }
     broken
-}
-
-/// At preparation the actual main-hand template can be present without
-/// contributing stats. Only that case needs an extra archived identifier.
-fn snapshot(
-    mask: u32, worn: [u32; 12], ranged: u32, magic: u32, equipped: u32,
-) -> Form fails { realm.carry.Why } {
-    legacy(worn, equipped)?
-    award_snapshot(mask, worn, ranged, magic, equipped)?
-}
-
-/// Like snapshot for a loadout whose award provenance the caller checks.
-fn award_snapshot(
-    mask: u32, worn: [u32; 12], ranged: u32, magic: u32, equipped: u32,
-) -> Form fails { realm.carry.Why } {
-    let working = (realm.outfit.working(mask, worn)?).1
-    if working != 0 && working != equipped { fail realm.carry.Why { text: "INVALID_SLOT" } }
-    let broken: u32 = if working == 0 { equipped } else { 0 }
-    let _ = resolve(working, broken)?
-    Form { ranged, magic, broken }
 }
 
 /// Weapon is 0, 1, 2 for melee, ranged, magic or 3 for an empty hand.
@@ -88,13 +43,6 @@ fn selection(
         skill - 1
     }
     (scaling(weapon, melee, form.ranged, form.magic, room), stats)
-}
-
-fn prepare(
-    s: realm.attributes.Stats, hp: u32, melee: u32, mask: u32, worn: [u32; 12], form: Form, room: bool,
-) -> realm.damage.Player fails { realm.carry.Why } {
-    legacy(worn, form.broken)?
-    prepare_with(s, hp, melee, mask, worn, form, room, 0)?
 }
 
 /// The caller has checked the character's earned points at departure.

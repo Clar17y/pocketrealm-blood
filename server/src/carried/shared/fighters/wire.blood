@@ -106,48 +106,8 @@ fn potion_label(name: str, drink: (u32, u32, u32), cures: str) -> Option<str> {
     }
 }
 
-fn scaling_json(s: realm.shared.fighters.Scaling) -> realm.json.Json {
-    let a = s.attributes
-    let value: realm.json.Json = .Object([
-        ("skillLevels", .Object([("melee", .Number(s.levels.melee)), ("ranged", .Number(s.levels.ranged)), ("magic", .Number(s.levels.magic))])),
-        ("attributes", .Object([
-            ("strength", .Number(a.strength.to_f64())), ("dexterity", .Number(a.dexterity.to_f64())),
-            ("intelligence", .Number(a.intelligence.to_f64())),
-        ])),
-        ("weaponPower", .Object([
-            ("attack", .Number(s.weapon_power.melee)), ("rangedPower", .Number(s.weapon_power.ranged)),
-            ("magicPower", .Number(s.weapon_power.magic)),
-        ])),
-        ("equipmentAccuracy", .Number(s.accuracy)),
-        ("weaponRequiredSkill", match s.required_skill.clone() {
-            .Some(x) => .Text(move x)
-            .None => .Null
-        }),
-    ])
-    if s.guild_damage is .Some(damage) { put(mut value, "guildDamageMultiplier", .Number(damage)) }
-    value
-}
-
 fn available(id: str) -> bool {
     id is "light_attack" | "normal_attack" | "heavy_attack" | "defend" | "counter" | "ward" || realm.shared.fighters.potion_action(id)
-}
-
-/// combatOrchestrationService.ts:157
-fn combatant(
-    player: str, username: str, stats: realm.json.Json, prepared: realm.shared.fighters.Prepared,
-) -> realm.json.Json fails { realm.works.Fault } {
-    let stamina = prepared.resources.stamina
-    let mana = prepared.resources.mana
-    let out: Vec<realm.json.Json> = [slot_json(x) for x in prepared.template]
-    .Object([
-        ("id", .Text(player.clone())), ("name", .Text(username.clone())), ("stats", stats.clone()),
-        ("template", .List(move out)), ("stamina", .Number(stamina.current.to_f64())),
-        ("maxStamina", .Number(stamina.max.to_f64())),
-        ("staminaRegenPerRound", .Number(stamina.regen_per_round)), ("mana", .Number(mana.current.to_f64())),
-        ("maxMana", .Number(mana.max.to_f64())), ("manaRegenPerRound", .Number(mana.regen_per_round)),
-        ("actionDefinitions", usable(prepared.unlocked_actions, [])?),
-        ("perActionScaling", scaling_json(prepared.scaling)),
-    ])
 }
 
 /// combatOrchestrationService.ts:196. Only the legacy damage range is boosted here.

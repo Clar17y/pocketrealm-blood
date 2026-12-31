@@ -647,18 +647,15 @@ class Library:
 
     def sorted_by_key(self, n, f, b, vec):
         """Sorting by a key. Keys turned around and pairs of keys become an order of their own."""
-        q = plain(f.params[0][0])
         item = short(f.ty).a[0]
         sides = []
         for name in ("a", "b"):
-            names, v = self.item_names(Node("pbind", 0, name=self.fresh(name, name + "_"), mut=False, ref=False, sub=None), item, "lent") if False else (None, None)
             x = self.fresh(name, name + "_", name + "x")
             lines, k = self.apply(f, [V(x, "lent", item)])
             if lines:
                 raise Stuck(n, "a key with lines")
             sides.append((x, k))
         (x, k), (y, m) = sides
-        del q
         text = self.key_order(k, m, short(f.ty).a[-1])
         body = f"{{ {x}, {y} => {text} }}"
         if vec:
@@ -671,7 +668,6 @@ class Library:
             each = [self.key_order(a, b, s) for a, b, s in zip(k.parts, m.parts, t.a)]
             return each[0] + "".join(f".then({x})" for x in each[1:])
         if t.k == "adt" and t.d.name == "Reverse":
-            a, b = k.parts2 if hasattr(k, "parts2") else (k, m)
             return f"{self.base(m)}.cmp({brief(self.lent(k))})".replace("\ue100", "")
         if k.bare and cat(t) == "int" and re.match(r"(match|if) ", k.t):
             k = V(self.said(k.t, t), "temp", t, k.p)
@@ -749,7 +745,6 @@ class Library:
         """`map.entry(key).or_…`: the place, after making sure that it is there."""
         val = short(n.ty)
         val = val.a[0] if val.k == "ref" else val
-        change = None
         if name == "and_modify":
             raise Stuck(n, "and_modify")
         m, key = v.t.split("\ue200")
@@ -765,7 +760,6 @@ class Library:
                 self.pre += [f"let {k} = {key}", f"if !{m}.has({k}) " + braces(lines + [f"{m}.put({k}.clone(), {start})"]),
                              f"let .Some({at}) = {m}.spot({k}) else {{ assert false }}"]
                 return V(f"{m}.vals[{at}]", "mut", n.ty)
-        del change
         at = self.fresh("at", "place", "slot")
         self.pre.append(f"let {at} = {m}.slot({key}, {start})")
         return V(f"{m}.vals[{at}]", "mut", n.ty)

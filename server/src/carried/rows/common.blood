@@ -18,11 +18,6 @@ struct Table { name: str, projection: str, columns: Vec<Column>, unique: Vec<str
 
 fn Table.select(me: Table) -> str { "SELECT ${me.projection} FROM public.${me.name}" }
 
-fn Table.writable(me: Table) -> Vec<str> {
-    let out: Vec<str> = [c.name.clone() for c in me.columns if c.key == 0]
-    out
-}
-
 fn text(r: realm.sql.Row, i: u64) -> Option<str> fails { realm.works.Fault } {
     match r.get_text(i) ?? fail .BadRow {
         .Some(x) => .Some(x.to_owned())
@@ -81,13 +76,6 @@ trait Record {
     fn table() -> Table;
     fn read(row: realm.sql.Row) -> Self fails { realm.works.Fault };
     fn values(me: Self) -> Vec<Option<str>>;
-}
-
-/// Uses every field, including explicit IDs and times.
-fn insert<T: Record>(me: T, mut tx: realm.works.Tx) -> T
-    needs { realm.sql.Database, realm.rows.common.write.Ids, std.sys.Random } fails { realm.works.Fault } {
-    let rows = realm.rows.common.write.insert(mut tx, Record.table<T>(), me.values(), .None)?
-    Record.read<T>(rows.get(0) ?? fail .BadRow)?
 }
 
 /// Supply required fields and the listed overrides. This fills the remaining defaults.

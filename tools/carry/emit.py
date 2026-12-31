@@ -256,7 +256,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
 
     def error_name(self, ty, name):
         """What stands for a caught error."""
-        kind, field = self.error(ty)
+        field = self.error(ty)[1]
         if field is not None:
             return V(f"{name}.{field}", "lent", ty)
         return V(name, "mine", strip(ty))
@@ -288,7 +288,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             return s.a[0], s.a[1]
         return s, None
 
-    def header(self, f, name, owner=None):
+    def header(self, f, name):
         params, first = [], []
         if f.me is not None:
             local = f.me.local
@@ -394,7 +394,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         self.calls[f] = set()
         self.names[f"{self.here}.{name}" if not name.startswith(ROOT + ".") else name] = f
         self.start(f, name)
-        head, first = self.header(f, name, owner)
+        head, first = self.header(f, name)
         value, error = self.result_of(f.ret_ty)
         self.ret, self.fails = value, error
         self.gives_result = is_adt(short(value), "Result")
@@ -441,7 +441,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         if n.k != "block":
             return self.ready(n, level) + self.in_place(self.value_lines(n, mode), depth)
         out = []
-        for i, s in enumerate(n.stmts):
+        for s in n.stmts:
             if getattr(s, "gap", False) and out:
                 out.append("")
             notes(s, out)
@@ -1156,8 +1156,6 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
 
     def arm(self, a, head, first, mode):
         out = []
-        if getattr(a, "gap", False) and False:
-            out.append("")
         notes(a, out)
         body = first + self.lines(a.body, mode)
         if not body:
@@ -1808,9 +1806,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             return V("-" + self.paren(v, SIGN), "temp", n.ty, SIGN, bare=v.bare)
         if cat(n.ty) == "int":
             return V("~" + self.paren(v, SIGN), "temp", n.ty, SIGN)
-        inner = peel(n.e)
-        t = self.paren(v, SIGN)
-        return V("!" + t, "temp", n.ty, SIGN)
+        return V("!" + self.paren(v, SIGN), "temp", n.ty, SIGN)
 
     def x_as(self, n):
         t = strip(n.to)
@@ -1935,7 +1931,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
     def x_closure(self, n):
         return V(self.closure_text(n), "temp", n.ty, 0)
 
-    def closure_text(self, n, params=None):
+    def closure_text(self, n):
         """A closure as an argument."""
         with self.scope(), self.captured():
             return self.closure_lines(n)
@@ -2078,7 +2074,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         if k in ("if", "match"):
             if is_never(n.ty):
                 return V(self.choose(n, "try"), "never", n.ty, 0)
-            text = self.choose(n, "unit" if value is not None and is_unit(value) and False else "try")
+            text = self.choose(n, "try")
             return V(text, "temp", value, 0, bare=True, loose=True)
         if k == "block":
             return V(braces(self.lines(n, "try")), "temp", value, 0, bare=True, loose=True)
@@ -2101,7 +2097,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             lines, v = self.apply(n.f, [self.ex(a) for a in n.args], "try")
             return V(braces(lines + [self.raised(v)], 0), "temp", value, 0, bare=True, loose=True) if lines else v
         if k == "method":
-            got = self.try_method(n, value, error)
+            got = self.try_method(n, value)
             if got is not None:
                 return got
         if k == "unary" and n.op == "*" or k == "ref":
@@ -2329,7 +2325,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             if item.k == "impldef":
                 self.impl(mod, item, out, skip)
             else:
-                self.piece(mod, item, None, out, skip)
+                self.piece(item, None, out, skip)
         return out
 
     def impl(self, mod, imp, out, skip):
@@ -2365,7 +2361,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             return
         for item in imp.items:
             if item.k in ("fn", "constdef"):
-                self.piece(mod, item, imp, out, skip)
+                self.piece(item, imp, out, skip)
 
     def told(self, fn, changed):
         """What a hand-written function changes, although Rattle only lends it."""
@@ -2373,7 +2369,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         given += [(p.name if p.k == "pbind" else None, t) for (p, _), t in zip([(plain(p), a) for p, a in fn.params], fn.param_tys)]
         self.changes |= {(fn, i) for i, (name, t) in enumerate(given) if name in changed and self.conv(t) != "mut "}
 
-    def piece(self, mod, item, imp, out, skip):
+    def piece(self, item, imp, out, skip):
         name = getattr(item, "name", None) or item.k
         if imp is not None:
             try:
@@ -2442,7 +2438,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         text = brief(self.owned(v))
         return f"const {word(name) if '.' not in name else name}: {t} = {text}"
 
-    def derived(self, item, d):
+    def derived(self, d):
         out = []
         for ours, theirs in (("Copy", "Copy"), ("PartialEq", "Eq"), ("Default", "Default")):
             if self.derives(d, ours):
@@ -2455,7 +2451,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
 
     def struct(self, item):
         d = Def("struct", item.name, None, item)
-        d.mod = self.mod_of(item)
+        d.mod = self.current
         sc = Scope(d.mod, {g[0]: Ty("param", [], g[0]) for g in item.gen})
         gen = self.generic_names(item)
         rows = []
@@ -2465,7 +2461,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             notes(f, rows)
             n = self.tuple_field(f.name) if item.tuple else word(f.name)
             rows.append(f"{n}: {self.ty(self.w.ty(f.ty, sc))},")
-        head = f"{self.derived(item, d)}struct {word(item.name)}{gen} "
+        head = f"{self.derived(d)}struct {word(item.name)}{gen} "
         if not rows:
             return head + "{}"
         one = head.split("\n")[-1] + "{ " + " ".join(rows)[:-1] + " }"
@@ -2479,12 +2475,9 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             raise Stuck(item, "a number as generic parameter")
         return "<" + ", ".join(names) + ">" if names else ""
 
-    def mod_of(self, item):
-        return self.current
-
     def enum(self, item):
         d = Def("enum", item.name, None, item)
-        d.mod = self.mod_of(item)
+        d.mod = self.current
         sc = Scope(d.mod, {g[0]: Ty("param", [], g[0]) for g in item.gen})
         rows = []
         for v in item.variants:
@@ -2495,7 +2488,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             elif v.fields is not None:
                 n += " { " + ", ".join(f"{word(f.name)}: {self.ty(self.w.ty(f.ty, sc))}" for f in v.fields) + " }"
             rows.append(n + ",")
-        head = f"{self.derived(item, d)}enum {word(item.name)}{self.generic_names(item)} "
+        head = f"{self.derived(d)}enum {word(item.name)}{self.generic_names(item)} "
         after = ""
         for v in item.variants:
             if "default" in (getattr(v, "attrs", None) or []):
