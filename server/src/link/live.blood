@@ -115,13 +115,35 @@ fn arguments(words: [Vec<u8>]) -> Vec<redis.Arg> { [redis.Arg.Bytes(word.clone()
 
 /// A new connection that has signed in.
 fn open(config: redis.Config, end: u64) -> redis.Client needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls } fails { Trouble } {
+    let addresses = realm.names.addresses(config.host, end) ?? fail .Late
+    let problem: Trouble = .Nobody
+    for i in 0..addresses.len() {
+        // One that is silent leaves the others their share of the time.
+        let now = std.sys.Clock.now()
+        let until = now + end.saturating_sub(now) / (addresses.len() - i)
+        match move enter(config, addresses[i], until) {
+            .Ok(client) => return move client
+            .Err(why) => {
+                // Whoever refuses the password speaks for all addresses.
+                if why is .Password(_) { fail why.clone() }
+                problem = why.clone()
+            }
+        }
+    }
+    fail problem
+}
+
+fn enter(config: redis.Config, address: str, end: u64) -> Result<redis.Client, Trouble> needs { Wire, realm.https.Trust, tls.Tls } {
     let left = end.saturating_sub(std.sys.Clock.now()) / MILLI
-    if left == 0 { fail .Late }
+    if left == 0 { return .Err(.Late) }
     let config = config.clone()
     config.connect_timeout_ms = left
     let roots = realm.https.authorities(!(config.tls is .Disable))
-    provide { realm.names.Known(end) } {
-        redis.Client.connect_with_roots(config, move roots) catch { error => fail trouble(error, true, std.sys.Clock.now() >= end) }
+    provide { realm.sql.Until(end), realm.names.One(address.clone()) } {
+        match move try redis.Client.connect_with_roots(config, move roots) {
+            .Ok(client) => Result<redis.Client, Trouble>.Ok(move client)
+            .Err(error) => .Err(trouble(error, true, std.sys.Clock.now() >= end))
+        }
     }
 }
 

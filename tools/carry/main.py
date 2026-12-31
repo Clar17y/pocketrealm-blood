@@ -314,6 +314,8 @@ def write_tests(a, writer, rules, theirs, mods, strange, stuck):
         there = [x.strip() for row in PLACE.findall(text) for x in row.split(",")]
         lost |= {x if x.startswith(ROOT + ".") else f"{space}.{x}": "written in another way" for x in there}
     calls = {name: writer.calls.get(f, ()) for name, f in writer.names.items()}
+    # The list tells better why something is missing.
+    theirs = {space: re.sub(r"^// BY HAND: .*\n+", "", text, flags=re.M) for space, text in theirs.items()}
     files, out = Choice(theirs, every, rules, list(hand_files(SERVER)), calls, lost).files()
     put_down(os.path.abspath(a.out), files, a.names, "_tests.blood")
     print(f"wrote {len(files)} files with {len(every) - len(out)} of {len(every)} tests")

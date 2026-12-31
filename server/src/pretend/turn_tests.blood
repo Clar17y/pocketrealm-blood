@@ -1,0 +1,81 @@
+/// Which server plays the round of a boss. The cases are those of `realm/online/parts/rounds/src/turn.rt`.
+namespace realm.parts.rounds.turn
+
+layer Here = { realm.pretend.Diary.Live, realm.pretend.Keys.Live, realm.pretend.Store, Refused.Live }
+
+fn at(millis: u64) -> realm.carry.Instant { realm.carry.Instant { ns: 5_000_000_000 + millis * 1_000_000 } }
+
+// In place of Rattle's realm.parts.rounds.turn.tests.one_server_plays_and_the_other_looks_again_a_second_later.
+test "one server plays and the other looks again a second later" {
+    let (redis, ours, theirs) = (realm.link.Store {}, Turn.default(), Turn.default())
+    provide { Here } {
+        assert ours.take(redis, "one", at(0)) && !theirs.take(redis, "one", at(0))
+        let set = "SET boss_resolve:one token"
+        assert realm.pretend.told() == "$set-1 EX 30 NX, $set-2 EX 30 NX"
+        // Pages and other ticks within this second do not ask again.
+        for millis in [1u64, 500, 899] { assert !theirs.take(redis, "one", at(millis)) }
+        assert realm.pretend.told() == ""
+        assert !theirs.take(redis, "one", at(1_000))
+        ours.give_back(redis, true)
+        assert theirs.take(redis, "one", at(2_000))
+        assert realm.pretend.told() == "$set-3 EX 30 NX, release boss_resolve:one token-1, $set-4 EX 30 NX"
+    }
+}
+
+// In place of Rattle's realm.parts.rounds.turn.tests.a_lock_that_ran_out_belongs_to_the_next.
+test "a lock that ran out belongs to the next" {
+    let (redis, slow, next) = (realm.link.Store {}, Turn.default(), Turn.default())
+    provide { Here } {
+        assert slow.take(redis, "two", at(0))
+        realm.pretend.Keys.remove("boss_resolve:two")
+        assert next.take(redis, "two", at(0))
+        slow.give_back(redis, true)
+        assert realm.pretend.Keys.get("boss_resolve:two") == .Some("token-2")
+    }
+}
+
+// In place of Rattle's realm.parts.rounds.turn.tests.an_unknown_end_keeps_the_lock.
+test "an unknown end keeps the lock" {
+    let (redis, turn) = (realm.link.Store {}, Turn.default())
+    provide { Here } {
+        assert turn.take(redis, "three", at(0))
+        let _ = realm.pretend.told()
+        turn.give_back(redis, false)
+        // Nothing is left to give back later.
+        turn.give_back(redis, true)
+        assert realm.pretend.told() == ""
+        assert realm.pretend.Keys.get("boss_resolve:three").is_some()
+    }
+}
+
+// In place of Rattle's realm.parts.rounds.turn.tests.an_unanswered_check_keeps_new_fighters_out_near_the_deadline.
+test "an unanswered check keeps new fighters out near the deadline" {
+    let (redis, turn) = (realm.link.Store {}, Turn.default())
+    provide { Here } {
+        realm.pretend.Keys.answers(0)
+        for millis in [0u64, 1, 899] { assert !turn.take(redis, "four", at(millis)) }
+        turn.give_back(redis, true)
+        assert realm.pretend.told() == "SET boss_resolve:four token-1 EX 30 NX"
+        turn.look(redis, "four")
+        for next in [Option<i64>.None, .Some(999), .Some(1_000), .Some(2_000), .Some(61_000)] {
+            assert turn.elsewhere(next, 1_000)
+        }
+        assert !turn.elsewhere(.Some(61_001), 1_000)
+    }
+}
+
+// In place of Rattle's realm.parts.rounds.turn.tests.nobody_joins_a_round_that_is_being_fought.
+test "nobody joins a round that is being fought" {
+    let (redis, turn) = (realm.link.Store {}, Turn.default())
+    provide { Here } {
+        turn.look(redis, "five")
+        assert !turn.elsewhere(.Some(1_000), 1_000)
+        realm.pretend.Keys.put("boss_resolve:five", "original")
+        turn.look(redis, "five")
+        // Due, due for the clock of the other server, and between two deadlines.
+        for next in [Option<i64>.Some(1_000), .Some(1_900), .None] { assert turn.elsewhere(next, 1_000) }
+        // The next round is five minutes away.
+        assert !turn.elsewhere(.Some(301_000), 1_000)
+        assert realm.pretend.told() == "EXISTS boss_resolve:five, EXISTS boss_resolve:five"
+    }
+}

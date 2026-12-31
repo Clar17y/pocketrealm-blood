@@ -28,6 +28,7 @@ fn arriving(bytes: [u8], limit: u64, step: u64) -> Option<Answer> {
     if reading.is_over() { .Some(reading.answer()) } else { .None }
 }
 
+// In place of Rattle's realm.https.tests.informational.
 test "short answers before the real one" {
     for (count, status) in [(1u64, 201u16), (1, 410), (4, 201), (5, 410)] {
         let raw = "${std.text.repeat(HINT, count)}HTTP/1.1 $status Final\r\nContent-Length: 2\r\n\r\nok"
@@ -41,6 +42,7 @@ test "short answers before the real one" {
     assert response(HINT, LARGEST).is_none()
 }
 
+// In place of Rattle's realm.https.tests.framing.
 test "where an answer ends" {
     let .Some(reply) = response("HTTP/1.1 401 Bad\r\nContent-Length: 0\r\n\r\n", LARGEST) else { assert false }
     assert reply.status == 401
@@ -52,6 +54,7 @@ test "where an answer ends" {
     assert response("HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n${std.text.repeat("x", 65536)}", LARGEST).is_none()
 }
 
+// In place of Rattle's realm.https.tests.page_and_truncation.
 test "long, broken and cut answers" {
     let page = "HTTP/1.1 200 OK\r\nContent-Length: 90000\r\n\r\n${std.text.repeat("x", 90000)}"
     let .Some(reply) = response(page, 1048576) else { assert false }
@@ -82,6 +85,7 @@ test "long, broken and cut answers" {
 
 fn address(text: str) -> std.sys.IpAddr { std.sys.IpAddr.parse(text) ?? { assert false } }
 
+// In place of Rattle's realm.https.tests.reach_after_resolution.
 test "only public places" {
     for host in [
         "0.0.0.0", "127.0.0.1", "10.1.1.1", "172.31.255.255", "192.168.1.1", "169.254.1.1", "100.64.1.1", "192.0.2.1", "198.18.0.1",
@@ -94,6 +98,7 @@ test "only public places" {
     assert !fits(.Public, [address("1.1.1.1"), address("::1")])
 }
 
+// In place of Rattle's realm.https.tests.pending_lookup.
 test "a host and what the server asks it" {
     let .Some((host, path)) = Host.foreign("https://push.example?route=a/b", .Public) else { assert false }
     assert host.authority == "push.example" && host.host == "push.example" && host.port == 443

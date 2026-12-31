@@ -1,0 +1,26 @@
+/// The case of the Rattle server for letters that nobody sends any more (`realm/online/mail/src/sender.rt`).
+namespace realm.post
+
+// In place of Rattle's realm.mail.sender.tests.stopped_mailbox_counts_and_discards_a_letter.
+test "after the stop a letter is only counted" {
+    provide { realm.pretend.Diary.Live, realm.pretend.Voice, realm.works.Log.Live, std.sys.Stdio.Null, Post.Live } {
+        let letter = realm.online.mail.pure.Letter.new([0; 16], .Verify, "fixture", "", "")
+        assert Post.unfinished() == 0
+        Post.stop()
+        Post.letter(letter.clone())
+        assert Post.unfinished() == 1
+        assert !Post.rest(10)
+        // The log has one line for all of them at the end, so there is none here.
+        assert realm.pretend.told() == ""
+    }
+}
+
+test "a full mailbox has a line in the log" {
+    provide { realm.pretend.Diary.Live, realm.pretend.Voice, realm.works.Log.Live, std.sys.Stdio.Null, Post.Live } {
+        let letter = realm.online.mail.pure.Letter.new([0; 16], .Verify, "fixture", "", "")
+        for _ in 0..PLACES { Post.letter(letter.clone()) }
+        assert realm.pretend.told() == ""
+        Post.letter(letter.clone())
+        assert realm.pretend.told() == "Mail: full"
+    }
+}

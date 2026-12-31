@@ -149,6 +149,16 @@ layer Names.Direct: Names needs { std.sys.Dns } {
     fn work() {}
 }
 
+/// All addresses of a host, which may be an address itself. None if there is no answer until `end`.
+fn addresses(host: str, end: u64) -> Option<Vec<str>> needs { Names } {
+    if (try std.sys.IpAddr.parse(host)).is_ok() { .Some([host.clone()]) } else { Names.find(host, end) }
+}
+
+/// Lets a package of Blood meet only this address of a host.
+layer One(address: str): std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } { [address.clone()] }
+}
+
 /// Gives Blood's own packages the same answers, until `end`.
 layer Known(end: u64): std.sys.Dns needs { Names } {
     fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {

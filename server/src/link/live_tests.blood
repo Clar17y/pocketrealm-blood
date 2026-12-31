@@ -1,0 +1,573 @@
+/// The connections to a pretended Redis. Some cases are those of the Rattle server, in `realm/online/link/src`.
+namespace realm.link.live
+
+enum Reply {
+    /// As it goes over the wire.
+    Say(str),
+    /// The same, and then the connection ends.
+    Last(str),
+    /// The connection stays open without an answer.
+    Silence,
+}
+
+/// What Redis says to commands that begin like this, so many times. Without a rule it does what it should.
+struct Rule { begins: str, reply: Reply, times: u64 = 1 }
+
+shareable service Script {
+    fn add(move rule: Rule);
+    fn reply(line: str) -> Reply;
+}
+
+layer Script.Live: Script {
+    let rules: std.sync.Shared<std.sync.Mutex<Vec<Rule>>> = no_rules()
+
+    fn add(move rule: Rule) { rules.with_mutex({ mut all => all.push(rule.clone()) }) }
+    fn reply(line: str) -> Reply { rules.with_mutex({ mut all => answer(mut all, line) }) }
+}
+
+fn no_rules() -> std.sync.Shared<std.sync.Mutex<Vec<Rule>>> { std.sync.Shared.new_mutex([]) }
+
+fn answer(mut rules: Vec<Rule>, line: str) -> Reply {
+    for i in 0..rules.len() {
+        if rules[i].times > 0 && line.starts_with(rules[i].begins) {
+            rules[i].times -= 1
+            return rules[i].reply.clone()
+        }
+    }
+    let words = std.text.split(line, " ")
+    .Say(match words[0] {
+        "PING" => "+PONG\r\n"
+        "INFO" => bulk("# Server\r\nredis_version:7.2.4")
+        "AUTH" | "SET" => "+OK\r\n"
+        "PSUBSCRIBE" | "SUBSCRIBE" => confirmed(words)
+        _ => ":1\r\n"
+    })
+}
+
+/// The answers to `SUBSCRIBE a b`, one for each.
+fn confirmed(words: [str]) -> str {
+    let said = ""
+    for i in 1..words.len() { said.push("*3\r\n${bulk(words[0].lower())}${bulk(words[i])}:$i\r\n") }
+    said
+}
+
+fn bulk(text: str) -> str { "$$${text.len()}\r\n$text\r\n" }
+
+/// A message for whoever listens to this channel.
+fn message(channel: str, body: str) -> str { "*3\r\n$$7\r\nmessage\r\n${bulk(channel)}${bulk(body)}" }
+
+/// Serves one connection after another, until somebody cancels the task. Several can do this at once.
+fn serve(listener: std.os.Fd) needs { Script, realm.pretend.Diary, std.sys.Net } {
+    while true {
+        match move (try std.sys.Net.accept(listener)) {
+            .Ok(fd) => {
+                let _ = converse(fd)
+                std.sys.Net.close_quiet(move fd)
+            }
+            .Err(_) => return
+        }
+    }
+}
+
+fn converse(fd: std.os.Fd) -> Option<()> needs { Script, realm.pretend.Diary, std.sys.Net } {
+    while true {
+        let words: Vec<str> = []
+        for _ in 0..number(fd)? {
+            let size = number(fd)?
+            words.push(std.text.from_utf8_lossy(realm.pretend.take(fd, size)?))
+            let _ = realm.pretend.take(fd, 2)?
+        }
+        let line = std.text.join(words, " ")
+        realm.pretend.Diary.note(line)
+        match Script.reply(line) {
+            .Say(text) => realm.pretend.tell(fd, text)?
+            .Last(text) => {
+                realm.pretend.tell(fd, text)?
+                return .None
+            }
+            .Silence => ()
+        }
+    }
+    .None
+}
+
+/// The number of a line like `*3` or `$12`.
+fn number(fd: std.os.Fd) -> Option<u64> needs { std.sys.Net } {
+    let digits = ""
+    let _ = realm.pretend.take(fd, 1)?
+    loop {
+        let next = realm.pretend.take(fd, 1)?
+        if next[0] == '\r' { break }
+        digits.push(std.text.from_utf8_lossy(next))
+    }
+    let _ = realm.pretend.take(fd, 1)?
+    (try std.num.parse_u64(digits)).ok()
+}
+
+/// The clock stands still while everybody works. Only whoever waits in vain moves it.
+layer Waiting: std.sys.Poll needs { std.sys.Poll, std.sys.Clock.TestControl } {
+    fn wait(
+        mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        let count = std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+        if count == 0 && timeout_ns is .Some(time) { std.sys.Clock.Test.advance(std.time.nanos(time)) }
+        count
+    }
+    ..
+}
+
+layer NoTrust: realm.https.Trust {
+    fn roots() -> std.sync.Shared<tls.TrustStore> { std.sync.Shared.new<tls.TrustStore>(tls.TrustStore.new()) }
+    fn now() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+}
+
+layer World = {
+    Script.Live,
+    Waiting,
+    NoTrust,
+    realm.memory.Memory,
+    realm.names.Names.Direct,
+    realm.pretend.Diary.Live,
+    realm.pretend.Voice,
+    tls.Disabled,
+    std.sys.Clock.Test,
+    std.sys.Dns.Live,
+    std.sys.Net.Live,
+    std.sys.Poll.Live,
+    std.sys.Random.Live,
+    std.sys.Stdio.Null,
+}
+
+/// The way to this Redis, with the password `pw`.
+fn way(listener: std.os.Fd) -> redis.Config needs { std.sys.Net } fails { std.sys.IoError } {
+    config(realm.link.address.Address { host: "127.0.0.1", port: std.sys.Net.local_port(listener)?, secure: false, password: "pw" })
+}
+
+fn say(begins: str, text: str) needs { Script } { Script.add(Rule { begins: begins.clone(), reply: .Say(text.clone()) }) }
+
+const SECOND: u64 = 1_000_000_000
+const SOON: u64 = 500_000_000
+
+fn get(config: redis.Config, pool: std.sync.Shared<std.sync.Mutex<Pool>>, key: str) -> Result<realm.link.Answer, realm.link.Away>
+    needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls, realm.works.Log, std.sys.Stdio } {
+    try question(config, pool, realm.link.command(["GET", key.clone()]), SOON)
+}
+
+/// Lets time pass until this was said, and wakes the sending task each time. Gives everything until then. How often a
+/// connection had to show that it works depends on the moment, so that is left out.
+fn told_later(news: std.sync.Channel<()>, last: str) -> str
+    needs { realm.pretend.Diary, std.sys.Clock, std.sys.Clock.TestControl } {
+    let lines: Vec<str> = []
+    for _ in 0..2_000 {
+        lines.append_move(realm.pretend.Diary.read())
+        if lines.contains(last) { break }
+        std.sys.Clock.Test.advance(std.time.millis(100))
+        let _ = news.try_send(())
+        realm.pretend.rest(2)
+    }
+    lines.retain({ line => line != "PING" })
+    std.text.join(lines, ", ")
+}
+
+test "the version is a line of its own" {
+    assert version(b"# Server\r\nredis_version:7.2.4\r\nredis_mode:standalone\r\n") == .Some((7, 2))
+    assert version(b"redis_version:6.2\n") == .Some((6, 2))
+    for text in [
+        "", "redis_version:", "redis_version:7", "redis_version:a.b", "x_redis_version:7.2.4", "redis_version:7.-1",
+        "redis_version:99999999999.1",
+    ] { assert version(text) == .None }
+    assert version(b"redis_version:7.2\xff") == .None
+}
+
+test "a refusal shows only its code" {
+    let long = std.text.repeat("A", 33)
+    for (text, expected) in [
+        ("WRONGPASS invalid password secret", "WRONGPASS"), ("OOM", "OOM"), ("secret", "ERR"), ("", "ERR"), ("SECRET1 is wrong", "ERR"),
+        ("NOPERM\nsecret", "ERR"), (long.clone(), "ERR"),
+    ] { assert code(redis.ServerError.parse(text)) == expected }
+}
+
+test "only the older language has answers" {
+    let text = "a"
+    let list: redis.Value = .Array([.Bulk(std.bytes.of_str(text)), .Int(-1), .Null])
+    assert (try read(move list)) == .Ok(.List([.Text(std.bytes.of_str(text)), .Number(-1), .Nothing]))
+    // Half of a list is no answer.
+    let half: redis.Value = .Array([.Bulk(std.bytes.of_str(text)), .SimpleError(redis.ServerError.parse("OOM no"))])
+    assert (try read(move half)) == .Err(.Refused("OOM"))
+    assert (try read(.Bool(true))) == .Err(.Broken)
+    assert (try read(.Push([.Bulk(std.bytes.of_str("message"))]))) == .Err(.Broken)
+}
+
+fn texts(words: [str]) -> Vec<redis.Value> { [redis.Value.Bulk(std.bytes.of_str(word)) for word in words] }
+
+test "a listener hears only messages" {
+    let heard: Option<Word> = .Some(.Heard("c", std.bytes.of_str("body")))
+    assert word(texts(["message", "c", "body"])) == heard
+    assert word(texts(["pmessage", "c*", "c", "body"])) == heard
+    for order in ["subscribe", "psubscribe"] {
+        let confirmed = texts([order.clone(), "c"])
+        confirmed.push(.Int(1))
+        assert word(confirmed) == .Some(.Joined)
+    }
+    let strange: Vec<redis.Value> = [.Bulk(std.bytes.of_str("message")), .Bulk([255]), .Bulk([])]
+    assert word(strange) == .Some(.Alive)
+    let nothing: Vec<str> = []
+    assert word(texts(nothing)) == .None
+    for line in [
+        "message", "message c", "message c body more", "pmessage c body", "pmessage c* c body more", "subscribe c 1", "unsubscribe c 0",
+        "GET c body",
+    ] { assert word(texts(std.text.split(line, " "))) == .None }
+    assert word([.Int(1)]) == .None
+    assert word([.Bulk(std.bytes.of_str("message")), .Null, .Null]) == .None
+}
+
+test "questions share a connection" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World } {
+        let listener = realm.pretend.port()?
+        defer std.sys.Net.close_quiet(move listener)
+        let config = way(listener)?
+        let pool = new_pool()
+        defer end_pool(move pool)
+        scope {
+            let redis: std.tasks.Task<(), std.tasks.NoError> = fork { serve(listener) }
+            say("GET a", bulk("x"))
+            say("GET b", "$$-1\r\n")
+            assert get(config, pool, "a") == .Ok(.Text(std.bytes.of_str("x")))
+            assert get(config, pool, "b") == .Ok(.Nothing)
+            assert realm.pretend.told() == "AUTH pw, GET a, GET b"
+            // It has waited for a while, so it has to show that it still works.
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            assert get(config, pool, "c") == .Ok(.Number(1))
+            assert realm.pretend.told() == "PING, GET c"
+            // It doesn't, so the question goes to another one. Nobody hears of that.
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            Script.add(Rule { begins: "PING", reply: .Last("") })
+            assert get(config, pool, "d") == .Ok(.Number(1))
+            assert realm.pretend.told() == "PING, AUTH pw, GET d"
+            // A refusal ends the connection. Its words can hold a secret, so only the code is for the log, once a minute.
+            for _ in 0..2 {
+                say("GET e", "-OOM secret\r\n")
+                assert get(config, pool, "e") == .Err(realm.link.Away {})
+            }
+            assert realm.pretend.told() == "GET e, A command to Redis failed. It refuses with the code OOM., AUTH pw, GET e"
+            assert get(config, pool, "f") == .Ok(.Number(1))
+            assert realm.pretend.told() == "AUTH pw, GET f"
+            redis.cancel()
+        }
+    }
+}
+
+test "after a failure nobody asks for a second" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World } {
+        let listener = realm.pretend.port()?
+        defer std.sys.Net.close_quiet(move listener)
+        let config = way(listener)?
+        let pool = new_pool()
+        defer end_pool(move pool)
+        scope {
+            let redis: std.tasks.Task<(), std.tasks.NoError> = fork { serve(listener) }
+            Script.add(Rule { begins: "GET a", reply: .Last("") })
+            assert get(config, pool, "a").is_err()
+            assert realm.pretend.told() == "AUTH pw, GET a, Redis is away. The connection broke, or its host and port don't answer as Redis does."
+            assert get(config, pool, "b").is_err()
+            std.sys.Clock.Test.advance(std.time.millis(999))
+            assert get(config, pool, "c").is_err()
+            assert realm.pretend.told() == ""
+            // The next one finds it still away. That has its line in the log already.
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            say("AUTH", "-WRONGPASS secret\r\n")
+            assert get(config, pool, "d").is_err()
+            assert realm.pretend.told() == "AUTH pw"
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            assert get(config, pool, "e").is_ok()
+            assert realm.pretend.told() == "AUTH pw, GET e, Redis is back."
+            redis.cancel()
+        }
+    }
+}
+
+test "a silent Redis costs half a second" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World } {
+        let listener = realm.pretend.port()?
+        defer std.sys.Net.close_quiet(move listener)
+        let config = way(listener)?
+        let pool = new_pool()
+        defer end_pool(move pool)
+        scope {
+            let redis: std.tasks.Task<(), std.tasks.NoError> = fork { serve(listener) }
+            // Whoever has hardly any time for itself says nothing about Redis.
+            Script.add(Rule { begins: "GET a", reply: .Silence })
+            assert (try question(config, pool, realm.link.command(["GET", "a"]), 50_000_000)).is_err()
+            assert std.sys.Clock.Test.reading() == 50_000_000
+            assert get(config, pool, "b").is_ok()
+            assert realm.pretend.told() == "AUTH pw, GET a, AUTH pw, GET b"
+            Script.add(Rule { begins: "GET c", reply: .Silence })
+            assert get(config, pool, "c").is_err()
+            assert std.sys.Clock.Test.reading() == 550_000_000
+            assert realm.pretend.told() == "GET c, Redis is away. There was no answer in time."
+            redis.cancel()
+        }
+    }
+}
+
+test "an urgent message never goes out twice" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World } {
+        let listener = realm.pretend.port()?
+        defer std.sys.Net.close_quiet(move listener)
+        let config = way(listener)?
+        let pool = new_pool()
+        defer end_pool(move pool)
+        let queue = new_queue()
+        let news = new_news()
+        defer end_news(move news)
+        scope {
+            let redis: std.tasks.Task<(), std.tasks.NoError> = fork { serve(listener) }
+            publish(config, pool, queue, news, realm.link.command(["PUBLISH", "c", "1"]))
+            assert realm.pretend.told() == "AUTH pw, PUBLISH c 1"
+            // Perhaps the others have heard it.
+            Script.add(Rule { begins: "PUBLISH", reply: .Last("") })
+            publish(config, pool, queue, news, realm.link.command(["PUBLISH", "c", "2"]))
+            assert realm.pretend.told().starts_with("PUBLISH c 2, Redis is away.")
+            assert queue.with_mutex({ mut queue => (queue.lost, queue.waiting.len()) }) == (1, 0)
+            // This one had no connection, so it can wait.
+            publish(config, pool, queue, news, realm.link.command(["PUBLISH", "c", "3"]))
+            assert realm.pretend.told() == ""
+            assert queue.with_mutex({ mut queue => (queue.lost, queue.waiting.len()) }) == (1, 1)
+            redis.cancel()
+        }
+        std.sync.Shared.release_mutex<realm.link.queue.Queue>(move queue)
+    }
+}
+
+test "notices keep their order and a key counts once" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World } {
+        let listener = realm.pretend.port()?
+        defer std.sys.Net.close_quiet(move listener)
+        let config = way(listener)?
+        let pool = new_pool()
+        defer end_pool(move pool)
+        let queue = new_queue()
+        let news = new_news()
+        defer end_news(move news)
+        let heard: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        scope {
+            let redis: std.tasks.Task<(), std.tasks.NoError> = fork { serve(listener) }
+            for line in ["PUBLISH c 1", "DEL a b", "PUBLISH c 2"] { put(queue, news, realm.link.command(std.text.split(line, " "))) }
+            let sender: std.tasks.Task<(), std.tasks.NoError> = fork { send_all(config, pool, queue, news, heard, "own") }
+            assert realm.pretend.told_until("PUBLISH c 2") == "AUTH pw, PUBLISH c 1, DEL a b, PUBLISH c 2"
+            // Redis refuses to delete. No message waits for that, and the keys go out together a second later.
+            say("DEL", "-NOPERM secret\r\n")
+            put(queue, news, realm.link.command(["DEL", "a"]))
+            assert realm.pretend.told_until("A command to Redis failed. It refuses with the code NOPERM.").starts_with("DEL a, ")
+            put(queue, news, realm.link.command(["DEL", "b", "a"]))
+            put(queue, news, realm.link.command(["PUBLISH", "c", "3"]))
+            assert realm.pretend.told_until("PUBLISH c 3") == "AUTH pw, PUBLISH c 3"
+            let since = std.sys.Clock.Test.reading()
+            assert told_later(news, "DEL a b") == "DEL a b"
+            assert std.sys.Clock.Test.reading() >= since + SECOND
+            // Redis goes away in the middle. That message may have arrived, so it doesn't come again.
+            Script.add(Rule { begins: "PUBLISH c 4", reply: .Last("") })
+            put(queue, news, realm.link.command(["PUBLISH", "c", "4"]))
+            let away = "Redis is away. The connection broke, or its host and port don't answer as Redis does."
+            assert realm.pretend.told_until(away) == "PUBLISH c 4, $away"
+            for line in ["PUBLISH c 5", "DEL a", "DEL a b"] { put(queue, news, realm.link.command(std.text.split(line, " "))) }
+            let since = std.sys.Clock.Test.reading()
+            let missing = "1 live messages may be missing on the other servers."
+            assert told_later(news, "PUBLISH c 5") == "AUTH pw, DEL a b, Redis is back., $missing, PUBLISH c 5"
+            assert std.sys.Clock.Test.reading() >= since + SECOND
+            // The listening task has heard nothing for long. A message to itself shows whether the connection still works.
+            assert told_later(news, "PUBLISH own ") == "PUBLISH own "
+            assert std.sys.Clock.Test.reading() >= SILENCE
+            finish(queue, news)
+            sender.join_ok()
+            assert queue.with_mutex({ mut queue => queue.ended })
+            redis.cancel()
+        }
+        std.sync.Shared.release_mutex<realm.link.queue.Queue>(move queue)
+    }
+}
+
+test "before the server stops there is one more try" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World } {
+        let listener = realm.pretend.port()?
+        defer std.sys.Net.close_quiet(move listener)
+        let config = way(listener)?
+        let pool = new_pool()
+        defer end_pool(move pool)
+        let queue = new_queue()
+        let news = new_news()
+        defer end_news(move news)
+        let heard: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        scope {
+            let redis: std.tasks.Task<(), std.tasks.NoError> = fork { serve(listener) }
+            Script.add(Rule { begins: "DEL", reply: .Last("") })
+            put(queue, news, realm.link.command(["DEL", "a"]))
+            let sender: std.tasks.Task<(), std.tasks.NoError> = fork { send_all(config, pool, queue, news, heard, "own") }
+            let away = "Redis is away. The connection broke, or its host and port don't answer as Redis does."
+            assert realm.pretend.told_until(away) == "AUTH pw, DEL a, $away"
+            put(queue, news, realm.link.command(["PUBLISH", "c", "1"]))
+            finish(queue, news)
+            sender.join_ok()
+            // The farewell has one second. Whether that is over when Redis answers depends on the moment.
+            let told = realm.pretend.told().replace("PING, ", "").replace("Redis is back., ", "")
+            assert told == "AUTH pw, DEL a, PUBLISH c 1"
+            assert queue.with_mutex({ mut queue => queue.ended })
+            redis.cancel()
+        }
+        std.sync.Shared.release_mutex<realm.link.queue.Queue>(move queue)
+    }
+}
+
+/// The next answers for the main loop: `joined`, or the size of a message.
+fn inbox() -> Vec<str> needs { realm.app.inbox.Inbox } {
+    let found: Vec<str> = []
+    loop {
+        match move realm.app.inbox.Inbox.next_answer() {
+            .Some(.Joined) => found.push("joined")
+            .Some(.Heard(size, _)) => found.push("$size")
+            .Some(_) => found.push("?")
+            .None => break
+        }
+    }
+    found
+}
+
+test "a listener that has lost its connection begins again" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World, realm.pretend.NoBell, realm.app.inbox.Inbox.Live("one") } {
+        let listener = realm.pretend.port()?
+        defer std.sys.Net.close_quiet(move listener)
+        let config = way(listener)?
+        provide { Live(config, [7; 32]) } {
+            scope {
+                let redis: std.tasks.Task<(), std.tasks.NoError> = fork { serve(listener) }
+                let (pattern, channels) = realm.online.live.others.channels("one")
+                let all = "SUBSCRIBE ${std.text.join(channels, " ")}"
+                let chat = message(realm.online.link.wire.CHAT, "{\"channelId\":\"world\",\"message\":\"x\"}")
+                // Two messages come, and one of them before everything is confirmed. A refusal is a sign of life. Then Redis goes away.
+                Script.add(Rule { begins: "PSUBSCRIBE", reply: .Say("${confirmed(["PSUBSCRIBE", pattern.clone()])}$chat") })
+                Script.add(Rule { begins: "SUBSCRIBE", reply: .Last("${confirmed(std.text.split(all, " "))}-ERR no\r\n$chat") })
+                let ear: std.tasks.Task<(), std.tasks.NoError> = fork { listen(config, "one") }
+                let joins = "AUTH pw, PSUBSCRIBE $pattern, $all"
+                let gone = "No messages come from Redis. The connection broke, or its host and port don't answer as Redis does."
+                let back = "Messages come from Redis again."
+                assert realm.pretend.told_until(back) == "$joins, $gone, $joins, $back"
+                assert inbox() == ["joined", "1024", "1024", "joined"]
+                // The break before the new try was short.
+                assert std.sys.Clock.Test.reading() < 400_000_000
+                // The second connection says nothing for more than half a minute, so it counts as lost.
+                let since = std.sys.Clock.Test.reading()
+                let nobody = new_news()
+                let told = told_later(nobody, back)
+                end_news(move nobody)
+                assert told == "No messages come from Redis. There was no answer in time., $joins, $back"
+                assert std.sys.Clock.Test.reading() >= since + 35 * SECOND
+                realm.link.Redis.stop()
+                ear.join_ok()
+                assert realm.pretend.told() == ""
+                redis.cancel()
+            }
+        }
+    }
+}
+
+test "the start waits for a Redis that begins at the same time" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World } {
+        let listener = realm.pretend.port()?
+        defer std.sys.Net.close_quiet(move listener)
+        let config = way(listener)?
+        scope {
+            let redis: std.tasks.Task<(), std.tasks.NoError> = fork { serve(listener) }
+            Script.add(Rule { begins: "PING", reply: .Say("-LOADING wait\r\n"), times: 3 })
+            assert (try start(config)).is_ok()
+            assert realm.pretend.told() == "AUTH pw, PING, AUTH pw, PING, AUTH pw, PING, AUTH pw, PING, INFO server"
+            assert std.sys.Clock.Test.reading() == 1_500_000_000
+            // It has ten seconds.
+            Script.add(Rule { begins: "PING", reply: .Say("-LOADING wait\r\n"), times: 100 })
+            assert why(config) == "Cannot use the Redis of REDIS_URL. It refuses with the code LOADING."
+            assert std.sys.Clock.Test.reading() == 11_000_000_000
+            redis.cancel()
+        }
+    }
+}
+
+/// A name with several addresses.
+layer Addresses(all: Vec<str>): realm.names.Names {
+    fn find(name: str, end: u64) -> Option<Vec<str>> { .Some(all.clone()) }
+    fn work() {}
+}
+
+/// Whether the Redis at one of these addresses lets us in within two seconds.
+fn enters(config: redis.Config, addresses: [str]) -> Result<(), Trouble> needs { Wire, realm.https.Trust, tls.Tls } {
+    provide { Addresses(addresses.to_vec()) } {
+        match move try open(config, std.sys.Clock.now() + 2 * SECOND) {
+            .Ok(client) => {
+                client.close()
+                Result<(), Trouble>.Ok(())
+            }
+            .Err(why) => .Err(why.clone())
+        }
+    }
+}
+
+// In place of Rattle's realm.link.socket.tests.a_silent_address_leaves_time_for_the_next_one.
+test "a silent address leaves time for the next one" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World } {
+        let listener = realm.pretend.port()?
+        defer std.sys.Net.close_quiet(move listener)
+        let config = way(listener)?
+        config.host = "redis.test"
+        // It takes connections, but it never says a word.
+        let there = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0002), config.port)
+        let silent = std.sys.Net.listen(there, std.sys.ListenOptions { backlog: 64 })?
+        defer std.sys.Net.close_quiet(move silent)
+        scope {
+            let redis: std.tasks.Task<(), std.tasks.NoError> = fork { serve(listener) }
+            assert enters(config, ["127.0.0.2", "127.0.0.1"]) == .Ok(())
+            assert realm.pretend.told() == "AUTH pw" && std.sys.Clock.Test.reading() == SECOND
+            assert enters(config, ["127.0.0.2", "127.0.0.2"]) == .Err(.Late)
+            assert std.sys.Clock.Test.reading() == 3 * SECOND
+            // Nobody listens at the first one, so the next one follows at once.
+            assert enters(config, ["127.0.0.3", "127.0.0.1"]) == .Ok(())
+            assert enters(config, ["127.0.0.3"]) == .Err(.Nobody)
+            assert enters(config, []) == .Err(.Nobody)
+            // Whoever refuses the password speaks for all addresses.
+            say("AUTH", "-WRONGPASS pw\r\n")
+            assert enters(config, ["127.0.0.1", "127.0.0.2"]) == .Err(.Password("WRONGPASS"))
+            assert std.sys.Clock.Test.reading() == 3 * SECOND
+            redis.cancel()
+        }
+    }
+}
+
+/// Why the server can't start with this Redis.
+fn why(config: redis.Config) -> str needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls } {
+    ((try start(config)).err() ?? { assert false }).text
+}
+
+test "the start says what is wrong with this Redis" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World } {
+        let listener = realm.pretend.port()?
+        defer std.sys.Net.close_quiet(move listener)
+        let config = way(listener)?
+        scope {
+            let redis: std.tasks.Task<(), std.tasks.NoError> = fork { serve(listener) }
+            for (begins, said, expected) in [
+                ("AUTH", "-WRONGPASS secret\r\n", "It refuses the password with the code WRONGPASS."),
+                ("PING", "-NOAUTH secret\r\n", "It wants a password."),
+                ("PING", "+secret\r\n", "The connection broke, or its host and port don't answer as Redis does."),
+                ("INFO", bulk("redis_version:6.0.20"), "It has version 6.0. The server needs 6.2 or newer."),
+                ("INFO", bulk("secret"), "The connection broke, or its host and port don't answer as Redis does."),
+            ] {
+                say(begins, said)
+                assert why(config) == "Cannot use the Redis of REDIS_URL. $expected"
+            }
+            // None of these waits.
+            assert std.sys.Clock.Test.reading() == 0
+            redis.cancel()
+        }
+        // Nobody listens at this port of the computer.
+        config.port = 1
+        assert why(config) == "Cannot use the Redis of REDIS_URL. Nobody answers at its host and port, or nobody knows the name of the host."
+        assert std.sys.Clock.Test.reading() == 9_500_000_000
+    }
+}

@@ -68,8 +68,10 @@ its name in `tools/carry/by_hand` and in `server/src`. Then build, and run the t
 docker run --rm -v "$PWD/server:/work" blood-tools:0.0.28 bash -c 'blood test $(find src -name "*_tests.blood")'
 ```
 
-This takes about a minute. Most of these tests are Rattle's own, with the numbers that were written down there. They are
-translated like the rules, or written by hand in `rattle_tests.blood` where the translation program lacks the words.
+This takes about a minute. Most of these tests are Rattle's own, with the numbers that were written down there. Those for the
+rules are translated like the rules. Those for the parts that are written by hand are written by hand too, and stand beside
+them. If such a test has another name here, a line above it names the one of Rattle. `pretend_tests.blood` and `src/pretend`
+have a database and a Redis that only pretend, and a diary of everything that the server says to them.
 
 The large tests come from the Rattle repository too. They compare this server with the original:
 

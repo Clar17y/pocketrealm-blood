@@ -1,0 +1,302 @@
+/// One roulette table for all servers. The cases are those of `realm/online/parts/office/src/wheel.rt`.
+namespace realm.parts.office.wheel
+
+/// Everything that a visitor needs. The clock stands still, only a break moves it.
+layer World = {
+    realm.pretend.Diary.Live,
+    realm.pretend.Keys.Live,
+    realm.pretend.Store,
+    realm.names.Names.Direct,
+    realm.rows.common.write.Ids.Live,
+    Breaks,
+    Chairs.Live,
+    Drawn.Live,
+    crypto.Unaudited,
+    tls.Disabled,
+    std.sys.Clock.Test,
+    std.sys.Dns.Live,
+    std.sys.Net.Live,
+    std.sys.Poll.Live,
+    std.sys.Random.Live,
+}
+
+/// Breaks stand in the diary too.
+layer Breaks: std.sys.Clock needs { std.sys.Clock, realm.pretend.Diary } {
+    fn sleep(d: std.time.Duration) {
+        realm.pretend.Diary.note("pause ${d.ns / 1_000_000}")
+        std.sys.Clock.sleep(d)
+    }
+    ..
+}
+
+const NOW: i64 = 1_781_697_600_000
+const ROUND: str = "roulette:current_round"
+const LAST: str = "roulette:resolved_round"
+const SHOWN: str = "roulette:last_phase"
+const LOOK: str = "MGET roulette:current_round roulette:resolved_round roulette:last_phase"
+const LOCK: str = "SET roulette:lock:r 1 EX 30 NX"
+
+fn round(id: str, age: i64) -> Round { Round { id: id.clone(), started: NOW - age } }
+fn text(id: str, age: i64) -> str { round(id, age).text(.None) }
+fn bytes(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+// The database
+
+/// It takes a new round with the ID `own`.
+fn begins() -> realm.pretend.Rule {
+    let row = realm.pretend.row(realm.rows.quests.roulette_rounds.TABLE, [("id", "own"), ("started_at", "$NOW")])
+    realm.pretend.Rule { begins: "INSERT INTO public.roulette_rounds", reply: .Rows([row]), word: "insert" }
+}
+
+/// The result of the round, so many times.
+fn result(number: Option<str>, times: u64) -> realm.pretend.Rule {
+    realm.pretend.Rule { begins: "SELECT result", reply: .Rows([[number.clone()]]), times, word: "read" }
+}
+
+/// Where a visitor finds the wheel, if the database answers like this.
+fn seat(move rules: Vec<realm.pretend.Rule>) -> Result<Seat, realm.works.Failure>
+    needs {
+        realm.pretend.Diary, realm.link.Redis, realm.names.Names, realm.rows.common.write.Ids, Chairs, crypto.Crypto, tls.Tls, std.sys.Clock,
+        std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks,
+    } fails { std.sys.IoError } {
+    let listener = realm.pretend.port()?
+    defer std.sys.Net.close_quiet(move listener)
+    provide { realm.sql.Database.Live(realm.pretend.way(listener)?) } {
+        scope {
+            let database: std.tasks.Task<(), std.tasks.NoError> = fork { realm.pretend.serve(listener, rules.clone()) }
+            let tx = realm.works.Tx.new()
+            tx.end = std.sys.Clock.now() + realm.works.BUDGET
+            let found = try find(realm.link.Store {}, mut tx, NOW)
+            tx.close()
+            database.cancel()
+            match found {
+                .Ok(found) => Result<Seat, realm.works.Failure>.Ok(found.0.clone())
+                .Err(failure) => .Err(failure.clone())
+            }
+        }
+    }
+}
+
+fn is_busy(seat: Result<Seat, realm.works.Failure>) -> bool { seat == .Err(realm.works.Failure.new(.Busy, "redis", "")) }
+
+// In place of Rattle's realm.parts.office.wheel.tests.a_running_round_costs_one_question.
+test "a running round costs one question" {
+    provide { World, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // A server whose clock is a little behind sees a round that begins in the future.
+        for age in [0i64, 49_999, 50_000, 59_999, -900] {
+            realm.pretend.Keys.put(ROUND, text("r", age))
+            assert seat([])? == .Ok(.Running(round("r", age)))
+            assert realm.pretend.told() == LOOK
+        }
+    }
+}
+
+// In place of Rattle's realm.parts.office.wheel.tests.a_new_round_is_saved_before_others_hear_of_it.
+test "a new round is saved before others hear of it" {
+    provide { World, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert seat([begins()])? == .Ok(.Running(round("own", 0)))
+        assert realm.pretend.told() == "$LOOK, insert, SET $ROUND ${text("own", 0)} EX 70 NX"
+    }
+}
+
+// In place of Rattle's realm.parts.office.wheel.tests.of_two_openers_the_slower_one_takes_its_row_back.
+test "of two openers the slower one takes its row back" {
+    provide { World, std.tasks.Tasks = std.tasks.PoolTasks } {
+        realm.pretend.Keys.before(ROUND, ROUND, text("r", 1))
+        assert seat([begins()])? == .Ok(.Running(round("r", 1)))
+        assert realm.pretend.told() == "$LOOK, insert, SET $ROUND ${text("own", 0)} EX 70 NX, DELETE FROM roulette_rounds WHERE, $LOOK"
+        assert realm.pretend.Keys.get(ROUND) == .Some(text("r", 1))
+    }
+}
+
+// In place of Rattle's realm.parts.office.wheel.tests.the_last_result_stays_for_its_time.
+test "the last result stays for its time" {
+    provide { World, std.tasks.Tasks = std.tasks.PoolTasks } {
+        realm.pretend.Keys.put(LAST, round("r", 61_000).text(.Some(0)))
+        assert seat([])? == .Ok(.Over(round("r", 61_000), 0))
+        // A running round counts more than a result.
+        realm.pretend.Keys.put(ROUND, text("next", 5))
+        assert seat([])? == .Ok(.Running(round("next", 5)))
+    }
+}
+
+/// How long a visitor has waited, and with how many steps.
+fn waited() -> (i64, u64) needs { realm.pretend.Diary } {
+    let steps = realm.pretend.Diary.read()
+    let sum = 0i64
+    for step in steps {
+        if (try step.strip_prefix("pause ")) is .Ok(millis) { sum += std.num.parse_i64(millis) ?? 0 }
+    }
+    (sum, steps.len())
+}
+
+// In place of Rattle's realm.parts.office.wheel.tests.one_lock_for_each_draw.
+test "one lock for each draw" {
+    provide { World, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let due = round("r", 60_000)
+        realm.pretend.Keys.put(ROUND, due.text(.None))
+        assert seat([])? == .Ok(.Ours(due.clone(), bytes(due.text(.None))))
+        assert realm.pretend.told() == "$LOOK, $LOCK"
+        // The second one comes too late and waits for the row.
+        assert seat([result(.None, 2), result(.Some("36"), 1)])? == .Ok(.Over(due.clone(), 36))
+        assert realm.pretend.told() == "$LOOK, $LOCK, read, pause 50, read, pause 100, read"
+        assert seat([result(.None, 100)])? == .Ok(.Taken)
+        assert waited() == (3_000, 21)
+        // Two wait for a server that is gone. Everybody else gives the worker back soon, and a chair is free again afterwards.
+        assert Chairs.take() && Chairs.take() && !Chairs.take()
+        assert seat([result(.None, 100)])? == .Ok(.Taken)
+        assert waited().0 == 300
+        for _ in 0..2 { Chairs.leave() }
+        for _ in 0..3 {
+            assert seat([result(.None, 100)])? == .Ok(.Taken)
+            assert waited().0 == 3_000
+        }
+        assert realm.pretend.Keys.get("roulette:lock:r") == .Some("1")
+    }
+}
+
+// In place of Rattle's realm.parts.office.wheel.tests.without_redis_nothing_begins.
+test "without Redis nothing begins" {
+    provide { World, std.tasks.Tasks = std.tasks.PoolTasks } {
+        realm.pretend.Keys.answers(0)
+        assert is_busy(seat([begins()])?)
+        assert realm.pretend.told() == LOOK
+        // It goes away after the row is saved. Perhaps it names the row, so nobody deletes it.
+        realm.pretend.Keys.answers(1)
+        assert is_busy(seat([begins()])?)
+        assert realm.pretend.told() == "$LOOK, insert, SET $ROUND ${text("own", 0)} EX 70 NX"
+        // Without an answer about the lock nobody draws.
+        realm.pretend.Keys.put(ROUND, text("r", 60_000))
+        realm.pretend.Keys.answers(1)
+        assert is_busy(seat([begins()])?)
+        assert realm.pretend.told() == "$LOOK, $LOCK"
+    }
+}
+
+// In place of Rattle's realm.parts.office.wheel.tests.a_text_that_names_no_round_makes_room.
+test "a text that names no round makes room" {
+    provide { World, std.tasks.Tasks = std.tasks.PoolTasks } {
+        realm.pretend.Keys.put(ROUND, "{}")
+        realm.pretend.Keys.put(LAST, "[]")
+        assert seat([begins()])? == .Ok(.Running(round("own", 0)))
+        assert realm.pretend.Diary.read()[1] == "clear $ROUND {}"
+        assert realm.pretend.Keys.get(ROUND) == .Some(text("own", 0))
+    }
+}
+
+// The end of a draw
+
+/// A draw of the round `r`, whose transaction has this number.
+fn drawn(table: Option<str>, number: Option<i32>) -> Draw needs { Drawn, realm.pretend.Keys } {
+    let last = realm.pretend.Keys.get(SHOWN).map({ move phase => bytes(phase) })
+    let table = table.clone()
+    let draw = Draw.new(round("r", 60_000), table.map({ move text => bytes(text) }), last)
+    if number is .Some(number) { Drawn.note("r", number) }
+    draw
+}
+
+// In place of Rattle's realm.parts.office.wheel.tests.a_result_is_shown_after_it_is_saved.
+test "a result is shown after it is saved" {
+    let (redis, table) = (realm.link.Store {}, text("r", 60_000))
+    provide { World } {
+        realm.pretend.Keys.put(ROUND, table)
+        realm.pretend.Keys.put(SHOWN, "spinning")
+        let draw = drawn(.Some(table.clone()), .Some(5))
+        assert draw.news && draw.public()
+        draw.finish(redis, true)
+        let shown = round("r", 60_000).text(.Some(5))
+        assert realm.pretend.told() == "show $ROUND $LAST $SHOWN $table $shown"
+        assert realm.pretend.Keys.get(ROUND).is_none()
+        assert realm.pretend.Keys.get(LAST) == .Some(shown.clone())
+        assert realm.pretend.Keys.get(SHOWN) == .Some("result")
+    }
+}
+
+// In place of Rattle's realm.parts.office.wheel.tests.a_newer_round_keeps_the_table.
+test "a newer round keeps the table" {
+    let (redis, next) = (realm.link.Store {}, text("next", 0))
+    provide { World } {
+        realm.pretend.Keys.put(ROUND, next)
+        realm.pretend.Keys.put(SHOWN, "betting")
+        drawn(.Some(text("r", 60_000)), .Some(5)).finish(redis, true)
+        assert realm.pretend.Keys.get(ROUND) == .Some(next.clone())
+        assert realm.pretend.Keys.get(LAST).is_none()
+        assert realm.pretend.Keys.get(SHOWN) == .Some("betting")
+        // Redis never named the second round, so there is nothing to change.
+        let _ = realm.pretend.told()
+        drawn(.None, .Some(5)).finish(redis, true)
+        assert realm.pretend.told() == ""
+    }
+}
+
+// In place of Rattle's realm.parts.office.wheel.tests.without_a_certain_end_the_lock_stays.
+test "without a certain end the lock stays" {
+    let (redis, table) = (realm.link.Store {}, text("r", 60_000))
+    provide { World } {
+        realm.pretend.Keys.put(ROUND, table)
+        realm.pretend.Keys.put("roulette:lock:r", "1")
+        // Nobody knows whether it is saved.
+        drawn(.Some(table.clone()), .Some(5)).finish(redis, false)
+        // It is certainly not saved.
+        drawn(.Some(table.clone()), .None).finish(redis, true)
+        assert realm.pretend.told() == ""
+        assert realm.pretend.Keys.get(ROUND) == .Some(table.clone())
+        assert realm.pretend.Keys.get("roulette:lock:r") == .Some("1")
+    }
+}
+
+fn message(event: str) -> realm.works.Live { realm.works.Live { to: .Room("r"), event: event.clone(), json: "" } }
+
+// In place of Rattle's realm.parts.office.wheel.tests.nobody_hears_the_number_of_a_forgotten_round.
+test "nobody hears the number of a forgotten round" {
+    provide { World } {
+        let live = [message("casino:result"), message("achievement:unlocked")]
+        let lines: Vec<realm.works.Live> = [live[0].clone(), live[1].clone()]
+        news(drawn(.None, .Some(5)), 5, mut lines)
+        assert lines.len() == 1 && lines[0] == live[1]
+        let lines: Vec<realm.works.Live> = [live[0].clone()]
+        news(drawn(.Some("text"), .Some(5)), 5, mut lines)
+        assert lines.len() == 2 && lines[0] == live[0] && lines[1].event == "casino:phase"
+        assert lines[1].json == "{\"phase\":\"result\",\"roundId\":\"r\",\"timeRemainingMs\":0,\"result\":5}"
+    }
+}
+
+// Phases and the clock
+
+// In place of Rattle's realm.parts.office.wheel.tests.a_phase_is_announced_by_whoever_changes_it.
+test "a phase is announced by whoever changes it" {
+    let (redis, r) = (realm.link.Store {}, round("r", 0))
+    provide { World } {
+        realm.pretend.Keys.put(ROUND, r.text(.None))
+        assert change_phase(redis, r, .None, .None, "betting")
+        assert !change_phase(redis, r, .None, .Some(bytes("betting")), "betting")
+        assert realm.pretend.Diary.read().len() == 1
+        // Another server was faster since this one looked.
+        assert !change_phase(redis, round("old", 0), .None, .Some(bytes("betting")), "spinning")
+        assert change_phase(redis, r, .None, .Some(bytes("betting")), "spinning")
+        assert !change_phase(redis, r, .None, .Some(bytes("betting")), "spinning")
+        assert !change_phase(redis, r, .None, .None, "betting")
+        assert realm.pretend.Keys.get(SHOWN) == .Some("spinning")
+        realm.pretend.Keys.answers(0)
+        assert !change_phase(redis, r, .Some(0), .Some(bytes("spinning")), "result")
+    }
+}
+
+// In place of Rattle's realm.parts.office.wheel.tests.the_clock_asks_redis_only_for_a_waiting_round.
+test "the clock asks Redis only for a waiting round" {
+    let redis = realm.link.Store {}
+    provide { World } {
+        realm.pretend.Keys.put(ROUND, text("r", 59_990))
+        realm.pretend.Keys.put("roulette:lock:old", "1")
+        assert pick(redis, [], NOW)?.is_none()
+        assert realm.pretend.told() == ""
+        // Redis names a later start than the row. An older round waits behind somebody's lock.
+        assert pick(redis, [round("old", 90_000), round("r", 60_005)], NOW)?.is_none()
+        assert realm.pretend.told() == "$LOOK, SET roulette:lock:old 1 EX 30 NX"
+        let draw = pick(redis, [round("old", 90_000), round("r", 60_005)], NOW + 10)? ?? { assert false }
+        assert draw.round == round("r", 59_990) && draw.public() && draw.news
+        // The table has moved on, and the bets of the old round are still paid.
+        let draw = pick(redis, [round("lost", 61_000)], NOW)? ?? { assert false }
+        assert draw.round == round("lost", 61_000) && !draw.public() && !draw.news
+    }
+}

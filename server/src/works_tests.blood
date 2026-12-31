@@ -1,0 +1,351 @@
+/// What an action says to the database and to Redis, in one list and in its order. The cases are those of the Rattle
+/// server, `realm/online/works/src/act/tests.rt`.
+namespace realm.works
+
+/// Everything that a transaction needs. The clock stands still, only a break moves it.
+layer World = {
+    realm.pretend.Diary.Live,
+    realm.pretend.Voice,
+    realm.memory.Memory,
+    realm.names.Names.Direct,
+    realm.post.Post.Live,
+    crypto.Unaudited,
+    tls.Disabled,
+    std.sys.Clock.Test,
+    std.sys.Dns.Live,
+    std.sys.Net.Live,
+    std.sys.Poll.Live,
+    std.sys.Random.Live,
+    std.sys.Stdio.Null,
+}
+
+/// What an action meets.
+struct Scene {
+    rules: Vec<realm.pretend.Rule>,
+    /// Redis is away, or somebody else has its locks.
+    away: bool = false,
+    taken: bool = false,
+    /// How much of its time the action has already used.
+    since: u64 = 0,
+}
+
+/// Does an action. Gives what everybody was told and how it ended.
+fn play(move act: realm.acts.Act, move scene: Scene) -> (str, Result<u16, Why>)
+    needs {
+        realm.pretend.Diary, realm.memory.Memory, realm.names.Names, realm.post.Post, realm.push.Push, crypto.Crypto, tls.Tls, std.sys.Clock,
+        std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks,
+    } fails { std.sys.IoError } {
+    let listener = realm.pretend.port()?
+    defer std.sys.Net.close_quiet(move listener)
+    let Scene { rules, away, taken, since } = move scene
+    let end: Result<u16, Why> = provide { realm.sql.Database.Live(realm.pretend.way(listener)?), realm.pretend.Redis(away, taken) } {
+        scope {
+            let database: std.tasks.Task<(), std.tasks.NoError> = fork { realm.pretend.serve(listener, rules.clone()) }
+            let tx = Tx.new()
+            let done = try perform(mut act, mut tx, std.sys.Clock.now() - since)
+            tx.close()
+            database.cancel()
+            match done {
+                .Ok(done) => Result<u16, Why>.Ok(done.status)
+                .Err(failure) => .Err(failure.why)
+            }
+        }
+    }
+    (realm.pretend.told(), end)
+}
+
+// Actions
+
+/// `me` doesn't want notes on this device any more. That is one statement.
+fn unsubscribe() -> realm.acts.Act {
+    .EntryRequest(realm.parts.entry.Request {
+        mail: .None, path: "/api/v1/notifications/unsubscribe", input: .Unsubscribe { endpoint: "device" }, id: "r", seed: 7,
+        key: [], ttl: realm.parts.entry.identity.Lifetimes { access: 0, refresh: 0 }, account: "", players: ["me"],
+        previous: .None, valid: true, replacement: .None, counted: false,
+    })
+}
+
+/// `me` leads the guild `hall`.
+fn hall(move action: realm.parts.hall.Action) -> realm.acts.Act {
+    .Hall(realm.parts.hall.Hall { player: "me", players: ["me"], request: "r", seed: 7, action: move action })
+}
+
+fn rounds(player: str, move action: realm.parts.rounds.Action) -> realm.acts.Act {
+    .Rounds(realm.parts.rounds.Rounds {
+        player: player.clone(), request: "r", seed: 7, action: move action, saved: false,
+        turn: realm.parts.rounds.turn.Turn.default(), rest: realm.parts.rounds.rest.Rest.default(),
+    })
+}
+
+/// The clock plays the next round of this boss. Only the one who gets its lock does.
+fn round(boss: str) -> realm.acts.Act { rounds("", .BossClock(boss.clone())) }
+
+// What the database says
+
+fn rule(begins: str, move reply: realm.pretend.Reply) -> realm.pretend.Rule {
+    realm.pretend.Rule { begins: begins.clone(), reply: move reply }
+}
+
+fn once(begins: str, move reply: realm.pretend.Reply) -> realm.pretend.Rule {
+    realm.pretend.Rule { begins: begins.clone(), reply: move reply, times: 1 }
+}
+
+/// A statement with a name for the diary.
+fn named(word: str, begins: str, move reply: realm.pretend.Reply) -> realm.pretend.Rule {
+    realm.pretend.Rule { begins: begins.clone(), reply: move reply, word: word.clone() }
+}
+
+/// With these first, everything goes well.
+fn with(move rules: Vec<realm.pretend.Rule>) -> Scene {
+    rules.push(rule(HOLD, realm.pretend.one("receipt")))
+    // The boss is there to be locked, but its round is over.
+    rules.push(rule("SELECT id FROM boss_encounters", realm.pretend.one("b")))
+    Scene { rules: move rules }
+}
+
+const DELETE: str = "DELETE FROM push_subscriptions WHERE"
+/// Everything about `me` that the others must read again.
+const MINE: str = "equipment:stats:me guild:member:me guild:modifiers:me player:zone:me"
+const TAKE: str = "SET boss_resolve:b token EX 30 NX"
+const PLAY: str = "BEGIN, SELECT id FROM boss_encounters, SELECT DISTINCT player_id FROM, hold, boss, COMMIT"
+
+fn boss() -> realm.pretend.Rule { named("boss", realm.rows.events.boss_encounters.TABLE.select(), .Rows([])) }
+
+fn member(move reply: realm.pretend.Reply) -> realm.pretend.Rule {
+    named("member", realm.rows.guilds.guild_members.TABLE.select(), move reply)
+}
+
+fn runs() -> realm.pretend.Rule { named("runs", realm.parts.hall.core.OPEN_RUNS, .Rows([])) }
+
+test "others forget after the COMMIT and before the answer" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World, realm.push.Push.Live(.None) } {
+        let (said, end) = play(unsubscribe(), with([]))?
+        assert said == "BEGIN, hold, $DELETE, COMMIT, DEL $MINE"
+        assert end == .Ok(200)
+        // The whole guild, read while it is locked and before anybody can leave it. Then the owner of the server hears.
+        let members = realm.rows.guilds.guild_members.TABLE
+        let guilds = realm.rows.guilds.guilds.TABLE
+        let me = realm.pretend.row(members, [("guild_id", "hall"), ("player_id", "me"), ("role", "leader")])
+        let (said, end) = play(hall(.Disband("hall")), with([
+            rule(MEMBERS, .Rows([[.Some("lead")], [.Some("me")], [.Some("lead")]])),
+            member(.Rows([move me])),
+            named("guild", guilds.select(), .Rows([realm.pretend.row(guilds, [("id", "hall")])])),
+            runs(),
+            named("deed", "DELETE FROM public.guilds", .Done("DELETE 1")),
+        ]))?
+        let lead = "equipment:stats:lead guild:member:lead guild:modifiers:lead player:zone:lead"
+        assert said == "BEGIN, runs, hold, SELECT guild_id FROM guild_members, guilds, members, member, guild, runs, deed, COMMIT, DEL $lead $MINE, Guild disbanded guild=hall leader=me"
+        assert end == .Ok(200)
+        // Nobody is touched, so nobody has to forget anything.
+        let (said, end) = play(round("b"), with([boss()]))?
+        assert said == "$TAKE, $PLAY, EVAL"
+        assert end == .Ok(204)
+    }
+}
+
+test "others forget only what is saved" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World, realm.push.Push.Live(.None) } {
+        let (said, end) = play(hall(.Disband("hall")), with([member(.Rows([])), runs()]))?
+        assert said == "BEGIN, runs, hold, SELECT guild_id FROM guild_members, guilds, members, member, ROLLBACK"
+        assert end == .Ok(400)
+    }
+}
+
+test "without Redis the answer goes out and the order waits" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World, realm.push.Push.Live(.None) } {
+        let (said, end) = play(unsubscribe(), Scene { away: true, ..with([]) })?
+        assert said == "BEGIN, hold, $DELETE, COMMIT, DEL $MINE, later DEL $MINE"
+        assert end == .Ok(200)
+    }
+}
+
+test "a lost answer is cleared up first" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World, realm.push.Push.Live(.None) } {
+        // The receipt is there if the COMMIT was saved, and then nothing can be inserted.
+        let (said, end) = play(unsubscribe(), with([once(realm.sql.COMMIT, .Cut)]))?
+        assert said == "BEGIN, hold, $DELETE, COMMIT, BEGIN, receipt?, ROLLBACK, DEL $MINE"
+        assert end == .Ok(200)
+        let (said, end) = play(unsubscribe(), with([once(realm.sql.COMMIT, .Cut), rule(FIND, realm.pretend.one("free"))]))?
+        let again = "BEGIN, hold, $DELETE, COMMIT"
+        assert said == "$again, BEGIN, receipt?, ROLLBACK, $again, DEL $MINE"
+        assert end == .Ok(200)
+        // A question without an answer is asked again.
+        let (said, end) = play(
+            unsubscribe(), with([once(realm.sql.COMMIT, .Cut), once(FIND, .Cut), once(FIND, .Refused("55P03"))]),
+        )?
+        assert said == "$again, BEGIN, receipt?, BEGIN, receipt?, ROLLBACK, BEGIN, receipt?, ROLLBACK, DEL $MINE"
+        assert end == .Ok(200)
+        assert std.sys.Clock.Test.reading() == 60_000_000
+    }
+}
+
+test "the lock is around all tries" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World, realm.push.Push.Live(.None) } {
+        let (said, end) = play(round("b"), with([once(realm.sql.COMMIT, .Refused("40001")), boss()]))?
+        assert said == "$TAKE, $PLAY, $PLAY, EVAL"
+        assert end == .Ok(204)
+        // Whoever doesn't get it asks the database nothing.
+        let (said, end) = play(round("c"), Scene { taken: true, ..with([]) })?
+        assert said == TAKE.replace(":b", ":c") && end == .Ok(204)
+        let (said, end) = play(round("d"), Scene { away: true, ..with([]) })?
+        assert said == TAKE.replace(":b", ":d") && end == .Ok(204)
+    }
+}
+
+test "nobody knows and the lock stays" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World, realm.push.Push.Live(.None) } {
+        // Nobody else may begin the same work before the lock ends.
+        let (said, end) = play(round("b"), with([once(realm.sql.COMMIT, .Away), boss()]))?
+        assert said == "$TAKE, $PLAY"
+        assert end == .Err(.Unknown)
+        // The change can be there, so the others forget.
+        let (said, end) = play(unsubscribe(), with([once(realm.sql.COMMIT, .Away)]))?
+        assert said == "BEGIN, hold, $DELETE, COMMIT, DEL $MINE"
+        assert end == .Err(.Unknown)
+    }
+}
+
+/// Somebody of the staff begins an event for a whole zone.
+fn event() -> realm.acts.Act {
+    let kind: u64 = for i in 0u64..realm.shared.events.templates.COUNT {
+        if realm.shared.events.templates.get(i) is .Some(t) && t.targeting == "zone" { break i }
+    } else { assert false }
+    rounds("me", .AdminEventSpawn { template_index: kind.to_f64(), zone_id: "z", duration_hours: 1.0, target: .None })
+}
+
+/// There is no other event yet.
+fn quiet_zone() -> Vec<realm.pretend.Rule> {
+    let events = realm.rows.events.world_events.TABLE
+    [
+        named("slot", "SELECT pg_advisory_xact_lock", .Rows([])),
+        named("deed", "SELECT count(*) FILTER", .Rows([[.Some("0"), .Some("0"), .Some("0"), .Some("Forest")]])),
+        named("event", "INSERT INTO public.world_events", .Rows([realm.pretend.row(events, [])])),
+        named("log", "INSERT INTO public.activity_logs", .Rows([realm.pretend.row(realm.rows.world.activity_logs.TABLE, [])])),
+    ]
+}
+
+test "a strict transaction is strict from its beginning" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World, realm.push.Push.Live(.None) } {
+        let (said, end) = play(event(), with(quiet_zone()))?
+        let first = "BEGIN, slot, hold, STRICT, ROLLBACK"
+        let second = "BEGIN, STRICT, slot, hold, STRICT, deed, event, log, COMMIT"
+        assert said == "$first, $second, DEL $MINE"
+        assert end == .Ok(200)
+        // Somebody else was first. The next try is strict from the start and sees what they have saved.
+        let more = quiet_zone()
+        more.push(once(realm.sql.COMMIT, .Refused("40001")))
+        let (said, end) = play(event(), with(move more))?
+        assert said == "$first, $second, $second, DEL $MINE"
+        assert end == .Ok(200)
+    }
+}
+
+test "a refusal decides what comes next" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World, realm.push.Push.Live(.None) } {
+        let once_all = "BEGIN, hold, $DELETE, ROLLBACK"
+        // Two that were in each other's way. The other one gets a moment.
+        let (said, end) = play(unsubscribe(), with([once(DELETE, .Refused("40P01"))]))?
+        assert said == "$once_all, BEGIN, hold, $DELETE, COMMIT, DEL $MINE"
+        assert end == .Ok(200) && std.sys.Clock.Test.reading() == 20_000_000
+        let (said, end) = play(unsubscribe(), with([rule(DELETE, .Refused("40001"))]))?
+        assert said == "$once_all, $once_all, $once_all" && end == .Err(.Busy)
+        // Somebody holds the row for long, or it isn't allowed at all.
+        let (said, end) = play(unsubscribe(), with([rule(DELETE, .Refused("55P03"))]))?
+        assert said == once_all && end == .Err(.Busy)
+        let (said, end) = play(unsubscribe(), with([rule(DELETE, .Refused("23505"))]))?
+        assert said == once_all && end == .Err(.Broken)
+        // The connection is gone before the COMMIT, so nothing is saved.
+        let (said, end) = play(unsubscribe(), with([once(DELETE, .Cut)]))?
+        assert said == "BEGIN, hold, $DELETE, BEGIN, hold, $DELETE, COMMIT, DEL $MINE" && end == .Ok(200)
+        // The time is over.
+        std.sys.Clock.Test.advance(std.time.seconds(20))
+        let (said, end) = play(unsubscribe(), Scene { since: BUDGET, ..with([]) })?
+        assert said == "" && end == .Err(.Busy)
+    }
+}
+
+test "a page that has to write starts again" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World, realm.push.Push.Live(.None) } {
+        // The database refuses a write in a snapshot.
+        let (said, end) = play(hall(.MyGuild), with([realm.pretend.Rule { times: 1, ..member(.Refused("25006")) }, member(.Rows([]))]))?
+        assert said == "SNAPSHOT, member, ROLLBACK, BEGIN, hold, SELECT guild_id FROM guild_members, member, COMMIT, DEL $MINE"
+        assert end == .Ok(200)
+        // The boss is busy. The page shows what is saved.
+        let (said, end) = play(
+            rounds("me", .BossDetail("b")),
+            with([
+                realm.pretend.Rule { reply: .Refused("25006"), times: 1, ..boss() },
+                once("SELECT id FROM boss_encounters", .Refused("55P03")), boss(),
+            ]),
+        )?
+        assert said == "SNAPSHOT, boss, ROLLBACK, BEGIN, SELECT id FROM boss_encounters, ROLLBACK, SNAPSHOT, boss, ROLLBACK"
+        assert end == .Ok(404)
+    }
+}
+
+test "a step that may be refused is undone alone" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World, realm.push.Push.Live(.None) } {
+        let listener = realm.pretend.port()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { realm.sql.Database.Live(realm.pretend.way(listener)?), realm.pretend.Redis(false, false) } {
+            scope {
+                let database: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    realm.pretend.serve(listener, [once("good", .Done("SELECT 1")), rule("bad", .Refused("23505")), rule("again", .Refused("40001"))])
+                }
+                let tx = Tx.new()
+                tx.end = BUDGET
+                assert (try tx.connect()).is_ok()
+                tx.outside = false
+                assert (try tx.ask(realm.sql.BEGIN, [])).is_ok()
+                tx.after_commit(.Say("first"))
+                assert (try tx.aside({ mut tx => step(mut tx, "good") })) == .Ok(.Some(1))
+                assert realm.pretend.told() == "BEGIN, SAVEPOINT optional_step, good, RELEASE SAVEPOINT optional_step"
+                // What it wanted to do after the COMMIT is undone too, and the log says why.
+                assert (try tx.aside({ mut tx => step(mut tx, "bad") })) == .Ok(.None)
+                assert realm.pretend.told() == "SAVEPOINT optional_step, bad, optional step refused 23505 bad, ROLLBACK TO SAVEPOINT optional_step, RELEASE SAVEPOINT optional_step"
+                assert tx.later.len() == 2
+                // This one is about the whole transaction.
+                assert (try tx.aside({ mut tx => step(mut tx, "again") })) == .Err(.Db(.Refused("40001")))
+                assert realm.pretend.told() == "SAVEPOINT optional_step, again"
+                tx.close()
+                database.cancel()
+            }
+        }
+    }
+}
+
+/// Asks something and leaves a line for later.
+fn step(mut tx: Tx, statement: str) -> Result<u64, Fault> needs { realm.sql.Database } {
+    tx.after_commit(.Say(statement.clone()))
+    match try tx.ask(statement, []) {
+        .Ok(rows) => .Ok(rows.rows_affected() ?? 0)
+        .Err(fault) => .Err(move fault)
+    }
+}
+
+test "a question outside of a transaction finds its way back" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World, realm.push.Push.Live(.None) } {
+        let listener = realm.pretend.port()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { realm.sql.Database.Live(realm.pretend.way(listener)?), realm.pretend.Redis(false, false) } {
+            scope {
+                let database: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    realm.pretend.serve(listener, [once("one", .Cut), once("two", .Cut), once("two", .Cut), rule("three", .Refused("42601"))])
+                }
+                let tx = Tx.new()
+                tx.end = BUDGET
+                // The connection has ended since its last use. In a transaction that would be the end of it.
+                assert (try tx.ask("one", [])).is_ok()
+                assert realm.pretend.told() == "one, one"
+                assert (try tx.ask("two", [])) is .Err(.Db(.Lost))
+                assert realm.pretend.told() == "two, two"
+                assert (try tx.ask("three", [])) is .Err(.Db(.Refused("42601")))
+                assert realm.pretend.told() == "three"
+                tx.outside = false
+                assert (try tx.ask("two", [])).is_ok()
+                tx.close()
+                database.cancel()
+            }
+        }
+    }
+}

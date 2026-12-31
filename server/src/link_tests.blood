@@ -1,0 +1,24 @@
+/// The locks that only one server holds.
+namespace realm.link
+
+// In place of Rattle's realm.link.tests.only_the_owner_removes_a_lock.
+test "only the owner removes a lock" {
+    let redis = Store {}
+    provide { realm.pretend.Diary.Live, realm.pretend.Keys.Live, realm.pretend.Store } {
+        let held = lock(redis, "boss_resolve:1", 30)? ?? { assert false }
+        assert lock(redis, "boss_resolve:1", 30)? == .None
+        unlock(redis, Lock { key: "boss_resolve:1", token: "other" })
+        assert lock(redis, "boss_resolve:1", 30)? == .None
+        unlock(redis, held)
+        assert lock(redis, "boss_resolve:1", 30)?.is_some()
+    }
+}
+
+// In place of Rattle's realm.link.tests.only_ok_is_a_lock.
+test "only ok is a lock" {
+    for odd in [Answer.Number(1), .Text(std.bytes.of_str("QUEUED")), .List([])] {
+        provide { realm.pretend.Diary.Live, realm.pretend.Echo(.Ok(odd.clone())) } {
+            assert (try lock(Store {}, "key", 30)).is_err()
+        }
+    }
+}

@@ -1,0 +1,185 @@
+/// Open pages behind the web server, with real sockets. The cases are those of `realm/online/live/bridge/src/tests.rt`.
+namespace realm.online.live.bridge
+
+/// This computer. The clock stands still, so everything happens in the same second.
+layer Here = { realm.door.Bell.Live, realm.door.System, std.sys.Clock.Test, std.sys.Poll.Live, std.sys.Random.Live }
+
+const NOW: u64 = 100_000
+const POLL: str = "/socket.io/?EIO=4&transport=polling"
+
+struct Server { trial: realm.door.Trial, live: Bridge }
+
+fn server(limits: realm.door.Limits) -> Server
+    needs { realm.door.System, realm.door.Bell, std.sys.Clock, std.sys.Poll } fails { std.os.Errno, std.sys.IoError } {
+    Server { trial: realm.door.trial(limits, 1)?, live: Bridge.new(4, std.bytes.of_str("test")) }
+}
+
+fn Server.step(mut me: Server) needs { realm.door.System, realm.door.Bell, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    let requests: std.VecDeque<(realm.door.Ticket, realm.online.words.Request)> = std.VecDeque.new()
+    for request in move me.trial.door.look(5) { requests.push_back(move request) }
+    me.live.pump(mut me.trial.door, mut requests, NOW)
+    while requests.pop_front() is .Some((ticket, request)) {
+        me.live.request(mut me.trial.door, mut requests, NOW, ticket, request.clone())
+    }
+}
+
+/// Everything until these bytes.
+fn Server.read(mut me: Server, raw: i32, end: [u8]) -> Vec<u8>
+    needs { realm.door.System, realm.door.Bell, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    let all: Vec<u8> = []
+    for _ in 0..600 {
+        me.step()
+        if realm.door.hear(raw, mut all).is_none() { break }
+        if realm.carry.list_ends_with(all, end) { return all }
+    }
+    assert false
+}
+
+fn Server.told(mut me: Server, raw: i32, end: str) -> str
+    needs { realm.door.System, realm.door.Bell, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    std.text.from_utf8_lossy(me.read(raw, end))
+}
+
+/// A page that begins as a stream, with this first message.
+fn Server.upgrade(me: Server, query: str, first: str) -> i32 needs { realm.door.System } fails { std.os.Errno } {
+    let offer = "GET /socket.io/?EIO=4&transport=websocket$query HTTP/1.1\r\nhost: a\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\nsec-websocket-version: 13\r\n\r\n"
+    let raw = me.trial.call(offer)?
+    send(raw, masked(first))?
+    raw
+}
+
+fn send(raw: i32, bytes: [u8]) needs { realm.door.System } fails { std.os.Errno } {
+    let sent: u64 = 0
+    while sent < bytes.len() { sent += realm.door.send_some(raw, bytes[sent..])? }
+}
+
+/// A message from the client. Its mask changes nothing.
+fn masked(text: str) -> Vec<u8> {
+    let frame: Vec<u8> = [129]
+    if text.len() < 126 { frame.push(128 | text.len().to_u8()) } else {
+        frame.push(254)
+        frame.push_u16_be(text.len().to_u16())
+    }
+    frame.push_bytes([0, 0, 0, 0])
+    frame.push_str(text)
+    frame
+}
+
+/// The sign-in of the player `p`.
+fn login() -> str {
+    let actor = realm.jwt.Claims { account: "a", player: "p", username: "test", season: .None, role: "player", name: .None }
+    "40{\"token\":\"${std.text.from_utf8_lossy(realm.jwt.issue(actor, 100, 900, b"test"))}\"}"
+}
+
+/// The name of the session in the first answer.
+fn sid(opening: str) -> str {
+    let after = std.text.split_once(opening, "\"sid\":\"") ?? { assert false }
+    let name = std.text.split_once(after.after, "\"") ?? { assert false }
+    name.before.clone()
+}
+
+fn is_empty(live: Bridge) -> bool { live.routes.keys.len() == 0 && live.hub.count() == 0 }
+
+// In place of Rattle's realm.online.live.bridge.tests.first_frame_failed_write_and_reuse.
+test "a client that takes nothing leaves, and another one in its place hears nothing of it" {
+    provide { Here } {
+        let server = server(realm.door.Limits {})?
+        let peer = server.upgrade("", login())?
+        assert server.told(peer, "\"}").starts_with("HTTP/1.1 101")
+        let old = server.live.routes.vals[0]
+        let .Some(.Lookup { socket, player, .. }) = server.live.jobs.try_pop() else { assert false }
+        assert player == "p"
+        let requests: std.VecDeque<(realm.door.Ticket, realm.online.words.Request)> = std.VecDeque.new()
+        let large: realm.online.live.Input = .Direct(socket.clone(), "event", .Text(std.text.repeat("z", 262_144)))
+        server.live.apply(mut server.trial.door, mut requests, NOW, move large)
+        assert is_empty(server.live)
+        let other = server.upgrade("", "40")?
+        assert server.told(other, "Missing auth token\"}").starts_with("HTTP/1.1 101")
+        assert !server.trial.door.send(old, b"late")
+        assert server.live.hub.count() == 1
+        realm.door.drop_socket(other)
+        for _ in 0..50 {
+            server.step()
+            if is_empty(server.live) { break }
+        }
+        assert is_empty(server.live)
+        realm.door.drop_socket(peer)
+        server.trial.end()
+    }
+}
+
+// In place of Rattle's realm.online.live.bridge.tests.pipelined_login_and_upgrade_with_a_waiting_poll.
+test "a sign-in in one piece with two polls, and then a stream" {
+    provide { Here } {
+        let server = server(realm.door.Limits {})?
+        let http = server.trial.call("GET $POLL HTTP/1.1\r\nhost: a\r\n\r\n")?
+        let opening = server.told(http, "1000000}")
+        assert opening.starts_with("HTTP/1.1 200")
+        assert opening.contains("text/plain")
+        let sid = sid(opening)
+        let poll = "GET $POLL&sid=$sid HTTP/1.1\r\nhost: a\r\n\r\n"
+        let body = login()
+        let head = "POST $POLL&sid=$sid HTTP/1.1\r\nhost: a\r\ncontent-type: text/plain\r\ncontent-length: ${body.len()}\r\n\r\n"
+        realm.door.say(http, "$head$body$poll$poll")?
+        let reply = server.told(http, "\"}")
+        assert reply.contains("\r\n\r\nokHTTP/1.1 200")
+        assert reply.contains("\r\n\r\n40{\"sid\"")
+        let peer = server.upgrade("&sid=$sid", "2probe")?
+        assert realm.carry.list_starts_with(server.read(peer, b"\x81\x063probe"), b"HTTP/1.1 101")
+        assert server.told(http, "\r\n\r\n6").starts_with("HTTP/1.1 200")
+        // The end of the polls, and a ping of the browser itself.
+        let last = masked("5")
+        last.push_bytes([137, 129, 0, 0, 0, 0, 88])
+        send(peer, last)?
+        assert server.read(peer, b"\x8a\x01X")[..] == b"\x8a\x01X"
+        assert server.live.routes.keys.len() == 1
+        let requests: std.VecDeque<(realm.door.Ticket, realm.online.words.Request)> = std.VecDeque.new()
+        server.live.apply(mut server.trial.door, mut requests, NOW, .Revoke("p", "logout"))
+        let end = server.read(peer, b"\x81\x0241\x88\x02\x03\xe8")
+        assert std.text.from_utf8_lossy(end).contains("session:revoked")
+        assert is_empty(server.live)
+        for raw in [http, peer] { realm.door.drop_socket(raw) }
+        server.trial.end()
+    }
+}
+
+test "a stop says goodbye to streams and polls" {
+    provide { Here } {
+        let server = server(realm.door.Limits {})?
+        let stream = server.upgrade("", login())?
+        assert server.told(stream, "\"}").starts_with("HTTP/1.1 101")
+        server.trial.door.shut()
+        let requests: std.VecDeque<(realm.door.Ticket, realm.online.words.Request)> = std.VecDeque.new()
+        server.live.stop(mut server.trial.door, mut requests, NOW)
+        // Going away. The client comes back by itself, to the next process.
+        assert !server.read(stream, [136, 2, 3, 233]).is_empty()
+        server.step()
+        assert server.trial.door.clients() == 0
+        assert !server.trial.door.under_way()
+        realm.door.drop_socket(stream)
+        server.trial.end()
+    }
+}
+
+test "a full opening window still allows an upgrade" {
+    provide { Here } {
+        let server = server(realm.door.Limits { openings: 1 })?
+        let bad = server.trial.call("GET /socket.io/?EIO=3&transport=polling HTTP/1.1\r\nhost: a\r\n\r\n")?
+        assert server.told(bad, "version\"}").starts_with("HTTP/1.1 400")
+        let http = server.trial.call("GET $POLL HTTP/1.1\r\nhost: a\r\n\r\n")?
+        let sid = sid(server.told(http, "1000000}"))
+        let denied = server.upgrade("", login())?
+        assert server.told(denied, "RATE_LIMITED\"}").starts_with("HTTP/1.1 429")
+        assert server.live.routes.keys.len() == 0
+        assert server.live.hub.count() == 1
+        assert server.live.jobs.is_empty()
+        let peer = server.upgrade("&sid=$sid", "2probe")?
+        assert realm.carry.list_starts_with(server.read(peer, b"\x81\x063probe"), b"HTTP/1.1 101")
+        send(peer, masked("5"))?
+        send(peer, masked(login()))?
+        assert server.told(peer, "\"}").contains("40{\"sid\":")
+        assert server.live.jobs.len() == 1
+        for raw in [bad, http, denied, peer] { realm.door.drop_socket(raw) }
+        server.trial.end()
+    }
+}
