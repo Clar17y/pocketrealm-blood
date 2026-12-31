@@ -1,0 +1,73 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.items.player_skills
+
+const LEVEL: str = "level"
+const XP: str = "xp"
+const DAILY_XP_GAINED: str = "daily_xp_gained"
+const LAST_XP_RESET_AT: str = "last_xp_reset_at"
+const COLUMNS: str = "id,player_id,skill_type,level,xp,daily_xp_gained,(extract(epoch from last_xp_reset_at)*1000)::bigint AS rattle_last_xp_reset_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "player_skills", projection: COLUMNS.clone(), unique: ["player_id+skill_type"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "player_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "skill_type", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "level", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 1",
+        },
+        realm.rows.common.Column {
+            name: "xp", cast: "bigint", key: 0, fill: .Database, definition: "bigint NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "daily_xp_gained", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "last_xp_reset_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+    ],
+}
+
+@derive(Default)
+struct PlayerSkill {
+    id: str,
+    player_id: str,
+    skill_type: str,
+    level: i32,
+    xp: i64,
+    daily_xp_gained: i32,
+    last_xp_reset_at: i64,
+}
+
+impl realm.rows.common.Record for PlayerSkill {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> PlayerSkill fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        PlayerSkill {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            player_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            skill_type: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            level: realm.rows.common.int(row, 3)? ?? fail .BadRow,
+            xp: realm.rows.common.big(row, 4)? ?? fail .BadRow,
+            daily_xp_gained: realm.rows.common.int(row, 5)? ?? fail .BadRow,
+            last_xp_reset_at: realm.rows.common.ms(row, 6)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: PlayerSkill) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.player_id.clone()))
+        values.push(.Some(me.skill_type.clone()))
+        values.push(.Some("${me.level}"))
+        values.push(.Some("${me.xp}"))
+        values.push(.Some("${me.daily_xp_gained}"))
+        values.push(.Some("${me.last_xp_reset_at}"))
+        values
+    }
+}

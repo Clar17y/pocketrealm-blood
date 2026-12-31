@@ -1,0 +1,305 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.online.link.wire
+
+/// Messages for everybody and for several rooms. Behind it stands the name of a single room, and a `#`.
+const MESSAGES: str = "socket.io#/#"
+
+/// Questions and orders to all other servers.
+const REQUESTS: str = "socket.io-request#/#"
+
+/// Answers for everybody. Behind it stands the name of a single server, and a `#`.
+const ANSWERS: str = "socket.io-response#/#"
+
+/// Chat messages from programs without connections. Every server hands them to its own room only.
+const CHAT: str = "pocketrealm:realtime:chat-message"
+
+/// The longest body that is read, and that anybody should send.
+const LONGEST: u64 = 1 << 20
+
+/// Only for who is there: an original tells over 1 KiB about each connection.
+const LONGEST_ANSWER: u64 = 8 << 20
+
+/// The most connections in one answer.
+const CROWD: u64 = 10_000
+
+/// Our own answers end here, safely below the longest one. `CROWD` connections with names of the usual length fit.
+const FULL: u64 = 7 << 20
+
+/// The names of servers, questions, connections and players are much shorter.
+const NAME: u64 = 64
+
+/// An event for the connections in these rooms, or for all without a room, but for nobody in the rooms of `except`.
+@derive(Eq)
+struct Message {
+    /// The server that sent it.
+    r#from: str,
+    rooms: Vec<str>,
+    except: Vec<str>,
+    event: str,
+    values: Vec<realm.json.Json>,
+}
+
+@derive(Eq)
+enum Wish {
+    /// Which connections are there?
+    Connections,
+    /// Which rooms exist?
+    Rooms,
+    Join(Vec<str>),
+    Leave(Vec<str>),
+    End,
+    /// Who is there, and in which rooms?
+    People,
+}
+
+/// A question or an order about the connections in these rooms, as in a message.
+@derive(Eq)
+struct Request {
+    r#from: str,
+    /// The name of a question. An order has none.
+    id: str,
+    rooms: Vec<str>,
+    except: Vec<str>,
+    wish: Wish,
+}
+
+/// One connection. Its own name is the first of its rooms.
+@derive(Eq)
+struct Person {
+    id: str,
+    /// Empty if the other server doesn't know.
+    player: str,
+    rooms: Vec<str>,
+}
+
+/// A text that can stand in the name of a channel and in a question to the database.
+fn is_name(text: str) -> bool {
+    !text.is_empty() && text.len() <= NAME && std.slice.all(realm.carry.bytes(text), { b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' })
+}
+
+fn name(value: Option<realm.json.Json>) -> Option<str> {
+    match value.clone()? {
+        .Text(text) if is_name(text) => .Some(text.clone())
+        _ => .None
+    }
+}
+
+fn texts(value: realm.json.Json) -> Option<Vec<str>> {
+    let .List(items) = value else { return .None }
+    let out: Vec<str> = []
+    let complete = for item in items[..] {
+        let .Some(x) = (if item is .Text(text) { Option<str>.Some(text.clone()) } else { Option<str>.None }) else { break false }
+        out.push(move x)
+    } else { true }
+    if complete { .Some(move out) } else { .None }
+}
+
+/// Without `rooms` a message or an order would be for everybody, so they have to be there.
+fn rooms(place: realm.json.Json) -> Option<(Vec<str>, Vec<str>)> {
+    let except: Vec<str> = match place.get("except") {
+        .None => []
+        .Some(value) => texts(value)?
+    }
+    .Some((texts(place.get("rooms")?)?, move except))
+}
+
+/// Socket.IO keeps these names for itself. A client that gets an event with one of them ends its connection.
+fn is_event(name: str) -> bool {
+    !(name is "connect" | "connect_error" | "disconnect" | "disconnecting" | "newListener" | "removeListener")
+}
+
+fn read_message(body: [u8]) -> Option<Message> {
+    if body.len() > LONGEST { return .None }
+    let .List(parts) = realm.online.link.wire.pack.read(body)? else { return .None }
+    if !(parts.len() == 3) { return .None }
+    let r#from = parts[0]
+    let packet = parts[1]
+    let place = parts[2]
+    let is_here: bool = match packet.get("nsp") {
+        .None => true
+        .Some(space) => space == .Text("/")
+    }
+    if !is_here || packet.get("type")? != .Number(2.0) { return .None }
+    let .List(data) = packet.get("data")? else { return .None }
+    if !(data.len() >= 1) { return .None }
+    let .Text(event) = data[0] else { return .None }
+    let values = data[1..]
+    if !is_event(event) { return .None }
+    let (rooms, except) = realm.online.link.wire.rooms(place)?
+    .Some(Message {
+        r#from: name(.Some(r#from.clone()))?, rooms: move rooms, except: move except, event: event.clone(),
+        values: realm.carry.list(values),
+    })
+}
+
+fn bytes(value: realm.json.Json) -> Vec<u8> {
+    let out: Vec<u8> = []
+    realm.json.push_value(mut out, value)
+    out
+}
+
+/// The channel and the body.
+fn message(move it: Message) -> (str, Vec<u8>) {
+    let channel: str = if it.rooms.len() == 1 {
+        let room = it.rooms[0]
+        "${MESSAGES}$room#"
+    } else { MESSAGES.clone() }
+    let data: Vec<realm.json.Json> = [.Text(move it.event)]
+    data.append_move(move it.values)
+    let whole: realm.json.Json = .List([
+        .Text(move it.r#from),
+        .Object([("type", .Number(2.0)), ("data", .List(move data)), ("nsp", .Text("/"))]),
+        .Object([
+            ("rooms", .List(realm.json.Json.list_of_text(it.rooms))),
+            ("except", .List(realm.json.Json.list_of_text(it.except))), ("flags", .Object([])),
+        ]),
+    ])
+    let body: Vec<u8> = []
+    realm.online.link.wire.pack.push(mut body, whole)
+    (move channel, move body)
+}
+
+fn read_json(body: [u8], longest: u64) -> Option<realm.json.Json> { if body.len() > longest { .None } else { realm.json.read(body) } }
+
+/// Other numbers belong to things that no server of the game does.
+fn read_request(body: [u8]) -> Option<Request> {
+    let value = read_json(body, LONGEST)?
+    let .Number(number) = value.get("type")? else { return .None }
+    let (id, wish): (str, Wish) = match number {
+        n if n == 0.0 => ({
+            let wish: Wish = .Connections
+            realm.carry.now<Option<(str, Wish)>>({ =>
+                .Some((name(value.get("requestId").cloned())?, wish.clone()))
+            })
+        })?
+        at if at == 1.0 => ({
+            let wish: Wish = .Rooms
+            realm.carry.now<Option<(str, Wish)>>({ =>
+                .Some((name(value.get("requestId").cloned())?, wish.clone()))
+            })
+        })?
+        n2 if n2 == 2.0 => ("", .Join(texts(value.get("rooms")?)?))
+        n3 if n3 == 3.0 => ("", .Leave(texts(value.get("rooms")?)?))
+        n4 if n4 == 4.0 => ("", .End)
+        n5 if n5 == 5.0 => ({
+            let wish: Wish = .People
+            realm.carry.now<Option<(str, Wish)>>({ =>
+                .Some((name(value.get("requestId").cloned())?, wish.clone()))
+            })
+        })?
+        _ => return .None
+    }
+    // The first two are older and have no place of their own.
+    let (rooms, except): (Vec<str>, Vec<str>) = match wish {
+        .Rooms => ([], [])
+        .Connections => realm.online.link.wire.rooms(value)?
+        _ => realm.online.link.wire.rooms(value.get("opts")?)?
+    }
+    .Some(Request {
+        r#from: name(value.get("uid").cloned())?, id: move id, rooms: move rooms, except: move except,
+        wish: move wish,
+    })
+}
+
+/// The body for the channel of the requests.
+fn request(move it: Request) -> Vec<u8> {
+    let r#from = move it.r#from
+    let place: realm.json.Json = .Object([
+        ("rooms", .List(realm.json.Json.list_of_text(it.rooms.clone()))),
+        ("except", .List(realm.json.Json.list_of_text(it.except))),
+    ])
+    bytes(match move it.wish {
+        .Connections => .Object([
+            ("uid", .Text(move r#from)), ("requestId", .Text(move it.id)), ("type", .Number(0.0)),
+            ("rooms", .List(realm.json.Json.list_of_text(it.rooms))),
+        ])
+        .Rooms => .Object([("uid", .Text(move r#from)), ("requestId", .Text(move it.id)), ("type", .Number(1.0))])
+        .Join(others) => .Object([
+            ("uid", .Text(move r#from)), ("type", .Number(2.0)), ("opts", place),
+            ("rooms", .List(realm.json.Json.list_of_text(others))),
+        ])
+        .Leave(others) => .Object([
+            ("uid", .Text(move r#from)), ("type", .Number(3.0)), ("opts", place),
+            ("rooms", .List(realm.json.Json.list_of_text(others))),
+        ])
+        .End => .Object([("uid", .Text(move r#from)), ("type", .Number(4.0)), ("opts", place), ("close", .Flag(true))])
+        .People => {
+            .Object([("uid", .Text(move r#from)), ("requestId", .Text(move it.id)), ("type", .Number(5.0)), ("opts", place)])
+        }
+    })
+}
+
+/// The channel on which the server that asked listens alone.
+fn answers(r#from: str) -> str { "${ANSWERS}${r#from}#" }
+
+fn connections(id: str, move ids: Vec<str>) -> Vec<u8> {
+    bytes(.Object([("requestId", .Text(id.clone())), ("sockets", .List(realm.json.Json.list_of_text(ids)))]))
+}
+
+fn all_rooms(id: str, move rooms: Vec<str>) -> Vec<u8> {
+    bytes(.Object([("requestId", .Text(id.clone())), ("rooms", .List(realm.json.Json.list_of_text(rooms)))]))
+}
+
+/// The handshake of the original holds the headers and the token of the player. Ours has only its shape.
+/// False if there are more people than a server reads. Then the last ones are missing.
+fn people(id: str, move people: Vec<Person>) -> (Vec<u8>, bool) {
+    let whole = people.len() <= CROWD
+    people.truncate(CROWD)
+    let out = realm.carry.list(b"{\"requestId\":")
+    realm.json.push_value(mut out, .Text(id.clone()))
+    realm.carry.extend(mut out, b",\"sockets\":[")
+    let first = true
+    for person in move people {
+        let before = out.len()
+        if !first { out.push(',') }
+        first = false
+        realm.json.push_value(
+            mut out,
+            .Object([
+                ("id", .Text(move person.id)),
+                ("handshake", .Object([("headers", .Object([])), ("auth", .Object([]))])),
+                ("rooms", .List(realm.json.Json.list_of_text(person.rooms))),
+                ("data", .Object([("playerId", .Text(move person.player))])),
+            ]),
+        )
+        if out.len().saturating_add(2) > FULL {
+            out.truncate(before)
+            whole = false
+            break
+        }
+    }
+    realm.carry.extend(mut out, b"]}")
+    (move out, whole)
+}
+
+fn read_person(value: realm.json.Json) -> Option<Person> {
+    let player: str = match value.get("data") {
+        .Some(data) => match name(data.get("playerId").cloned()) {
+            .Some(x) => x
+            .None => ""
+        }
+        .None => ""
+    }
+    .Some(Person { id: name(value.get("id").cloned())?, player: move player, rooms: texts(value.get("rooms")?)? })
+}
+
+/// The name of the question and who is there.
+fn read_people(body: [u8]) -> Option<(str, Vec<Person>)> {
+    let value = read_json(body, LONGEST_ANSWER)?
+    let .List(sockets) = value.get("sockets")? else { return .None }
+    if sockets.len() > CROWD { return .None }
+    let out: Vec<Person> = []
+    let complete = for x in sockets {
+        let .Some(it) = read_person(x) else { break false }
+        out.push(move it)
+    } else { true }
+    let people = (if complete { Option<Vec<Person>>.Some(move out) } else { Option<Vec<Person>>.None })?
+    .Some((name(value.get("requestId").cloned())?, move people))
+}
+
+/// The room and the message from a program without connections.
+fn read_chat(body: [u8]) -> Option<(str, realm.json.Json)> {
+    let value = read_json(body, LONGEST)?
+    let .Text(channel) = value.get("channelId")? else { return .None }
+    .Some(("chat:$channel", move value))
+}

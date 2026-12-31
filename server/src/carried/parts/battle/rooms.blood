@@ -1,0 +1,317 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.battle.rooms
+
+fn find(
+    mut tx: realm.works.Tx, player: str, id: str,
+) -> Option<realm.rows.world.encounter_sites.EncounterSite>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let sql = "${realm.rows.world.encounter_sites.TABLE.select()} WHERE id=$1::text AND player_id=$2::text FOR UPDATE"
+    let rows = tx.ask(sql, [.Some(id.clone()), .Some(player.clone())])?
+    match rows.get(0) {
+        .Some(r) => .Some(realm.rows.world.encounter_sites.EncounterSite.read(r)?)
+        .None => .None
+    }
+}
+
+/// Where an original keeps a fight by hand. It never looks into our table.
+fn abroad(player: str, id: str) -> str { "encounter-combat:$player:$id" }
+
+/// Ends the fight by hand here if the player has left the site or cleared this room on another website.
+/// A site that has gone while he is still locked into it ends the fight only in its last round, as in the original.
+fn displaced(mut tx: realm.works.Tx, player: str, id: str) -> bool
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    if !tx.shared() { return false }
+    let dropped = tx.ask(
+        "DELETE FROM rattle.room_fights f USING\n        (SELECT (SELECT active_encounter_site_id FROM players WHERE id=$1::text) IS DISTINCT FROM $2::text AS gone) p\n        LEFT JOIN encounter_sites s ON s.id=$2::text AND s.player_id=$1::text\n        WHERE f.player_id=$1::text AND f.site_id=$2::text AND (p.gone OR s.current_room<>(f.state#>>'{base,room}')::numeric)\n        RETURNING p.gone",
+        [.Some(player.clone()), .Some(id.clone())],
+    )?
+    let .Some(row) = dropped.get(0) else { return false }
+    (match (try row.get_bool(0)).ok() {
+        .Some(x) => x
+        .None => Option<bool>.None
+    }) ?? fail .BadRow
+}
+
+fn plan(
+    slots: [realm.rows.quests.combat_template_slots.CombatTemplateSlot],
+) -> Vec<realm.rotations.Slot> fails { realm.works.Fault } {
+    let out: Vec<realm.rotations.Slot> = []
+    for x in slots { out.push(realm.shared.fighters.load.slot(x)?) }
+    out
+}
+
+fn party(
+    mut tx: realm.works.Tx, mobs: [realm.shared.ground.Mob], room: i32,
+    site: realm.rows.world.encounter_sites.EncounterSite, zone: str,
+    modifiers: realm.shared.events.Modifiers,
+) -> Vec<realm.json.Json> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let result: Vec<realm.json.Json> = []
+    // Combat uses role order. Decay still consumes the stored slots in order.
+    let living: Vec<(u32, str, realm.shared.ground.Mob)> = []
+    for m in mobs {
+        if m.room == room && m.status == .Alive {
+            let (rank, label): (u32, str) = match m.role {
+                "elite" => (1, "Elite ")
+                "mini_boss" => (2, "Mini-Boss ")
+                _ => (0, "")
+            }
+            living.push((rank, label.clone(), m.clone()))
+        }
+    }
+    living.sort_by({ a, b => a.0.cmp(b.0).then(a.2.slot.cmp(b.2.slot)) })
+    for (rank, label, m) in living {
+        let .Some(row) = realm.parts.battle.wild.find(mut tx, m.template_id)? else { continue }
+        // A site from the administrator's desk holds the whole family, also its members from other zones.
+        let home: Option<realm.rows.items.zones.Zone> = if row.zone_id == site.zone_id { .None } else {
+            realm.shared.ground.zone(mut tx, .Id(row.zone_id.clone()))?
+        }
+        let mob = realm.parts.battle.load.mob(
+            row,
+            match home {
+                .Some(z) => z.name.clone()
+                .None => zone.clone()
+            },
+            1.0, 1.0,
+        )?
+        let (cap, xp) = realm.parts.battle.sites.vitals(row, m, modifiers.mob_hp)?
+        let modifier = realm.parts.battle.sites.prefix(m.prefix)
+        let s = realm.frontier.stats(mob, modifier, 0)
+        let low = realm.shared.foes.scaled(s.low.to_f64(), modifiers.mob_damage)?
+        let high = realm.shared.foes.scaled(s.high.to_f64(), modifiers.mob_damage)?
+        let stats: Vec<u32> = [s.accuracy, s.defence, s.magic_defence, s.evasion, low, high, s.magic]
+        result.push(.Object([
+            ("slot", .Number(m.slot.to_f64())), ("mobId", .Text("encounter-mob-${m.slot}")),
+            ("mob", .Number(mob.id.to_f64())), ("name", .Text(row.name.clone())), ("role", .Text(m.role.clone())),
+            ("rank", .Number(rank.to_f64())),
+            ("prefix", match m.prefix.clone() {
+                .Some(x) => .Text(move x)
+                .None => .Null
+            }),
+            ("cap", .Number(cap.to_f64())), ("xp", .Number(xp.to_f64())),
+            ("display", .Text(realm.shared.foes.display("$label${row.name}", m.prefix))),
+            ("modifier", .Number(modifier.to_f64())), ("stats", .List(realm.json.Json.list_of_whole(stats))),
+        ]))
+    }
+    result
+}
+
+fn realm.parts.battle.Battle.discard(
+    me: realm.parts.battle.Battle, mut tx: realm.works.Tx, id: str,
+) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let _ = tx.ask(
+        "DELETE FROM rattle.room_fights WHERE player_id=$1::text AND site_id=$2::text",
+        [.Some(me.player.clone()), .Some(id.clone())],
+    )?
+    if me.observed is .Some(value) {
+        let key = abroad(me.player, id)
+        tx.after_commit(.DeleteIf { key: move key, sample: value.clone() })
+    }
+}
+
+fn realm.parts.battle.Battle.missing(me: realm.parts.battle.Battle) -> realm.works.Done { me.no_fight("No active manual combat session. Call start-room first.") }
+
+fn realm.parts.battle.Battle.no_fight(me: realm.parts.battle.Battle, message: str) -> realm.works.Done { realm.parts.battle.saved(me.error(400, "NO_COMBAT_SESSION", message)) }
+
+fn realm.parts.battle.Battle.unavailable(me: realm.parts.battle.Battle) -> realm.works.Done {
+    me.error(503, "COMBAT_SESSION_UNAVAILABLE", "Combat session storage is unavailable. Try again shortly.")
+}
+
+/// The answer while this fight goes on elsewhere. It is not saved, so the player stays locked into the site.
+fn realm.parts.battle.Battle.occupied(me: realm.parts.battle.Battle) -> Option<realm.works.Done> {
+    if me.elsewhere == .Ok(true) {
+        .Some(me.error(
+            409, "COMBAT_SESSION_ELSEWHERE",
+            "You are fighting in this room on another website. Finish the fight there.",
+        ))
+    } else { .None }
+}
+
+fn realm.parts.battle.Battle.enter(
+    mut me: realm.parts.battle.Battle, mut tx: realm.works.Tx, id: str, manual: bool,
+    mut dues: realm.shared.settle.Dues,
+) -> realm.works.Done
+    needs { realm.link.Redis, realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    if me.order is .Some(o) && o.overlap && (find(mut tx, me.player, id)?).is_some() {
+        return me.error(409, "ENCOUNTER_SITE_UNAVAILABLE", "Encounter site is no longer available")
+    }
+    if manual && displaced(mut tx, me.player, id)? {
+        return me.no_fight("Your earlier fight has ended. Start the room again.")
+    }
+    // Neither a manual nor an automatic start may displace a live fight, even if the new site is missing.
+    if tx.shared() {
+        let now = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
+        let busy = tx.ask(
+            "SELECT 1 FROM players p JOIN rattle.room_fights f\n                ON f.player_id=p.id AND f.site_id=p.active_encounter_site_id\n                JOIN encounter_sites s ON s.id=f.site_id AND s.player_id=p.id AND s.zone_id=p.current_zone_id\n                WHERE p.id=$1::text AND f.site_id<>$2::text AND f.expires_ms>$3::bigint\n                AND s.current_room=(f.state#>>'{base,room}')::numeric",
+            [.Some(me.player.clone()), .Some(id.clone()), .Some("$now")],
+        )?
+        if !busy.is_empty() {
+            return me.error(409, "ENCOUNTER_SITE_UNAVAILABLE", "Finish or abandon your current fight first.")
+        }
+    }
+    if !manual && tx.shared() {
+        let store = realm.link.shared() ?? fail .BadRow
+        // An original may have saved its fight while we waited for the player.
+        me.elsewhere = try realm.link.exists(store, abroad(me.player, id))
+        if me.occupied() is .Some(busy) { return busy.clone() }
+        if (me.elsewhere == .Err(realm.link.Away {})) { return me.unavailable() }
+    }
+    realm.parts.battle.sites.lockout(mut tx, me.player, .Some(id.clone()))?
+    if manual {
+        if realm.parts.battle.session.Room.read(mut tx, me.player, id)? is .Some(room) {
+            return room.start_reply()?
+        }
+        if me.occupied() is .Some(refusal) {
+            if (find(mut tx, me.player, id)?).is_some() { return refusal.clone() }
+        }
+    } else { me.discard(mut tx, id)? }
+    let done = me.begin(mut tx, id, manual, mut dues)?
+    if !manual { realm.parts.battle.sites.lockout(mut tx, me.player, .None)? }
+    if done.status >= 400 { done.save_refusal = true }
+    done
+}
+
+fn realm.parts.battle.Battle.begin(
+    me: realm.parts.battle.Battle, mut tx: realm.works.Tx, id: str, manual: bool,
+    mut dues: realm.shared.settle.Dues,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let player = me.player
+    let .Some(site) = find(mut tx, player, id)? else { return me.error(404, "NOT_FOUND", "Encounter site not found") }
+    let hp = realm.shared.pools.hp(mut tx, player)? ?? fail .BadRow
+    if hp.recovering { return me.error(400, "IS_RECOVERING", "Cannot perform action while recovering") }
+    if realm.shared.bag.assert_not_over_encumbered(mut tx, player)? is .Err(error) {
+        return realm.parts.refused(error, me.request)
+    }
+    if hp.current == 0 {
+        return me.error(400, "NO_HP", "Cannot fight with 0 HP. Rest to recover health.")
+    }
+    let here = tx.ask(
+        "SELECT id FROM players WHERE id=$1::text AND current_zone_id=$2::text",
+        [.Some(player.clone()), .Some(site.zone_id.clone())],
+    )?
+    if here.is_empty() {
+        return me.error(403, "WRONG_ZONE", "You must be in this zone to perform this action")
+    }
+    let .Some(state) = realm.shared.ground.persist_decay(mut tx, site)? else { return me.error(410, "SITE_DECAYED", "Encounter site has decayed") }
+    let current: Option<i32> = .None
+    for m in state.mobs {
+        if m.status == .Alive && m.room >= site.current_room {
+            if current is .Some(b) && !(m.room < b) { continue }
+            current = .Some(m.room)
+        }
+    }
+    let .Some(current) = current else { return me.decayed(mut tx, site, state.mobs, manual)? }
+    if current != site.current_room {
+        let _ = tx.ask(
+            "UPDATE encounter_sites SET current_room=$2::integer WHERE id=$1::text",
+            [.Some(id.clone()), .Some("$current")],
+        )?
+    }
+    let (zone, family) = realm.parts.battle.sites.labels(mut tx, site)?
+    let local = realm.shared.events.active(mut tx, .Some(site.zone_id.clone()))?
+    let global = realm.shared.events.active(mut tx, .None)?
+    let modifiers = (realm.shared.events.effects(local, global, .Some(site.mob_family_id.clone()), .None)?).multipliers.clone()
+    let members = party(mut tx, state.mobs, current, site, zone, modifiers)?
+    if members.is_empty() { return me.error(410, "SITE_DECAYED", "No valid mobs in encounter room") }
+    let prep = realm.shared.fighters.prepare(mut tx, player, .None, hp)?
+    let levels = prep.scaling.levels
+    let (mask, worn) = realm.shared.fighters.load.gear(prep)
+    let (stock, bottles) = realm.shared.foes.stock(prep.potions)?
+    let s = prep.progression.attributes
+    let out: Vec<realm.json.Json> = []
+    for b in move bottles {
+        out.push(.Object([
+            ("index", .Number(b.index.to_f64())), ("id", .Text(move b.id)), ("name", .Text(move b.name)),
+            ("count", .Number(b.count.to_f64())),
+        ]))
+    }
+    let base: realm.json.Json = .Object([
+        ("playerId", .Text(player.clone())), ("username", .Text(me.username.clone())),
+        ("siteId", .Text(id.clone())), ("siteName", .Text(move site.name)),
+        ("mobFamilyId", .Text(move site.mob_family_id)), ("mobFamilyName", .Text(move family)),
+        ("zoneId", .Text(move site.zone_id)), ("zoneName", .Text(move zone)),
+        ("room", .Number(current.to_f64())), ("totalRooms", .Number(site.total_rooms.to_f64())),
+        ("marks", .List([])), ("party", .List(move members)),
+        ("attributes", .List(realm.json.Json.list_of_whole([s.vitality, s.strength, s.dexterity, s.intelligence, s.luck, s.evasion]))),
+        ("skills", .List(realm.json.Json.list_of_whole([levels.melee.to_u32(), levels.ranged.to_u32(), levels.magic.to_u32(), 0]))),
+        ("mask", .Number(mask.to_f64())),
+        ("worn", .List(realm.json.Json.list_of_whole(realm.carry.list(worn)))),
+        ("attackSkill", .Text(move prep.attack_skill)), ("boost", .Number(prep.guild.xp_boost)),
+        ("stock", .List(realm.json.Json.list_of_whole(realm.parts.battle.session.potions(stock)))),
+        ("guildDamage", .Number(prep.guild.combat_damage)), ("guildDefence", .Number(prep.guild.defense_boost)),
+        ("bottles", .List(move out)), ("hp", .Number(hp.current.to_f64())),
+        ("stamina", .Number(prep.resources.stamina.current.to_f64())),
+        ("mana", .Number(prep.resources.mana.current.to_f64())),
+    ])
+    let room = realm.parts.battle.session.Room.open(move base, tx.rng.x, manual)?
+    if manual {
+        room.save(mut tx, player, id)?
+        return room.start_reply()?
+    }
+    let slots = plan(prep.template)?
+    let rounds: Vec<realm.json.Json> = []
+    while room.fight.outcome == 0 { rounds.push(room.play(mut tx, slots, .None)?) }
+    realm.parts.battle.rounds.finish_effects(mut rounds)?
+    let reply: realm.json.Json = .Object([("rounds", .List(move rounds)), ("initialMobs", .List(room.initial(false)?))])
+    me.finish_room(mut tx, id, room, move reply, mut dues)?
+}
+
+fn realm.parts.battle.Battle.advance(
+    me: realm.parts.battle.Battle, mut tx: realm.works.Tx, id: str, target: Option<f64>,
+    mut dues: realm.shared.settle.Dues,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let player = me.player
+    if displaced(mut tx, player, id)? { return me.missing() }
+    let .Some(room) = realm.parts.battle.session.Room.read(mut tx, player, id)? else {
+        if me.occupied() is .Some(refusal) { return refusal.clone() }
+        // The fight may go on elsewhere. The original refuses the round in the same way, and nothing is saved.
+        if me.elsewhere.clone().is_err() { return me.unavailable() }
+        realm.parts.battle.sites.release(mut tx, player, id)?
+        return me.missing()
+    }
+    let room = move room
+    // The room keeps the potions and the maximum of its start. Only the plan is new.
+    let fresh = realm.shared.fighters.fresh(mut tx, player, room.fight.hero.stats.cap)?
+    let reply = room.play(mut tx, plan(fresh.template)?, target)?
+    if room.fight.outcome == 0 {
+        room.save(mut tx, player, id)?
+        realm.shared.foes.put(mut reply, "outcome", .Text("ongoing"))
+        for key in ["defeated", "roomCleared", "siteCleared"] { realm.shared.foes.put(mut reply, key, .Flag(false)) }
+        for key in ["fleeResult", "respawnedTo"] { realm.shared.foes.put(mut reply, key, .Null) }
+        return realm.parts.json(200, reply)
+    }
+    me.discard(mut tx, id)?
+    me.finish_room(mut tx, id, room, move reply, mut dues)?
+}
+
+// By hand, from tools/carry/by_hand.
+
+// In place of Rattle's PENDING, Order.Drop.
+
+/// How many orders of a player for one site are waiting or running.
+///
+/// The request names the site, never the room. Remember overlap at admission, before the board serializes a second auto
+/// order behind a room settlement. Keep the claim across transaction retries, also of a job that is refused.
+shareable service Pending {
+    /// Whether another order was there before.
+    fn add(key: str) -> bool;
+    fn end(key: str);
+}
+
+layer Pending.Live: Pending {
+    let orders: std.sync.Shared<std.sync.Mutex<realm.carry.Tally>> = std.sync.Shared.new_mutex(realm.carry.Tally.new())
+
+    fn add(key: str) -> bool { orders.with_mutex({ mut t => t.add(key) > 0 }) }
+    fn end(key: str) { orders.with_mutex({ mut t => t.end(key) }) }
+}
+
+struct Order { key: str, overlap: bool }
+
+fn Order.admit(player: str, site: str) -> Order needs { Pending } {
+    let key = "$player/$site"
+    let overlap = Pending.add(key)
+    Order { key: move key, overlap }
+}
+
+fn Order.over(me: Order) needs { Pending } { Pending.end(me.key) }

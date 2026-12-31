@@ -1,0 +1,40 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.talents
+
+// The server leaves this out, but tests need it.
+
+fn spent(book: [u32; 4]) -> u32 {
+    let total: u32 = 0
+    for index in 0..realm.talents.data.COUNT {
+        if has(book, index) {
+            if realm.talents.data.node(index) is .Some(n) { total = total.saturating_add(n.cost) }
+        }
+    }
+    total
+}
+
+fn validate(book: [u32; 4], levels: [u32; 15]) -> bool { balance(book, levels).is_some() }
+
+/// A screen can test every choice against the same validated balance.
+/// Submissions still validate again against the latest character.
+fn offers(book: [u32; 4], levels: [u32; 15]) -> Option<(u32, [bool; 68])> {
+    let left = balance(book, levels)?
+    let choices: [bool; 68] = [false; 68]
+    for index in 0..realm.talents.data.COUNT {
+        choices[index.to_u64()] = check(book, levels, index, has(book, index), left).0 == 0
+    }
+    .Some((left, choices))
+}
+
+fn respec(empty: bool, turns: u64) -> u32 { if empty { 1 } else if turns < RESET_COST { 2 } else { 0 } }
+
+/// Check structural integrity even on reset. The caller validates the actual
+/// levels on load, since this operation only receives the book and turn bank.
+fn reset(book: [u32; 4], available_turns: u64) -> [u32; 4] fails { realm.carry.Why } {
+    if !validate(book, [100; 15]) { fail realm.carry.Why { text: "INVALID_STATE" } }
+    match respec(realm.carry.same(book, EMPTY), available_turns) {
+        0 => EMPTY
+        1 => fail realm.carry.Why { text: "NOTHING_TO_RESPEC" }
+        _ => fail realm.carry.Why { text: "INSUFFICIENT_TURNS" }
+    }
+}

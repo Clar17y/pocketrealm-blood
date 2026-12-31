@@ -1,0 +1,100 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.smith
+
+@derive(Copy, Eq)
+struct Details {
+    kind: u32,
+    rarity: u32,
+    /// Keys 10 and 11 use whole percentage points. Divide each by 100
+    /// before adding to the item's running total, in this order.
+    picks: [(u32, u32); 3],
+}
+
+/// Extract the wardrobe ID from either representation without validating it.
+fn kind(code: u32) -> u32 { code % 256 }
+
+fn craftable(id: u32) -> bool { id >= 1 && id <= 40 || id >= 44 && id <= 135 || id >= 139 && id <= 143 }
+
+// Wardrobe orders belt, ring, neck. The bonus pools order neck, belt, ring.
+fn category(slot: u32) -> (u32, u32) {
+    let position: u32 = match slot {
+        8 => 9
+        9 => 10
+        10 => 8
+        _ => slot
+    }
+    (if slot == 1 { 1 } else { 2 }, position)
+}
+
+fn bases(p: realm.relics.Piece, slots: u32) -> (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32) {
+    (p.attack, p.magic_power, p.ranged_power, p.armour, p.health, p.dodge, p.accuracy, p.luck, p.magic_defence, slots)
+}
+
+fn bounded(b: (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32)) -> bool {
+    b.0 <= 1_000_000 && b.1 <= 1_000_000 && b.2 <= 1_000_000 && b.3 <= 1_000_000 && b.4 <= 1_000_000 && b.5 <= 1_000_000 && b.6 <= 1_000_000 && b.7 <= 1_000_000 && b.8 <= 1_000_000 && b.9 <= 1_000_000
+}
+
+fn member(pool: u32, key: u32) -> bool {
+    pool % 16 == key || pool / 16 % 16 == key || pool / 256 % 16 == key || pool / 4096 % 16 == key || pool / 65536 % 16 == key || pool / 1048576 % 16 == key || pool / 16777216 % 16 == key
+}
+
+fn legal(key: u32, base: u32, points: u32) -> bool {
+    if key == 10 { return points >= 3 && points <= 5 }
+    if key == 11 { return points >= 10 && points <= 20 }
+    // Draw zero is attainable. At the other end even the largest LCG
+    // word is strictly below a half tie at 30% (e.g. 15 armour gives 2..4).
+    let low = std.num.max(1u32, (base + 5) / 10)
+    let high = std.num.max(1u32, (3 * base + 4) / 10)
+    low <= points && points <= high
+}
+
+fn unpack(byte: u32) -> (u32, u32) {
+    let key = byte / 16
+    let digit = byte % 16
+    (key, if key == 11 { digit + 9 } else { digit })
+}
+
+fn valid(pool: u32, b: (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32), pick: (u32, u32)) -> bool {
+    let key = pick.0
+    let points = pick.1
+    if key == 0 || key > 12 || !member(pool, key) { return false }
+    let base = realm.bonuses.base(key, b.0, b.1, b.2, b.3, b.4, b.5, b.6, b.7, b.8, b.9)
+    legal(key, base, points)
+}
+
+fn layout(a: u32, b: u32, c: u32) -> u32 {
+    if a == 0 || b == 0 && c != 0 { return 0 }
+    if a == 255 { if b == 0 { 1 } else { 0 } } else if c != 0 { 4 } else if b != 0 { 3 } else { 2 }
+}
+
+fn decode(code: u32) -> Option<Details> {
+    let id = kind(code)
+    if !craftable(id) { return .None }
+    let a = code / 256 % 256
+    let b = code / 65536 % 256
+    let c = code / 16777216
+    let rarity = layout(a, b, c)
+    if rarity == 0 { return .None }
+    if rarity == 1 { return .Some(Details { kind: id, rarity, picks: [(0, 0); 3] }) }
+    let p: realm.relics.Piece = match realm.wardrobe.data.piece(id) {
+        .Some(p) => p.clone()
+        .None => return .None
+    }
+    let stats = bases(p, realm.wardrobe.data.inventory_slots(id))
+    if !bounded(stats) { return .None }
+    let (item, slot) = category(realm.wardrobe.data.slot(id))
+    let pool = realm.bonuses.pool(item, slot, stats.0, stats.1, stats.2, stats.3, stats.4)
+    let first = unpack(a)
+    let second = unpack(b)
+    let third = unpack(c)
+    if !valid(pool, stats, first) || b != 0 && !valid(pool, stats, second) || c != 0 && !valid(pool, stats, third) {
+        return .None
+    }
+    .Some(Details { kind: id, rarity, picks: [first, second, third] })
+}
+
+fn fp(n: u32) -> f64 { n.to_f64() }
+
+fn points(key: u32, value: f64) -> u32 { if key == 10 || key == 11 { (value * fp(100)).round().to_u32() } else { value.to_u32() } }
+
+fn factor(champion: bool) -> u64 { if champion { 0x3ff1_9999_9999_999a } else { 0x3ff0_0000_0000_0000 } }

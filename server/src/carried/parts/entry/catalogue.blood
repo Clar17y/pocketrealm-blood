@@ -1,0 +1,242 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.entry.catalogue
+
+const TEMPLATES: str = "SELECT id, json_build_object('id', id, 'name', name, 'seasonId', season_id, 'itemType', item_type, 'weightClass', weight_class, 'setId', set_id, 'slot', slot, 'tier', tier, 'baseStats', base_stats, 'requiredSkill', required_skill, 'requiredLevel', required_level, 'maxDurability', max_durability, 'stackable', stackable, 'consumableEffect', consumable_effect, 'sellPrice', sell_price, 'flavorText', flavor_text)::text FROM item_templates"
+
+// Count visible rows in the original sort, including ties one at a time. Worn items can be outside the page.
+const ITEMS: str = "WITH ranked AS (SELECT id, template_id, owner_id, rarity, current_durability, max_durability, quantity, bonus_stats, created_at, in_stash, is_soulbound, count(*) FILTER (WHERE NOT in_stash) OVER (ORDER BY created_at DESC ROWS UNBOUNDED PRECEDING) AS position FROM items WHERE owner_id = $1) SELECT id, template_id, NOT in_stash AND position <= 200 AS visible, json_build_object('id', id, 'templateId', template_id, 'ownerId', owner_id, 'rarity', rarity, 'currentDurability', current_durability, 'maxDurability', max_durability, 'quantity', quantity, 'bonusStats', bonus_stats, 'createdAt', to_char(created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), 'inStash', in_stash, 'isSoulbound', is_soulbound)::text FROM ranked WHERE (NOT in_stash AND position <= 200) OR id = ANY($2::text[]) ORDER BY created_at DESC"
+
+const RECIPES: str = "SELECT id, result_template_id, mob_family_id, is_advanced, materials::text, skill_type, required_level, soulbound, turn_cost, xp_reward FROM crafting_recipes ORDER BY required_level"
+
+fn templates(
+    mut tx: realm.works.Tx,
+) -> realm.carry.TreeMap<str, realm.json.Json> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let index: realm.carry.TreeMap<str, realm.json.Json> = realm.carry.TreeMap.new()
+    for row in (tx.ask(TEMPLATES, [])?).list {
+        let _ = index.insert(realm.parts.entry.text(row, 0)?, realm.parts.entry.views.value(row, 1)?)
+    }
+    index
+}
+
+fn hint(name: str, noun: str) -> str {
+    let singular = realm.shared.bag.singular_family(name)
+    "A unique drop from a large ${realm.carry.lower(singular)} ${realm.carry.lower(noun)}!"
+}
+
+fn materials(
+    values: realm.json.Json, templates: realm.carry.TreeMap<str, realm.json.Json>,
+) -> Vec<realm.json.Json> fails { realm.works.Fault } {
+    let result: Vec<realm.json.Json> = []
+    if values is .List(items) {
+        for item in items[..] {
+            let .Some(.Text(id)) = item.get("templateId") else { continue }
+            if templates.get(id) is .Some(t) {
+                result.push(.Object([
+                    ("id", .Text(id.clone())),
+                    ("name", {
+                        let key = "name"
+                        t.get(key).cloned() ?? fail .BadRow
+                    }),
+                    ("itemType", {
+                        let key = "itemType"
+                        t.get(key).cloned() ?? fail .BadRow
+                    }),
+                    ("stackable", {
+                        let key = "stackable"
+                        t.get(key).cloned() ?? fail .BadRow
+                    }),
+                ]))
+            }
+        }
+    }
+    result
+}
+
+fn crafting(
+    mut tx: realm.works.Tx, id: str, current: Option<str>,
+    templates: realm.carry.TreeMap<str, realm.json.Json>,
+) -> realm.json.Json needs { realm.sql.Database } fails { realm.works.Fault } {
+    let hints: realm.carry.TreeMap<str, str> = realm.carry.TreeMap.new()
+    for row in (tx.ask("SELECT id, name, site_noun_large FROM mob_families", [])?).list {
+        let _ = hints.insert(realm.parts.entry.text(row, 0)?, hint(realm.parts.entry.text(row, 1)?, realm.parts.entry.text(row, 2)?))
+    }
+    let known = realm.shared.bag.learned(mut tx, id)?
+    let recipes: Vec<realm.json.Json> = []
+    for row in (tx.ask(RECIPES, [])?).list {
+        let found = (match (try row.get_bool(3)).ok() {
+            .Some(x) => x
+            .None => Option<bool>.None
+        }) == .Some(false) || known.contains(realm.parts.entry.text(row, 0)?)
+        let tip: realm.json.Json = if found { .Null } else {
+            let family = row.get_text(2) ?? fail .BadRow
+            .Text(match family {
+                .Some(f) => match hints.get(f) {
+                    .Some(it) => it.to_owned()
+                    .None => "A unique drop from a large encounter site."
+                }
+                .None => "A unique drop from a large encounter site."
+            })
+        }
+        let item = templates.get(realm.parts.entry.text(row, 1)?) ?? fail .BadRow
+        let ingredients = realm.parts.entry.views.value(row, 4)?
+        if ingredients is .List(_) {
+            let .List(items) = std.mem.replace(mut ingredients, .Null) else { assert false }
+            for ingredient in mut items {
+                if ingredient is .Object(_) {
+                    let .Object(fields) = std.mem.replace(mut ingredient, .Null) else { assert false }
+                    if std.slice.find_index(fields, { it2 => it2.0 == "templateId" }) is .Some(i) {
+                        let id = realm.carry.remove(mut fields, i)
+                        realm.carry.insert(mut fields, 0, move id)
+                    }
+                    ingredient = .Object(move fields)
+                }
+            }
+            ingredients = .List(move items)
+        }
+        let supplies = materials(ingredients, templates)?
+        recipes.push(.Object([
+            ("id", .Text(realm.parts.entry.text(row, 0)?)), ("skillType", .Text(realm.parts.entry.text(row, 5)?)),
+            ("requiredLevel", match ({
+                let i: u64 = 6
+                {
+                    let n = row.get_i32(i) ?? fail .BadRow
+                    match n {
+                        .Some(x2) => Option<f64>.Some(x2.to_f64())
+                        .None => Option<f64>.None
+                    }
+                }
+            }) {
+                .Some(x3) => .Number(x3)
+                .None => .Null
+            }),
+            ("resultTemplate", item.to_owned()),
+            ("isAdvanced", match row.get_bool(3) ?? fail .BadRow {
+                .Some(x4) => .Flag(x4)
+                .None => .Null
+            }),
+            ("isDiscovered", .Flag(found)), ("discoveryHint", tip),
+            ("soulbound", match row.get_bool(7) ?? fail .BadRow {
+                .Some(x5) => .Flag(x5)
+                .None => .Null
+            }),
+            ("mobFamilyId", match row.get_text(2) ?? fail .BadRow {
+                .Some(x6) => .Text(x6.to_owned())
+                .None => .Null
+            }),
+            ("turnCost", match ({
+                let i: u64 = 8
+                {
+                    let n = row.get_i32(i) ?? fail .BadRow
+                    match n {
+                        .Some(x7) => Option<f64>.Some(x7.to_f64())
+                        .None => Option<f64>.None
+                    }
+                }
+            }) {
+                .Some(x8) => .Number(x8)
+                .None => .Null
+            }),
+            ("materials", ingredients), ("materialTemplates", .List(move supplies)),
+            ("xpReward", match ({
+                let i: u64 = 9
+                {
+                    let n = row.get_i32(i) ?? fail .BadRow
+                    match n {
+                        .Some(x9) => Option<f64>.Some(x9.to_f64())
+                        .None => Option<f64>.None
+                    }
+                }
+            }) {
+                .Some(x10) => .Number(x10)
+                .None => .Null
+            }),
+        ]))
+    }
+    let rows = tx.ask("SELECT name, max_crafting_level FROM zones WHERE id = $1", [current.clone()])?
+    let (name, level): (Option<str>, Option<f64>) = match rows.get(0) {
+        .Some(row) => (.Some(realm.parts.entry.text(row, 0)?), match row.get_i32(1) ?? fail .BadRow {
+            .Some(x11) => .Some(x11.to_f64())
+            .None => .None
+        })
+        .None => (.None, .Some(0.0))
+    }
+    .Object([
+        ("recipes", .List(move recipes)),
+        ("zoneCraftingLevel", match level {
+            .Some(x12) => .Number(x12)
+            .None => .Null
+        }),
+        ("zoneName", match move name {
+            .Some(x13) => .Text(move x13)
+            .None => .Null
+        }),
+    ])
+}
+
+fn inventory(
+    mut tx: realm.works.Tx, id: str, templates: realm.carry.TreeMap<str, realm.json.Json>,
+) -> (realm.json.Json, realm.json.Json) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let state = realm.shared.bag.state(mut tx, id)?
+    let totals = realm.shared.bag.material_totals(mut tx, id)?
+    let equipment = tx.ask("SELECT slot, item_id FROM player_equipment WHERE player_id = $1", [.Some(id.clone())])?
+    let slots: realm.carry.TreeMap<str, str> = realm.carry.TreeMap.new()
+    for row in equipment.list {
+        if (row.get_text(1) ?? fail .BadRow) is .Some(item) {
+            let _ = slots.insert(item.to_owned(), realm.parts.entry.text(row, 0)?)
+        }
+    }
+    let items: Vec<realm.json.Json> = []
+    let worn: realm.carry.TreeMap<str, realm.json.Json> = realm.carry.TreeMap.new()
+    let equipped = realm.carry.list(slots.keys)
+    for row in (tx.ask(ITEMS, [.Some(id.clone()), .Some(realm.sql.array_of_text(equipped))])?).list {
+        let key = realm.parts.entry.text(row, 0)?
+        let template = realm.parts.entry.text(row, 1)?
+        let t = templates.get(template) ?? fail .BadRow
+        let slot: Option<str> = match slots.get(key) {
+            .Some(x) => .Some(x.to_owned())
+            .None => .None
+        }
+        let item = realm.parts.entry.views.value(row, 3)?
+        if !(item is .Object(_)) { fail .BadRow }
+        let .Object(fields) = std.mem.replace(mut item, .Null) else { assert false }
+        fields.push(("template", t.to_owned()))
+        if slot.is_some() { let _ = worn.insert(move key, .Object(fields.clone())) }
+        if (match (try row.get_bool(2)).ok() {
+            .Some(it) => it
+            .None => Option<bool>.None
+        }) != .Some(true) {
+            item = .Object(move fields)
+            continue
+        }
+        fields.push(("equippedSlot", match slot {
+            .Some(x2) => .Text(x2.clone())
+            .None => .Null
+        }))
+        item = .Object(move fields)
+        items.push(move item)
+    }
+    let gear: Vec<realm.json.Json> = []
+    for row in equipment.list {
+        let key = row.get_text(1) ?? fail .BadRow
+        let item: realm.json.Json = match key {
+            .Some(key) => match worn.get(key) {
+                .Some(x3) => x3.to_owned()
+                .None => .Null
+            }
+            .None => .Null
+        }
+        gear.push(.Object([
+            ("playerId", .Text(id.clone())), ("slot", .Text(realm.parts.entry.text(row, 0)?)),
+            ("itemId", match key {
+                .Some(x4) => .Text(x4.to_owned())
+                .None => .Null
+            }),
+            ("item", item),
+        ]))
+    }
+    let bag: realm.json.Json = .Object([
+        ("items", .List(move items)), ("capacity", .Number(state.capacity.to_f64())),
+        ("usedSlots", .Number(state.used_slots.to_f64())), ("materialTotals", totals),
+    ])
+    (move bag, .Object([("equipment", .List(move gear))]))
+}

@@ -1,0 +1,102 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.items.items
+
+const RARITY: str = "rarity"
+const QUANTITY: str = "quantity"
+const IN_STASH: str = "in_stash"
+const IS_SOULBOUND: str = "is_soulbound"
+const COLUMNS: str = "id,template_id,owner_id,rarity,current_durability,max_durability,quantity,bonus_stats::text AS bonus_stats,(extract(epoch from created_at)*1000)::bigint AS rattle_created_at,in_stash,is_soulbound"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "items", projection: COLUMNS.clone(), unique: [],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "template_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "owner_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "rarity", cast: "text", key: 0, fill: .Database,
+            definition: "character varying(16) NOT NULL 'common'::character varying",
+        },
+        realm.rows.common.Column {
+            name: "current_durability", cast: "double precision", key: 0, fill: .Required,
+            definition: "double precision NULL -",
+        },
+        realm.rows.common.Column {
+            name: "max_durability", cast: "integer", key: 0, fill: .Required, definition: "integer NULL -",
+        },
+        realm.rows.common.Column {
+            name: "quantity", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 1",
+        },
+        realm.rows.common.Column {
+            name: "bonus_stats", cast: "jsonb", key: 0, fill: .Required, definition: "jsonb NULL -",
+        },
+        realm.rows.common.Column {
+            name: "created_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+        realm.rows.common.Column {
+            name: "in_stash", cast: "boolean", key: 0, fill: .Database, definition: "boolean NOT NULL false",
+        },
+        realm.rows.common.Column {
+            name: "is_soulbound", cast: "boolean", key: 0, fill: .Database, definition: "boolean NOT NULL false",
+        },
+    ],
+}
+
+@derive(Default)
+struct Item {
+    id: str,
+    template_id: str,
+    owner_id: str,
+    rarity: str,
+    current_durability: Option<f64>,
+    max_durability: Option<i32>,
+    quantity: i32,
+    bonus_stats: Option<str>,
+    created_at: i64,
+    in_stash: bool,
+    is_soulbound: bool,
+}
+
+impl realm.rows.common.Record for Item {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> Item fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        Item {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            template_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            owner_id: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            rarity: realm.rows.common.text(row, 3)? ?? fail .BadRow,
+            current_durability: realm.rows.common.real(row, 4)?, max_durability: realm.rows.common.int(row, 5)?,
+            quantity: realm.rows.common.int(row, 6)? ?? fail .BadRow, bonus_stats: realm.rows.common.text(row, 7)?,
+            created_at: realm.rows.common.ms(row, 8)? ?? fail .BadRow,
+            in_stash: realm.rows.common.flag(row, 9)? ?? fail .BadRow,
+            is_soulbound: realm.rows.common.flag(row, 10)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: Item) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.template_id.clone()))
+        values.push(.Some(me.owner_id.clone()))
+        values.push(.Some(me.rarity.clone()))
+        values.push(match me.current_durability {
+            .Some(x) => .Some(realm.sql.real(x))
+            .None => .None
+        })
+        values.push(match me.max_durability {
+            .Some(it) => .Some("$it")
+            .None => .None
+        })
+        values.push(.Some("${me.quantity}"))
+        values.push(me.bonus_stats.clone())
+        values.push(.Some("${me.created_at}"))
+        values.push(.Some(if me.in_stash { "t" } else { "f" }))
+        values.push(.Some(if me.is_soulbound { "t" } else { "f" }))
+        values
+    }
+}

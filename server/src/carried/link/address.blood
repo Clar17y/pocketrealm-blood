@@ -1,0 +1,59 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.link.address
+
+// The address of a Redis in the form that hosting services hand out: `rediss://:PASSWORD@HOST:PORT`
+
+/// It has no `Debug`, so the password can't get into a log by accident.
+@derive(Eq)
+struct Address {
+    host: str,
+    port: u16,
+    /// Empty if Redis wants none.
+    password: str,
+    /// The connection has to be encrypted, and the server has to prove its name.
+    secure: bool,
+}
+
+fn plain(text: str) -> Option<str> {
+    let bytes: Vec<u8> = []
+    let items: Vec<u8> = [x for x in realm.carry.bytes(text)]
+    let rest = realm.carry.walk(move items)
+    while rest.next() is .Some(c) {
+        if c != '%' {
+            bytes.push(c)
+            continue
+        }
+        bytes.push((realm.carry.now<Option<u32>>({ =>
+            realm.carry.digit(realm.carry.char(rest.next()?), 16)
+        })? * 16 + realm.carry.now<Option<u32>>({ =>
+            realm.carry.digit(realm.carry.char(rest.next()?), 16)
+        })?).to_u8())
+    }
+    (try std.text.from_utf8_slice(bytes)).ok()
+}
+
+/// `None` for everything that this program would have to guess.
+fn Address.read(text: str) -> Option<Address> {
+    let (scheme, rest) = realm.carry.split_once(text, "://")?
+    let secure: bool = match scheme {
+        "rediss" => true
+        "redis" => false
+        _ => return .None
+    }
+    // The keys of the game lie in the first database.
+    let (place, database) = realm.carry.split_once(rest, "/") ?? (rest.clone(), "")
+    if !(database is "" | "0") { return .None }
+    let (login, server) = realm.carry.rsplit_once(place, "@") ?? ("", place.clone())
+    let (user, password) = realm.carry.split_once(login, ":") ?? (login.clone(), "")
+    // Other programs end the host before these two.
+    if !(user is "" | "default") || login.contains("?") || login.contains("#") { return .None }
+    let (host, port) = realm.carry.split_once(server, ":") ?? (server.clone(), "6379")
+    if (host.is_empty() || !std.slice.all(realm.carry.bytes(host), { c => std.text.is_ascii_alnum(c) || c == '.' || c == '-' })) {
+        return .None
+    }
+    let port = (match (try realm.carry.parse_u16(port)).ok() {
+        .Some(port) => if port > 0 { Option<u16>.Some(port) } else { Option<u16>.None }
+        .None => Option<u16>.None
+    })?
+    .Some(Address { host: host.clone(), port, password: plain(password)?, secure })
+}

@@ -1,0 +1,53 @@
+/// The waits that count on every website, and what each answer of Redis means for them.
+namespace realm.waits
+
+fn text(word: str) -> Result<realm.link.Answer, realm.link.Away> { .Ok(.Text(std.bytes.of_str(word))) }
+
+// In place of Rattle's realm.waits.tests.commands_are_those_of_the_original.
+test "commands are those of the original" {
+    let redis = realm.link.Store {}
+    provide { realm.pretend.Diary.Live } {
+        provide { realm.pretend.Echo(text("OK")) } {
+            assert admits(redis, "chat:rl:p:world", 2_000)?
+            begin(redis, "training:cooldown:p", 60)?
+            assert claim(redis, b"roulette:lock:r", b"1", 30)?
+        }
+        assert realm.pretend.told() == "SET chat:rl:p:world 1 PX 2000 NX, SET training:cooldown:p 1 EX 60, SET roulette:lock:r 1 EX 30 NX"
+        provide { realm.pretend.Echo(.Ok(.Number(3))) } {
+            assert count(redis, "login:lockout:a", 900)? == 3
+            assert realm.pretend.told() == "EVAL $COUNT 1 login:lockout:a 900"
+            assert counted(redis, "login:lockout:a", 900)? == 3
+            assert realm.pretend.told() == "EVAL $COUNTED 1 login:lockout:a 900"
+        }
+    }
+}
+
+struct Meaning {
+    admits: Result<bool, realm.link.Away>,
+    claims: Result<bool, realm.link.Away>,
+    counted: Result<i64, realm.link.Away>,
+    left: Result<u64, realm.link.Away>,
+}
+
+fn meaning(said: Result<realm.link.Answer, realm.link.Away>) -> Meaning {
+    let redis = realm.link.Store {}
+    provide { realm.pretend.Diary.Live, realm.pretend.Echo(said) } {
+        Meaning {
+            admits: try admits(redis, "k", 1), claims: try claim(redis, b"k", b"1", 1), counted: try counted(redis, "k", 1),
+            left: try left(redis, "k"),
+        }
+    }
+}
+
+// In place of Rattle's realm.waits.tests.every_kind_of_answer_has_a_meaning.
+test "every kind of answer has a meaning" {
+    let nothing = meaning(.Ok(.Nothing))
+    assert nothing.admits == .Ok(false) && nothing.claims == .Ok(false) && nothing.counted == .Ok(0)
+    assert meaning(text("5")).counted == .Ok(5)
+    // A wait without a key, one without an end, and one that runs.
+    for (ttl, seconds) in [(-2i64, 0u64), (-1, 0), (0, 0), (41, 41)] { assert meaning(.Ok(.Number(ttl))).left == .Ok(seconds) }
+    for odd in [text("many"), .Ok(.Text([255])), .Ok(.List([])), .Err(realm.link.Away {})] {
+        let all = meaning(odd)
+        assert all.admits.is_err() && all.claims.is_err() && all.counted.is_err() && all.left.is_err()
+    }
+}

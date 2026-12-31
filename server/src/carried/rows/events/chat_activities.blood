@@ -1,0 +1,105 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.events.chat_activities
+
+const METADATA: str = "metadata"
+const COLUMNS: str = "id,chat_message_id,event_type,scope,zone_id,actor_player_id,actor_username,subject_name,subject_rarity,message,metadata::text AS metadata,(extract(epoch from expires_at)*1000)::bigint AS rattle_expires_at,(extract(epoch from created_at)*1000)::bigint AS rattle_created_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "chat_activities", projection: COLUMNS.clone(), unique: ["chat_message_id"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "chat_message_id", cast: "text", key: 0, fill: .Required, definition: "text NULL -",
+        },
+        realm.rows.common.Column {
+            name: "event_type", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "scope", cast: "text", key: 0, fill: .Required, definition: "character varying(16) NOT NULL -",
+        },
+        realm.rows.common.Column { name: "zone_id", cast: "text", key: 0, fill: .Required, definition: "text NULL -" },
+        realm.rows.common.Column {
+            name: "actor_player_id", cast: "text", key: 0, fill: .Required, definition: "text NULL -",
+        },
+        realm.rows.common.Column {
+            name: "actor_username", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(32) NULL -",
+        },
+        realm.rows.common.Column {
+            name: "subject_name", cast: "text", key: 0, fill: .Required, definition: "character varying(96) NULL -",
+        },
+        realm.rows.common.Column {
+            name: "subject_rarity", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(16) NULL -",
+        },
+        realm.rows.common.Column {
+            name: "message", cast: "text", key: 0, fill: .Required, definition: "character varying(200) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "metadata", cast: "jsonb", key: 0, fill: .Database, definition: "jsonb NOT NULL '{}'::jsonb",
+        },
+        realm.rows.common.Column {
+            name: "expires_at", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NULL -",
+        },
+        realm.rows.common.Column {
+            name: "created_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+    ],
+}
+
+@derive(Default)
+struct ChatActivity {
+    id: str,
+    chat_message_id: Option<str>,
+    event_type: str,
+    r#scope: str,
+    zone_id: Option<str>,
+    actor_player_id: Option<str>,
+    actor_username: Option<str>,
+    subject_name: Option<str>,
+    subject_rarity: Option<str>,
+    message: str,
+    metadata: str,
+    expires_at: Option<i64>,
+    created_at: i64,
+}
+
+impl realm.rows.common.Record for ChatActivity {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> ChatActivity fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        ChatActivity {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow, chat_message_id: realm.rows.common.text(row, 1)?,
+            event_type: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            r#scope: realm.rows.common.text(row, 3)? ?? fail .BadRow, zone_id: realm.rows.common.text(row, 4)?,
+            actor_player_id: realm.rows.common.text(row, 5)?, actor_username: realm.rows.common.text(row, 6)?,
+            subject_name: realm.rows.common.text(row, 7)?, subject_rarity: realm.rows.common.text(row, 8)?,
+            message: realm.rows.common.text(row, 9)? ?? fail .BadRow,
+            metadata: realm.rows.common.text(row, 10)? ?? fail .BadRow, expires_at: realm.rows.common.ms(row, 11)?,
+            created_at: realm.rows.common.ms(row, 12)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: ChatActivity) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(me.chat_message_id.clone())
+        values.push(.Some(me.event_type.clone()))
+        values.push(.Some(me.r#scope.clone()))
+        values.push(me.zone_id.clone())
+        values.push(me.actor_player_id.clone())
+        values.push(me.actor_username.clone())
+        values.push(me.subject_name.clone())
+        values.push(me.subject_rarity.clone())
+        values.push(.Some(me.message.clone()))
+        values.push(.Some(me.metadata.clone()))
+        values.push(match me.expires_at {
+            .Some(x) => .Some("$x")
+            .None => .None
+        })
+        values.push(.Some("${me.created_at}"))
+        values
+    }
+}

@@ -1,0 +1,16 @@
+namespace realm.parts.office.casino
+
+/// The gold of a player who is in a town.
+fn assert_in_town(mut tx: realm.works.Tx, player_id: str) -> Result<i32, (u16, str, str)>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let nowhere = (400u16, "NO_ZONE", "Not in a zone")
+    let rows = tx.ask("SELECT current_zone_id, gold FROM players WHERE id = $1::text", [.Some(player_id.clone())])?
+    let .Some(row) = rows.get(0) else { return .Err(move nowhere) }
+    let zone = realm.rows.common.text(row, 0)?
+    let gold = realm.rows.common.int(row, 1)? ?? 0
+    let .Some(zone) = zone else { return .Err(move nowhere) }
+    let kinds = tx.ask("SELECT zone_type FROM zones WHERE id = $1::text", [.Some(zone.clone())])?
+    let town = kinds.get(0) is .Some(kind) && (try realm.rows.common.text(kind, 0)).ok() is .Some(.Some("town"))
+    if !town { return .Err((403, "NOT_IN_TOWN", "Must be in a town for this action")) }
+    .Ok(gold)
+}

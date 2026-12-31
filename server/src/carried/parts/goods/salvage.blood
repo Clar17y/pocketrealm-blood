@@ -1,0 +1,219 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.goods.salvage
+
+struct Plan {
+    item: realm.rows.items.items.Item,
+    name: str,
+    recipe: str,
+    cost: u32,
+    materials: Vec<(str, i32)>,
+}
+
+struct Refund { id: str, bag: i32, stash: i32 }
+
+fn refunds(move materials: Vec<(str, i32)>) -> Vec<(str, i32)> {
+    let result: Vec<(str, i32)> = []
+    let richest: Option<str> = .None
+    let largest: i32 = 0
+    for (id, qty) in move materials {
+        if qty > largest {
+            richest = .Some(id.clone())
+            largest = qty
+        }
+        let count = (qty.to_f64() * 0.6).floor().to_i32()
+        if count > 0 { result.push((move id, count)) }
+    }
+    if result.is_empty() { if richest is .Some(id) { result.push((id.clone(), 1)) } }
+    result
+}
+
+fn totals(plans: [Plan], batch: bool) -> Vec<Refund> fails { realm.works.Fault } {
+    let out: Vec<Refund> = []
+    for plan in plans {
+        for (id, qty) in plan.materials {
+            if batch {
+                if out.find_index({ e => e.id == id }) is .Some(at) {
+                    let (which, n): (u64, i32) = if plan.item.in_stash { (0, out[at].stash) } else { (1, out[at].bag) }
+                    n = n.checked_add(qty) ?? fail .BadRow
+                    match which {
+                        0 => { out[at].stash = n }
+                        _ => { out[at].bag = n }
+                    }
+                    continue
+                }
+            }
+            let (bag, stash): (i32, i32) = if plan.item.in_stash { (0, qty) } else { (qty, 0) }
+            out.push(Refund { id: id.clone(), bag, stash })
+        }
+    }
+    out
+}
+
+fn mint(
+    mut tx: realm.works.Tx, player: str, t: realm.rows.items.item_templates.ItemTemplate,
+    move refund: Refund, mut changes: realm.parts.goods.make.Changes,
+) -> (realm.json.Json, Vec<str>)
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let total = refund.bag.checked_add(refund.stash) ?? fail .BadRow
+    let ids: Vec<str> = []
+    for (qty, stash) in [(refund.bag, false), (refund.stash, true)] {
+        if qty == 0 { continue }
+        if t.stackable {
+            let stack = (realm.shared.bag.add_stackable(mut tx, player, t.id, qty, stash)?).ok() ?? fail .BadRow
+            ids.push(changes.stack(move stack))
+        } else {
+            let max: Option<i32> = if t.item_type is "weapon" | "armor" { .Some(t.max_durability) } else { .None }
+            for x in 0..qty {
+                let item = realm.parts.goods.make.piece(mut tx, player, t.id, "common", max, .None, stash)?
+                changes.added.push(item.id.clone())
+                ids.push(move item.id)
+            }
+        }
+    }
+    (.Object([("templateId", .Text(t.id.clone())), ("name", .Text(t.name.clone())), ("quantity", .Number(total.to_f64()))]), move ids)
+}
+
+fn realm.parts.goods.Goods.salvage_plans(
+    me: realm.parts.goods.Goods, mut tx: realm.works.Tx, ids: [str], batch: bool,
+) -> Result<Vec<Plan>, realm.works.Done> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let p = me.player
+    let pieces: Vec<(realm.rows.items.items.Item, realm.rows.items.item_templates.ItemTemplate)> = []
+    if batch {
+        let sql = "SELECT ${realm.shared.bag.JOINED_ITEM_COLS} FROM items i JOIN item_templates t ON i.template_id=t.id\n                WHERE i.owner_id=$1::text AND i.id=ANY($2::text[]) AND i.quantity=1 AND NOT i.is_soulbound\n                AND t.item_type IN ('weapon','armor') AND NOT EXISTS\n                    (SELECT 1 FROM player_equipment e WHERE e.player_id=i.owner_id AND e.item_id=i.id) ORDER BY i.ctid"
+        for row in (tx.ask(sql, [.Some(p.clone()), .Some(realm.sql.array_of_text(realm.carry.list(ids)))])?).list { pieces.push(realm.shared.bag.read_joined(row, 0)?) }
+    } else {
+        let pair: (realm.rows.items.items.Item, realm.rows.items.item_templates.ItemTemplate) = match realm.parts.goods.make.owned_gear(mut tx, p, (realm.carry.first(ids) ?? fail .BadRow).to_owned())? {
+            .Ok(pair) => pair
+            .Err(e) => return .Err(me.r#fail(e))
+        }
+        if pair.0.is_soulbound {
+            return .Err(me.error(400, "ITEM_SOULBOUND", "Soulbound items cannot be salvaged"))
+        }
+        pieces.push(move pair)
+    }
+    let out: Vec<str> = [t.id.clone() for (_, t) in pieces]
+    let quotes = realm.parts.goods.make.quotes(mut tx, p, move out, 50)?
+    let plans: Vec<Plan> = []
+    for (item, t) in move pieces {
+        let .Some(r) = quotes.get(t.id) else {
+            if batch { continue }
+            return .Err(me.error(400, "NOT_SALVAGEABLE", "This item cannot be salvaged"))
+        }
+        let materials = refunds(realm.parts.goods.inventory.parse_materials(r.materials)?)
+        if materials.is_empty() {
+            if batch { continue }
+            return .Err(me.error(400, "NOT_SALVAGEABLE", "No salvageable materials for this item"))
+        }
+        plans.push(Plan { item: move item, name: move t.name, recipe: r.id.clone(), cost: r.cost, materials: move materials })
+    }
+    if plans.is_empty() {
+        return .Err(me.error(400, "NO_SALVAGEABLE_ITEMS", "No salvageable items in selection"))
+    }
+    .Ok(move plans)
+}
+
+fn realm.parts.goods.Goods.salvage(
+    me: realm.parts.goods.Goods, mut tx: realm.works.Tx, ids: [str], batch: bool,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let p = me.player
+    let plans: Vec<Plan> = match me.salvage_plans(mut tx, ids, batch)? {
+        .Ok(plans) => plans
+        .Err(e) => return e
+    }
+    let changes: realm.parts.goods.make.Changes = realm.parts.goods.make.Changes.default()
+    let cost: u32 = 0
+    for plan in plans {
+        changes.removed.push(plan.item.id.clone())
+        cost = cost.checked_add(plan.cost) ?? fail .BadRow
+    }
+    let materials: Vec<(realm.rows.items.item_templates.ItemTemplate, Refund)> = []
+    let refunds = totals(plans, batch)?
+    let out: Vec<str> = [r.id.clone() for r in refunds]
+    let templates = realm.parts.goods.make.templates(mut tx, move out)?
+    for refund in move refunds {
+        let .Some(t) = templates.get(refund.id) else {
+            // The original tries the debit before reporting a broken recipe. Keep stale-site cleanup alone.
+            let .Some(bank) = realm.online.turns.state(mut tx, p)? else { return me.error(404, "NOT_FOUND", "Turn bank not found") }
+            if bank.turns < (realm.shared.tax.inflated_cost(cost, (realm.shared.tax.rate(mut tx, p)?).percent)?).to_u64() {
+                return me.error(400, "INSUFFICIENT_TURNS", "Insufficient turns")
+            }
+            return me.error(400, "INVALID_RECIPE", "Recipe references invalid material template")
+        }
+        materials.push((t.to_owned(), move refund))
+    }
+    let spent: realm.shared.tax.Spend = match realm.shared.tax.spend(mut tx, p, cost)? {
+        .Ok(s) => s
+        .Err(e) => return me.r#fail(e)
+    }
+    let deleted = tx.ask(
+        "DELETE FROM items WHERE owner_id=$1::text AND id=ANY($2::text[]) AND quantity=1",
+        [.Some(p.clone()), .Some(realm.sql.array_of_text(changes.removed))],
+    )?
+    if deleted.rows_affected() != .Some(plans.len()) { fail .Replan }
+    let returned: Vec<realm.json.Json> = []
+    let recorded: Vec<realm.json.Json> = []
+    for (t, refund) in move materials {
+        let (entry, ids) = mint(mut tx, p, t, move refund, mut changes)?
+        returned.push(entry.clone())
+        if !batch {
+            realm.parts.goods.append(mut entry, "itemIds", .List(realm.json.Json.list_of_text(ids)))
+        }
+        recorded.push(move entry)
+    }
+    let count = plans.len().to_u32()
+    let live: Vec<realm.works.Live> = []
+    realm.shared.progress.achieve(mut tx, p, [("totalSalvages", count)], .None, [], mut live)?
+    let (kind, result, answer): (str, realm.json.Json, realm.json.Json) = if batch {
+        let log_items: Vec<realm.json.Json> = []
+        for plan in plans {
+            log_items.push(.Object([
+                ("itemId", .Text(plan.item.id.clone())), ("templateId", .Text(plan.item.template_id.clone())),
+                ("turnCost", .Number(plan.cost.to_f64())),
+            ]))
+        }
+        let items: Vec<realm.json.Json> = []
+        for plan in plans {
+            items.push(.Object([
+                ("itemId", .Text(plan.item.id.clone())), ("templateName", .Text(plan.name.clone())),
+                ("turnCost", .Number(plan.cost.to_f64())),
+            ]))
+        }
+        ("salvage_batch", .Object([
+            ("itemCount", .Number(count.to_f64())), ("salvaged", .List(move log_items)),
+            ("returnedMaterials", .List(move recorded)),
+        ]), .Object([
+            ("salvaged", .List(move items)), ("returnedMaterials", .List(move returned)),
+            ("totalTurnCost", .Number(cost.to_f64())),
+        ]))
+    } else {
+        let plan = realm.carry.first(plans) ?? fail .BadRow
+        let salvage: realm.json.Json = .Object([
+            ("salvagedItemId", .Text(plan.item.id.clone())),
+            ("salvagedTemplateId", .Text(plan.item.template_id.clone())),
+        ])
+        let log = salvage.clone()
+        realm.parts.goods.make.extend(
+            mut log,
+            .Object([
+                ("salvageRecipeId", .Text(plan.recipe.clone())), ("salvageRefundRate", .Number(0.6)),
+                ("returnedMaterials", .List(move recorded)),
+            ]),
+        )
+        realm.parts.goods.append(mut salvage, "returnedMaterials", .List(move returned))
+        ("salvage", move log, .Object([("salvage", salvage)]))
+    }
+    let log = realm.shared.progress.log(mut tx, p, kind, spent.spent, result)?
+    realm.parts.goods.make.extend(
+        mut answer,
+        .Object([
+            ("logId", .Text(move log.id)), ("turns", realm.parts.goods.make.turns(spent)),
+            ("tax", realm.shared.tax.info(spent.tax)?), ("stateUpdates", changes.state(mut tx, p)?),
+        ]),
+    )
+    let done = realm.parts.json(200, answer)
+    done.live = move live
+    let dues = realm.shared.settle.Dues { tax: .Some(move spent.tax), xp: 0, contracts: [], joined: false }
+    realm.shared.settle.settle(mut tx, p, dues, mut done.live)?
+    done
+}

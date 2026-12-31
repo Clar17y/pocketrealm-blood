@@ -1,0 +1,24 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.world.travel.tests
+
+test "defeat cannot refund tax or played turns" {
+    assert realm.parts.world.rules.unused(90, 50) == 40
+    assert realm.parts.world.rules.unused(90, 90) == 0
+    assert realm.parts.world.rules.unused(90, 91) == 0
+}
+
+test "road consumes all chances before a fight" {
+    let stream = realm.works.Draw { x: 27, count: 0 }
+    let direct = realm.works.Draw { x: 27, count: 0 }
+    let numbers: realm.shared.numbers.table.Numbers = realm.shared.numbers.table.Numbers.default()
+    assert realm.parts.world.travel.road(mut stream, numbers, 0).is_empty()
+    let hits = realm.parts.world.travel.road(mut stream, numbers, 1291)
+    let expected: Vec<u32> = []
+    for x in 1u32..=1291 {
+        let _ = direct.unit()
+        if realm.exploration.travel(realm.wilds.draw(direct.x)) == 1 { expected.push(x) }
+    }
+    assert !hits.is_empty()
+    assert realm.carry.same(hits, expected)
+    assert (stream.x, stream.count) == (direct.x, direct.count)
+}

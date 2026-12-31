@@ -1,0 +1,370 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.damage.tests
+
+fn f(bits: u64) -> f64 { std.f64.from_bits(bits) }
+
+test "adjacent glove totals change the same roll" {
+    // The pinned equipment helper produces adjacent totals when reordering
+    // one 0.04 and three 0.05 bonuses. The same draw is a tie in only one case.
+    let zero = f(0)
+    let raw_draw = f(0x3fed_1eb8_51eb_851f)
+    let crit_draw = f(0x3fce_b851_eb85_1eb8)
+    let a = realm.damage.strike(41, 105, 0, 0, 0, zero, f(0x3fc8_51eb_851e_b852), zero, zero, zero, raw_draw, crit_draw)
+    let b = realm.damage.strike(41, 105, 0, 0, 0, zero, f(0x3fc8_51eb_851e_b853), zero, zero, zero, raw_draw, crit_draw)
+    assert (a.raw, a.critical, a.damage) == (100, 0, 100)
+    assert (b.raw, b.critical, b.damage) == (100, 1, 150)
+}
+
+fn assert_player(
+    p: realm.damage.Player, skill: u32, hp: u32, cap: u32, attack: u32, accuracy: u32, defence: u32,
+    magic_defence: u32, dodge: u32, evasion: u32, low: u32, high: u32, speed: u32, magical: u32,
+    crit_chance_bits: u64, crit_damage_bits: u64,
+) {
+    assert p.skill == skill
+    assert p.hp == hp
+    assert p.cap == cap
+    assert p.attack == attack
+    assert p.accuracy == accuracy
+    assert p.defence == defence
+    assert p.magic_defence == magic_defence
+    assert p.dodge == dodge
+    assert p.evasion == evasion
+    assert p.low == low
+    assert p.high == high
+    assert p.speed == speed
+    assert p.magical == magical
+    assert p.crit_chance.to_bits() == crit_chance_bits
+    assert p.crit_damage.to_bits() == crit_damage_bits
+}
+
+fn assert_mob(
+    m: realm.damage.Mob, hp: u32, cap: u32, attack: u32, accuracy: u32, defence: u32, magic_defence: u32,
+    dodge: u32, evasion: u32, low: u32, high: u32, speed: u32, magical: u32,
+) {
+    assert m.hp == hp
+    assert m.cap == cap
+    assert m.attack == attack
+    assert m.accuracy == accuracy
+    assert m.defence == defence
+    assert m.magic_defence == magic_defence
+    assert m.dodge == dodge
+    assert m.evasion == evasion
+    assert m.low == low
+    assert m.high == high
+    assert m.speed == speed
+    assert m.magical == magical
+}
+
+fn assert_strike(
+    s: realm.damage.Strike, die: u64, initiative: u64, raw: u64, critical: u32, multiplier_bits: u64,
+    reduction_bits: u64, avoid: u32, normal: u32, damage: u32,
+) {
+    assert s.die == die
+    assert s.initiative == initiative
+    assert s.raw == raw
+    assert s.critical == critical
+    assert s.multiplier.to_bits() == multiplier_bits
+    assert s.reduction.to_bits() == reduction_bits
+    assert s.avoid == avoid
+    assert s.normal == normal
+    assert s.damage == damage
+}
+
+test "player skill selection modes weapon override and all ties" {
+    let z: f64 = 0.0
+
+    // Explicit scaling mode always wins over weapon and higher levels.
+    let explicit_melee = realm.damage.player(0, 2, 10, 50, 99, 11, 22, 33, 5, 6, 7, 4, 80, 100, 12, 13, 14, 15, z, z)
+    assert_player(explicit_melee, 0, 80, 100, 26, 14, 12, 13, 14, 15, 6, 18, 1, 0, 0, 0)
+
+    let explicit_ranged = realm.damage.player(1, 0, 99, 11, 80, 11, 22, 33, 5, 6, 7, 4, 80, 100, 12, 13, 14, 15, z, z)
+    assert_player(explicit_ranged, 1, 80, 100, 39, 15, 12, 13, 14, 15, 8, 24, 1, 0, 0, 0)
+
+    let explicit_magic = realm.damage.player(2, 1, 99, 80, 13, 11, 22, 33, 5, 6, 7, 4, 80, 100, 12, 13, 14, 15, z, z)
+    assert_player(explicit_magic, 2, 80, 100, 53, 17, 12, 13, 14, 15, 11, 31, 1, 1, 0, 0)
+
+    // Weapon mode (mode = 3) with weapon skill (0, 1, 2) overrides highest level.
+    let wep_melee = realm.damage.player(3, 0, 10, 60, 90, 5, 20, 40, 3, 4, 5, 2, 50, 50, 1, 2, 3, 9, z, z)
+    assert_player(wep_melee, 0, 50, 50, 18, 10, 1, 2, 3, 9, 4, 14, 0, 0, 0, 0)
+
+    let wep_ranged = realm.damage.player(3, 1, 90, 10, 95, 5, 20, 40, 3, 4, 5, 2, 50, 50, 1, 2, 3, 10, z, z)
+    assert_player(wep_ranged, 1, 50, 50, 34, 11, 1, 2, 3, 10, 7, 22, 1, 0, 0, 0)
+
+    let wep_magic = realm.damage.player(3, 2, 90, 95, 10, 5, 20, 40, 3, 4, 5, 2, 50, 50, 1, 2, 3, 19, z, z)
+    assert_player(wep_magic, 2, 50, 50, 55, 12, 1, 2, 3, 19, 12, 32, 1, 1, 0, 0)
+
+    // Weapon mode with no weapon (weapon = 3): strict unique winners.
+    let best_melee = realm.damage.player(3, 3, 30, 20, 10, 1, 2, 3, 4, 5, 6, 7, 10, 20, 0, 0, 0, 0, z, z)
+    assert best_melee.skill == 0
+    assert best_melee.magical == 0
+    assert best_melee.attack == 35
+
+    let best_ranged = realm.damage.player(3, 3, 10, 30, 20, 1, 2, 3, 4, 5, 6, 7, 10, 20, 0, 0, 0, 0, z, z)
+    assert best_ranged.skill == 1
+    assert best_ranged.magical == 0
+    assert best_ranged.attack == 37
+
+    let best_magic = realm.damage.player(3, 3, 10, 20, 30, 1, 2, 3, 4, 5, 6, 7, 10, 20, 0, 0, 0, 0, z, z)
+    assert best_magic.skill == 2
+    assert best_magic.magical == 1
+    assert best_magic.attack == 39
+
+    // Fallback tie-breaks: melee > ranged > magic.
+    // Three-way tie -> melee (0).
+    let tie_all = realm.damage.player(3, 3, 25, 25, 25, 10, 20, 30, 1, 2, 3, 0, 10, 10, 0, 0, 0, 0, z, z)
+    assert tie_all.skill == 0
+    assert tie_all.attack == 36
+    assert tie_all.magical == 0
+
+    // Melee == ranged > magic -> melee (0).
+    let tie_mr = realm.damage.player(3, 3, 25, 25, 10, 10, 20, 30, 1, 2, 3, 0, 10, 10, 0, 0, 0, 0, z, z)
+    assert tie_mr.skill == 0
+    assert tie_mr.attack == 36
+
+    // Melee == magic > ranged -> melee (0).
+    let tie_mm = realm.damage.player(3, 3, 25, 10, 25, 10, 20, 30, 1, 2, 3, 0, 10, 10, 0, 0, 0, 0, z, z)
+    assert tie_mm.skill == 0
+    assert tie_mm.attack == 36
+    assert tie_mm.magical == 0
+
+    // Ranged == magic > melee -> ranged (1).
+    let tie_rm = realm.damage.player(3, 3, 10, 25, 25, 10, 20, 30, 1, 2, 3, 0, 10, 10, 0, 0, 0, 0, z, z)
+    assert tie_rm.skill == 1
+    assert tie_rm.attack == 47
+    assert tie_rm.magical == 0
+}
+
+test "player hp clamping boundaries and exact float copies" {
+    // All-zero inputs.
+    let zero = realm.damage.player(3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0)
+    assert_player(zero, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 5, 0, 0, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000)
+
+    // Current HP exceeds cap -> clamped to cap; cap unchanged.
+    let capped = realm.damage.player(0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 500, 120, 15, 25, 7, 29, -0.0, f(0x3fd3_3333_3333_3334))
+    assert_player(
+        capped, 0, 120, 120, 1, 0, 15, 25, 7, 29, 1, 5, 2, 0, 0x8000_0000_0000_0000, 0x3fd3_3333_3333_3334,
+    )
+
+    // Cap = 0 clamps positive HP to 0.
+    let zero_cap = realm.damage.player(2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 999, 0, 0, 0, 0, 0, -10.0, 10.0)
+    assert zero_cap.hp == 0
+    assert zero_cap.cap == 0
+    assert zero_cap.magical == 1
+    assert zero_cap.crit_chance.to_bits() == (-10.0f64).to_bits()
+    assert zero_cap.crit_damage.to_bits() == 10.0f64.to_bits()
+
+    // Maximum 1_000_000 domain bounds.
+    let max_p = realm.damage.player(
+        3, 3, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000,
+        1_000_000, 1_000_000, 999_999, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 0.25, 0.75,
+    )
+    assert_player(
+        max_p, 0, 999_999, 999_999, 3_000_000, 2_500_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 600_001,
+        1_500_005, 100_000, 0, 0x3fd0_0000_0000_0000, 0x3fe8_0000_0000_0000,
+    )
+}
+
+test "mob independent overrides and boundaries" {
+    // Neither override: both hp and cap use template hp.
+    let base = realm.damage.mob(250, 0, 999, 0, 888, 40, 30, 20, 15, 10, 25, 0)
+    assert_mob(base, 250, 250, 40, 40, 30, 20, 15, 0, 10, 25, 0, 0)
+
+    // Current override only, exceeding template HP (no clamp!).
+    let over_cur = realm.damage.mob(250, 1, 400, 0, 100, 40, 30, 20, 15, 10, 25, 1)
+    assert_mob(over_cur, 400, 250, 40, 40, 30, 20, 15, 0, 10, 25, 0, 1)
+
+    // Cap override only, lower than template HP (no clamp!).
+    let under_cap = realm.damage.mob(250, 0, 50, 1, 120, 40, 30, 20, 15, 10, 25, 0)
+    assert_mob(under_cap, 250, 120, 40, 40, 30, 20, 15, 0, 10, 25, 0, 0)
+
+    // Both overrides independently: current > cap and cap == 0.
+    let both_over = realm.damage.mob(250, 1, 1_000_000, 1, 0, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 0, 1_000_000, 1)
+    assert_mob(
+        both_over, 1_000_000, 0, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 0, 0, 1_000_000, 0, 1,
+    )
+
+    // All zeros.
+    let z = realm.damage.mob(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    assert_mob(z, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+}
+
+test "strike roll boundaries adjacent draws and singleton ranges" {
+    let zero: f64 = 0.0
+    let below_005 = f(0x3fa9_9999_9999_9999)
+    let exact_005 = f(0x3fa9_9999_9999_999a)
+    let below_1 = f(0x3fef_ffff_ffff_ffff)
+
+    // Adjacent d20 boundaries for die and initiative:
+    // draw = 0.05 - 1 ULP -> floor(draw * 20) = 0 -> roll 1
+    // draw = 0.05         -> floor(draw * 20) = 1 -> roll 2
+    let s1 = realm.damage.strike(10, 19, 7, 100, 250, zero, zero, zero, below_005, exact_005, zero, exact_005)
+    assert_strike(s1, 1, 9, 10, 0, 0x3ff0_0000_0000_0000, 0, 350, 10, 10)
+
+    // High end of d20 and damage range (10..=19, width=10):
+    // 0.1 - 1 ULP -> offset 0 (raw=10); 0.1 -> offset 1 (raw=11); 1.0 - 1 ULP -> offset 9 (raw=19).
+    let below_01 = f(0x3fb9_9999_9999_9999)
+    let exact_01 = f(0x3fb9_9999_9999_999a)
+    let s_low = realm.damage.strike(10, 19, 0, 0, 0, zero, zero, zero, exact_005, below_1, below_01, zero)
+    assert s_low.die == 2
+    assert s_low.initiative == 20
+    assert s_low.raw == 10
+
+    let s_step = realm.damage.strike(10, 19, 0, 0, 0, zero, zero, zero, below_1, zero, exact_01, zero)
+    assert s_step.die == 20
+    assert s_step.initiative == 1
+    assert s_step.raw == 11
+
+    let s_top = realm.damage.strike(
+        10, 19, 1_000_000, 1_000_000, 1_000_000, zero, zero, zero, below_1, below_1, below_1, exact_005,
+    )
+    assert_strike(s_top, 20, 1_000_020, 19, 0, 0x3ff0_0000_0000_0000, 0, 2_000_000, 19, 19)
+
+    // Singleton range low == high (0..=0, 42..=42, 1_000_000..=1_000_000):
+    // damage_draw in [0, 1) gives offset 0, raw == low; zero raw still yields min damage 1.
+    let s_zero = realm.damage.strike(0, 0, 0, 0, 0, zero, zero, zero, zero, zero, below_1, zero)
+    assert_strike(s_zero, 1, 1, 0, 1, 0x3ff8_0000_0000_0000, 0, 0, 1, 1)
+
+    let s_single = realm.damage.strike(42, 42, 3, 1, 2, zero, zero, zero, zero, zero, below_1, exact_005)
+    assert_strike(s_single, 1, 4, 42, 0, 0x3ff0_0000_0000_0000, 0, 3, 42, 42)
+
+    let s_max_single = realm.damage.strike(1_000_000, 1_000_000, 1_000_000, 0, 0, zero, zero, zero, zero, zero, below_1, exact_005)
+    assert_strike(s_max_single, 1, 1_000_001, 1_000_000, 0, 0x3ff0_0000_0000_0000, 0, 0, 1_000_000, 1_000_000)
+
+    // Full width 0..=1_000_000 (width = 1_000_001): 0.0 -> 0, 1.0 - 1 ULP -> 1_000_000.
+    let s_full_lo = realm.damage.strike(0, 1_000_000, 0, 0, 0, zero, zero, zero, zero, zero, zero, exact_005)
+    assert s_full_lo.raw == 0
+    assert s_full_lo.normal == 1
+    assert s_full_lo.damage == 1
+
+    let s_full_hi = realm.damage.strike(0, 1_000_000, 0, 0, 0, zero, zero, zero, zero, zero, below_1, exact_005)
+    assert s_full_hi.raw == 1_000_000
+    assert s_full_hi.normal == 1_000_000
+    assert s_full_hi.damage == 1_000_000
+}
+
+test "strike crit chance thresholds clamping and bonuses" {
+    let zero: f64 = 0.0
+    let below_005 = f(0x3fa9_9999_9999_9999)
+    let exact_005 = f(0x3fa9_9999_9999_999a)
+    let below_1 = f(0x3fef_ffff_ffff_ffff)
+
+    // Base 0.05: strictly below crits, exact tie misses.
+    let hit = realm.damage.strike(20, 20, 0, 0, 0, zero, zero, zero, zero, zero, zero, below_005)
+    assert_strike(hit, 1, 1, 20, 1, 0x3ff8_0000_0000_0000, 0, 0, 20, 30)
+
+    let tie = realm.damage.strike(20, 20, 0, 0, 0, zero, zero, zero, zero, zero, zero, exact_005)
+    assert_strike(tie, 1, 1, 20, 0, 0x3ff0_0000_0000_0000, 0, 0, 20, 20)
+
+    // Negative chance_bonus clamping below 0: even draw = 0.0 misses.
+    let neg_exact = realm.damage.strike(20, 20, 0, 0, 0, zero, -0.05, zero, zero, zero, zero, zero)
+    assert neg_exact.critical == 0
+    assert neg_exact.multiplier.to_bits() == 0x3ff0_0000_0000_0000
+
+    let neg_deep = realm.damage.strike(20, 20, 0, 0, 0, zero, -10.0, zero, zero, zero, zero, zero)
+    assert neg_deep.critical == 0
+
+    // Small negative chance_bonus: 0.05 + (-0.02) = 0x3f9eb851eb851eb9 (1 ULP above 0.03).
+    let neg_small_hit = realm.damage.strike(20, 20, 0, 0, 0, zero, -0.02, -0.4, zero, zero, zero, f(0x3f9e_b851_eb85_1eb8))
+    assert_strike(neg_small_hit, 1, 1, 20, 1, 0x3ff1_9999_9999_999a, 0, 0, 20, 22)
+
+    let neg_small_tie = realm.damage.strike(20, 20, 0, 0, 0, zero, -0.02, -0.4, zero, zero, zero, f(0x3f9e_b851_eb85_1eb9))
+    assert_strike(neg_small_tie, 1, 1, 20, 0, 0x3ff0_0000_0000_0000, 0, 0, 20, 20)
+
+    // Chance bonus above cap (>= 0.95) clamps chance to 1.0:
+    // draw = 1.0 - 1 ULP crits, draw = 1.0 misses.
+    let over_cap_hit = realm.damage.strike(20, 20, 0, 0, 0, zero, 10.0, zero, zero, zero, zero, below_1)
+    assert over_cap_hit.critical == 1
+
+    let over_cap_tie = realm.damage.strike(20, 20, 0, 0, 0, zero, 10.0, zero, zero, zero, zero, 1.0)
+    assert over_cap_tie.critical == 0
+
+    // Negative damage_bonus below -1.5 clamps crit multiplier to 0.0; final damage still >= 1.
+    let zero_mult = realm.damage.strike(50, 50, 0, 0, 0, zero, zero, -10.0, zero, zero, zero, zero)
+    assert_strike(zero_mult, 1, 1, 50, 1, 0x0000_0000_0000_0000, 0, 0, 50, 1)
+
+    // Non-crit ignores damage_bonus and reports exact multiplier 1.0.
+    let noncrit_bonus = realm.damage.strike(50, 50, 0, 0, 0, zero, zero, 10.0, zero, zero, zero, exact_005)
+    assert_strike(noncrit_bonus, 1, 1, 50, 0, 0x3ff0_0000_0000_0000, 0, 0, 50, 50)
+}
+
+test "strike defence mitigation separate crit floor and ordered bonuses" {
+    let zero: f64 = 0.0
+    let miss_crit: f64 = 0.5
+
+    // Negative defence clamps to 0.0 -> reduction = 0.0.
+    let neg_def = realm.damage.strike(100, 100, 0, 0, 0, -1_000_000.0, zero, zero, zero, zero, zero, miss_crit)
+    assert_strike(neg_def, 1, 1, 100, 0, 0x3ff0_0000_0000_0000, 0x0000_0000_0000_0000, 0, 100, 100)
+
+    let neg_frac_def = realm.damage.strike(100, 100, 0, 0, 0, -0.5, zero, zero, zero, zero, zero, miss_crit)
+    assert_strike(neg_frac_def, 1, 1, 100, 0, 0x3ff0_0000_0000_0000, 0x0000_0000_0000_0000, 0, 100, 100)
+
+    // Fractional defence changes floored damage: 12.0 -> 89 vs 12.5 -> 88.
+    let def_12 = realm.damage.strike(100, 100, 0, 0, 0, 12.0, zero, zero, zero, zero, zero, miss_crit)
+    assert_strike(def_12, 1, 1, 100, 0, 0x3ff0_0000_0000_0000, 0x3fbb_6db6_db6d_b6db, 0, 89, 89)
+
+    let def_12_5 = realm.damage.strike(100, 100, 0, 0, 0, 12.5, zero, zero, zero, zero, zero, miss_crit)
+    assert_strike(def_12_5, 1, 1, 100, 0, 0x3ff0_0000_0000_0000, 0x3fbc_71c7_1c71_c71c, 0, 88, 88)
+
+    // Fractional defence 99.75 with crit: normal = 50, crit = 75.
+    let def_99_75 = realm.damage.strike(100, 100, 0, 0, 0, 99.75, zero, zero, zero, zero, zero, zero)
+    assert_strike(def_99_75, 1, 1, 100, 1, 0x3ff8_0000_0000_0000, 0x3fdf_f5bf_4773_0616, 0, 50, 75)
+
+    // Huge defence 1_000_000.0 reduces damage below 1 -> clamped up to min 1.
+    let def_huge = realm.damage.strike(100, 100, 0, 0, 0, 1_000_000.0, zero, zero, zero, zero, zero, zero)
+    assert_strike(def_huge, 1, 1, 100, 1, 0x3ff8_0000_0000_0000, 0x3fef_ff2e_4e46_e7a8, 0, 1, 1)
+
+    // Critical hit MUST floor (raw * multiplier) BEFORE applying (1 - reduction):
+    // raw = 11, mult = 1.5 -> 16.5 -> floor = 16; def = 25 -> 1 - r = 0.8:
+    // floor(16 * 0.8) = floor(12.8) = 12 (whereas unfloored floor(16.5 * 0.8) = floor(13.2) = 13!).
+    let floor_first = realm.damage.strike(11, 11, 0, 0, 0, 25.0, zero, zero, zero, zero, zero, zero)
+    assert_strike(floor_first, 1, 1, 11, 1, 0x3ff8_0000_0000_0000, 0x3fc9_9999_9999_999a, 0, 8, 12)
+
+    // Ordered equipment addition rule:
+    // (0.03 + 0.29) is 1 ULP below 0.32 -> 1.5 + (0.03 + 0.29) = 0x3ffd1eb851eb851e -> floor(50 * m) = 90
+    // whereas 1.5 + 0.32 = 0x3ffd1eb851eb851f -> floor(50 * m) = 91.
+    let ordered_drop: f64 = 0.03 + 0.29
+    let s_ord_drop = realm.damage.strike(50, 50, 0, 0, 0, zero, zero, ordered_drop, zero, zero, zero, zero)
+    assert_strike(s_ord_drop, 1, 1, 50, 1, 0x3ffd_1eb8_51eb_851e, 0, 0, 50, 90)
+
+    let s_exact_32 = realm.damage.strike(50, 50, 0, 0, 0, zero, zero, 0.32, zero, zero, zero, zero)
+    assert_strike(s_exact_32, 1, 1, 50, 1, 0x3ffd_1eb8_51eb_851f, 0, 0, 50, 91)
+
+    // Reverse floor difference: (0.11 + 0.46) gives 207 vs 0.57 giving 206 at raw = 100.
+    let ordered_lift: f64 = 0.11 + 0.46
+    let s_ord_lift = realm.damage.strike(100, 100, 0, 0, 0, zero, zero, ordered_lift, zero, zero, zero, zero)
+    assert_strike(s_ord_lift, 1, 1, 100, 1, 0x4000_8f5c_28f5_c290, 0, 0, 100, 207)
+
+    let s_exact_57 = realm.damage.strike(100, 100, 0, 0, 0, zero, zero, 0.57, zero, zero, zero, zero)
+    assert_strike(s_exact_57, 1, 1, 100, 1, 0x4000_8f5c_28f5_c28f, 0, 0, 100, 206)
+
+    // Combined ordered chance + ordered damage bonus + fractional defence 33.3.
+    let cb: f64 = 0.01 + 0.02
+    let db: f64 = 0.1 + 0.2
+    let s_combo = realm.damage.strike(30, 30, 5, 10, 20, 33.3, cb, db, 0.5, 0.25, zero, zero)
+    assert_strike(s_combo, 11, 11, 30, 1, 0x3ffc_cccc_cccc_cccd, 0x3fcf_f9da_be20_a5ec, 30, 22, 40)
+}
+
+test "strike totality nonfinite floats" {
+    let nan = std.f64.NAN
+    let inf = std.f64.INFINITY
+    let ninf = std.f64.NEG_INFINITY
+
+    // NaN inputs produce deterministic total results without panicking.
+    let s_nan = realm.damage.strike(10, 20, 5, 3, 4, nan, nan, nan, nan, nan, nan, nan)
+    assert s_nan.die == 1
+    assert s_nan.initiative == 6
+    assert s_nan.raw == 10
+    assert s_nan.critical == 0
+    assert s_nan.avoid == 7
+    assert s_nan.normal == 10
+    assert s_nan.damage == 10
+
+    // +inf draws saturate u32 offset to u32::MAX, widened safely into u64.
+    let s_inf = realm.damage.strike(1_000_000, 1_000_000, 1_000_000, 0, 0, inf, inf, inf, inf, inf, inf, ninf)
+    assert s_inf.die == 4_294_967_296
+    assert s_inf.initiative == 4_295_967_296
+    assert s_inf.raw == 4_295_967_295
+    assert s_inf.critical == 1
+    assert s_inf.normal == 1
+    assert s_inf.damage == 1
+}

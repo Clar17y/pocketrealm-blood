@@ -1,0 +1,57 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.discord.desk
+
+fn internal(req: str) -> realm.works.Done {
+    let done = realm.parts.discord.member.error(req, 500, "INTERNAL_ERROR", "Internal server error")
+    done.save_refusal = true
+    done
+}
+
+// By hand, from tools/carry/by_hand.
+
+/// One request of a bot, which owns the checked fields for as long as it waits on the board.
+struct Action { request: str, seed: u32, mode: realm.works.Mode, errand: Errand }
+
+fn Action.players(me: Action) -> Vec<str> { [] }
+fn Action.mode(me: Action) -> realm.works.Mode { me.mode }
+fn Action.seed(me: Action) -> u32 { me.seed }
+
+fn job(id: str, seed: u32, mode: realm.works.Mode, move errand: Errand) -> realm.acts.Act {
+    .Errand(Action { request: id.clone(), seed, mode, errand: move errand })
+}
+
+/// What a bot asks for, with the checked fields of its request.
+enum Errand {
+    XpMessage { event: realm.rows.outside.discord_xp_events.DiscordXpEvent },
+    XpApply { change: realm.parts.discord.xp.Change },
+    XpRoute { profile: str, user: str, guild: str, synced: Option<str> },
+    TicketsReport { draft: realm.rows.support.support_tickets.SupportTicket },
+    TicketsUnposted { limit: i32 },
+    TicketsContext { public: str },
+    TicketsPress { button: realm.parts.discord.tickets.Button, public: str },
+    NotesPreferences { user: str, guild: str },
+    NotesPreferencesAgain { enabled: bool, kind: str, user: str, guild: str },
+    NotesPending { limit: i32 },
+    NotesAck { failed: Vec<str>, sent: Vec<str> },
+    SweepScan { at: u64 },
+    SweepPieces { at: u64, id: str },
+}
+
+fn Action.run(me: Action, mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    match me.errand {
+        .XpMessage { event } => realm.parts.discord.xp.errand_message(mut tx, me.request, event)?
+        .XpApply { change } => realm.parts.discord.xp.errand_apply(mut tx, me.request, change)?
+        .XpRoute { profile, user, guild, synced } => realm.parts.discord.xp.errand_route(mut tx, me.request, profile, user, guild, synced)?
+        .TicketsReport { draft } => realm.parts.discord.tickets.errand_report(mut tx, me.request, draft)?
+        .TicketsUnposted { limit } => realm.parts.discord.tickets.errand_unposted(mut tx, me.request, limit)?
+        .TicketsContext { public } => realm.parts.discord.tickets.errand_context(mut tx, me.request, public)?
+        .TicketsPress { button, public } => realm.parts.discord.tickets.errand_press(mut tx, me.request, button, public)?
+        .NotesPreferences { user, guild } => realm.parts.discord.notes.errand_preferences(mut tx, me.request, user, guild)?
+        .NotesPreferencesAgain { enabled, kind, user, guild } => realm.parts.discord.notes.errand_preferences_again(mut tx, me.request, enabled, kind, user, guild)?
+        .NotesPending { limit } => realm.parts.discord.notes.errand_pending(mut tx, me.request, limit)?
+        .NotesAck { failed, sent } => realm.parts.discord.notes.errand_ack(mut tx, me.request, failed, sent)?
+        .SweepScan { at } => realm.parts.discord.sweep.errand_scan(mut tx, me.request, at)?
+        .SweepPieces { at, id } => realm.parts.discord.sweep.errand_pieces(mut tx, me.request, at, id)?
+    }
+}

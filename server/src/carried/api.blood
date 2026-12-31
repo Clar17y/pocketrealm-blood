@@ -1,0 +1,49 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.api
+
+/// Why a request isn't carried out, in the original's words.
+@derive(Eq)
+struct Refusal { status: u16, code: str, message: str, with_request_id: bool }
+
+fn refusal(status: u16, code: str, message: str) -> Refusal { Refusal { status, code: code.clone(), message: message.clone(), with_request_id: true } }
+
+/// A route responding directly bypasses the error middleware.
+fn direct(code: str, message: str) -> Refusal {
+    Refusal { status: 400, code: code.clone(), message: message.clone(), with_request_id: false }
+}
+
+fn Refusal.body(me: Refusal, request_id: str) -> realm.json.Json {
+    if !me.with_request_id {
+        return .Object([("error", .Object([("message", .Text(me.message.clone())), ("code", .Text(me.code.clone()))]))])
+    }
+    .Object([("error", .Object([
+        ("message", .Text(me.message.clone())), ("code", .Text(me.code.clone())),
+        ("requestId", .Text(request_id.clone())),
+    ]))])
+}
+
+/// A failed limit leaves a value for refinements. A failed type check does not.
+fn refinement(broken: bool, failed: bool) -> bool { !broken && failed }
+
+/// Who sent the request.
+@derive(Copy, Eq)
+enum Sender {
+    Bot,
+    /// Without `Authorization: Bearer`.
+    Nobody,
+    /// The token is broken, too old or signed with another key.
+    Unknown,
+    Player,
+    /// The account has this role now. For its administrator's routes the original reads it from the database each
+    /// time, because the role in a token may have been taken away since. So never decide this by the token alone.
+    Admin,
+}
+
+/// One request. The rules of the game will get more: the claims of the token, the time, the draws and the transaction.
+struct Call {
+    sender: Sender,
+    /// The values of `:id` and the like in the address, by their names.
+    address: realm.json.Json,
+    query: realm.json.Json,
+    body: realm.json.Json,
+}

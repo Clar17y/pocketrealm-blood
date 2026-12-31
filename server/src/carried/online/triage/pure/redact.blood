@@ -1,0 +1,186 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.online.triage.pure.redact
+
+fn is_word(byte: u8) -> bool { std.text.is_ascii_alnum(byte) || byte == '_' }
+
+fn word_before(bytes: [u8], pos: u64) -> bool { pos > 0 && (realm.carry.at(bytes, pos.saturating_sub(1)) is .Some(b) && is_word(b)) }
+
+fn word_at(bytes: [u8], pos: u64) -> bool { realm.carry.at(bytes, pos) is .Some(b) && is_word(b) }
+
+fn boundary(bytes: [u8], pos: u64) -> bool { word_before(bytes, pos) != word_at(bytes, pos) }
+
+fn is_email_local(byte: u8) -> bool { std.text.is_ascii_alnum(byte) || byte is '.' | '_' | '%' | '+' | '-' }
+
+fn is_email_domain(byte: u8) -> bool { std.text.is_ascii_alnum(byte) || byte is '.' | '-' }
+
+fn is_bearer_token(byte: u8) -> bool { std.text.is_ascii_alnum(byte) || byte is '.' | '_' | '~' | '+' | '/' | '=' | '-' }
+
+// Each domain ends before the next @. Keep the last complete alphabetic suffix.
+fn domain_end(bytes: [u8], start: u64) -> Option<u64> {
+    let suffix: Option<u64> = .None
+    let end: Option<u64> = .None
+    let i = start
+    while realm.carry.at(bytes, i) is .Some(b) {
+        if !is_email_domain(b) { break }
+        let next = i.saturating_add(1)
+        if b == '.' && i > start {
+            suffix = .Some(next)
+        } else if !std.text.is_ascii_alpha(b) {
+            suffix = .None
+        } else if suffix is .Some(pos) && next.saturating_sub(pos) >= 2 && boundary(bytes, next) {
+            end = .Some(next)
+        }
+        i = next
+    }
+    end
+}
+
+fn replace_emails(text: str) -> str {
+    let bytes = realm.carry.bytes(text)
+    let out: str = ""
+    let local: Option<u64> = .None
+    let last: u64 = 0
+    let i: u64 = 0
+    while realm.carry.at(bytes, i) is .Some(b) {
+        if is_email_local(b) {
+            if local.is_none() && boundary(bytes, i) { local = .Some(i) }
+        } else if local.take() is .Some(start) {
+            if b == '@' {
+                if domain_end(bytes, i.saturating_add(1)) is .Some(end) {
+                    if text.get_view(last, start) is .Some(prefix) { out.push(prefix) }
+                    out.push("[redacted-email]")
+                    i = end
+                    last = end
+                    continue
+                }
+            }
+        }
+        i = i.saturating_add(1)
+    }
+    if text.get_view(last, text.len()) is .Some(tail) { out.push(tail) }
+    out
+}
+
+fn js_space(c: std.text.Char) -> bool { c == '﻿' || c != '' && std.text.is_whitespace(c) }
+
+fn match_bearer(text: str, start: u64) -> Option<u64> {
+    let bytes = realm.carry.bytes(text)
+    if !boundary(bytes, start) { return .None }
+    if realm.carry.between(bytes, start, start.saturating_add(6)) != .Some(b"Bearer") { return .None }
+    let i = start.saturating_add(6)
+    let ws_start = i
+    for c in text.get_view(i, text.len())?.chars() {
+        if !js_space(c) { break }
+        i = i.saturating_add(realm.carry.char_len_utf8(c))
+    }
+    if i == ws_start { return .None }
+    let tok_start = i
+    while realm.carry.at(bytes, i) is .Some(b) && is_bearer_token(b) { i = i.saturating_add(1) }
+    let end = i
+    while end > tok_start {
+        if boundary(bytes, end) { return .Some(end) }
+        end = end.saturating_sub(1)
+    }
+    .None
+}
+
+fn replace_bearers(text: str) -> str {
+    let bytes = realm.carry.bytes(text)
+    let out: str = ""
+    let i: u64 = 0
+    let last: u64 = 0
+    while i < bytes.len() {
+        if match_bearer(text, i) is .Some(end) {
+            if text.get_view(last, i) is .Some(prefix) { out.push(prefix) }
+            out.push("Bearer [redacted-token]")
+            i = end
+            last = end
+        } else { i = i.saturating_add(1) }
+    }
+    if text.get_view(last, text.len()) is .Some(tail) { out.push(tail) }
+    out
+}
+
+fn match_session_hint(text: str, start: u64) -> Option<(u64, u64)> {
+    let bytes = realm.carry.bytes(text)
+    if !boundary(bytes, start) { return .None }
+    let keys: [Vec<u8>; 4] = [b"refreshtoken", b"accesstoken", b"sessionid", b"password"]
+    for key in keys {
+        let key_end = start.saturating_add(key.len())
+        let .Some(slice) = realm.carry.between(bytes, start, key_end) else { continue }
+        if (slice.len() == key.len() && ({
+            let found: bool = for i in 0..std.num.min(slice.len(), key.len()) {
+                let a = slice[i]
+                let b = key[i]
+                if !(std.text.ascii_lower(a) == b) { break false }
+            } else { true }
+            found
+        }) && realm.carry.at(bytes, key_end).cloned() == .Some('=')) {
+            let val_start = key_end.saturating_add(1)
+            let tail = text.get_view(val_start, text.len())?
+            let end = val_start.saturating_add(realm.carry.find_char(tail, { c => js_space(c) }) ?? tail.len())
+            if end > val_start { return .Some((key_end, end)) }
+        }
+    }
+    .None
+}
+
+fn replace_session_hints(text: str) -> str {
+    let bytes = realm.carry.bytes(text)
+    let out: str = ""
+    let i: u64 = 0
+    let last: u64 = 0
+    while i < bytes.len() {
+        if match_session_hint(text, i) is .Some((key_end, end)) {
+            if text.get_view(last, i) is .Some(prefix) { out.push(prefix) }
+            if text.get_view(i, key_end) is .Some(key_raw) { out.push(key_raw) }
+            out.push("=[redacted]")
+            i = end
+            last = end
+        } else { i = i.saturating_add(1) }
+    }
+    if text.get_view(last, text.len()) is .Some(tail) { out.push(tail) }
+    out
+}
+
+fn match_uuid(bytes: [u8], start: u64) -> Option<u64> {
+    if !boundary(bytes, start) { return .None }
+    let end = start.saturating_add(36)
+    let slice = realm.carry.between(bytes, start, end)?
+    if slice.len() != 36 { return .None }
+    for idx in 0..slice.len() {
+        let b = slice[idx]
+        let ok: bool = match idx {
+            8 | 13 | 18 | 23 => b == '-'
+            _ => std.text.is_ascii_hexdigit(b)
+        }
+        if !ok { return .None }
+    }
+    if !boundary(bytes, end) { return .None }
+    .Some(end)
+}
+
+fn replace_uuids(text: str) -> str {
+    let bytes = realm.carry.bytes(text)
+    let out: str = ""
+    let i: u64 = 0
+    let last: u64 = 0
+    while i < bytes.len() {
+        if match_uuid(bytes, i) is .Some(end) {
+            if text.get_view(last, i) is .Some(prefix) { out.push(prefix) }
+            out.push("[redacted-id]")
+            i = end
+            last = end
+        } else { i = i.saturating_add(1) }
+    }
+    if text.get_view(last, text.len()) is .Some(tail) { out.push(tail) }
+    out
+}
+
+/// Redact emails, Bearer tokens, session hints and UUIDs in the original's order.
+fn redact_support_text(text: str) -> str {
+    let s = replace_emails(text)
+    let s = replace_bearers(s)
+    let s = replace_session_hints(s)
+    replace_uuids(s)
+}

@@ -1,0 +1,194 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.hand.pvp.tests
+
+const NOW: u64 = 1_700_000_000_000
+const HOUR: u64 = 3_600_000
+
+test "the bracket is the wider of a quarter and a hundred points" {
+    for (own, low, high) in [
+        (0u32, 0u32, 100u32), (50, 0, 150), (100, 0, 200), (399, 299, 499), (400, 300, 500), (401, 300, 502),
+        (402, 301, 503), (1000, 750, 1250), (1001, 750, 1252),
+    ] {
+        assert (realm.shared.hand.pvp.lower(own), realm.shared.hand.pvp.upper(own)) == (low, high.to_u64())
+        assert realm.shared.hand.pvp.close(own, 0, low)
+        assert realm.shared.hand.pvp.close(own, 0, high)
+        assert low == 0 || !realm.shared.hand.pvp.close(own, 0, low - 1)
+        assert !realm.shared.hand.pvp.close(own, 0, high.saturating_add(1))
+    }
+    assert realm.shared.hand.pvp.upper(std.u32.MAX) == 5_368_709_119
+    assert realm.shared.hand.pvp.close(std.u32.MAX, 0, std.u32.MAX)
+}
+
+test "the ladder widens until ten opponents are in reach" {
+    let near: [u32; 10] = [1000; 10]
+    assert realm.shared.hand.pvp.widening(1000, near) == 0
+    assert realm.shared.hand.pvp.widening(1000, near[..9]) == 10
+    assert realm.shared.hand.pvp.widening(1000, []) == 10
+    let far: [u32; 10] = [1000; 10]
+    far[4] = 1251
+    assert realm.shared.hand.pvp.widening(1000, far) == 1
+    far[4] = 1300
+    assert realm.shared.hand.pvp.widening(1000, far) == 1
+    far[4] = 1301
+    assert realm.shared.hand.pvp.widening(1000, far) == 2
+    far[4] = 1750
+    assert realm.shared.hand.pvp.widening(1000, far) == 10
+    far[4] = 250
+    assert realm.shared.hand.pvp.widening(1000, far) == 10
+    // The shown list still ends at the tenth step.
+    assert realm.shared.hand.pvp.close(1000, 10, 250) && !realm.shared.hand.pvp.close(1000, 10, 249)
+    assert realm.shared.hand.pvp.close(1000, 10, 1750) && !realm.shared.hand.pvp.close(1000, 10, 1751)
+}
+
+test "cooldown and revenge end on the millisecond" {
+    assert !realm.shared.hand.pvp.waiting(0, NOW) && !realm.shared.hand.pvp.owed(0, NOW)
+    assert realm.shared.hand.pvp.waiting(NOW, NOW)
+    assert realm.shared.hand.pvp.waiting(NOW, NOW + 6 * HOUR - 1)
+    assert !realm.shared.hand.pvp.waiting(NOW, NOW + 6 * HOUR)
+    assert realm.shared.hand.pvp.owed(NOW, NOW + 168 * HOUR)
+    assert !realm.shared.hand.pvp.owed(NOW, NOW + 168 * HOUR + 1)
+    assert (realm.shared.hand.pvp.price(false), realm.shared.hand.pvp.price(true)) == (500, 250)
+}
+
+fn open() -> realm.shared.hand.pvp.Challenge {
+    realm.shared.hand.pvp.Challenge {
+        site: false, away: false, same: false, down: false, hp: 1, town: true, level: 10, waits: false,
+        known: true, target: 10, own: 1000, rating: 1250, revenge: false, turns: 500,
+    }
+}
+
+test "a challenge names the first failed check" {
+    assert realm.shared.hand.pvp.challenge(open()) == 0
+    let c = open()
+    // Break every check from the last to the first. The newest always wins.
+    c.turns = 499
+    assert realm.shared.hand.pvp.challenge(c) == 12
+    c.rating = 1251
+    assert realm.shared.hand.pvp.challenge(c) == 11
+    c.target = 9
+    assert realm.shared.hand.pvp.challenge(c) == 10
+    c.known = false
+    assert realm.shared.hand.pvp.challenge(c) == 9
+    c.waits = true
+    assert realm.shared.hand.pvp.challenge(c) == 8
+    c.level = 9
+    assert realm.shared.hand.pvp.challenge(c) == 7
+    c.town = false
+    assert realm.shared.hand.pvp.challenge(c) == 6
+    c.hp = 0
+    assert realm.shared.hand.pvp.challenge(c) == 5
+    c.down = true
+    assert realm.shared.hand.pvp.challenge(c) == 4
+    c.same = true
+    assert realm.shared.hand.pvp.challenge(c) == 3
+    c.away = true
+    assert realm.shared.hand.pvp.challenge(c) == 2
+    c.site = true
+    assert realm.shared.hand.pvp.challenge(c) == 1
+    let cheap = realm.shared.hand.pvp.Challenge { revenge: true, turns: 250, ..open() }
+    assert realm.shared.hand.pvp.challenge(cheap) == 0
+    assert realm.shared.hand.pvp.challenge(realm.shared.hand.pvp.Challenge { turns: 249, ..cheap }) == 12
+    assert realm.shared.hand.pvp.challenge(realm.shared.hand.pvp.Challenge { waits: true, ..cheap }) == 8
+}
+
+test "scouting and spars check in their own order" {
+    assert realm.shared.hand.pvp.scouting(false, false, false, true, true, 100) == 0
+    assert realm.shared.hand.pvp.scouting(false, false, false, true, true, 99) == 6
+    assert realm.shared.hand.pvp.scouting(false, false, false, true, false, 99) == 5
+    assert realm.shared.hand.pvp.scouting(false, false, false, false, false, 0) == 4
+    assert realm.shared.hand.pvp.scouting(false, false, true, false, false, 0) == 3
+    assert realm.shared.hand.pvp.scouting(false, true, true, false, false, 0) == 2
+    assert realm.shared.hand.pvp.scouting(true, true, true, false, false, 0) == 1
+    assert realm.shared.hand.pvp.sparring(true, false, false, 200) == 0
+    assert realm.shared.hand.pvp.sparring(true, false, false, 199) == 4
+    assert realm.shared.hand.pvp.sparring(true, false, true, 0) == 3
+    assert realm.shared.hand.pvp.sparring(true, true, true, 0) == 2
+    assert realm.shared.hand.pvp.sparring(false, true, true, 0) == 1
+}
+
+test "points follow the rating difference" {
+    // The wiki's own examples, attacker against defender.
+    for (outcome, own, other, up, down) in [
+        (realm.shared.hand.pvp.WIN, 1000u32, 1000u32, 16u32, 0u32),
+        (realm.shared.hand.pvp.DRAW, 1000, 1000, 0, 0), (realm.shared.hand.pvp.LOSS, 1000, 1000, 0, 16),
+        (realm.shared.hand.pvp.WIN, 1200, 800, 3, 0), (realm.shared.hand.pvp.LOSS, 1200, 800, 0, 29),
+        (realm.shared.hand.pvp.WIN, 800, 1200, 29, 0), (realm.shared.hand.pvp.LOSS, 800, 1200, 0, 3),
+        (realm.shared.hand.pvp.WIN, 1500, 1000, 2, 0), (realm.shared.hand.pvp.LOSS, 1500, 1000, 0, 30),
+        (realm.shared.hand.pvp.WIN, 0, 4_000_000_000, 32, 0),
+        (realm.shared.hand.pvp.LOSS, 4_000_000_000, 0, 0, 32),
+        (realm.shared.hand.pvp.WIN, 4_000_000_000, 0, 0, 0),
+        (realm.shared.hand.pvp.LOSS, 0, 4_000_000_000, 0, 0),
+    ] { assert realm.shared.hand.pvp.points(outcome, own, other) == (up, down) }
+}
+
+test "ratings stop at zero and records keep their best" {
+    assert realm.shared.hand.pvp.ratings(1000, 1000, 16, 0) == (1016, 984)
+    assert realm.shared.hand.pvp.ratings(1000, 1000, 0, 16) == (984, 1016)
+    assert realm.shared.hand.pvp.ratings(40, 5, 18, 0) == (58, 0)
+    assert realm.shared.hand.pvp.ratings(5, 40, 0, 14) == (0, 54)
+    assert realm.shared.hand.pvp.ratings(std.u32.MAX, std.u32.MAX, 0, 1) == (std.u32.MAX - 1, std.u32.MAX)
+
+    let won = realm.shared.hand.pvp.enter(
+        realm.shared.hand.pvp.enter(realm.shared.hand.pvp.NEW, realm.shared.hand.pvp.WIN, 1016),
+        realm.shared.hand.pvp.WIN, 1030,
+    )
+    assert (won.wins, won.streak, won.best_streak, won.best_rating) == (2, 2, 2, 1030)
+    let drawn = realm.shared.hand.pvp.enter(won, realm.shared.hand.pvp.DRAW, 1025)
+    assert (drawn.draws, drawn.streak, drawn.best_streak) == (1, 2, 2)
+    assert (drawn.rating, drawn.best_rating) == (1025, 1030)
+    let lost = realm.shared.hand.pvp.enter(drawn, realm.shared.hand.pvp.LOSS, 1009)
+    assert (lost.wins, lost.losses, lost.draws) == (2, 1, 1)
+    assert (lost.streak, lost.best_streak, lost.best_rating) == (0, 2, 1030)
+    assert (realm.shared.hand.pvp.mirrored(realm.shared.hand.pvp.WIN), realm.shared.hand.pvp.mirrored(realm.shared.hand.pvp.LOSS), realm.shared.hand.pvp.mirrored(realm.shared.hand.pvp.DRAW)) == (realm.shared.hand.pvp.LOSS, realm.shared.hand.pvp.WIN, realm.shared.hand.pvp.DRAW)
+    assert !realm.shared.hand.pvp.credited(realm.shared.hand.pvp.WIN) && realm.shared.hand.pvp.credited(realm.shared.hand.pvp.LOSS) && realm.shared.hand.pvp.credited(realm.shared.hand.pvp.DRAW)
+}
+
+test "a beaten attacker always escapes" {
+    // Even evasion and level leave half a chance, so the limit is 0.4.
+    assert realm.shared.hand.pvp.escape(10, 10, 200, {
+        let n: u32 = 399
+        realm.shared.hand.pvp.frac(n, 1000)
+    }) == (false, 1)
+    assert realm.shared.hand.pvp.escape(10, 10, 200, {
+        let n: u32 = 400
+        realm.shared.hand.pvp.frac(n, 1000)
+    }) == (true, 30)
+    assert realm.shared.hand.pvp.escape(10, 10, 199, {
+        let n: u32 = 999
+        realm.shared.hand.pvp.frac(n, 1000)
+    }) == (true, 29)
+    assert realm.shared.hand.pvp.escape(10, 10, 6, {
+        let n: u32 = 999
+        realm.shared.hand.pvp.frac(n, 1000)
+    }) == (true, 1)
+    // The chance stays between 5 and 95 percent.
+    assert realm.shared.hand.pvp.escape(0, 100, 200, {
+        let n: u32 = 759
+        realm.shared.hand.pvp.frac(n, 1000)
+    }) == (false, 1)
+    assert realm.shared.hand.pvp.escape(0, 100, 200, {
+        let n: u32 = 761
+        realm.shared.hand.pvp.frac(n, 1000)
+    }) == (true, 30)
+    assert realm.shared.hand.pvp.escape(160, 10, 200, {
+        let n: u32 = 41
+        realm.shared.hand.pvp.frac(n, 1000)
+    }) == (true, 30)
+    assert realm.shared.hand.pvp.escape(160, 10, 200, {
+        let n: u32 = 39
+        realm.shared.hand.pvp.frac(n, 1000)
+    }) == (false, 1)
+}
+
+test "history has at least one page" {
+    assert realm.shared.hand.pvp.pages(0) == 1 && realm.shared.hand.pvp.pages(1) == 1 && realm.shared.hand.pvp.pages(10) == 1 && realm.shared.hand.pvp.pages(11) == 2 && realm.shared.hand.pvp.pages(100) == 10
+    assert realm.shared.hand.pvp.kept(99) && !realm.shared.hand.pvp.kept(100)
+}
+
+test "a scouting report adds and counts" {
+    let s = realm.attributes.Stats { vitality: 1, strength: 2, dexterity: 3, intelligence: 4, luck: 5, evasion: 6 }
+    let gear = realm.carry.sure((try realm.shared.hand.awarded(0, [0; 12])).ok())
+    assert realm.shared.hand.pvp.might(gear, s, 7, realm.styles.Form { ranged: 8, magic: 9, broken: 0 }) == 45
+    let slots: [realm.rotations.Slot; 4] = [realm.rotations.plain(0), realm.rotations.plain(3), realm.rotations.plain(36), realm.rotations.plain(47)]
+    assert realm.carry.same(realm.shared.hand.pvp.breakdown(slots), [1, 2, 1])
+}

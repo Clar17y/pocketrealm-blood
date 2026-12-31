@@ -1,0 +1,62 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.office.catalog
+
+const MAPS: str = "\nSELECT (SELECT coalesce(jsonb_object_agg(id, gen_random_uuid()), '{}') FROM zones WHERE season_id IS NULL)::text,\n       (SELECT coalesce(jsonb_object_agg(id, gen_random_uuid()), '{}') FROM item_templates WHERE season_id IS NULL)::text,\n       (SELECT coalesce(jsonb_object_agg(id, gen_random_uuid()), '{}') FROM mob_templates WHERE season_id IS NULL)::text"
+const BAD_RECIPE: str = "\nSELECT kind, ref FROM crafting_recipes c\nCROSS JOIN LATERAL (\n    SELECT 'result' AS kind, c.result_template_id AS ref\n    UNION ALL\n    SELECT 'material', part->>k FROM jsonb_array_elements(\n        CASE WHEN jsonb_typeof(c.materials)='array' THEN c.materials ELSE '[]' END) AS part\n    CROSS JOIN (VALUES ('templateId'), ('itemTemplateId')) keys(k)\n    WHERE jsonb_typeof(part->k)='string'\n) refs WHERE c.season_id IS NULL AND NOT ($1::text::jsonb ? ref) LIMIT 1"
+const ZONES: str = "\nINSERT INTO zones (id,name,season_id,description,arrival_text,ambient_texts,environmental_texts,difficulty,travel_cost,is_starter,\n                   zone_type,zone_exit_chance,max_crafting_level,turns_to_explore,exploration_tiers)\nSELECT $2::text::jsonb->>id,name,$1::text,description,arrival_text,coalesce(ambient_texts,'null'),coalesce(environmental_texts,'null'),\n       difficulty,travel_cost,is_starter,zone_type,zone_exit_chance,coalesce(max_crafting_level,0),turns_to_explore,\n       coalesce(exploration_tiers,'null')\nFROM zones WHERE season_id IS NULL"
+const ITEMS: str = "\nINSERT INTO item_templates (id,name,season_id,item_type,weight_class,set_id,slot,tier,base_stats,required_skill,required_level,\n                            max_durability,stackable,consumable_effect,sell_price,flavor_text)\nSELECT $2::text::jsonb->>id,name,$1::text,item_type,weight_class,set_id,slot,tier,coalesce(base_stats,'null'),required_skill,\n       required_level,max_durability,stackable,coalesce(consumable_effect,'null'),sell_price,flavor_text\nFROM item_templates WHERE season_id IS NULL"
+const MOBS: str = "\nINSERT INTO mob_templates (id,name,zone_id,season_id,level,hp,accuracy,defence,magic_defence,evasion,damage_min,damage_max,xp_reward,\n    encounter_weight,exploration_tier,spell_pattern,damage_type,is_expedition_mob,is_boss,boss_aoe_dmg,boss_base_hp,\n    flavor_appearance,flavor_behavior,flavor_lore)\nSELECT $3::text::jsonb->>id,name,$2::text::jsonb->>zone_id,$1::text,level,hp,accuracy,defence,magic_defence,evasion,damage_min,\n    damage_max,xp_reward,encounter_weight,exploration_tier,coalesce(spell_pattern,'null'),damage_type,is_expedition_mob,\n    is_boss,boss_aoe_dmg,boss_base_hp,flavor_appearance,flavor_behavior,flavor_lore\nFROM mob_templates WHERE season_id IS NULL"
+const RECIPES: str = "\nINSERT INTO crafting_recipes (id,season_id,skill_type,required_level,result_template_id,is_advanced,soulbound,mob_family_id,\n                              turn_cost,materials,xp_reward)\nSELECT gen_random_uuid()::text,$1::text,skill_type,required_level,$2::text::jsonb->>result_template_id,is_advanced,soulbound,\n    mob_family_id,turn_cost,\n    CASE WHEN jsonb_typeof(materials)='array' THEN coalesce((\n        SELECT jsonb_agg(CASE WHEN jsonb_typeof(part)='object' THEN part\n            || CASE WHEN jsonb_typeof(part->'templateId')='string'\n                    THEN jsonb_build_object('templateId',$2::text::jsonb->(part->>'templateId')) ELSE '{}' END\n            || CASE WHEN jsonb_typeof(part->'itemTemplateId')='string'\n                    THEN jsonb_build_object('itemTemplateId',$2::text::jsonb->(part->>'itemTemplateId')) ELSE '{}' END\n            ELSE part END ORDER BY pos)\n        FROM jsonb_array_elements(materials) WITH ORDINALITY AS parts(part,pos)), '[]')\n    ELSE coalesce(materials,'null') END, xp_reward\nFROM crafting_recipes WHERE season_id IS NULL"
+
+fn realm.parts.office.Office.bootstrap(
+    me: realm.parts.office.Office, mut tx: realm.works.Tx, id: str,
+) -> Option<realm.works.Done> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let maps = tx.ask(MAPS, [])?
+    let row = maps.get(0) ?? fail .BadRow
+    let zones = realm.rows.common.text(row, 0)? ?? fail .BadRow
+    let items = realm.rows.common.text(row, 1)? ?? fail .BadRow
+    let mobs = realm.rows.common.text(row, 2)? ?? fail .BadRow
+    let invalid = tx.ask(
+        "SELECT id FROM mob_templates WHERE season_id IS NULL AND NOT ($1::text::jsonb ? zone_id) LIMIT 1",
+        [.Some(zones.clone())],
+    )?
+    if invalid.get(0) is .Some(row) {
+        let mob = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        return .Some(me.error(500, "BOOTSTRAP_ZONE_MAP_MISSING", "Missing cloned zone for mob template $mob"))
+    }
+    if (tx.ask(BAD_RECIPE, [.Some(items.clone())])?).get(0) is .Some(row) {
+        let kind = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        let item = realm.rows.common.text(row, 1)? ?? fail .BadRow
+        return .Some(me.error(500, "BOOTSTRAP_TEMPLATE_MAP_MISSING", "Missing cloned template for recipe $kind $item"))
+    }
+
+    let _ = tx.ask(ZONES, [.Some(id.clone()), .Some(zones.clone())])?
+    let _ = tx.ask(ITEMS, [.Some(id.clone()), .Some(items.clone())])?
+    let _ = tx.ask(MOBS, [.Some(id.clone()), .Some(zones.clone()), .Some(mobs.clone())])?
+    let _ = tx.ask(
+        "INSERT INTO zone_connections (id,from_zone_id,to_zone_id,exploration_threshold)\n            SELECT gen_random_uuid()::text,$1::text::jsonb->>from_zone_id,$1::text::jsonb->>to_zone_id,exploration_threshold\n            FROM zone_connections WHERE $1::text::jsonb ? from_zone_id AND $1::text::jsonb ? to_zone_id",
+        [.Some(zones.clone())],
+    )?
+    let _ = tx.ask(
+        "INSERT INTO drop_tables (id,mob_template_id,item_template_id,drop_chance,min_quantity,max_quantity)\n            SELECT gen_random_uuid()::text,$1::text::jsonb->>mob_template_id,$2::text::jsonb->>item_template_id,\n                   drop_chance,min_quantity,max_quantity\n            FROM drop_tables WHERE $1::text::jsonb ? mob_template_id AND $2::text::jsonb ? item_template_id",
+        [.Some(mobs.clone()), .Some(items.clone())],
+    )?
+    let _ = tx.ask(
+        "INSERT INTO chest_drop_tables (id,mob_family_id,zone_id,chest_rarity,item_template_id,drop_chance,min_quantity,max_quantity)\n            SELECT gen_random_uuid()::text,mob_family_id,$1::text::jsonb->>zone_id,chest_rarity,$2::text::jsonb->>item_template_id,\n                   drop_chance,min_quantity,max_quantity\n            FROM chest_drop_tables WHERE (zone_id IS NULL OR $1::text::jsonb ? zone_id) AND $2::text::jsonb ? item_template_id",
+        [.Some(zones.clone()), .Some(items.clone())],
+    )?
+    let _ = tx.ask(
+        "INSERT INTO resource_nodes (id,zone_id,resource_type,skill_required,level_required,base_yield,discovery_chance,\n                    min_capacity,max_capacity,discovery_weight)\n            SELECT gen_random_uuid()::text,$1::text::jsonb->>zone_id,resource_type,skill_required,level_required,base_yield,\n                   discovery_chance,min_capacity,max_capacity,discovery_weight\n            FROM resource_nodes WHERE $1::text::jsonb ? zone_id",
+        [.Some(zones.clone())],
+    )?
+    let _ = tx.ask(RECIPES, [.Some(id.clone()), .Some(items.clone())])?
+    let _ = tx.ask(
+        "INSERT INTO zone_mob_families (zone_id,mob_family_id,discovery_weight,min_size,max_size)\n            SELECT $1::text::jsonb->>zone_id,mob_family_id,discovery_weight,min_size,max_size\n            FROM zone_mob_families WHERE $1::text::jsonb ? zone_id",
+        [.Some(zones.clone())],
+    )?
+    let _ = tx.ask(
+        "INSERT INTO mob_family_members (mob_family_id,mob_template_id,role)\n            SELECT mob_family_id,$1::text::jsonb->>mob_template_id,role\n            FROM mob_family_members WHERE $1::text::jsonb ? mob_template_id",
+        [.Some(mobs.clone())],
+    )?
+    .None
+}

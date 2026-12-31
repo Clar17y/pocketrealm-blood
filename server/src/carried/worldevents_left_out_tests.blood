@@ -1,0 +1,21 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.worldevents
+
+// The server leaves this out, but tests need it.
+
+/// The subject of [`shown`] is a resource.
+const RESOURCE: u32 = 2
+
+/// Whether a page names the event next to this enemy family or resource.
+fn shown(m: (u32, u32), kind: u32, id: u32) -> bool {
+    let about: u32 = if realm.worldevents.data.numbers(m.0).0 < 7 { ENEMY } else { RESOURCE }
+    concerns(m, kind, id) && kind == about
+}
+
+/// The enemy that these events make of an ordinary one. Its prefix and role
+/// come afterwards, except in a room.
+fn changed(m: realm.roster.Mob, marks: [(u32, u32)]) -> realm.roster.Mob {
+    let (health, damage) = strength(marks, m.family)
+    let e = realm.events.mob(m.hp, m.low, m.high, health, damage)
+    realm.roster.Mob { hp: e.hp, low: e.low, high: e.high, ..m.clone() }
+}

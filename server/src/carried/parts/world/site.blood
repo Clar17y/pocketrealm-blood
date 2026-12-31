@@ -1,0 +1,211 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.world.site
+
+struct Member { id: str, tier: u32, role: str }
+
+struct Family {
+    id: str,
+    name: str,
+    weight: f64,
+    adjusted: f64,
+    low: u32,
+    high: u32,
+    small: str,
+    medium: str,
+    large: str,
+    members: Vec<Member>,
+}
+
+struct Site { turn: u32, family: str, name: str, size: str, mobs: Vec<realm.shared.ground.Mob> }
+
+fn pick<T: std.Clone>(mut rng: realm.works.Draw, options: [T], weight: (T) -> f64) -> Option<u64> {
+    let weights: Vec<f64> = [weight(o).max(0.0) for o in options]
+    let picked = realm.spawns.pick(weights, realm.wilds.draw(realm.wilds.next(rng.x)))
+    if picked.used == 0 { return .None }
+    let _ = rng.unit()
+    (try picked.index.checked_sub(1)).ok()
+}
+
+fn prefix(mut rng: realm.works.Draw) -> Option<str> {
+    let key: str = match realm.prefixes.roll(rng.unit()) {
+        1 => "weak"
+        2 => "frail"
+        3 => "tough"
+        4 => "gigantic"
+        5 => "swift"
+        6 => "ferocious"
+        7 => "shaman"
+        8 => "venomous"
+        9 => "ancient"
+        10 => "spectral"
+        _ => return .None
+    }
+    .Some(key.clone())
+}
+
+/// The highest tier that the kernels know.
+const HIGHEST: u32 = 1_000_000
+
+fn tiers(zone: realm.rows.items.zones.Zone) -> Vec<(u32, f64)> fails { realm.works.Fault } {
+    let .Object(entries) = realm.parts.world.raw(zone.exploration_tiers)? else { return [(1, 0.0), (2, 25.0), (3, 50.0), (4, 75.0)] }
+    let out: Vec<(u32, f64)> = []
+    for (key, value) in move entries {
+        let .Ok(tier) = try realm.carry.parse_u32(key) else { continue }
+        if tier > HIGHEST { fail .BadRow }
+        if value is .Number(n) { out.push((tier, n)) }
+    }
+    out.sort_by({ a, b => a.0.cmp(b.0) })
+    out
+}
+
+fn bleed(mut rng: realm.works.Draw, selected: u32, tiers: [(u32, f64)]) -> u32 {
+    let high = std.num.min(realm.carry.u32(match realm.carry.last(tiers) {
+        .Some(p) => p.0
+        .None => 0
+    }), HIGHEST)
+    if high == 0 { return selected }
+    let low = std.num.min(realm.carry.u32(match realm.carry.first(tiers) {
+        .Some(p) => p.0
+        .None => high
+    }), HIGHEST)
+    realm.spawns.displace(std.num.min(selected, HIGHEST), low, high, rng.unit()).tier
+}
+
+fn size(key: str, fallback: u32) -> u32 {
+    match key {
+        "small" => 0
+        "medium" => 1
+        "large" => 2
+        _ => fallback
+    }
+}
+
+fn load(mut tx: realm.works.Tx, zone: str) -> Vec<Family>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let result: Vec<Family> = []
+    // The original names no order. PostgreSQL answers it as stored, so with this order the same draw means the same family.
+    let rows = tx.ask(
+        "SELECT z.mob_family_id,f.name,z.discovery_weight,z.min_size,z.max_size,\n            f.site_noun_small,f.site_noun_medium,f.site_noun_large\n        FROM zone_mob_families z JOIN mob_families f ON f.id=z.mob_family_id WHERE z.zone_id=$1::text ORDER BY z.ctid",
+        [.Some(zone.clone())],
+    )?
+    for row in rows.list {
+        let low = size(realm.parts.world.string(row, 3)?, 0)
+        let high = size(realm.parts.world.string(row, 4)?, 2)
+        let weight = (realm.parts.world.integer(row, 2)?).to_f64()
+        result.push(Family {
+            id: realm.parts.world.string(row, 0)?, name: realm.parts.world.string(row, 1)?, weight,
+            adjusted: weight, low: std.num.min(low, high), high: std.num.max(low, high),
+            small: realm.parts.world.string(row, 5)?, medium: realm.parts.world.string(row, 6)?,
+            large: realm.parts.world.string(row, 7)?, members: [],
+        })
+    }
+    for row in (tx.ask(
+        "SELECT f.mob_family_id,f.mob_template_id,f.role,m.exploration_tier\n        FROM mob_family_members f JOIN mob_templates m ON m.id=f.mob_template_id WHERE m.zone_id=$1::text",
+        [.Some(zone.clone())],
+    )?).list {
+        let id = realm.parts.world.string(row, 0)?
+        if result.find_index({ f => f.id == id }) is .Some(at) {
+            result[at].members.push(Member {
+                id: realm.parts.world.string(row, 1)?, role: realm.parts.world.string(row, 2)?,
+                tier: realm.carry.i32_to_u32(realm.parts.world.integer(row, 3)?) ?? fail .BadRow,
+            })
+        }
+    }
+    result
+}
+
+// The room count is variable only on large sites. Every role draw precedes every member draw.
+fn layout(mut rng: realm.works.Draw, size: u32) -> Vec<(i32, str)> fails { realm.works.Fault } {
+    if size > 2 { fail .BadRow }
+    let count: f64 = if size == 2 { rng.unit() } else { 0.0 }
+    let a = rng.unit()
+    let b: f64 = if size > 0 { rng.unit() } else { 0.0 }
+    let c: f64 = if size == 2 { rng.unit() } else { 0.0 }
+    let d: f64 = if size == 2 && count >= 0.5 { rng.unit() } else { 0.0 }
+    let rooms = realm.roles.layout(size, count, a, b, c, d)
+    let n = rooms.total.to_u64()
+    let last: u32 = match rooms.rooms {
+        1 => rooms.a
+        2 => rooms.b
+        3 => rooms.c
+        _ => rooms.d
+    }
+    if n > 20 || last > rooms.total || last == 0 { fail .BadRow }
+    let early = n.saturating_sub(last.to_u64())
+    let rolls: Vec<f64> = [rng.unit() for x in 0..n]
+    if rolls.len() != n { fail .BadRow }
+    let mini: f64 = if rooms.rooms >= 3 { rng.unit() } else { 0.0 }
+    let roles: Vec<u32> = Vec.filled(early, 0)
+    let end: Vec<u32> = Vec.filled(n - early, 0)
+    let first = rolls[..early]
+    let final_room = rolls[early..]
+    let _ = realm.assignment.assign(rooms.rooms, 0.1, 0.35, mini, first, final_room, mut roles, mut end)
+    realm.carry.extend(mut roles, end)
+    let items: Vec<u32> = [it for it in roles]
+    let codes = realm.carry.walk(move items)
+    let plan: Vec<(i32, str)> = []
+    for (r, slots) in [(1i32, rooms.a), (2, rooms.b), (3, rooms.c), (4, rooms.d)] {
+        for item in 0..slots {
+            let role: str = match codes.next() ?? fail .BadRow {
+                0 => "trash"
+                1 => "elite"
+                _ => "mini_boss"
+            }
+            plan.push((r, role.clone()))
+        }
+    }
+    plan
+}
+
+fn member(
+    mut rng: realm.works.Draw, pool: [Member], target: u32, role: str,
+) -> Member fails { realm.works.Fault } {
+    let best: Option<u32> = .None
+    for m in pool {
+        if m.tier >= 1 && m.tier <= target {
+            if best is .Some(b) && !(m.tier >= b) { continue }
+            best = .Some(m.tier)
+        }
+    }
+    let choices: Vec<Member> = []
+    for m in pool {
+        if (match best {
+            .Some(tier) => m.tier == tier
+            .None => true
+        }) { choices.push(m.clone()) }
+    }
+    if (std.slice.any(choices, { m => m.role == "trash" })) {
+        choices.retain({ m => m.role == "trash" })
+    } else if (role != "mini_boss" && std.slice.any(choices, { m => m.role == "elite" })) {
+        choices.retain({ m => m.role == "elite" })
+    }
+    let index = (rng.unit() * choices.len().to_f64()).to_u64()
+    choices.get_view(index).cloned() ?? fail .BadRow
+}
+
+fn Family.build(
+    me: Family, mut rng: realm.works.Draw, tier: u32, tiers: [(u32, f64)], turn: u32,
+) -> Option<Site> fails { realm.works.Fault } {
+    let _ = rng.unit()
+    let size = realm.wilds.roll(me.low, me.high, rng.x)
+    let (label, name): (str, str) = match size {
+        0 => ("small", "Small ${me.name} ${me.small}")
+        1 => ("medium", "${me.name} ${me.medium}")
+        _ => ("large", "Large ${me.name} ${me.large}")
+    }
+    let eligible: Vec<Member> = []
+    for m in me.members {
+        if m.tier <= tier && m.role is "trash" | "elite" | "mini_boss" | "boss" { eligible.push(m.clone()) }
+    }
+    if eligible.is_empty() || tier == 0 { return .None }
+    let mobs: Vec<realm.shared.ground.Mob> = []
+    for (room, role) in layout(mut rng, size)? {
+        let target = bleed(mut rng, tier, tiers)
+        let m = member(mut rng, eligible, target, role)?
+        mobs.push(realm.shared.ground.Mob {
+            slot: mobs.len().to_i32(), template_id: m.id.clone(), prefix: prefix(mut rng), role: role.clone(), room,
+            status: .Alive,
+        })
+    }
+    .Some(Site { turn, family: me.id.clone(), name: move name, size: label.clone(), mobs: move mobs })
+}

@@ -1,0 +1,121 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.seasons.tests
+
+test "life cycle refuses in order" {
+    assert realm.seasons.prepare(realm.seasons.UPCOMING, false) == 0
+    assert (try realm.seasons.table.refusal(realm.seasons.table.PREPARE, realm.seasons.prepare(realm.seasons.UPCOMING, true))) == .Err(realm.carry.Why { text: "SEASON_ALREADY_BOOTSTRAPPED" })
+    assert (try realm.seasons.table.refusal(realm.seasons.table.PREPARE, realm.seasons.prepare(realm.seasons.ACTIVE, true))) == .Err(realm.carry.Why { text: "SEASON_NOT_UPCOMING" })
+    assert (try realm.seasons.table.refusal(
+        realm.seasons.table.ACTIVATE, realm.seasons.activate(realm.seasons.UPCOMING, true, false),
+    )) == .Ok(())
+    assert (try realm.seasons.table.refusal(
+        realm.seasons.table.ACTIVATE, realm.seasons.activate(realm.seasons.ENDED, false, true),
+    )) == .Err(realm.carry.Why { text: "SEASON_NOT_UPCOMING" })
+    assert (try realm.seasons.table.refusal(
+        realm.seasons.table.ACTIVATE, realm.seasons.activate(realm.seasons.UPCOMING, false, true),
+    )) == .Err(realm.carry.Why { text: "SEASON_NOT_BOOTSTRAPPED" })
+    assert (try realm.seasons.table.refusal(
+        realm.seasons.table.ACTIVATE, realm.seasons.activate(realm.seasons.UPCOMING, true, true),
+    )) == .Err(realm.carry.Why { text: "ACTIVE_SEASON_EXISTS" })
+    for status in 0u32..5 {
+        assert (realm.seasons.finish(status) == 0) == (status == realm.seasons.ACTIVE)
+        assert (realm.seasons.settle(status) == 0) == (status == realm.seasons.ENDED)
+        assert realm.seasons.guard(false, status) == 0
+        assert realm.seasons.switch(false, status) == 0
+        assert (realm.seasons.switch(true, status) == 0) == (status == realm.seasons.ACTIVE)
+    }
+    assert (try realm.seasons.table.refusal(realm.seasons.table.GUARD, realm.seasons.guard(true, realm.seasons.ACTIVE))) == .Ok(())
+    assert (try realm.seasons.table.refusal(realm.seasons.table.GUARD, realm.seasons.guard(true, realm.seasons.ENDED))) == .Err(realm.carry.Why { text: "SEASON_ENDED" })
+    for status in [realm.seasons.UPCOMING, realm.seasons.ARCHIVED, 9] {
+        assert (try realm.seasons.table.refusal(realm.seasons.table.GUARD, realm.seasons.guard(true, status))) == .Err(realm.carry.Why { text: "SEASON_STATE_UNAVAILABLE" })
+    }
+    assert (try realm.seasons.table.refusal(realm.seasons.table.JOIN, realm.seasons.join(false, true, true))) == .Err(realm.carry.Why { text: "NO_ACTIVE_SEASON" })
+    assert (try realm.seasons.table.refusal(realm.seasons.table.JOIN, realm.seasons.join(true, true, true))) == .Err(realm.carry.Why { text: "SEASON_CHARACTER_EXISTS" })
+    assert (try realm.seasons.table.refusal(realm.seasons.table.JOIN, realm.seasons.join(true, false, true))) == .Err(realm.carry.Why { text: "USERNAME_TAKEN" })
+    assert (try realm.seasons.table.refusal(realm.seasons.table.JOIN, realm.seasons.join(true, false, false))) == .Ok(())
+    assert (try realm.seasons.table.refusal(99, 1)) == .Err(realm.carry.Why { text: "INVALID_STATE" })
+    assert (try realm.seasons.table.refusal(99, 0)) == .Ok(())
+    assert (try realm.seasons.table.refusal(realm.seasons.table.JOIN, 9)) == .Err(realm.carry.Why { text: "INVALID_STATE" })
+}
+
+test "categories and groups" {
+    let sizes: [i32; 7] = [4, 2, 4, 8, 2, 3, 2]
+    let seen: [i32; 8] = [0; 8]
+    for c in 0u32..30 { seen[realm.seasons.group(c).to_u64()] += 1 }
+    assert realm.carry.same(seen[..7], sizes)
+    assert seen[7] == 5
+    let count: u64 = 0
+    for c in 0u32..25 { if realm.seasons.by_xp(c) { count += 1 } }
+    assert count == 16
+    assert !realm.seasons.by_xp(5) && realm.seasons.by_xp(6) && realm.seasons.by_xp(20) && !realm.seasons.by_xp(21) && realm.seasons.by_xp(22) && !realm.seasons.by_xp(23)
+    let order: Vec<u32> = [x for x in 0u32..7]
+    order.sort_by({ a, b => realm.seasons.alpha(a).cmp(realm.seasons.alpha(b)) })
+    assert realm.carry.same(order, [6, 1, 3, 4, 5, 0, 2])
+    assert realm.seasons.alpha(7) == 7
+}
+
+test "gains need a row and a snapshot" {
+    assert realm.seasons.gain(true, true, 10, 4) == 6
+    assert realm.seasons.gain(true, true, 4, 10) == 0
+    assert realm.seasons.gain(false, true, 10, 4) == 0
+    assert realm.seasons.gain(true, false, 10, 4) == 0
+    assert realm.seasons.gain(true, true, std.u64.MAX, 0) == std.u64.MAX
+}
+
+test "places share ties and stop" {
+    assert realm.carry.same(realm.seasons.table.winners([]), [])
+    assert realm.carry.same(realm.seasons.table.winners([(1, 0), (2, 0)]), [])
+    assert realm.carry.same(realm.seasons.table.winners([(1, 5), (2, 9), (3, 7), (4, 1)]), [(2, 1), (3, 2), (1, 3)])
+    assert realm.carry.same(realm.seasons.table.winners([(1, 9), (2, 9), (3, 8)]), [(2, 1), (1, 1), (3, 3)])
+    assert realm.carry.same(realm.seasons.table.winners([(1, 9), (2, 9), (3, 9), (4, 8)]), [(3, 1), (2, 1), (1, 1)])
+    let six: Vec<(u32, u64)> = [(id, 9) for id in 1u32..=6]
+    assert realm.carry.same(realm.seasons.table.winners(six), [(6, 1), (5, 1), (4, 1), (3, 1), (2, 1)])
+    assert realm.carry.same(realm.seasons.table.winners([(1, 9), (2, 8), (3, 8), (4, 8), (5, 8), (6, 8)]), [(1, 1), (6, 2), (5, 2), (4, 2), (3, 2)])
+    assert realm.carry.same(realm.seasons.table.winners([(1, 9), (2, 8), (3, 7), (4, 7), (5, 7), (6, 7)]), [(1, 1), (2, 2), (6, 3), (5, 3), (4, 3)])
+    assert realm.carry.same(realm.seasons.table.winners([(1, 1), (2, 0)]), [(1, 1)])
+}
+
+test "weeks and snapshots" {
+    let monday_ms: u64 = 1_777_248_000_000
+    // 2026-04-27T00:00:00Z
+    assert realm.seasons.table.monday(monday_ms + 30_000) == monday_ms
+    assert realm.seasons.table.monday(monday_ms - 1) == monday_ms - realm.seasons.WEEK
+    assert realm.seasons.table.wait(monday_ms + 30_000, true) == 0
+    assert realm.seasons.table.wait(monday_ms + 30_000, false) == realm.seasons.WEEK - 30_000
+    assert realm.seasons.table.wait(monday_ms + 120_000, true) == realm.seasons.WEEK - 120_000
+    assert realm.seasons.window(monday_ms + 119_999, monday_ms) && !realm.seasons.window(monday_ms + 120_000, monday_ms)
+    assert realm.seasons.previous(monday_ms) + realm.seasons.WEEK == monday_ms
+    assert realm.seasons.due(0, monday_ms) && realm.seasons.due(monday_ms - realm.seasons.WEEK, monday_ms)
+    assert !realm.seasons.due(monday_ms, monday_ms) && !realm.seasons.due(monday_ms + realm.seasons.WEEK, monday_ms)
+    assert realm.seasons.fresh(monday_ms + 1_209_599_999, monday_ms)
+    assert !realm.seasons.fresh(monday_ms + 1_209_600_000, monday_ms)
+}
+
+test "tiers and merge sums" {
+    assert realm.seasons.taken(64, 1, 3) == 3
+    assert realm.seasons.taken(2, 1, 3) == 2
+    assert realm.seasons.taken(2, 3, 9) == 0
+    assert realm.seasons.taken(10, 4, 10) == 7
+    assert realm.seasons.taken(0, 1, 1) == 0
+    assert realm.seasons.grow(2, 5, 0, 9) == realm.seasons.Growth { level: 2, points: 5 }
+    assert realm.seasons.grow(2, 5, 50, 4) == realm.seasons.Growth { level: 4, points: 7 }
+    assert realm.seasons.grow(4, 5, 1, 4) == realm.seasons.Growth { level: 4, points: 5 }
+    assert realm.seasons.grow(100, 4_294_967_195, 1, 100).points == 4_294_967_195
+    assert realm.seasons.points(7, 3) == 0
+    assert realm.seasons.add(realm.seasons.COLUMN - 1, 1, realm.seasons.COLUMN) == realm.seasons.Sum { fits: true, total: realm.seasons.COLUMN }
+    assert realm.seasons.add(realm.seasons.COLUMN, 1, realm.seasons.COLUMN) == realm.seasons.Sum { fits: false, total: realm.seasons.COLUMN }
+    assert realm.seasons.add(1, realm.seasons.COLUMN, realm.seasons.COLUMN) == realm.seasons.Sum { fits: false, total: 1 }
+    assert realm.seasons.add(realm.seasons.EXPERIENCE, 0, realm.seasons.EXPERIENCE) == realm.seasons.Sum { fits: true, total: realm.seasons.EXPERIENCE }
+    assert realm.seasons.add(realm.seasons.EXPERIENCE + 1, 0, realm.seasons.EXPERIENCE).fits == false
+    // Neither side of the largest possible sum may wrap around.
+    assert realm.seasons.add(std.u64.MAX, std.u64.MAX, std.u64.MAX).fits == false
+    assert realm.seasons.add(1, std.u64.MAX, realm.seasons.EXPERIENCE).fits == false
+    let old = realm.seasons.Badge { at: 50, claimed: false }
+    assert realm.seasons.badge(old, realm.seasons.Badge { at: 40, claimed: true }) == realm.seasons.Badge { at: 40, claimed: true }
+    assert realm.seasons.badge(
+        realm.seasons.Badge { at: 50, claimed: true }, realm.seasons.Badge { at: 40, claimed: false },
+    ) == realm.seasons.Badge { at: 40, claimed: true }
+    assert realm.seasons.badge(old, realm.seasons.Badge { at: 50, claimed: true }) == old
+    assert realm.seasons.badge(old, realm.seasons.Badge { at: 60, claimed: true }) == old
+    assert (realm.seasons.resume(true, false), realm.seasons.resume(true, true), realm.seasons.resume(false, true), realm.seasons.resume(false, false)) == (0, 0, 1, 2)
+}

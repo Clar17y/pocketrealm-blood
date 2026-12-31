@@ -1,0 +1,176 @@
+/// A small Redis that remembers. It does what the scripts of the servers do, without their code.
+namespace realm.pretend
+
+shareable service Keys {
+    fn get(key: str) -> Option<str>;
+    fn put(key: str, value: str);
+    fn remove(key: str);
+    /// From now on it answers only so many questions.
+    fn answers(count: u64);
+    /// Counts one question. False if there is no answer to it.
+    fn is_answered() -> bool;
+    /// Another server puts this key there, just before somebody takes the first one.
+    fn before(taken: str, key: str, value: str);
+    fn overtake(taken: str);
+    /// A new text each time.
+    fn token() -> str;
+}
+
+struct Small { all: std.Map<str, str>, answers: Option<u64>, rival: Option<(str, str, str)>, tokens: u64 }
+
+layer Keys.Live: Keys {
+    let small: std.sync.Shared<std.sync.Mutex<Small>> = nothing()
+
+    fn get(key: str) -> Option<str> { small.with_mutex({ mut me => me.all.get_cloned(key) }) }
+    fn put(key: str, value: str) { small.with_mutex({ mut me => me.all.insert(key.clone(), value.clone()) }) }
+    fn remove(key: str) {
+        small.with_mutex({ mut me =>
+            let _ = me.all.remove(key)
+        })
+    }
+    fn answers(count: u64) { small.with_mutex({ mut me => me.answers = .Some(count) }) }
+    fn is_answered() -> bool {
+        small.with_mutex({ mut me =>
+            let .Some(left) = me.answers else { return true }
+            me.answers = .Some(left.saturating_sub(1))
+            left > 0
+        })
+    }
+    fn before(taken: str, key: str, value: str) {
+        small.with_mutex({ mut me => me.rival = .Some((taken.clone(), key.clone(), value.clone())) })
+    }
+    fn overtake(taken: str) {
+        small.with_mutex({ mut me =>
+            if me.rival is .Some(rival) && rival.0 == taken { me.all.insert(rival.1.clone(), rival.2.clone()) }
+        })
+    }
+    fn token() -> str {
+        small.with_mutex({ mut me =>
+            me.tokens += 1
+            "token-${me.tokens}"
+        })
+    }
+}
+
+fn nothing() -> std.sync.Shared<std.sync.Mutex<Small>> {
+    std.sync.Shared.new_mutex(Small { all: std.Map.new(), answers: .None, rival: .None, tokens: 0 })
+}
+
+/// The diary has every command. A script stands there with a name.
+layer Store: realm.link.Redis needs { Diary, Keys } {
+    fn ask(words: [Vec<u8>], within: u64) -> realm.link.Answer fails { realm.link.Away } {
+        assert within == realm.link.PATIENCE
+        let words = [std.text.from_utf8_lossy(word) for word in words]
+        if words[0] != "EVAL" { Diary.note(std.text.join(words, " ")) } else {
+            let line: Vec<str> = [name(words[1])]
+            for word in words[3..] { line.push(word.clone()) }
+            Diary.note(std.text.join(line, " "))
+        }
+        if !Keys.is_answered() { fail realm.link.Away {} }
+        carry_out(words) ?? fail realm.link.Away {}
+    }
+    fn send(move words: Vec<Vec<u8>>) { Diary.note("later ${said(words)}") }
+    fn publish_now(channel: str, body: [u8]) { Diary.note("now $channel") }
+    fn token() -> str { Keys.token() }
+    fn deliver(own: str) {}
+    fn listens(yes: bool) {}
+    fn hears() {}
+    fn is_over() -> bool { false }
+    fn part() {}
+    fn stop() {}
+}
+
+fn name(script: str) -> str {
+    let names = [
+        (realm.link.RELEASE, "release"), (realm.waits.COUNT, "count"), (realm.waits.COUNTED, "look"),
+        (std.text.from_utf8_lossy(realm.parts.office.wheel.SHOW), "show"),
+        (std.text.from_utf8_lossy(realm.parts.office.wheel.ANNOUNCE), "phase"),
+        (std.text.from_utf8_lossy(realm.parts.office.wheel.CLEAR), "clear"),
+    ]
+    for (text, name) in names { if text == script { return name.clone() } }
+    assert false
+}
+
+/// The answer, or `.None` for a command that nobody here should say.
+fn carry_out(words: [str]) -> Option<realm.link.Answer> needs { Keys } {
+    if words[0] == "EVAL" { return .Some(run(name(words[1]), words[3..])) }
+    match words[0] {
+        "GET" => .Some(value(words[1]))
+        "EXISTS" => .Some(.Number(if Keys.get(words[1]).is_some() { 1 } else { 0 }))
+        "MGET" => .Some(.List([value(key) for key in words[1..]]))
+        "DEL" => {
+            for key in words[1..] { Keys.remove(key) }
+            .Some(.Number(1))
+        }
+        "SET" => {
+            if words.len() != 6 || words[3] != "EX" || words[5] != "NX" { return .None }
+            Keys.overtake(words[1])
+            if Keys.get(words[1]).is_some() { return .Some(.Nothing) }
+            Keys.put(words[1], words[2])
+            .Some(.Text(std.bytes.of_str("OK")))
+        }
+        _ => .None
+    }
+}
+
+fn value(key: str) -> realm.link.Answer needs { Keys } {
+    match Keys.get(key) {
+        .Some(text) => .Text(std.bytes.of_str(text))
+        .None => .Nothing
+    }
+}
+
+/// What a script does with its keys and texts. No key ends by itself here.
+fn run(script: str, words: [str]) -> realm.link.Answer needs { Keys } {
+    match script {
+        "release" | "clear" => {
+            if Keys.get(words[0]) != .Some(words[1].clone()) { return .Number(0) }
+            Keys.remove(words[0])
+            .Number(1)
+        }
+        "count" => {
+            let count = (std.num.parse_i64(Keys.get(words[0]) ?? "0") ?? 0) + 1
+            Keys.put(words[0], "$count")
+            .Number(count)
+        }
+        "look" => value(words[0])
+        "show" => {
+            if Keys.get(words[0]) != .Some(words[3].clone()) { return .Number(0) }
+            Keys.remove(words[0])
+            Keys.put(words[1], words[4])
+            Keys.put(words[2], "result")
+            .Number(1)
+        }
+        "phase" => {
+            let visible = match Keys.get(words[0]) {
+                .Some(text) => text == words[3]
+                .None => !words[4].is_empty() && Keys.get(words[1]) == .Some(words[4].clone())
+            }
+            if !visible || (Keys.get(words[2]) ?? "") != words[5] { return .Number(0) }
+            Keys.put(words[2], words[6])
+            .Number(1)
+        }
+        _ => assert false
+    }
+}
+
+/// A Redis with one answer for everything.
+layer Echo(answer: Result<realm.link.Answer, realm.link.Away>): realm.link.Redis needs { Diary } {
+    fn ask(words: [Vec<u8>], within: u64) -> realm.link.Answer fails { realm.link.Away } {
+        assert within <= realm.link.PATIENCE
+        Diary.note(said(words))
+        match answer {
+            .Ok(answer) => answer.clone()
+            .Err(_) => fail realm.link.Away {}
+        }
+    }
+    fn send(move words: Vec<Vec<u8>>) {}
+    fn publish_now(channel: str, body: [u8]) {}
+    fn token() -> str { "token" }
+    fn deliver(own: str) {}
+    fn listens(yes: bool) {}
+    fn hears() {}
+    fn is_over() -> bool { false }
+    fn part() {}
+    fn stop() {}
+}

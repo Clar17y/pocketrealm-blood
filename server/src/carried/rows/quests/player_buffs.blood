@@ -1,0 +1,70 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.quests.player_buffs
+
+const COLUMNS: str = "id,player_id,buff_type,remaining_uses,bonus_value,shop_item_id,(extract(epoch from created_at)*1000)::bigint AS rattle_created_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "player_buffs", projection: COLUMNS.clone(), unique: ["player_id+buff_type"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "player_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "buff_type", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "remaining_uses", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "bonus_value", cast: "double precision", key: 0, fill: .Required,
+            definition: "double precision NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "shop_item_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "created_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+    ],
+}
+
+@derive(Default)
+struct PlayerBuff {
+    id: str,
+    player_id: str,
+    buff_type: str,
+    remaining_uses: i32,
+    bonus_value: f64,
+    shop_item_id: str,
+    created_at: i64,
+}
+
+impl realm.rows.common.Record for PlayerBuff {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> PlayerBuff fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        PlayerBuff {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            player_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            buff_type: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            remaining_uses: realm.rows.common.int(row, 3)? ?? fail .BadRow,
+            bonus_value: realm.rows.common.real(row, 4)? ?? fail .BadRow,
+            shop_item_id: realm.rows.common.text(row, 5)? ?? fail .BadRow,
+            created_at: realm.rows.common.ms(row, 6)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: PlayerBuff) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.player_id.clone()))
+        values.push(.Some(me.buff_type.clone()))
+        values.push(.Some("${me.remaining_uses}"))
+        values.push(.Some(realm.sql.real(me.bonus_value)))
+        values.push(.Some(me.shop_item_id.clone()))
+        values.push(.Some("${me.created_at}"))
+        values
+    }
+}

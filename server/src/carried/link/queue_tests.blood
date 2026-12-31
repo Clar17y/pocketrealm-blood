@@ -1,0 +1,139 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.link.queue
+
+fn words(text: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = [realm.carry.list(realm.carry.bytes(word)) for word in std.text.split(text, " ")]
+    out
+}
+
+fn text(move batch: Vec<Vec<Vec<u8>>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for words in batch {
+        let list: Vec<str> = [std.text.from_utf8_lossy(w) for w in words]
+        out.push(std.text.join(list, " "))
+    }
+    out
+}
+
+fn filled(commands: [str]) -> (Queue, realm.carry.Instant) needs { std.sys.Clock } {
+    let queue: Queue = Queue.default()
+    let now = realm.carry.Instant.now()
+    for command in commands { queue.put(now, words(command)) }
+    (move queue, now)
+}
+
+test "notices keep their order" {
+    provide { std.sys.Clock.Live } {
+        let r#all: [str; 5] = ["PUBLISH a 1", "DEL k", "PUBLISH b 2", "DEL k", "PUBLISH a 3"]
+        let (queue, now) = filled(r#all)
+        assert realm.carry.same(text(queue.batch(now)), r#all)
+        assert queue.is_empty() && queue.bytes == 0 && queue.lost == 0
+    }
+}
+
+test "after an outage each key goes out once and first" {
+    provide { std.sys.Clock.Live } {
+        let (queue, now) = filled(["PUBLISH a 1", "DEL k m", "PUBLISH b 2", "DEL l k"])
+        let batch = queue.batch(now)
+        queue.put(now, words("DEL z k"))
+        queue.put(now, words("PUBLISH c 3"))
+        queue.failed(move batch)
+        queue.again(now)
+        assert realm.carry.same(text(queue.batch(now)), ["DEL k l m z"])
+        // Redis may have passed on the first two messages already.
+        assert realm.carry.same(text(queue.batch(now)), ["PUBLISH c 3"])
+        assert queue.is_empty() && queue.bytes == 0 && queue.lost == 2
+    }
+}
+
+test "old messages are dropped and old keys are not" {
+    provide { std.sys.Clock.Live } {
+        let (queue, now) = filled(["PUBLISH a 1", "DEL k"])
+        let later = realm.carry.sure(now.checked_add(realm.carry.Span.from_millis(5001)))
+        queue.put(later, words("PUBLISH a 2"))
+        assert realm.carry.same(text(queue.batch(later)), ["DEL k", "PUBLISH a 2"])
+        assert queue.lost == 1
+        let (queue, now) = filled(["PUBLISH a 1", "DEL k"])
+        let soon = realm.carry.sure(now.checked_add(FRESH))
+        queue.again(soon)
+        assert realm.carry.same(text(queue.batch(soon)), ["DEL k"])
+        assert realm.carry.same(text(queue.batch(soon)), ["PUBLISH a 1"])
+        let (queue, now) = filled(["PUBLISH a 1", "DEL k"])
+        queue.again(realm.carry.sure(now.checked_add(realm.carry.Span.from_secs(3600))))
+        assert (text(queue.batch(now)), queue.is_empty(), queue.lost) == (["DEL k"], true, 1)
+    }
+}
+
+test "a full queue keeps what it has and every key" {
+    provide { std.sys.Clock.Live } {
+        let (queue, now) = filled([])
+        for i in 0..PLACES { queue.put(now, words("PUBLISH a $i")) }
+        queue.put(now, words("PUBLISH a late"))
+        queue.put(now, words("DEL k"))
+        assert (queue.waiting.len(), queue.lost) == (PLACES, 1)
+        assert realm.carry.same(text(queue.batch(now)), ["DEL k"])
+        assert (match realm.carry.first(text(queue.batch(now))) {
+            .Some(x) => Option<str>.Some(x.to_owned())
+            .None => Option<str>.None
+        }) == .Some("PUBLISH a 0")
+        let (queue, now) = filled([])
+        for it in 0i32..20 {
+            queue.put(now, [realm.carry.list(b"PUBLISH"), realm.carry.list(b"a"), Vec.filled(1 << 20, 0)])
+        }
+        assert (queue.waiting.len(), queue.lost) == (15, 5)
+        // A large message goes out alone.
+        assert queue.batch(now).len() == 1
+    }
+}
+
+test "refused keys let the messages pass" {
+    provide { std.sys.Clock.Live } {
+        let (queue, now) = filled(["PUBLISH a 1", "DEL k", "PUBLISH b 2"])
+        let second = realm.carry.Span.from_secs(1)
+        let over = realm.carry.sure(now.checked_add(second))
+        queue.failed([words("DEL m")])
+        queue.refused(now, second)
+        queue.put(now, words("DEL l"))
+        queue.put(now, words("PUBLISH a 3"))
+        assert queue.pause(now) == .Some(realm.carry.Span { ns: 0 })
+        assert realm.carry.same(text(queue.batch(now)), ["PUBLISH a 1", "PUBLISH b 2", "PUBLISH a 3"])
+        assert (queue.pause(now), queue.pause(over)) == (.Some(second), .Some(realm.carry.Span { ns: 0 }))
+        queue.put(over, words("PUBLISH a 4"))
+        assert realm.carry.same(text(queue.batch(over)), ["DEL k l m"])
+        // Redis deletes again, so the order counts again.
+        queue.put(over, words("DEL k"))
+        assert realm.carry.same(text(queue.batch(over)), ["PUBLISH a 4", "DEL k"])
+        assert (queue.pause(over), queue.lost) == (.None, 0)
+        // Whoever stops does not wait for the keys.
+        queue.failed([words("DEL k")])
+        queue.refused(now, second)
+        assert realm.carry.same(text(queue.batch(now)), ["DEL k"])
+    }
+}
+
+test "a long outage keeps only so many keys" {
+    provide { std.sys.Clock.Live } {
+        let (queue, _) = filled([])
+        for i in 0..KEYS { queue.failed([words("DEL $i")]) }
+        queue.failed([words("DEL more 0"), words("DEL most")])
+        assert (queue.keys.len(), queue.lost) == (65_536, 0)
+        assert queue.keys.contains(b"0") && !queue.keys.contains(b"more")
+    }
+}
+
+test "many keys go out in pieces before the rest" {
+    provide { std.sys.Clock.Live } {
+        let (queue, now) = filled(["PUBLISH a 1"])
+        for i in 0i32..1500 { queue.put(now, words("DEL $i")) }
+        queue.again(now)
+        assert (match realm.carry.first(queue.batch(now)) {
+            .Some(x) => Option<u64>.Some(x.len())
+            .None => Option<u64>.None
+        }) == .Some(1001)
+        assert (match realm.carry.first(queue.batch(now)) {
+            .Some(it) => Option<u64>.Some(it.len())
+            .None => Option<u64>.None
+        }) == .Some(501)
+        assert realm.carry.same(text(queue.batch(now)), ["PUBLISH a 1"])
+    }
+}

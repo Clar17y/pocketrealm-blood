@@ -1,0 +1,16 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.discord.duels
+
+fn action(
+    route: realm.api.routes.Route, input: realm.api.input.Input,
+) -> Option<realm.parts.discord.links.Action> {
+    .Some(match (route.path.clone(), input.clone()) {
+        (_, .DiscordDuel { guild_id, channel_id, challenger_discord_user_id, target_discord_user_id }) => {
+            .Duel(guild_id.clone(), channel_id.clone(), challenger_discord_user_id.clone(), target_discord_user_id.clone())
+        }
+        (_, .DiscordMessage { duel_id, message_id }) => .Message(duel_id.clone(), message_id.clone())
+        (_, .DiscordResolve { duel_id, accepted_by_discord_user_id }) => { .Resolve(duel_id.clone(), accepted_by_discord_user_id.clone()) }
+        (_, .DiscordReplay { duel_id, page }) => .Replay(duel_id.clone(), page.to_u32())
+        _ => return .None
+    })
+}

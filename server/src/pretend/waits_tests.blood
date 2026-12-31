@@ -1,0 +1,81 @@
+/// Failed sign-ins and letters, counted for all servers together. The cases are those of
+/// `realm/online/parts/entry/src/waits.rt`.
+namespace realm.parts.entry.waits
+
+layer Here = { realm.pretend.Diary.Live, realm.pretend.Keys.Live, realm.pretend.Store }
+
+const LOCKOUT: str = "login:lockout:a"
+const EMAIL: str = "Some.One@Example.com"
+
+fn request(path: str, move input: realm.api.input.Input, valid: bool) -> realm.parts.entry.Request {
+    let (head, _) = realm.api.routes.find(.Post, path) ?? { assert false }
+    let ttl = realm.parts.entry.identity.Lifetimes.new("", "")
+    let request = realm.parts.entry.route(head, move input, .None, "", 0, b"key", 0, ttl) ?? { assert false }
+    request.account = "a"
+    request.valid = valid
+    request
+}
+
+fn login(valid: bool) -> realm.parts.entry.Request {
+    request("/api/v1/auth/login", .Credentials { email: "a@b.c", password: "" }, valid)
+}
+
+fn forgot() -> realm.parts.entry.Request { request("/api/v1/auth/forgot-password", .Email { email: EMAIL.clone() }, false) }
+
+/// The status of the answer to a sign-in, or 0 if Redis doesn't decide it.
+fn sign_in(valid: bool) -> u16 needs { realm.link.Redis } {
+    let request = login(valid)
+    match request.sign_in(realm.link.Store {}) {
+        .Some(done) => done.status
+        .None => 0
+    }
+}
+
+// In place of Rattle's realm.parts.entry.waits.tests.five_failures_anywhere_lock_an_account.
+test "five failures anywhere lock an account" {
+    let redis = realm.link.Store {}
+    provide { Here } {
+        for _ in 0..6 { assert sign_in(false) == 401 }
+        let steps = realm.pretend.Diary.read()
+        assert steps.len() == 6 && steps[0] == "count login:lockout:a 900"
+        assert sign_in(true) == 423
+        assert realm.pretend.told() == "look login:lockout:a 900"
+        // Four failures are forgiven by a success, and without any there is nothing to remove.
+        let (some, none) = (login(true), login(true))
+        realm.pretend.Keys.put(LOCKOUT, "4")
+        assert some.sign_in(redis).is_none() && some.counted
+        realm.pretend.Keys.remove(LOCKOUT)
+        assert none.sign_in(redis).is_none() && !none.counted
+    }
+}
+
+// In place of Rattle's realm.parts.entry.waits.tests.three_letters_in_an_hour.
+test "three letters in an hour" {
+    let redis = realm.link.Store {}
+    provide { Here } {
+        for _ in 0..3 {
+            let request = forgot()
+            assert request.letter(redis, EMAIL).is_none() && request.counted
+        }
+        let _ = realm.pretend.told()
+        let fourth = forgot()
+        let answer = fourth.letter(redis, EMAIL)
+        assert answer.is_some() && answer == fourth.known()
+        assert realm.pretend.told() == "count password-reset:email:some.one@example.com 3600"
+    }
+}
+
+// In place of Rattle's realm.parts.entry.waits.tests.without_redis_the_table_counts.
+test "without Redis the table counts" {
+    let redis = realm.link.Store {}
+    provide { Here } {
+        realm.pretend.Keys.put(LOCKOUT, "9")
+        realm.pretend.Keys.answers(0)
+        for valid in [false, true] {
+            let request = login(valid)
+            assert request.sign_in(redis).is_none() && !request.counted
+        }
+        let request = login(true)
+        assert request.letter(redis, "a@b.c").is_none() && !request.counted
+    }
+}

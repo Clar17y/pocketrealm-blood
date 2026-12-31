@@ -1,0 +1,256 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.office
+
+enum Action {
+    SeasonPage(realm.parts.office.season.Page),
+    NewSeason(realm.rows.accounts.seasons.Season),
+    ChangeSeason(str, realm.parts.office.season.Change),
+    Merge(realm.parts.office.merge.Portion),
+    CreateTicket(realm.parts.office.support.CreateTicket),
+    PatchTicket(realm.parts.office.support.PatchTicket),
+    ListTickets(realm.parts.office.support.ListTickets),
+    GrantPremium(realm.parts.office.admin.GrantPremium),
+    AnalyticsBalance(str),
+    AnalyticsLatency(realm.parts.office.admin.LatencyQuery),
+    AnalyticsLatencyActions(str),
+    CasinoExchange(u32),
+    RouletteRound,
+    RouletteBet(realm.parts.office.casino.PlaceBet),
+    RouletteHistory,
+    RouletteStats,
+}
+
+struct Office {
+    claims: Option<realm.jwt.Claims>,
+    players: Vec<str>,
+    request: str,
+    seed: u32,
+    action: Action,
+    /// What `enter` has found out about the wheel, in a world that other servers share.
+    wheel: Option<realm.parts.office.wheel.Plan>,
+}
+
+fn handles(route: realm.api.routes.Route) -> bool {
+    route.path is "/api/v1/admin/analytics/balance" | "/api/v1/admin/analytics/latency" | "/api/v1/admin/analytics/latency/actions" | "/api/v1/admin/premium/grant" | "/api/v1/admin/seasons" | "/api/v1/admin/seasons/:id/activate" | "/api/v1/admin/seasons/:id/bootstrap" | "/api/v1/admin/seasons/:id/end" | "/api/v1/admin/seasons/:id/evaluate-rewards" | "/api/v1/admin/seasons/:id/merge" | "/api/v1/casino/exchange" | "/api/v1/casino/roulette/bet" | "/api/v1/casino/roulette/history" | "/api/v1/casino/roulette/round" | "/api/v1/casino/roulette/stats" | "/api/v1/seasons/:id/hall-of-fame" | "/api/v1/seasons/active" | "/api/v1/seasons/archives" | "/api/v1/support/tickets" | "/api/v1/support/tickets/:publicId" | "/api/v1/support/tickets/export"
+}
+
+fn route(
+    route: realm.api.routes.Route, input: realm.api.input.Input, claims: Option<realm.jwt.Claims>, id: str,
+    seed: u32,
+) -> Option<realm.acts.Act>
+    needs { std.sys.Clock } fails { realm.api.Refusal } { route_since(route, input, claims, id, seed, realm.carry.Instant.now())? }
+
+fn route_since(
+    route: realm.api.routes.Route, input: realm.api.input.Input, claims: Option<realm.jwt.Claims>, id: str,
+    seed: u32, since: realm.carry.Instant,
+) -> Option<realm.acts.Act> fails { realm.api.Refusal } {
+    let players: Vec<str> = []
+    let action: Action = match (route.method, route.path.clone(), input.clone()) {
+        (.Get, "/api/v1/admin/seasons", .Empty) => .SeasonPage(.List)
+        (.Get, "/api/v1/seasons/active", .Empty) => .SeasonPage(.Active)
+        (.Get, "/api/v1/seasons/archives", .Empty) => .SeasonPage(.Archives)
+        (.Get, "/api/v1/seasons/:id/hall-of-fame", .Id { id }) => .SeasonPage(.Hall(id.clone()))
+        (.Post, "/api/v1/admin/seasons", .Season { name, starts_at, ends_at, constant_overrides, features }) => {
+            .NewSeason(realm.parts.office.season.new_season(name, starts_at, ends_at, constant_overrides, features))
+        }
+        (.Post, "/api/v1/admin/seasons/:id/merge", .Id { id }) => { .Merge(realm.parts.office.merge.Portion.new(id.clone(), since)) }
+        (.Post, path, .Id { id }) => {
+            let change: realm.parts.office.season.Change = match path {
+                "/api/v1/admin/seasons/:id/bootstrap" => .Bootstrap
+                "/api/v1/admin/seasons/:id/activate" => .Activate
+                "/api/v1/admin/seasons/:id/end" => .End(since)
+                "/api/v1/admin/seasons/:id/evaluate-rewards" => .Evaluate(since)
+                _ => return .None
+            }
+            .ChangeSeason(id.clone(), change)
+        }
+        (.Post, "/api/v1/support/tickets", .Ticket { privacy, category, area, title, description, expected_behavior, actual_behavior, reproduction_steps, screen, app_version, api_version, browser, device, request_id, sentry_event_id, attachments }) => .CreateTicket(realm.parts.office.support.CreateTicket {
+            privacy: privacy.clone(), category: category.clone(), area: area.clone(), title: title.clone(),
+            description: description.clone(), expected_behavior: expected_behavior.clone(),
+            actual_behavior: actual_behavior.clone(), reproduction_steps: reproduction_steps.clone(),
+            screen: screen.clone(), app_version: app_version.clone(), api_version: api_version.clone(),
+            browser: browser.clone(), device: device.clone(), request_id: request_id.clone(),
+            sentry_event_id: sentry_event_id.clone(),
+            attachments: match attachments {
+                .Some(items) => {
+                    let out: Vec<realm.parts.office.support.SavedAttachment> = [realm.parts.office.support.SavedAttachment.from_input(x) for x in items[..]]
+                    .Some(move out)
+                }
+                .None => .None
+            },
+        })
+        (.Patch, "/api/v1/support/tickets/:publicId", .UpdateTicket { public_id, status, note, github_issue_url, duplicate_ticket_ids, sensitivity_flags }) => .PatchTicket(realm.parts.office.support.PatchTicket {
+            public_id: public_id.clone(), status: status.clone(), note: note.clone(),
+            github_issue_url: github_issue_url.clone(), duplicate_ticket_ids: duplicate_ticket_ids.clone(),
+            sensitivity_flags: sensitivity_flags.clone(),
+        })
+        (.Get, "/api/v1/support/tickets", .Tickets { status, limit, created_after }) => .ListTickets(realm.parts.office.support.ListTickets {
+            statuses: status.clone(), limit, created_after: created_after.clone(), ndjson: false,
+        })
+        (.Get, "/api/v1/support/tickets/export", .Tickets { status, limit, created_after }) => .ListTickets(realm.parts.office.support.ListTickets {
+            statuses: status.clone(), limit, created_after: created_after.clone(), ndjson: true,
+        })
+        (.Post, "/api/v1/admin/premium/grant", .Premium { player_id, days, reason }) => {
+            if claims is .Some(sender) {
+                players.push(sender.player.clone())
+                if player_id != sender.player { players.push(player_id.clone()) }
+            }
+            .GrantPremium(realm.parts.office.admin.GrantPremium {
+                player_id: player_id.clone(), days: days.to_i32(), reason: reason.clone(),
+            })
+        }
+        (.Get, "/api/v1/admin/analytics/balance", .Period { period }) => .AnalyticsBalance(period.clone())
+        (.Get, "/api/v1/admin/analytics/latency", .Latency { period, action }) => .AnalyticsLatency(realm.parts.office.admin.LatencyQuery {
+            period: period.clone(),
+            action: match action.clone() {
+                .Some(name) => if !name.is_empty() { .Some(move name) } else { .None }
+                .None => .None
+            },
+        })
+        (.Get, "/api/v1/admin/analytics/latency/actions", .Period { period }) => { .AnalyticsLatencyActions(period.clone()) }
+        (.Post, "/api/v1/casino/exchange", .Turns { turns }) => {
+            if claims is .Some(sender) { players.push(sender.player.clone()) }
+            let amount: u32 = if turns > std.u32.MAX.to_f64() { std.u32.MAX } else { turns.to_u32() }
+            .CasinoExchange(amount)
+        }
+        (.Get, "/api/v1/casino/roulette/round", .Empty) => .RouletteRound
+        (.Post, "/api/v1/casino/roulette/bet", .Bet { bet_type, bet_value, amount }) => {
+            if claims is .Some(sender) { players.push(sender.player.clone()) }
+            let stake: u32 = if amount > std.u32.MAX.to_f64() { std.u32.MAX } else { amount.to_u32() }
+            .RouletteBet(
+                realm.parts.office.casino.PlaceBet { bet_type: bet_type.clone(), bet_value: bet_value.clone(), amount: stake },
+            )
+        }
+        (.Get, "/api/v1/casino/roulette/history", .Empty) => .RouletteHistory
+        (.Get, "/api/v1/casino/roulette/stats", .Empty) => .RouletteStats
+        _ => return .None
+    }
+    if action is .NewSeason(_) | .ChangeSeason(_, _) {
+        if claims is .Some(sender) { players.push(sender.player.clone()) }
+    }
+    .Some(.Office(Office {
+        claims: claims.clone(), players: move players, request: id.clone(), seed, action: move action,
+        wheel: .None,
+    }))
+}
+
+fn no_content(move live: Vec<realm.works.Live>) -> realm.works.Done {
+    realm.works.Done { status: 204, body: "", headers: [], live: move live, save_refusal: false }
+}
+
+fn append(mut value: realm.json.Json, name: str, move field: realm.json.Json) {
+    if value is .Object(_) {
+        let .Object(fields) = std.mem.replace(mut value, .Null) else { assert false }
+        fields.push((name.clone(), move field))
+        value = .Object(move fields)
+    }
+}
+
+fn Office.merge(mut me: Office, mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Clock, std.sys.Random } fails { realm.works.Fault } {
+    let .Merge(portion) = std.mem.replace(mut me.action, .RouletteStats) else { fail .BadRow }
+    let portion = move portion
+    let done = try portion.run(mut tx, me)
+    me.action = .Merge(move portion)
+    done?
+}
+
+fn Office.error(me: Office, status: u16, code: str, message: str) -> realm.works.Done { realm.parts.refused(realm.api.refusal(status, code, message), me.request) }
+
+fn Office.players(me: Office) -> Vec<str> { me.players.clone() }
+
+fn Office.shared_keys(me: Office) -> Vec<str> {
+    // Evaluation and merge can also freeze a legacy season. Share a worker with the weekly rankings, never with visitors.
+    match me.action {
+        .ChangeSeason(_, .End(_) | .Evaluate(_)) | .Merge(_) => [realm.parts.RANKING_WORK.clone()]
+        _ => []
+    }
+}
+
+fn Office.mode(me: Office) -> realm.works.Mode {
+    match me.action {
+        .SeasonPage(.List) | .ListTickets(_) | .AnalyticsBalance(_) | .AnalyticsLatency(_) => .Snapshot
+        .Merge(_) | .SeasonPage(_) | .AnalyticsLatencyActions(_) | .RouletteHistory | .RouletteStats => .One
+        // A page that has to draw already knows it.
+        .RouletteRound if me.wheel.is_some() => .Write
+        .RouletteRound => .View
+        .NewSeason(_) | .ChangeSeason(_, _) | .CreateTicket(_) | .PatchTicket(_) | .GrantPremium(_) | .CasinoExchange(_) | .RouletteBet(_) => { .Write }
+    }
+}
+
+fn Office.may_have_saved(me: Office) -> bool { match me.action { .Merge(portion) if portion.may_have_saved() => true, _ => false } }
+
+fn Office.seed(me: Office) -> u32 { me.seed }
+
+fn Office.enter(
+    mut me: Office, mut base: realm.works.Tx,
+) -> Option<realm.works.Done>
+    needs { realm.link.Redis, realm.parts.office.wheel.Chairs, realm.parts.office.wheel.Drawn, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Clock, std.sys.Random } fails { realm.works.Failure } {
+    let .Some(store) = realm.link.shared() else { return .None }
+    match me.action {
+        .RouletteRound => me.find_page(store, mut base)?
+        .RouletteBet(input) => me.find_bet(store, mut base, input)?
+        _ => .None
+    }
+}
+
+fn Office.leave(me: Office, known: bool)
+    needs { realm.link.Redis, realm.parts.office.wheel.Drawn } { realm.parts.office.wheel.finish(me.wheel, known) }
+
+fn Office.locks(
+    me: Office, mut db: realm.works.Tx, as_of: u64,
+) -> realm.works.Locks needs { realm.sql.Database } fails { realm.works.Fault } {
+    if me.wheel is .Some(plan) { return realm.parts.office.wheel.locks(mut db, plan)? }
+    match me.action {
+        .ChangeSeason(id, change) => realm.parts.office.season.locks(id, change)?
+        .RouletteBet(_) => realm.parts.office.casino.bet_locks(mut db, as_of)?
+        .RouletteRound => realm.parts.office.casino.wheel_locks(mut db, false, as_of)?
+        _ => realm.works.Locks.default()
+    }
+}
+
+fn Office.roster(
+    me: Office, mut db: realm.works.Tx, roots: [realm.works.Root],
+) -> Vec<str> needs { realm.sql.Database } fails { realm.works.Fault } {
+    match me.action {
+        .ChangeSeason(_, _) | .NewSeason(_) | .GrantPremium(_) => {
+            let ids: Vec<str> = match me.action {
+                .ChangeSeason(id, .Evaluate(_)) => realm.parts.office.season.roster(mut db, id)?
+                _ => []
+            }
+            let .Some(admin) = me.claims else { fail .BadRow }
+            if admin.season is .Some(season) {
+                for row in (db.ask(
+                    realm.parts.office.merge.PREVIOUS_SENDER,
+                    [.Some(season.clone()), .Some(admin.account.clone()), .Some(admin.player.clone())],
+                )?).list { ids.push(realm.rows.common.text(row, 0)? ?? fail .BadRow) }
+            }
+            ids
+        }
+        .RouletteRound | .RouletteBet(_) => realm.parts.office.casino.wheel_roster(mut db, roots, me.players)?
+        _ => me.players.clone()
+    }
+}
+
+fn Office.run(mut me: Office, mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    if me.action is .Merge(_) { return me.merge(mut tx)? }
+    match me.action {
+        .Merge(_) => fail .BadRow
+        .SeasonPage(page) => realm.parts.office.season.page(mut tx, page)?
+        .NewSeason(input) => me.create_season(mut tx, input)?
+        .ChangeSeason(id, change) => me.change_season(mut tx, id, change)?
+        .CreateTicket(input) => me.create_ticket(mut tx, input)?
+        .PatchTicket(input) => me.patch_ticket(mut tx, input)?
+        .ListTickets(input) => me.list_tickets(mut tx, input)?
+        .GrantPremium(input) => me.grant_premium(mut tx, input)?
+        .AnalyticsBalance(period) => me.analytics_balance(mut tx, period)?
+        .AnalyticsLatency(input) => me.analytics_latency(mut tx, input)?
+        .AnalyticsLatencyActions(period) => me.analytics_latency_actions(mut tx, period)?
+        .CasinoExchange(turns) => me.casino_exchange(mut tx, turns)?
+        .RouletteRound => me.roulette_round(mut tx)?
+        .RouletteBet(input) => me.roulette_bet(mut tx, input)?
+        .RouletteHistory => me.roulette_history(mut tx)?
+        .RouletteStats => me.roulette_stats(mut tx)?
+    }
+}

@@ -1,0 +1,159 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.people.tests
+
+fn sample_claims(role: str) -> realm.jwt.Claims {
+    realm.jwt.Claims {
+        account: "acc-1", player: "player-1", username: "AmberOak", season: .None, role: role.clone(),
+        name: .None,
+    }
+}
+
+fn player_call(move query: realm.json.Json, move body: realm.json.Json) -> realm.api.Call {
+    realm.api.Call { sender: .Player, address: .Object([]), query: move query, body: move body }
+}
+
+test "routes all social mail and chat endpoints" {
+    let claims = sample_claims("player")
+    let cases: [(realm.api.routes.Method, str, realm.api.Call); 10] = [
+        (.Get, "/api/v1/friends", player_call(.Object([]), .Object([]))),
+        (.Get, "/api/v1/friends/block", player_call(.Object([]), .Object([]))),
+        (.Get, "/api/v1/friends/requests/incoming", player_call(.Object([]), .Object([]))),
+        (.Get, "/api/v1/friends/requests/outgoing", player_call(.Object([]), .Object([]))),
+        (.Get, "/api/v1/friends/mail/unread-count", player_call(.Object([]), .Object([]))),
+        (.Get, "/api/v1/friends/mail/inbox", player_call(.Object([("page", .Text("1"))]), .Object([]))),
+        (.Get, "/api/v1/friends/mail/sent", player_call(.Object([("page", .Text("2"))]), .Object([]))),
+        (.Post, "/api/v1/friends/request/search", player_call(.Object([]), .Object([("username", .Text("Birch"))]))),
+        (.Get, "/api/v1/chat/history", player_call(.Object([("channelType", .Text("world")), ("channelId", .Text("world"))]), .Object([]))),
+        (.Get, "/api/v1/chat/activity/npc-reaction", player_call(.Object([("npcKey", .Text("town-guard"))]), .Object([]))),
+    ]
+    for (method, path, call) in move cases {
+        let (r, _) = realm.carry.sure(realm.api.routes.find(method, path))
+        let .Ok(checked) = try realm.api.routes.check(r, call) else { assert false }
+        let .Ok(act) = try realm.parts.people.route(r, checked, .Some(claims.clone()), "req-1", 0) else { assert false }
+        assert act.is_some()
+    }
+}
+
+test "two player writes lock both players" {
+    provide { realm.parts.discord.links.Links.Live } {
+        let claims = sample_claims("player")
+        let other = "38043c96-32ea-4d1e-9941-0f6a7682d0fc"
+        let (r, _) = realm.carry.sure(realm.api.routes.find(.Post, "/api/v1/friends/request"))
+        let call = realm.api.Call {
+            sender: .Player, address: .Object([]), query: .Object([]),
+            body: .Object([("targetId", .Text(other.clone()))]),
+        }
+        let .Ok(checked) = try realm.api.routes.check(r, call) else { assert false }
+        let .Ok(.Some(act)) = try realm.parts.people.route(r, checked, .Some(claims.clone()), "req-2", 0) else { assert false }
+        assert realm.carry.same(act.players(), ["player-1", other.clone()])
+        assert act.mode() == .Write
+    }
+}
+
+test "spar uses a write transaction" {
+    provide { realm.parts.discord.links.Links.Live } {
+        let claims = sample_claims("player")
+        let (r, params) = realm.carry.sure(realm.api.routes.find(.Post, "/api/v1/friends/38043c96-32ea-4d1e-9941-0f6a7682d0fc/spar"))
+        let call = realm.api.Call { sender: .Player, address: move params, query: .Object([]), body: .Object([]) }
+        let .Ok(checked) = try realm.api.routes.check(r, call) else { assert false }
+        let .Ok(act) = try realm.parts.people.route(r, checked, .Some(claims.clone()), "req-3", 0) else { assert false }
+        assert realm.carry.sure(move act).mode() == .Write
+    }
+}
+
+test "only sends create board writes" {
+    provide { realm.parts.discord.links.Links.Live } {
+        let claims = sample_claims("admin")
+        assert realm.carry.sure({
+            let event = "chat:send"
+            realm.parts.people.chat("s1", claims.clone(), event.clone(), .Object([]), 0)
+        }).mode() == .Write
+        for event in ["chat:pin", "chat:unpin", "chat:unknown"] {
+            assert realm.parts.people.chat("s1", claims.clone(), event.clone(), .Object([]), 0).is_none()
+        }
+    }
+}
+
+test "arena numbers keep live precision and match the history driver" {
+    let combat: realm.json.Json = .Object([
+        ("log", .List([.Object([("hitRollValue", .Number(0.15031233290210366)), ("staminaAfter", .Number(110.39999999999998))])])),
+    ])
+    let saved = realm.carry.sure(realm.json.read(realm.carry.bytes(realm.carry.sure((try realm.shared.progress.stored(combat)).ok()))))
+    assert combat == .Object([
+        ("log", .List([.Object([("hitRollValue", .Number(0.15031233290210366)), ("staminaAfter", .Number(110.39999999999998))])])),
+    ])
+    assert saved == .Object([("log", .List([.Object([("hitRollValue", .Number(0.1503123329021037)), ("staminaAfter", .Number(110.4))])]))])
+}
+
+test "a wound counts for the skill that dealt it last" {
+    // Rending Slash and Barbed Arrow both let the target bleed, Flame Sword and Flame Arrow both let it burn.
+    for (melee, ranged) in [(13u32, 24u32), (21, 30)] {
+        for seed in 1u32..20 {
+            let a: realm.shared.hand.pvp.fight.Fighter = {
+                let plan: Vec<u32> = [melee, ranged]
+                realm.carry.sure((try {
+                    let out: Vec<realm.rotations.Slot> = [realm.rotations.plain(id) for id in plan]
+                    realm.shared.hand.pvp.fight.fighter(realm.shared.hand.pvp.fight.Loadout {
+                        stats: realm.attributes.Stats { vitality: 104, strength: 0, dexterity: 0, intelligence: 0, luck: 0, evasion: 0 },
+                        melee: 50, form: realm.styles.Form { ranged: 50, magic: 50, broken: 0 }, mask: 0, worn: [0; 12],
+                        slots: move out, book: [0x3ffff, 0x3ffff, 0x3ffff, 0x3fff],
+                    })?
+                }).ok())
+            }
+            let b: realm.shared.hand.pvp.fight.Fighter = {
+                let plan: Vec<u32> = [ranged]
+                realm.carry.sure((try {
+                    let list: Vec<realm.rotations.Slot> = [realm.rotations.plain(id) for id in plan]
+                    realm.shared.hand.pvp.fight.fighter(realm.shared.hand.pvp.fight.Loadout {
+                        stats: realm.attributes.Stats { vitality: 104, strength: 0, dexterity: 0, intelligence: 0, luck: 0, evasion: 0 },
+                        melee: 50, form: realm.styles.Form { ranged: 50, magic: 50, broken: 0 }, mask: 0, worn: [0; 12],
+                        slots: move list, book: [0x3ffff, 0x3ffff, 0x3ffff, 0x3fff],
+                    })?
+                }).ok())
+            }
+            let f = realm.carry.sure((try realm.shared.hand.pvp.fight.fight(a, [a.hp, a.stamina, a.mana], b, seed)).ok())
+            let sums: [u32; 2] = [0; 2]
+            let shots: u32 = 0
+            let skill: u64 = 0
+            for e in f.log {
+                if !e.defender && e.kind != .Fall {
+                    // Flame Arrow burns even when it misses.
+                    if e.kind == .Hit || e.action == 30 { skill = if e.action == ranged { 1 } else { 0 } }
+                    sums[skill] += e.damage
+                    shots += (if e.action == ranged { 1 } else { 0 })
+                }
+            }
+            assert sums[0] + sums[1] == f.damage[0]
+            let shown = realm.carry.sure((try realm.parts.people.journal.render(f, a, b, "A", "B", "melee", .None)).ok())
+            assert shown.get("damageByScalingStat").cloned() == .Some(
+                .Object([("melee", .Number(sums[0].to_f64())), ("ranged", .Number(sums[1].to_f64())), ("magic", .Number(0.0))]),
+            )
+            let action = realm.carry.sure(realm.rotations.data.action(ranged))
+            let cost: Option<realm.json.Json> = match shown.get("resourceCostByScalingStat") {
+                .Some(c) => match c.get("ranged") {
+                    .Some(x) => .Some(x.to_owned())
+                    .None => .None
+                }
+                .None => .None
+            }
+            assert cost == .Some(.Number((shots * (action.stamina + action.mana)).to_f64()))
+        }
+    }
+}
+
+test "ownership and state first validation" {
+    provide { realm.parts.discord.links.Links.Live } {
+        let owned: u64 = 0
+        for r in realm.api.routes.ROUTES { if realm.parts.people.handles(r) { owned += 1 } }
+        assert owned == 33
+        let claims = sample_claims("player")
+        for path in ["/api/v1/pvp/scout", "/api/v1/pvp/challenge"] {
+            let (r, _) = realm.carry.sure(realm.api.routes.find(.Post, path))
+            let .Ok(checked) = try realm.api.routes.check(r, player_call(.Object([]), .Object([]))) else { assert false }
+            assert checked is .Refused(_)
+            let .Ok(.Some(act)) = try realm.parts.people.route(r, checked, .Some(claims.clone()), "id", 0) else { assert false }
+            assert act.mode() == .Write
+            assert realm.carry.same(act.players(), [claims.player.clone()])
+        }
+    }
+}

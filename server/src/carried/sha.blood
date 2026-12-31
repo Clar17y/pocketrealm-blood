@@ -1,0 +1,25 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.sha
+
+/// Validate a canonical padded nonce of 16 bytes, then hash its original text.
+fn accept(key: [u8]) -> Option<Vec<u8>> {
+    if key.len() != 24 || !realm.carry.same(realm.carry.between(key, 22, key.len())?, b"==") {
+        return .None
+    }
+    let nonce = realm.base64.read_base64(realm.carry.between(key, 0, 22)?, realm.base64.STANDARD)?
+    if nonce.len() != 16 { return .None }
+    let input: Vec<u8> = []
+    realm.carry.extend(mut input, key)
+    realm.carry.extend(mut input, b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    let out: Vec<u8> = []
+    realm.base64.push_base64(mut out, sha1(input), realm.base64.STANDARD)
+    out.push('=')
+    .Some(move out)
+}
+
+// By hand, from tools/carry/by_hand.
+
+// Blood's library has this.
+// In place of Rattle's INITIAL, rotr, mix, round, four, next, slide, add, compress, words, bytes, absorb, resume.
+
+fn sha1(message: [u8]) -> [u8; 20] { std.crypto.sha1(message) }

@@ -1,0 +1,687 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.battle.siteplay.round
+
+const DEFEND: u32 = 3
+const CLEANSE: u32 = 9
+
+/// Damage over time from a weapon attack or an enemy earns no experience.
+const NOBODY: u32 = 3
+
+// An edited template can still name an action whose talent was reset. Site
+// rooms play it anyway.
+const UNLOCKED: [u32; 4] = [std.u32.MAX; 4]
+
+/// Why another action than the intended one was played. Below five nothing was
+/// paid. A refused potion without a second action still costs its price.
+const ROOTED: u32 = 5
+
+const REPLACED: u32 = 6
+const REFUSED: u32 = 7
+
+/// One lasting effect. Percentages of attack are in percentage points. Skill
+/// names whose experience its damage earns.
+@derive(Eq)
+struct Active {
+    name: str,
+    stat: str,
+    gain: u32,
+    loss: u32,
+    left: u32,
+    damage: u32,
+    physical: bool,
+    skill: u32,
+}
+
+/// The character as it entered the room.
+struct Hero { stats: realm.damage.Player, stamina: u32, mana: u32, energy: f64, magic: f64 }
+
+struct Foe {
+    mob: u32,
+    role: u32,
+    prefix: u32,
+    cap: u32,
+    hp: u32,
+    xp: u32,
+    magic: bool,
+    effects: Vec<Active>,
+    accuracy: u32,
+    defence: u32,
+    ward: u32,
+    evasion: u32,
+    low: u32,
+    high: u32,
+    setup: u32,
+    special: u32,
+}
+
+/// A room rolls a single sample, without the template engine's d20.
+/// Keep the word to display the exact sample without touching the cursor.
+@derive(Copy, Eq)
+struct Aim { score: u32, avoid: u32, word: Option<u32> }
+
+fn Aim.chance(me: Aim) -> f64 { realm.wilds.chance(me.score, me.avoid) }
+
+/// Enemies are numbered from one in combat order. Raw is the damage roll
+/// before the action's power and the armour.
+@derive(Copy, Eq)
+struct Strike {
+    foe: u32,
+    jumped: bool,
+    landed: bool,
+    critical: bool,
+    aim: Aim,
+    magic: bool,
+    defence: u32,
+    after: u32,
+    raw: u32,
+    damage: u32,
+}
+
+/// Result 0 is a move without a blow, 1 blocked, 2 dodged and 3 a hit.
+@derive(Copy, Eq)
+struct Reply {
+    foe: u32,
+    kind: u32,
+    result: u32,
+    aim: Aim,
+    magic: bool,
+    defence: u32,
+    after: u32,
+    raw: u32,
+    damage: u32,
+    healed: u32,
+}
+
+/// Number zero is the player.
+@derive(Eq)
+struct Tick { skill: u32, foe: u32, name: str, damage: u32, after: u32 }
+
+/// What is still active after the round.
+@derive(Eq)
+struct Mark { foe: u32, name: str, left: u32, harmful: bool, stat: str, modifier: i64, damage: u32 }
+
+struct Row {
+    intended: u32,
+    action: u32,
+    reason: u32,
+    potion: u32,
+    healed: u32,
+    restored: f64,
+    action_hp: u32,
+    action_stamina: f64,
+    action_mana: f64,
+    strikes: Vec<Strike>,
+    replies: Vec<Reply>,
+    ticks: Vec<Tick>,
+    marks: Vec<Mark>,
+    hp: u32,
+    stamina: f64,
+    mana: f64,
+    foes: Vec<u32>,
+}
+
+/// Seed is the last word used. The outcome follows super::verdict.
+struct Fight {
+    hero: Hero,
+    by_hand: bool,
+    stock: [u32; 17],
+    rounds: u32,
+    outcome: u32,
+    hp: u32,
+    stamina: f64,
+    mana: f64,
+    effects: Vec<Active>,
+    foes: Vec<Foe>,
+    seed: u32,
+    damage: [u32; 3],
+    cost: [u32; 3],
+    consumed: [u32; 17],
+    player_hits: u32,
+    mob_hits: u32,
+    log: Vec<Row>,
+}
+
+/// Rooms read the prepared weapon style. Stamina uses the Evasion skill,
+/// which never rises above one, and not the attribute.
+fn hero(
+    s: realm.attributes.Stats, hp: u32, melee: u32, mask: u32, worn: [u32; 12], form: realm.styles.Form,
+) -> Hero fails { realm.carry.Why } {
+    let stats = realm.styles.rewarded(s, hp, melee, mask, worn, form, true)?
+    if melee > 100 || form.ranged > 100 || form.magic > 100 {
+        fail realm.carry.Why { text: "invalid combat stats" }
+    }
+    let energy = realm.resources.read_pool(1, melee, form.ranged, 1, 0, 0, 0, 0)
+    let magic = realm.resources.read_pool(2, form.magic, 0, 0, 0, 0, 0, 0)
+    Hero {
+        stats: move stats, stamina: energy.maximum, mana: magic.maximum, energy: energy.combat,
+        magic: magic.combat,
+    }
+}
+
+fn enlist(
+    events: [(u32, u32)], place: realm.dens.Slot, zone: u32, family: u32,
+) -> Foe fails { realm.carry.Why } {
+    let m = realm.roster.data.mob(place.mob) ?? fail realm.carry.Why { text: "invalid room occupant" }
+    if place.prefix > 10 || place.role > 2 || m.zone != zone || m.family != family {
+        fail realm.carry.Why { text: "invalid room occupant" }
+    }
+    let s = realm.arena.opponent_under(events, m, place.prefix, place.role)
+    let magic = s.magic != 0
+    let (setup, special) = realm.parts.battle.siteplay.moves(place.mob, family, place.prefix, place.role, magic)
+    Foe {
+        mob: place.mob, role: place.role, prefix: place.prefix, cap: s.hp, hp: s.hp, xp: s.xp, magic,
+        effects: [], accuracy: s.accuracy, defence: s.defence, ward: s.magic_defence, evasion: s.evasion,
+        low: s.low, high: s.high, setup, special,
+    }
+}
+
+/// The living enemies of one room in combat order, under the world events of
+/// this moment. A fight keeps them until it ends.
+fn open(
+    move hero: Hero, events: [(u32, u32)], party: [realm.dens.Slot], stamina: u32, mana: u32,
+    stock: [u32; 17], seed: u32, by_hand: bool,
+) -> Fight fails { realm.carry.Why } {
+    if party.len() > 5 { fail realm.carry.Why { text: "invalid room size" } }
+    if stamina > hero.stamina { fail realm.carry.Why { text: "invalid stamina" } }
+    if mana > hero.mana { fail realm.carry.Why { text: "invalid combat stats" } }
+    let first = realm.carry.first(party) ?? fail realm.carry.Why { text: "invalid room size" }
+    let m = realm.roster.data.mob(first.mob) ?? fail realm.carry.Why { text: "invalid room occupant" }
+    let foes: Vec<Foe> = []
+    for place in party { foes.push(enlist(events, place, m.zone, m.family)?) }
+    Fight {
+        by_hand, stock, rounds: 0, outcome: 0, hp: hero.stats.hp,
+        stamina: realm.parts.battle.siteplay.fp(stamina), mana: realm.parts.battle.siteplay.fp(mana),
+        effects: [], hero: move hero, foes: move foes, seed, damage: [0; 3], cost: [0; 3], consumed: [0; 17],
+        player_hits: 0, mob_hits: 0, log: [],
+    }
+}
+
+fn has(effects: [Active], stat: str) -> bool { std.slice.any(effects, { a => a.stat == stat }) }
+
+fn shift(effects: [Active], stat: str) -> (u32, u32) {
+    let up: u32 = 0
+    let down: u32 = 0
+    for a in effects {
+        if a.stat != stat { continue }
+        up = up.saturating_add(a.gain)
+        down = down.saturating_add(a.loss)
+    }
+    (up, down)
+}
+
+// The original adds these binary64 fractions in list order.
+fn percent(effects: [Active]) -> f64 {
+    let change = realm.parts.battle.siteplay.fp(0)
+    for a in effects {
+        if a.stat != "attackPercent" { continue }
+        change = change + realm.parts.battle.siteplay.fp(a.gain) / realm.parts.battle.siteplay.fp(100) - realm.parts.battle.siteplay.fp(a.loss) / realm.parts.battle.siteplay.fp(100)
+    }
+    change
+}
+
+fn weakens(a: Active) -> bool { a.stat != "potionSickness" && a.loss > 0 && a.damage == 0 }
+
+fn poisons(a: Active) -> bool { a.damage > 0 && !a.physical }
+
+fn settled(e: realm.shared.hand.tactics.Effect, damage: u32, skill: u32) -> Active {
+    Active {
+        name: e.name.clone(), stat: e.stat.clone(), gain: if e.modifier > 0 { e.modifier.to_u32() } else { 0 },
+        loss: std.num.min(e.modifier, 0).unsigned_abs(), left: e.duration, damage, physical: e.physical, skill,
+    }
+}
+
+fn flag(value: bool) -> u32 { if value { 1 } else { 0 } }
+
+// Most slots have no condition. The first two ask for a pool and the others
+// for an effect.
+fn condition(f: Fight, slot: realm.rotations.Slot) -> u32 {
+    if slot.condition == 0 { return 0 }
+    if slot.condition <= 2 {
+        let (current, cap): (f64, u32) = match slot.resource {
+            0 => (realm.parts.battle.siteplay.fp(f.hp), f.hero.stats.cap)
+            1 => (f.stamina, f.hero.stamina)
+            _ => (f.mana, f.hero.mana)
+        }
+        return realm.shared.hand.tactics.threshold(slot.condition, current, cap, slot.threshold)
+    }
+    let named = false
+    let buff = false
+    let debuff = false
+    let dot = false
+    for a in f.effects {
+        if a.name == slot.effect {
+            named = true
+            if a.gain > 0 { buff = true }
+        }
+        if weakens(a) { debuff = true }
+        if poisons(a) { dot = true }
+    }
+    realm.actions.condition(slot.condition, 0, 0, 0, flag(named), flag(buff), flag(debuff), flag(dot))
+}
+
+fn choose(f: Fight, slot: realm.rotations.Slot) -> realm.shared.hand.tactics.Pick {
+    realm.shared.hand.tactics.pick(slot, UNLOCKED, condition(f, slot), false, f.stamina, f.mana)
+}
+
+fn is_potion(action: u32) -> bool { action >= 6 && action <= 11 }
+
+fn sweeps(action: u32) -> bool { action is 14 | 18 | 25 | 28 | 37 | 40 | 46 }
+
+struct Swing {
+    rule: realm.shared.hand.tactics.Rule,
+    spell: bool,
+    effect: Option<realm.shared.hand.tactics.Effect>,
+    skill: u32,
+}
+
+// Damage counts in full even beyond the enemy's last health.
+fn blow(mut foe: Foe, hero: realm.damage.Player, swing: Swing, mut strike: Strike, seed: u32) -> u32 {
+    let first = realm.wilds.next(seed)
+    let last = realm.wilds.next(first)
+    let sample = realm.wilds.draw(last)
+    let (stat, base): (str, u32) = if swing.spell { ("magicDefence", foe.ward) } else { ("defence", foe.defence) }
+    let (up, down) = shift(foe.effects, stat)
+    strike.defence = realm.parts.battle.siteplay.effective(base, up, down)
+    strike.raw = realm.wilds.roll(hero.low, hero.high, first)
+    strike.critical = realm.damage.compute_critical(hero.crit_chance, sample) == 1
+    strike.damage = realm.damage.mitigate_scaled_with_bonuses(
+        realm.shared.hand.tactics.scale(strike.raw, swing.rule.power, realm.parts.battle.siteplay.fp(1)),
+        strike.defence, sample, hero.crit_chance, hero.crit_damage,
+    )
+    foe.hp = foe.hp.saturating_sub(strike.damage)
+    if swing.effect is .Some(e) {
+        if realm.parts.battle.siteplay.settles(true, e.always, foe.hp) {
+            foe.effects.push(settled(e, realm.parts.battle.siteplay.lasting(e.flat, e.percent, strike.damage), swing.skill))
+        }
+    }
+    last
+}
+
+fn attack(mut f: Fight, mut row: Row, action: u32, skill: u32, chosen: u32) -> u32 {
+    let rule = realm.shared.hand.tactics.data.rule(action)
+    let hero = f.hero.stats
+    let (up, down) = shift(f.effects, "accuracy")
+    let accuracy = realm.parts.battle.siteplay.aim(hero.accuracy, up, down, rule.accuracy)
+    let swing = Swing {
+        rule, spell: rule.magic || hero.magical == 1, skill,
+        effect: match realm.shared.hand.tactics.data.effect(action) {
+            .Some(e) if e.debuff => .Some(e.clone())
+            _ => .None
+        },
+    }
+    let health: Vec<u32> = []
+    for foe in f.foes { health.push(foe.hp) }
+    let first = realm.carry.u64_to_u32(realm.parts.battle.siteplay.target(chosen.to_u64(), health)) ?? 0
+    let sweep = sweeps(action)
+    let total: u32 = 0
+    // The jump starts over with the first enemy and leaves out the one just missed.
+    for jumped in [false, true] {
+        if jumped && (sweep || total > 0) { break }
+        let place: u32 = 0
+        for foe in mut f.foes {
+            place = place.saturating_add(1)
+            if foe.hp == 0 || !sweep && (place == first) == jumped { continue }
+            let (landed, word) = realm.parts.battle.siteplay.lands(accuracy, foe.evasion, f.seed)
+            f.seed = word
+            let aim = Aim { score: std.num.max(accuracy, 1), avoid: foe.evasion, word: .Some(word) }
+            let strike = Strike {
+                foe: place, jumped, landed, critical: false, raw: 0, damage: 0, aim, magic: swing.spell, defence: 0,
+                after: 0,
+            }
+            if landed {
+                f.seed = blow(mut foe, hero, swing, mut strike, word)
+                total = total.saturating_add(strike.damage)
+            } else if swing.effect is .Some(e) {
+                if !jumped && realm.parts.battle.siteplay.settles(false, e.always, foe.hp) {
+                    foe.effects.push(settled(e, 0, NOBODY))
+                }
+            }
+            f.player_hits = f.player_hits.saturating_add(realm.parts.battle.siteplay.wear(landed, jumped))
+            strike.after = foe.hp
+            row.strikes.push(strike)
+            if jumped && landed { break }
+        }
+    }
+    total
+}
+
+/// Skill of the action and whose experience its lasting damage earns.
+fn skills(scaling: str, weapon: u32) -> (u32, u32) {
+    match scaling {
+        "melee" => (0, 0)
+        "ranged" => (1, 1)
+        "magic" => (2, 2)
+        _ => (weapon, NOBODY)
+    }
+}
+
+// Buffs and stances have their own places in the round.
+fn act(mut f: Fight, mut row: Row, action: u32, chosen: u32) fails { realm.carry.Why } {
+    let a = realm.rotations.data.action(action) ?? fail realm.carry.Why { text: "UNKNOWN_ACTION" }
+    if a.category == "offensive" {
+        let (skill, lasting) = skills(a.scaling, f.hero.stats.skill)
+        let dealt = attack(mut f, mut row, action, lasting, chosen)
+        let at: u64 = skill.to_u64()
+        if !(at < f.damage.len()) { fail realm.carry.Why { text: "invalid combat skill" } }
+        f.damage[at] = f.damage[at].saturating_add(dealt)
+    } else {
+        let share = realm.shared.hand.tactics.data.rule(action).heal
+        if share > 0 {
+            let cap = f.hero.stats.cap
+            let healed = realm.support.heal(
+                cap, 0, realm.parts.battle.siteplay.fp(share) / realm.parts.battle.siteplay.fp(100), f.hp, cap, 0, 0,
+            )
+            f.hp = healed.after
+            row.healed = healed.gain
+        }
+    }
+}
+
+fn lift(action: u32) -> Vec<Active> {
+    let buffs: Vec<Active> = []
+    if realm.shared.hand.tactics.data.effect(action) is .Some(e) {
+        if !e.debuff && e.heal == 0 { buffs.push(settled(e, 0, NOBODY)) }
+    }
+    buffs
+}
+
+// Whether there is anything to cleanse is judged before this round's blows.
+fn draught(f: Fight, action: u32) -> u32 {
+    let best = realm.parts.battle.siteplay.data.NO_POTION
+    if has(f.effects, "potionSickness") { return best }
+    if (action == CLEANSE && !std.slice.any(f.effects, { a => weakens(a) || poisons(a) })) {
+        return best
+    }
+    let most: u32 = 0
+    let i: u32 = 0
+    for k in 0..std.num.min(f.stock.len(), f.consumed.len()) {
+        let held = f.stock[k]
+        let used = f.consumed[k]
+        let (kind, amount, _) = realm.shared.hand.tactics.data.potion(i)
+        if kind == action && held > used && amount > most {
+            best = i
+            most = amount
+        }
+        i = i.saturating_add(1)
+    }
+    best
+}
+
+fn planned(foe: Foe, round: u32) -> u32 {
+    match realm.parts.battle.siteplay.phase(foe.role, round) {
+        1 => foe.setup
+        2 => foe.special
+        3 => realm.parts.battle.siteplay.data.FINISH
+        _ => realm.parts.battle.siteplay.data.ATTACK
+    }
+}
+
+/// Ward stops these moves and Counter the others. Only attacks and finishing
+/// blows depend on the enemy.
+fn casts(kind: u32) -> bool {
+    !(kind is realm.parts.battle.siteplay.data.SMOKE | realm.parts.battle.siteplay.data.MAUL | realm.parts.battle.siteplay.data.CRUSH | realm.parts.battle.siteplay.data.BACKSTAB)
+}
+
+/// The stance comes from the chosen action, even when a potion then falls back.
+struct Shield { action: u32, exposed: bool, buffs: Vec<Active> }
+
+// Effects of this phase already count for the enemies that follow.
+fn answer(mut f: Fight, mut row: Row, shield: Shield, round: u32) -> Vec<Active> {
+    let fresh: Vec<Active> = []
+    let hero = f.hero.stats
+    let avoid = hero.dodge.saturating_add(hero.evasion)
+    let place: u32 = 0
+    for foe in mut f.foes {
+        place = place.saturating_add(1)
+        let way = realm.parts.battle.siteplay.stance(foe.hp, has(foe.effects, "pinned"), f.hp)
+        if way == 0 { continue }
+        let kind: u32 = if way == 1 { realm.parts.battle.siteplay.data.PINNED } else { planned(foe, round) }
+        let aim = Aim { score: foe.accuracy, avoid, word: .None }
+        let reply = Reply { foe: place, kind, result: 0, raw: 0, damage: 0, healed: 0, aim, magic: false, defence: 0, after: 0 }
+        let mini = foe.role == 2
+        if way == 3 && (kind == realm.parts.battle.siteplay.data.ENRAGE || kind == realm.parts.battle.siteplay.data.FRENZY) {
+            if realm.parts.battle.siteplay.data.aftermath(kind, mini) is .Some(e) {
+                foe.effects.push(e.clone())
+            }
+        } else if way == 3 {
+            let spell: bool = if kind == realm.parts.battle.siteplay.data.ATTACK || kind == realm.parts.battle.siteplay.data.FINISH {
+                foe.magic
+            } else {
+                casts(kind)
+            }
+            reply.magic = spell
+            if realm.parts.battle.siteplay.blocked(spell, shield.action) { reply.result = 1 } else {
+                let landed = true
+                if kind == realm.parts.battle.siteplay.data.ATTACK {
+                    let (hit, word) = realm.parts.battle.siteplay.lands(foe.accuracy, avoid, f.seed)
+                    reply.aim.word = .Some(word)
+                    landed = hit
+                    f.seed = word
+                }
+                reply.result = if landed { 3 } else { 2 }
+                if landed {
+                    f.seed = realm.wilds.next(f.seed)
+                    let (up, down) = shift(foe.effects, "attack")
+                    let (low, high) = realm.parts.battle.siteplay.range(
+                        realm.parts.battle.siteplay.effective(foe.low, up, down),
+                        realm.parts.battle.siteplay.effective(foe.high, up, down), percent(foe.effects),
+                    )
+                    let (power, share) = realm.parts.battle.siteplay.force(kind, foe.role)
+                    reply.raw = realm.wilds.roll(low, high, f.seed)
+                    let raw = realm.arena.spike(reply.raw, power, share)
+                    let (stat, base): (str, u32) = if spell { ("magicDefence", hero.magic_defence) } else { ("defence", hero.defence) }
+                    let (a, b) = shift(f.effects, stat)
+                    let (c, d) = shift(fresh, stat)
+                    let (up, _) = shift(shield.buffs, stat)
+                    let armour = realm.parts.battle.siteplay.effective(base, a.saturating_add(c).saturating_add(up), b.saturating_add(d))
+                    reply.defence = armour
+                    reply.damage = realm.parts.battle.siteplay.hurt(raw, armour, shield.exposed, shield.action == DEFEND)
+                    f.hp = f.hp.saturating_sub(reply.damage)
+                    f.mob_hits = f.mob_hits.saturating_add(1)
+                    if kind == realm.parts.battle.siteplay.data.DRAIN {
+                        let after = realm.parts.battle.siteplay.leech(foe.hp, foe.cap, reply.damage)
+                        reply.healed = after.saturating_sub(foe.hp)
+                        foe.hp = after
+                    }
+                    if realm.parts.battle.siteplay.settles(true, false, f.hp) {
+                        if realm.parts.battle.siteplay.data.aftermath(kind, mini) is .Some(e) { fresh.push(e.clone()) }
+                    }
+                }
+            }
+        }
+        reply.after = f.hp
+        row.replies.push(reply)
+    }
+    fresh
+}
+
+// Ticks use the plain defences. Whoever falls takes no further tick, but all
+// effects still age.
+fn wane(
+    mut effects: Vec<Active>, mut hp: u32, defence: u32, ward: u32, foe: u32, mut row: Row,
+    mut credit: [u32; 3],
+) {
+    for a in mut effects {
+        if a.damage > 0 && hp > 0 {
+            let hit = realm.damage.mitigate_scaled(
+                a.damage, if a.physical { defence } else { ward }, realm.parts.battle.siteplay.fp(1),
+            )
+            hp = hp.saturating_sub(hit)
+            row.ticks.push(Tick { foe, skill: a.skill, name: a.name.clone(), damage: hit, after: hp })
+            let at: u64 = a.skill.to_u64()
+            if at < credit.len() { credit[at] = credit[at].saturating_add(hit) }
+        }
+        a.left = a.left.saturating_sub(1)
+    }
+    effects.retain({ a => a.left != 0 })
+}
+
+fn note(mut marks: Vec<Mark>, effects: [Active], foe: u32) {
+    for a in effects {
+        let harmful = a.loss > 0 || a.damage > 0 || a.stat == "rooted" || a.stat == "potionSickness"
+        marks.push(Mark {
+            foe, name: a.name.clone(), left: a.left, harmful, stat: a.stat.clone(),
+            modifier: a.gain.to_i64() - a.loss.to_i64(), damage: a.damage,
+        })
+    }
+}
+
+/// Play one slot. Target zero leaves the choice to the rules.
+fn round(mut f: Fight, slot: realm.rotations.Slot, chosen: u32) fails { realm.carry.Why } {
+    if f.outcome != 0 { fail realm.carry.Why { text: "FIGHT_OVER" } }
+    if !realm.rotations.valid(slot) { fail realm.carry.Why { text: "INVALID_SLOT" } }
+    let number = f.rounds.saturating_add(1)
+    let pick = choose(f, slot)
+    let rooted = has(f.effects, "rooted")
+    let exhausted = !rooted && pick.reason != 0
+    let action: u32 = if rooted { DEFEND } else { pick.action }
+    let row = Row {
+        intended: pick.intended, action, reason: if rooted { ROOTED } else { pick.reason },
+        potion: realm.parts.battle.siteplay.data.NO_POTION, healed: 0, strikes: [], replies: [], ticks: [],
+        restored: realm.parts.battle.siteplay.fp(0), action_hp: 0,
+        action_stamina: realm.parts.battle.siteplay.fp(0), action_mana: realm.parts.battle.siteplay.fp(0),
+        marks: [], hp: 0, stamina: realm.parts.battle.siteplay.fp(0), mana: realm.parts.battle.siteplay.fp(0),
+        foes: [],
+    }
+    let taken = realm.rotations.data.action(action) ?? fail realm.carry.Why { text: "UNKNOWN_ACTION" }
+    let shield = Shield { action, exposed: taken.channeling, buffs: lift(action) }
+    act(mut f, mut row, action, chosen)?
+
+    let paid = false
+    let brew: Vec<Active> = []
+    let cleansed: Option<Vec<str>> = .None
+    if is_potion(action) {
+        let index = draught(f, action)
+        if index != realm.parts.battle.siteplay.data.NO_POTION {
+            row.potion = index
+            let at: u64 = index.to_u64()
+            if at < f.consumed.len() { f.consumed[at] = f.consumed[at].saturating_add(1) }
+            let (_, amount, left) = realm.shared.hand.tactics.data.potion(index)
+            match action {
+                6 => {
+                    let healed = realm.support.heal(f.hero.stats.cap, amount, realm.parts.battle.siteplay.fp(0), f.hp, f.hero.stats.cap, 0, 0)
+                    f.hp = healed.after
+                    row.healed = healed.gain
+                    row.restored = realm.parts.battle.siteplay.fp(healed.gain)
+                }
+                7 => {
+                    row.restored = realm.parts.battle.siteplay.fp(amount).min(realm.parts.battle.siteplay.fp(f.hero.stamina) - (f.stamina - realm.parts.battle.siteplay.fp(taken.stamina)))
+                    f.stamina = realm.parts.battle.siteplay.drunk(f.stamina, taken.stamina, amount, f.hero.stamina)
+                    paid = true
+                }
+                8 => {
+                    row.restored = realm.parts.battle.siteplay.fp(amount).min(realm.parts.battle.siteplay.fp(f.hero.mana) - f.mana)
+                    f.mana = realm.parts.battle.siteplay.drunk(f.mana, 0, amount, f.hero.mana)
+                }
+                CLEANSE => {
+                    // One name covers all poison that a room can inflict, so the
+                    // strongest group of the original is every one of them.
+                    let names: Vec<str> = []
+                    for a in f.effects { if weakens(a) || poisons(a) { names.push(a.name.clone()) } }
+                    cleansed = .Some(move names)
+                }
+                10 => {
+                    brew.push(realm.parts.battle.siteplay.data.lasting("Resist Potion", "defence", amount, 0, left))
+                    brew.push(realm.parts.battle.siteplay.data.lasting("Resist Potion (Magic)", "magicDefence", amount, 0, left))
+                }
+                _ => brew.push(realm.parts.battle.siteplay.data.lasting("Elixir of Power", "attackPercent", amount, 0, left))
+            }
+            brew.push(realm.parts.battle.siteplay.data.lasting(
+                "Potion Sickness", "potionSickness", 0, 0, realm.shared.hand.tactics.data.SICKNESS,
+            ))
+        } else if pick.alternate < realm.rotations.data.COUNT {
+            // The second action pays and recovers here and once more below.
+            action = pick.alternate
+            row.action = action
+            row.reason = REPLACED
+            let other = realm.rotations.data.action(action) ?? fail realm.carry.Why { text: "UNKNOWN_ACTION" }
+            f.stamina = realm.parts.battle.siteplay.refill(f.stamina, other.stamina, f.hero.energy, f.hero.stamina)
+            f.mana = realm.parts.battle.siteplay.refill(f.mana, other.mana, f.hero.magic, f.hero.mana)
+            act(mut f, mut row, action, chosen)?
+        } else { row.reason = REFUSED }
+    }
+
+    // The shared resource pass follows enemy actions, except for the
+    // early payment on a stamina drink or an alternate.
+    row.action_hp = f.hp
+    row.action_stamina = f.stamina
+    row.action_mana = f.mana
+    let fresh = answer(mut f, mut row, shield, number)
+
+    let last = realm.rotations.data.action(action) ?? fail realm.carry.Why { text: "UNKNOWN_ACTION" }
+    if !exhausted {
+        let (skill, _) = skills(last.scaling, f.hero.stats.skill)
+        let at2: u64 = skill.to_u64()
+        if !(at2 < f.cost.len()) { fail realm.carry.Why { text: "invalid combat skill" } }
+        f.cost[at2] = f.cost[at2].saturating_add(last.stamina).saturating_add(last.mana)
+    }
+    f.stamina = realm.parts.battle.siteplay.refill(
+        f.stamina, realm.parts.battle.siteplay.due(last.stamina, exhausted, paid), f.hero.energy,
+        f.hero.stamina,
+    ).max(realm.parts.battle.siteplay.fp(0))
+    f.mana = realm.parts.battle.siteplay.refill(
+        f.mana, realm.parts.battle.siteplay.due(last.mana, exhausted, paid), f.hero.magic, f.hero.mana,
+    ).max(realm.parts.battle.siteplay.fp(0))
+
+    let place: u32 = 0
+    for i in 0..f.foes.len() {
+        place = place.saturating_add(1)
+        if f.foes[i].hp > 0 {
+            wane(mut f.foes[i].effects, mut f.foes[i].hp, f.foes[i].defence, f.foes[i].ward, place, mut row, mut f.damage)
+        }
+        if f.foes[i].hp == 0 { f.foes[i].effects.clear() }
+        note(mut row.marks, f.foes[i].effects, place)
+        row.foes.push(f.foes[i].hp)
+    }
+    for a in fresh { f.effects.push(a.clone()) }
+    for a in shield.buffs { f.effects.push(a.clone()) }
+    if cleansed is .Some(names) {
+        f.effects.retain({ a => !(weakens(a) || poisons(a)) || !names.contains(a.name) })
+    }
+    for a in brew { f.effects.push(a.clone()) }
+    let nobody: [u32; 3] = [0; 3]
+    wane(mut f.effects, mut f.hp, f.hero.stats.defence, f.hero.stats.magic_defence, 0, mut row, mut nobody)
+    note(mut row.marks, f.effects, 0)
+
+    row.hp = f.hp
+    row.stamina = f.stamina
+    row.mana = f.mana
+    let living: u32 = 0
+    for hp in row.foes { if hp > 0 { living = living.saturating_add(1) } }
+    f.log.push(move row)
+    f.rounds = number
+    f.outcome = realm.parts.battle.siteplay.verdict(f.by_hand, living, f.hp, number)
+}
+
+/// The slot that a template plays in a round counted from one.
+fn played(slots: [realm.rotations.Slot], round: u32) -> realm.rotations.Slot {
+    match realm.carry.at(slots, realm.parts.battle.siteplay.turn(round, slots.len())) {
+        .Some(s) => s.to_owned()
+        .None => realm.rotations.plain(0)
+    }
+}
+
+/// The snapshot includes the prefix and zone effects. Apply only the role here.
+fn Foe.configure(mut me: Foe, values: [u32; 7]) fails { realm.carry.Why } {
+    let accuracy = values[0]
+    let defence = values[1]
+    let magic_defence = values[2]
+    let evasion = values[3]
+    let low = values[4]
+    let high = values[5]
+    let magic = values[6]
+    if low == 0 || low > high || magic > 1 { fail realm.carry.Why { text: "invalid room stats" } }
+    let m = realm.roster.data.mob(me.mob) ?? fail realm.carry.Why { text: "invalid room occupant" }
+    let enemy = realm.roster.Mob { accuracy, defence, magic_defence, evasion, low, high, magic: magic == 1, ..m.clone() }
+    let s = realm.arena.opponent(enemy, 0, me.role)
+    me.accuracy = s.accuracy
+    me.defence = s.defence
+    me.ward = s.magic_defence
+    me.evasion = s.evasion
+    me.low = s.low
+    me.high = s.high
+    me.magic = s.magic != 0
+    let (setup, special) = realm.parts.battle.siteplay.moves(me.mob, enemy.family, me.prefix, me.role, me.magic)
+    me.setup = setup
+    me.special = special
+}

@@ -1,0 +1,69 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.battle.siteplay.data
+
+const ATTACK: u32 = 0
+const ENRAGE: u32 = 1
+const FRENZY: u32 = 2
+const ROOT: u32 = 3
+const SMOKE: u32 = 4
+const WITHER: u32 = 5
+const WEAKEN: u32 = 6
+const VENOM: u32 = 7
+const MAUL: u32 = 8
+const CRUSH: u32 = 9
+const LANCE: u32 = 10
+const DRAIN: u32 = 11
+const FINISH: u32 = 12
+const BACKSTAB: u32 = 13
+
+/// Not a move. A pinned enemy loses its turn.
+const PINNED: u32 = 14
+
+const NO_POTION: u32 = 14
+
+fn name(kind: u32, mini: bool, magic: bool) -> str {
+    match kind {
+        ATTACK => if magic { "Magic Attack" } else { "Attack" }
+        ENRAGE => "Enrage"
+        FRENZY => "Frenzy"
+        ROOT => if mini { "Crushing Root" } else { "Root" }
+        SMOKE => if mini { "Blinding Smoke Bomb" } else { "Smoke Bomb" }
+        WITHER => if mini { "Crippling Wither" } else { "Wither" }
+        WEAKEN => if mini { "Crushing Weaken" } else { "Weaken" }
+        VENOM => if mini { "Venomous Rupture" } else { "Venom Strike" }
+        MAUL => if mini { "Rending Maul" } else { "Maul" }
+        CRUSH => if mini { "Shattering Blow" } else { "Crushing Blow" }
+        LANCE => if mini { "Arcane Lance Barrage" } else { "Arcane Lance" }
+        DRAIN => if mini { "Devouring Strike" } else { "Draining Strike" }
+        FINISH => if magic { "Arcane Spike" } else { "Execution Strike" }
+        BACKSTAB => if mini { "Execution Backstab" } else { "Backstab" }
+        _ => "Pinned"
+    }
+}
+
+fn lasting(
+    name: str, stat: str, gain: u32, loss: u32, left: u32,
+) -> realm.parts.battle.siteplay.round.Active {
+    realm.parts.battle.siteplay.round.Active {
+        name: name.clone(), stat: stat.clone(), gain, loss, left, damage: 0, physical: false, skill: 3,
+    }
+}
+
+/// What a move leaves behind: on the enemy itself for Enrage and Frenzy,
+/// otherwise on the player it struck.
+fn aftermath(kind: u32, mini: bool) -> Option<realm.parts.battle.siteplay.round.Active> {
+    match kind {
+        ENRAGE => .Some(lasting("Enraged", "attack", 10, 0, 3))
+        FRENZY => .Some(lasting("Frenzied", "attack", 20, 0, 3))
+        ROOT => .Some(lasting("Rooted", "rooted", 0, 0, if mini { 3 } else { 2 }))
+        SMOKE => .Some(lasting("Blinded", "accuracy", 0, if mini { 10 } else { 8 }, 2))
+        WITHER => .Some(lasting("Withered", "defence", 0, if mini { 10 } else { 8 }, 3))
+        WEAKEN => .Some(lasting("Weakened", "attack", 0, if mini { 6 } else { 5 }, 3))
+        VENOM => {
+            let venom = lasting("Venom-Touched", "poison", 0, 0, 3)
+            venom.damage = if mini { 5 } else { 4 }
+            .Some(venom.clone())
+        }
+        _ => .None
+    }
+}

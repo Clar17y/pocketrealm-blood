@@ -1,0 +1,90 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.bcrypt
+
+/// Each byte of `x`, from the highest down, takes a word of its own table.
+fn mixed(state: [u32; 1042], x: u32) -> u32 {
+    let first = state[18 + (x / 0x100_0000).to_u64()].wrapping_add(state[274 + (x / 0x1_0000 % 256).to_u64()])
+    (first ^ state[530 + (x / 256 % 256).to_u64()]).wrapping_add(state[786 + (x % 256).to_u64()])
+}
+
+/// Blowfish.
+fn enciphered(state: [u32; 1042], block: (u32, u32)) -> (u32, u32) {
+    let left = block.0
+    let right = block.1
+    for i in 0u64..16 {
+        let half = left ^ state[i]
+        left = right ^ mixed(state, half)
+        right = half
+    }
+    (right ^ state[17], left ^ state[16])
+}
+
+/// Mixes the key into the subkeys. Then the state is replaced from its start by what it enciphers itself to.
+fn expand(mut state: [u32; 1042], key: [u32; 18], salt: [u32; 4]) {
+    for i in 0u64..18 { state[i] = state[i] ^ key[i] }
+    let block: (u32, u32) = (0, 0)
+    for i in 0u64..521 {
+        block = enciphered(state, (block.0 ^ salt[2 * i % 4], block.1 ^ salt[2 * i % 4 + 1]))
+        state[2 * i] = block.0
+        state[2 * i + 1] = block.1
+    }
+}
+
+fn byte_at(bytes: [u8], k: u64) -> u8 { bytes[k % bytes.len()] }
+
+/// The bytes over and over, as words from the high byte down.
+fn repeated_4(bytes: [u8]) -> [u32; 4] {
+    let words: [u32; 4] = [0; 4]
+    for i in 0u64..4 {
+        let a = byte_at(bytes, 4 * i)
+        let b = byte_at(bytes, 4 * i + 1)
+        let c = byte_at(bytes, 4 * i + 2)
+        let d = byte_at(bytes, 4 * i + 3)
+        words[i] = realm.carry.from_be_bytes_u32([a, b, c, d])
+    }
+    words
+}
+
+fn repeated_18(bytes: [u8]) -> [u32; 18] {
+    let words: [u32; 18] = [0; 18]
+    for i in 0u64..18 {
+        let a = byte_at(bytes, 4 * i)
+        let b = byte_at(bytes, 4 * i + 1)
+        let c = byte_at(bytes, 4 * i + 2)
+        let d = byte_at(bytes, 4 * i + 3)
+        words[i] = realm.carry.from_be_bytes_u32([a, b, c, d])
+    }
+    words
+}
+
+/// The password ends in a zero byte, and of both together 72 bytes count. Each step of the cost doubles the time.
+fn final_state(password: [u8], salt: [u8; 16], cost: u32) -> [u32; 1042] {
+    let key = realm.carry.list(password)
+    key.push(0)
+    let key = repeated_18(key)
+    let state = realm.bcrypt.pi.PI
+    expand(mut state, key, repeated_4(salt))
+    let salt = repeated_18(salt)
+    for _turn in 0..(1u64 << cost) {
+        expand(mut state, key, [0; 4])
+        expand(mut state, salt, [0; 4])
+    }
+    state
+}
+
+fn push_block(mut out: Vec<u8>, state: [u32; 1042], block: (u32, u32)) {
+    let block = block
+    for _turn in 0u64..64 { block = enciphered(state, block) }
+    realm.carry.extend(mut out, realm.carry.to_be_bytes_u32(block.0))
+    realm.carry.extend(mut out, realm.carry.to_be_bytes_u32(block.1))
+}
+
+fn digest(password: [u8], salt: [u8; 16], cost: u32) -> Vec<u8> {
+    let state = final_state(password, salt, cost)
+    let bytes: Vec<u8> = []
+    // "OrpheanBeholderScryDoubt"
+    push_block(mut bytes, state, (0x4f72_7068, 0x6561_6e42))
+    push_block(mut bytes, state, (0x6568_6f6c, 0x6465_7253))
+    push_block(mut bytes, state, (0x6372_7944, 0x6f75_6274))
+    bytes
+}

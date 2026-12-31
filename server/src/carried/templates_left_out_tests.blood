@@ -1,0 +1,93 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.templates
+
+// The server leaves this out, but tests need it.
+
+struct Definition {
+    kind: u32,
+    offensive: u32,
+    has_multiplier: u32,
+    multiplier: u32,
+    has_heal: u32,
+    heal: u32,
+    channel: u32,
+    has_effect: u32,
+    stat: u32,
+    duration: u32,
+    debuff: u32,
+    magic: u32,
+    stamina: u32,
+    mana: u32,
+    modifier: f64,
+}
+
+fn zero() -> f64 { 0.0 }
+
+fn yes(n: u32) -> u32 { if 0 < n { 1 } else { 0 } }
+
+fn optional(flag: u32, n: u32) -> u32 { if 0 < flag { n } else { 0 } }
+
+fn compute_kind(damage: u32, heal: u32) -> u32 { if 0 < damage { 2 } else { yes(heal) } }
+
+fn compute_channel(damage: u32, heal: u32, effects: u32) -> u32 { if 0 < heal { 1 } else if damage == 0 { yes(effects) } else { 0 } }
+
+fn compute_has_effect(effects: u32) -> u32 { if effects == 2 { 1 } else { 0 } }
+
+fn compute_modifier(effects: u32, value: f64) -> f64 { if effects == 2 { value } else { zero() } }
+
+fn normalize(c: u32) -> u32 {
+    if c < 48 {
+        95
+    } else if c < 58 {
+        c
+    } else if c < 65 {
+        95
+    } else if c < 91 {
+        c + 32
+    } else if c < 97 {
+        95
+    } else if c < 123 {
+        c
+    } else {
+        95
+    }
+}
+
+fn first(q: u32, rounds: [u32]) -> u64 {
+    let seen: u64 = 0
+    for r in rounds {
+        if q == r { return seen + 1 }
+        seen += 1
+    }
+    0
+}
+
+fn last(key: u32, keys: [u32]) -> u64 {
+    let seen: u64 = 0
+    let found: u64 = 0
+    for k in keys {
+        seen += 1
+        if key == k { found = seen }
+    }
+    found
+}
+
+fn define(
+    damage: u32, has_heal: u32, heal: u32, effects: u32, stat: u32, modifier: f64, duration: u32,
+) -> Definition {
+    let heal_amount = optional(has_heal, heal)
+    let kind = compute_kind(damage, heal_amount)
+    let offensive = yes(damage)
+    let channel = compute_channel(damage, heal_amount, effects)
+    let has_effect = compute_has_effect(effects)
+    let effect_stat = optional(has_effect, stat)
+    let effect_duration = optional(has_effect, duration)
+    let effect_modifier = compute_modifier(effects, modifier)
+    let debuff: u32 = if effect_modifier < zero() { 1 } else { 0 }
+
+    Definition {
+        kind, offensive, has_multiplier: offensive, multiplier: offensive, has_heal, heal: heal_amount, channel,
+        has_effect, stat: effect_stat, duration: effect_duration, debuff, magic: 1, stamina: 0, mana: 0,
+        modifier: effect_modifier,
+    }
+}

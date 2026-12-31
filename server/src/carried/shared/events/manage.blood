@@ -1,0 +1,312 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.events.manage
+
+const MAX_ZONE_EVENTS: i64 = 2
+const MAX_WORLD_EVENTS: i64 = 1
+const MAX_ACTIVE_EVENTS: i64 = 4
+
+struct SpawnRates { by_family: realm.carry.TreeMap<str, f64>, global: f64 }
+
+struct SpawnParams {
+    kind: str,
+    zone_id: Option<str>,
+    title: str,
+    description: str,
+    effect_type: str,
+    effect_value: f64,
+    target_mob_id: Option<str>,
+    target_family: Option<str>,
+    target_resource: Option<str>,
+    /// None stores NULL expires_at (used for bosses). Some(hours) adds hours * 3_600_000 ms.
+    duration_hours: Option<f64>,
+    created_by: str,
+}
+
+fn time_ms(now: u64) -> i64 fails { realm.works.Fault } { realm.carry.u64_to_i64(now) ?? fail .BadRow }
+
+fn iso_ms(ms: i64) -> str fails { realm.works.Fault } { realm.online.turns.iso(realm.carry.i64_to_u64(ms) ?? fail .BadRow) }
+
+/// worldEventService.ts:21
+fn to_json(event: realm.shared.events.Event) -> realm.json.Json fails { realm.works.Fault } {
+    let row = event.row
+    let r#scope: str = if row.zone_id.is_some() { "zone" } else { "world" }
+    let started = iso_ms(row.started_at)?
+    let expires: realm.json.Json = match row.expires_at {
+        .Some(ms) => .Text(iso_ms(ms)?)
+        .None => .Null
+    }
+    .Object([
+        ("id", .Text(row.id.clone())), ("type", .Text(row.kind.clone())), ("scope", .Text(r#scope.clone())),
+        ("zoneId", match row.zone_id {
+            .Some(x) => .Text(x.clone())
+            .None => .Null
+        }),
+        ("zoneName", match event.zone_name {
+            .Some(it) => .Text(it.clone())
+            .None => .Null
+        }),
+        ("title", .Text(row.title.clone())), ("description", .Text(row.description.clone())),
+        ("effectType", .Text(row.effect_type.clone())), ("effectValue", .Number(row.effect_value)),
+        ("targetMobId", match row.target_mob_id {
+            .Some(item) => .Text(item.clone())
+            .None => .Null
+        }),
+        ("targetFamily", match row.target_family {
+            .Some(x2) => .Text(x2.clone())
+            .None => .Null
+        }),
+        ("targetResource", match row.target_resource {
+            .Some(x3) => .Text(x3.clone())
+            .None => .Null
+        }),
+        ("startedAt", .Text(move started)), ("expiresAt", expires), ("status", .Text(row.status.clone())),
+        ("createdBy", .Text(row.created_by.clone())),
+    ])
+}
+
+fn read_with_zone(
+    mut tx: realm.works.Tx, where_clause: str, args: [Option<str>],
+) -> Vec<realm.shared.events.Event> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let select = "${realm.rows.events.world_events.TABLE.select()}$where_clause"
+    let rows_out = tx.ask(select, args)?
+    let events: Vec<realm.rows.events.world_events.WorldEvent> = []
+    let zone_ids: Vec<str> = []
+    for r in rows_out.list {
+        let ev = realm.rows.events.world_events.WorldEvent.read(r)?
+        if ev.zone_id is .Some(zid) { if !zone_ids.contains(zid) { zone_ids.push(zid.clone()) } }
+        events.push(move ev)
+    }
+    let names: realm.carry.TreeMap<str, str> = realm.carry.TreeMap.new()
+    if !zone_ids.is_empty() {
+        let zrows = tx.ask("SELECT id, name FROM zones WHERE id = ANY($1::text[])", [.Some(realm.sql.array_of_text(zone_ids))])?
+        for r in zrows.list {
+            let items = realm.rows.common.text(r, 0)?
+            let list = realm.rows.common.text(r, 1)?
+            if items is .Some(id) && list is .Some(name) { let _ = names.insert(id.clone(), name.clone()) }
+        }
+    }
+    let out: Vec<realm.shared.events.Event> = []
+    for row in move events {
+        let zone_name: Option<str> = match row.zone_id {
+            .Some(id) => match names.get(id).cloned() {
+                .Some(x) => .Some(move x)
+                .None => .None
+            }
+            .None => .None
+        }
+        out.push(realm.shared.events.Event { row: move row, zone_name: move zone_name })
+    }
+    out
+}
+
+/// worldEventService.ts:214
+fn all_active(mut tx: realm.works.Tx) -> Vec<realm.shared.events.Event>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    read_with_zone(mut tx, " WHERE status='active' ORDER BY world_events.started_at DESC", [])?
+}
+
+/// worldEventService.ts:346
+fn by_id(mut tx: realm.works.Tx, id: str) -> Option<realm.shared.events.Event>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let list = read_with_zone(mut tx, " WHERE id=$1::text", [.Some(id.clone())])?
+    list.try_pop()
+}
+
+/// worldEventService.ts:190
+fn spawn_rate_modifiers(
+    zone: [realm.shared.events.Event], world: [realm.shared.events.Event],
+) -> SpawnRates fails { realm.works.Fault } {
+    let by_family: realm.carry.TreeMap<str, f64> = realm.carry.TreeMap.new()
+    let global: f64 = 1.0
+    let items: Vec<realm.shared.events.Event> = []
+    for x in zone { items.push(x.clone()) }
+    for it in world { items.push(it.clone()) }
+    for event in items {
+        let multiplier: f64 = match event.row.effect_type {
+            "spawn_rate_up" => 1.0 + event.row.effect_value
+            "spawn_rate_down" => (1.0 - event.row.effect_value).max(0.1)
+            _ => continue
+        }
+        if !multiplier.is_finite() { fail .BadRow }
+        if (match event.row.target_family {
+            .Some(s) => if !s.is_empty() { Option<str>.Some(s.clone()) } else { Option<str>.None }
+            .None => Option<str>.None
+        }) is .Some(family) {
+            let current = by_family.get(family).cloned() ?? 1.0
+            let next = current * multiplier
+            if !next.is_finite() { fail .BadRow }
+            let _ = by_family.insert(family.clone(), next)
+        } else {
+            global *= multiplier
+            if !global.is_finite() { fail .BadRow }
+        }
+    }
+    SpawnRates { by_family: move by_family, global }
+}
+
+/// worldEventService.ts:223. Enforces per-zone cap, global ambient cap and per-zone effect uniqueness.
+fn spawn(
+    mut tx: realm.works.Tx, params: SpawnParams,
+) -> Option<realm.shared.events.Event>
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    if !params.effect_value.is_finite() { fail .BadRow }
+    // An original counts and inserts in a strict transaction. PostgreSQL finds the conflict only if we do the same.
+    tx.strict()?
+    let limits = tx.ask(
+        "SELECT count(*) FILTER (WHERE zone_id=$1::text),\n        count(*) FILTER (WHERE type <> 'boss'), count(*) FILTER (WHERE zone_id=$1::text AND effect_type=$2::text),\n        (SELECT name FROM zones WHERE id=$1::text)\n        FROM world_events WHERE status='active'",
+        [params.zone_id.clone(), .Some(params.effect_type.clone())],
+    )?
+    let row = limits.get(0) ?? fail .BadRow
+    if ({
+        let i: u64 = 0
+        realm.rows.common.big(row, i)? ?? fail .BadRow
+    }) >= MAX_ZONE_EVENTS || params.kind != "boss" && ({
+        let i: u64 = 1
+        realm.rows.common.big(row, i)? ?? fail .BadRow
+    }) >= MAX_ACTIVE_EVENTS || ({
+        let i: u64 = 2
+        realm.rows.common.big(row, i)? ?? fail .BadRow
+    }) > 0 { return .None }
+    let zone_name = realm.rows.common.text(row, 3)?
+    let expires_at: Option<i64> = match params.duration_hours {
+        .Some(hours) => {
+            if !hours.is_finite() || hours < 0.0 { fail .BadRow }
+            // JavaScript Date truncates the sum after the conversion from hours.
+            let end = tx.now.to_f64() + hours * 60.0 * 60.0 * 1_000.0
+            if end > 8_640_000_000_000_000.0 { fail .BadRow }
+            .Some(end.to_i64())
+        }
+        .None => .None
+    }
+    let created = realm.rows.common.create(
+        realm.rows.events.world_events.WorldEvent {
+            kind: params.kind.clone(), zone_id: params.zone_id.clone(), title: params.title.clone(),
+            description: params.description.clone(), effect_type: params.effect_type.clone(),
+            effect_value: params.effect_value, target_mob_id: params.target_mob_id.clone(),
+            target_family: params.target_family.clone(), target_resource: params.target_resource.clone(),
+            expires_at, created_by: params.created_by.clone(),
+            ..realm.rows.events.world_events.WorldEvent.default(),
+        },
+        mut tx, ["created_by"],
+    )?
+    .Some(realm.shared.events.Event { row: move created, zone_name: move zone_name })
+}
+
+// A standalone expiry never requests stricter isolation. 25001 from the chat insert is an
+// ordinary refusal here. Finish the savepoint that Tx::aside leaves open for a strict restart.
+fn ended(
+    mut tx: realm.works.Tx, kind: str, channel: str, line: str, mut live: Vec<realm.works.Live>,
+)
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    match try realm.shared.news.system(mut tx, kind, channel, line, false, mut live) {
+        .Err(.Db(error)) if !tx.shared() && realm.works.Failure.of(error, "").state == "25001" => {
+            tx.refused("optional step", error)
+            let _ = tx.ask("ROLLBACK TO SAVEPOINT optional_step", [])?
+            let _ = tx.ask("RELEASE SAVEPOINT optional_step", [])?
+        }
+        other => other?
+    }
+}
+
+/// worldEventService.ts:297 and eventSchedulerService.ts:363.
+fn expire_stale(
+    mut tx: realm.works.Tx, mut live: Vec<realm.works.Live>,
+) -> Vec<realm.shared.events.Event>
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let now = time_ms(tx.now)?
+    let stale = read_with_zone(
+        mut tx,
+        " WHERE status='active' AND expires_at IS NOT NULL AND expires_at <= (TIMESTAMP 'epoch' + ($1::bigint / 86400000) * INTERVAL '1 day' + ($1::bigint % 86400000) * INTERVAL '1 ms')",
+        [.Some("$now")],
+    )?
+    if stale.is_empty() { return [] }
+    let ids: Vec<str> = [event.row.id.clone() for event in stale]
+    let updated = tx.ask(
+        "WITH locked AS (SELECT id FROM world_events WHERE id=ANY($1::text[]) AND status='active'\n        ORDER BY id COLLATE \"C\" FOR UPDATE)\n        UPDATE world_events e SET status='expired' FROM locked WHERE e.id=locked.id RETURNING e.id",
+        [.Some(realm.sql.array_of_text(ids))],
+    )?
+    let changed: realm.carry.TreeSet<str> = realm.carry.TreeSet.new()
+    for row in updated.list { let _ = changed.insert(realm.rows.common.text(row, 0)? ?? fail .BadRow) }
+    // RETURNING has no order. Announce exactly the transitions in the original read order.
+    let transitioned: Vec<realm.shared.events.Event> = []
+    let stale_boss_events: Vec<str> = []
+    for event in move stale {
+        let event = move event
+        if changed.has(event.row.id) {
+            event.row.status = "expired"
+            if event.row.kind == "boss" { stale_boss_events.push(event.row.id.clone()) }
+            transitioned.push(move event)
+        }
+    }
+    if !stale_boss_events.is_empty() {
+        let _ = tx.ask(
+            "UPDATE boss_encounters SET status='expired', next_round_at=NULL WHERE event_id = ANY($1::text[]) AND status IN ('waiting', 'in_progress')",
+            [.Some(realm.sql.array_of_text(stale_boss_events))],
+        )?
+    }
+    for event in transitioned {
+        let location = event.zone_name.clone() ?? "the world"
+        let world_msg = "Event ended: ${event.row.title} in $location"
+        ended(mut tx, "world", "world", world_msg, mut live)?
+        if event.row.zone_id is .Some(zone_id) {
+            let zone_msg = "Event ended: ${event.row.title}"
+            ended(mut tx, "zone", "zone:$zone_id", zone_msg, mut live)?
+        }
+    }
+    transitioned
+}
+
+/// eventAdminService.ts:127. Cancels an event and any waiting/in_progress boss encounter for it.
+fn cancel(
+    mut tx: realm.works.Tx, event_id: str,
+) -> Option<realm.shared.events.Event> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some(event) = by_id(mut tx, event_id)? else { return .None }
+    let event = move event
+    let now = time_ms(tx.now)?
+    let _ = tx.ask(
+        "UPDATE world_events SET status='expired', expires_at=(TIMESTAMP 'epoch' + ($2::bigint / 86400000) * INTERVAL '1 day' + ($2::bigint % 86400000) * INTERVAL '1 ms') WHERE id=$1::text",
+        [.Some(event_id.clone()), .Some("$now")],
+    )?
+    event.row.status = "expired"
+    event.row.expires_at = .Some(now)
+    if event.row.kind == "boss" {
+        let _ = tx.ask(
+            "UPDATE boss_encounters SET status='expired', next_round_at=NULL WHERE event_id=$1::text AND status IN ('waiting', 'in_progress')",
+            [.Some(event_id.clone())],
+        )?
+    }
+    .Some(move event)
+}
+
+/// expeditionLockoutService.ts:24.
+fn clear_stale_site(mut tx: realm.works.Tx, player: str) -> bool
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let data = tx.ask(
+        "SELECT p.active_encounter_site_id, EXISTS(SELECT 1 FROM encounter_sites s WHERE s.id=p.active_encounter_site_id AND s.player_id=p.id AND s.zone_id=p.current_zone_id) FROM players p WHERE p.id=$1::text",
+        [.Some(player.clone())],
+    )?
+    let .Some(row) = data.get(0) else { return false }
+    let .Some(site) = match realm.rows.common.text(row, 0)? {
+        .Some(s) => if !s.is_empty() { Option<str>.Some(move s) } else { Option<str>.None }
+        .None => Option<str>.None
+    } else { return false }
+    if realm.rows.common.flag(row, 1)? == .Some(true) { return false }
+    let cleared = tx.ask(
+        "UPDATE players SET active_encounter_site_id=NULL WHERE id=$1::text AND active_encounter_site_id=$2::text RETURNING id",
+        [.Some(player.clone()), .Some(site.clone())],
+    )?
+    cleared.len() > 0
+}
+
+/// expeditionLockoutService.ts:47.
+fn check_expedition(
+    mut tx: realm.works.Tx, player: str,
+) -> Option<realm.api.Refusal> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows_out = tx.ask(
+        "SELECT 1 FROM guild_expedition_members m JOIN guild_expeditions e ON e.id=m.expedition_id WHERE m.player_id=$1::text AND e.status='in_progress' LIMIT 1",
+        [.Some(player.clone())],
+    )?
+    if rows_out.is_empty() { .None } else {
+        .Some(realm.api.refusal(400, "EXPEDITION_LOCKED", "Cannot perform this action while on an active expedition"))
+    }
+}

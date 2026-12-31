@@ -1,0 +1,112 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.app.log
+
+/// What the server is working on.
+struct Trace { id: str, method: str, path: str, since: Option<realm.carry.Instant> }
+
+/// The door has answered this one with 500 before anybody else saw it.
+fn refused(id: str, why: str) needs { realm.works.Log, std.sys.Clock, std.sys.Stdio } {
+    let id: str = if id.is_empty() { "-" } else { id.clone() }
+    Trace { id: id.clone(), method: "door", path: why.clone(), since: .None }.write(500, "INTERNAL_ERROR", .None)
+}
+
+fn say(text: str) needs { std.sys.Stdio } { realm.carry.say("$text") }
+
+fn verb(method: realm.online.words.Method) -> str {
+    match method {
+        .Get => "GET"
+        .Head => "HEAD"
+        .Post => "POST"
+        .Put => "PUT"
+        .Patch => "PATCH"
+        .Delete => "DELETE"
+        .Options => "OPTIONS"
+    }
+}
+
+// Codes are texts of ours. A message can repeat what somebody has sent, so it stays out.
+fn code(body: str) -> str {
+    let value = realm.json.read(realm.carry.bytes(body))
+    let found: Option<realm.json.Json> = match value {
+        .Some(v) => match (match (match v.get("error") {
+            .Some(e) => match e.get("code") {
+                .Some(x) => Option<realm.json.Json>.Some(x.to_owned())
+                .None => Option<realm.json.Json>.None
+            }
+            .None => Option<realm.json.Json>.None
+        }) {
+            .Some(it) => Option<realm.json.Json>.Some(it.clone())
+            .None => v.get("code").cloned()
+        }) {
+            .Some(item) => .Some(item.clone())
+            .None => .None
+        }
+        .None => .None
+    }
+    if found is .Some(.Text(code)) { code.clone() } else { "-" }
+}
+
+fn Trace.new(
+    move id: str, method: realm.online.words.Method, route: Option<realm.api.routes.Route>,
+    since: realm.carry.Instant,
+) -> Trace {
+    Trace {
+        id: move id, method: verb(method),
+        path: match route {
+            .Some(route) => route.path.clone()
+            .None => "-"
+        },
+        since: .Some(since),
+    }
+}
+
+/// Nobody waits for the result of this action. The ID is that of the request that caused it, or `-`.
+fn Trace.background(id: str, what: str) -> Trace { Trace { id: id.clone(), method: "background", path: what.clone(), since: .None } }
+
+fn Trace.line(me: Trace, now: u64, status: u16, code: str, failure: Option<realm.works.Failure>) -> str {
+    let (state, statement): (str, str) = match failure {
+        .Some(f) => (f.state.clone(), f.statement.clone())
+        .None => ("-", "-")
+    }
+    "${realm.online.turns.iso(now)} ${me.id} ${me.method} ${me.path} $status $code $state $statement"
+}
+
+fn Trace.left(me: Trace)
+    needs { realm.works.Log, std.sys.Clock, std.sys.Stdio } { me.write(499, "CLIENT_LEFT", .None) }
+
+fn Trace.answered(me: Trace, status: u16, body: str, failure: Option<realm.works.Failure>)
+    needs { realm.parts.office.admin.Samples, realm.works.Log, std.sys.Clock, std.sys.Stdio } {
+    if me.since is .Some(since) {
+        realm.parts.office.admin.record_latency(me.method, me.path, status, since.elapsed())
+    }
+    if status >= 500 { me.write(status, code(body), failure) }
+}
+
+fn Trace.failed(me: Trace, failure: realm.works.Failure)
+    needs { realm.works.Log, std.sys.Clock, std.sys.Stdio } {
+    match failure.why {
+        .Busy => me.write(503, "BUSY", .Some(failure.clone()))
+        .Broken => me.write(500, "INTERNAL_ERROR", .Some(failure.clone()))
+        .Unknown => me.write(500, "RESULT_UNKNOWN", .Some(failure.clone()))
+    }
+}
+
+/// The board had no place for it.
+fn Trace.crowded(me: Trace)
+    needs { realm.works.Log, std.sys.Clock, std.sys.Stdio } { me.failed(realm.works.Failure.new(.Busy, "full", "")) }
+
+// By hand, from tools/carry/by_hand.
+
+fn configure() needs { realm.works.Log, std.sys.Env, std.sys.Stdio } fails { realm.carry.Why } {
+    let usual = if std.sys.Env.var("NODE_ENV") == .Some("production") { "info" } else { "debug" }
+    let name = realm.app.settings.read("LOG_LEVEL", usual)?
+    let names: Vec<str> = ["trace", "debug", "info", "warn", "error", "fatal", "silent"]
+    realm.works.Log.set(names.find_index({ it => it == name }) ??
+        fail realm.carry.Why { text: "LOG_LEVEL needs trace, debug, info, warn, error, fatal or silent." })
+}
+
+fn Trace.write(me: Trace, status: u16, code: str, failure: Option<realm.works.Failure>)
+    needs { realm.works.Log, std.sys.Clock, std.sys.Stdio } {
+    if !realm.works.enabled(realm.works.ERROR) { return }
+    say(realm.carry.trim_end(me.line(realm.works.clock(), status, code, failure)))
+}

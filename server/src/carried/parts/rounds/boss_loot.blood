@@ -1,0 +1,203 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.rounds.boss_loot
+
+struct BossContributor {
+    player_id: str,
+    total_damage: i32,
+    total_healing: i32,
+    damage_absorbed: i32,
+    rounds_survived: i32,
+    attack_skill: str,
+}
+
+fn rand_int_inclusive(mut tx: realm.works.Tx, min: i32, max: i32) -> i32 fails { realm.works.Fault } {
+    let span = realm.carry.i32_to_u32(max.saturating_sub(min)) ?? fail .BadRow
+    let _ = tx.rng.unit()
+    min.saturating_add(realm.wilds.roll(0, span, tx.rng.x).to_i32())
+}
+
+fn drops(
+    mut tx: realm.works.Tx, player: str, mob: str, level: i32, multiplier: f64,
+) -> Vec<realm.json.Json>
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let items = (realm.shared.fighters.loot.loot(mut tx, player, mob, level, multiplier, false)?).drops.clone()
+    let ids: Vec<str> = []
+    for item in items[..] {
+        if (match item.get("itemTemplateId") {
+            .Some(.Text(id)) => Option<str>.Some(id.clone())
+            _ => Option<str>.None
+        }) is .Some(x) { ids.push(move x) }
+    }
+    if ids.is_empty() { return items }
+    let names: realm.carry.TreeMap<str, str> = realm.carry.TreeMap.new()
+    for row in (tx.ask("SELECT id,name FROM item_templates WHERE id=ANY($1::text[])", [.Some(realm.sql.array_of_text(ids))])?).list {
+        let _ = names.insert(realm.rows.common.text(row, 0)? ?? fail .BadRow, realm.rows.common.text(row, 1)? ?? fail .BadRow)
+    }
+    for item in mut items {
+        let .Some(.Text(id)) = item.get("itemTemplateId") else { fail .BadRow }
+        if names.get(id).cloned() is .Some(name) {
+            if item is .Object(_) {
+                let .Object(fields) = std.mem.replace(mut item, .Null) else { assert false }
+                fields.push(("itemName", .Text(name.clone())))
+                item = .Object(move fields)
+            }
+        }
+    }
+    items
+}
+
+fn boss_trophy_defs(mob_name: str) -> Vec<(str, i32, i32)> {
+    match mob_name {
+        "Alpha Wolf" => [("Alpha Wolf Fang", 2, 4)]
+        "Ancient Spirit" => [("Spirit Essence", 2, 4)]
+        _ => []
+    }
+}
+
+fn roll_boss_recipe_drop(
+    mut tx: realm.works.Tx, player_id: str, mob_family_id: str,
+) -> Option<realm.json.Json>
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let recipes = tx.ask(
+        "SELECT r.id, r.soulbound, t.name FROM crafting_recipes r JOIN item_templates t ON t.id=r.result_template_id WHERE r.is_advanced=true AND r.mob_family_id=$1::text ORDER BY r.required_level ASC, r.id ASC",
+        [.Some(mob_family_id.clone())],
+    )?
+    if recipes.is_empty() { return .None }
+    let r#all: Vec<(str, bool, str)> = []
+    let ids: Vec<str> = []
+    for r2 in recipes.list {
+        let id = realm.rows.common.text(r2, 0)? ?? fail .BadRow
+        let soulbound = realm.rows.common.flag(r2, 1)? ?? false
+        let name = realm.rows.common.text(r2, 2)? ?? fail .BadRow
+        ids.push(id.clone())
+        r#all.push((move id, soulbound, move name))
+    }
+    let known_rows = tx.ask(
+        "SELECT recipe_id FROM player_recipes WHERE player_id=$1::text AND recipe_id = ANY($2::text[])",
+        [.Some(player_id.clone()), .Some(realm.sql.array_of_text(ids))],
+    )?
+    let known: Vec<str> = []
+    for r in known_rows.list { known.push(realm.rows.common.text(r, 0)? ?? fail .BadRow) }
+    let unknown: Vec<(str, bool, str)> = []
+    for x in move r#all { if !known.contains(x.0) { unknown.push(move x) } }
+    if unknown.is_empty() { return .None }
+    let idx = (rand_int_inclusive(mut tx, 0, unknown.len().saturating_sub(1).to_i32())?).to_u64()
+    let pair = unknown.get_view(idx) ?? fail .BadRow
+    let _ = realm.rows.common.create(
+        realm.rows.world.player_recipes.PlayerRecipe {
+            player_id: player_id.clone(), recipe_id: pair.0.clone(),
+            ..realm.rows.world.player_recipes.PlayerRecipe.default(),
+        },
+        mut tx, [],
+    )?
+    .Some(
+        .Object([("recipeId", .Text(pair.0.clone())), ("recipeName", .Text(pair.2.clone())), ("soulbound", .Flag(pair.1))]),
+    )
+}
+
+/// bossLootService.ts:62
+fn distribute_boss_loot(
+    mut tx: realm.works.Tx, mob_template_id: str, mob_level: i32, contributors: [BossContributor],
+    zone_tier: i32, mut live: Vec<realm.works.Live>,
+) -> realm.json.Json
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    if contributors.is_empty() { return .Object([]) }
+    let tier_u32 = std.num.clamp(zone_tier, 1, 5).to_u32()
+    let base_xp = realm.bossloot.base(tier_u32).to_f64()
+    let rarity_bonus: i32 = 5
+
+    let scores: Vec<f64> = []
+    for c in contributors {
+        let s = realm.bossloot.score(
+            std.num.max(c.total_damage, 0).to_u32().saturating_add(std.num.max(c.total_healing, 0).to_u32()),
+            std.num.min(c.total_healing, 0).unsigned_abs(), std.num.max(c.damage_absorbed, 0).to_u32(),
+            std.num.max(c.rounds_survived, 0).to_u32(),
+        )
+        scores.push(std.f64.from_bits(s.to_bits()))
+    }
+    let total_contribution: f64 = 0.0
+    for x in scores { total_contribution += x }
+
+    let mob_rows = tx.ask(
+        "SELECT m.name, (SELECT fm.mob_family_id FROM mob_family_members fm WHERE fm.mob_template_id=m.id LIMIT 1) FROM mob_templates m WHERE m.id=$1::text",
+        [.Some(mob_template_id.clone())],
+    )?
+    let (mob_name, mob_family_id): (str, Option<str>) = match mob_rows.get(0) {
+        .Some(r) => (realm.rows.common.text(r, 0)? ?? "", realm.rows.common.text(r, 1)?)
+        .None => ("", .None)
+    }
+
+    let trophy_defs = boss_trophy_defs(mob_name)
+    let trophy_ids: realm.carry.TreeMap<str, str> = realm.carry.TreeMap.new()
+    if !trophy_defs.is_empty() {
+        let names: Vec<str> = [n.clone() for (n, _, _) in trophy_defs]
+        let trows = tx.ask(
+            "SELECT id, name FROM item_templates WHERE name = ANY($1::text[])",
+            [.Some(realm.sql.array_of_text(names))],
+        )?
+        for r in trows.list {
+            let id = realm.rows.common.text(r, 0)? ?? fail .BadRow
+            let name = realm.rows.common.text(r, 1)? ?? fail .BadRow
+            for (tname, _, _) in trophy_defs { if tname == name { let _ = trophy_ids.insert(tname.clone(), id.clone()) } }
+        }
+    }
+
+    let out_fields: Vec<(str, realm.json.Json)> = []
+    let count_f = contributors.len().to_f64()
+    for i in 0..contributors.len() {
+        let c = contributors[i]
+        let score = scores.get_view(i).cloned() ?? 0.0
+        let ratio: f64 = if total_contribution > 0.0 { score / total_contribution } else { 1.0 / count_f }
+        let champion = realm.shared.growth.premium(mut tx, c.player_id)?
+        let factor = realm.bossloot.multiplier(ratio, contributors.len().to_u32(), champion)
+        let effective_mult = std.f64.from_bits(factor.to_bits())
+        let loot = drops(mut tx, c.player_id, mob_template_id, mob_level.saturating_add(rarity_bonus), effective_mult)?
+        for (tname, min_q, max_q) in trophy_defs {
+            let .Some(tid) = trophy_ids.get(tname) else { continue }
+            let qty = rand_int_inclusive(mut tx, min_q, max_q)?
+            let _ = (realm.shared.bag.add_stackable(mut tx, c.player_id, tid.to_owned(), qty, false)?).ok() ?? fail .BadRow
+            loot.push(.Object([
+                ("itemTemplateId", .Text(tid.to_owned())), ("quantity", .Number(qty.to_f64())),
+                ("rarity", .Text("common")), ("itemName", .Text(tname.clone())),
+            ]))
+        }
+
+        let scaled_xp = (base_xp * effective_mult).round().max(0.0).to_u32()
+        let skill_type: str = match c.attack_skill {
+            "melee" | "ranged" | "magic" => c.attack_skill.clone()
+            _ => "magic"
+        }
+        let boost = (realm.shared.tax.modifiers(mut tx, c.player_id)?).xp_boost
+        let grant = realm.shared.growth.grant_skill_xp(mut tx, c.player_id, skill_type, scaled_xp, .Some(boost))?
+        let xp_obj: realm.json.Json = .Object([
+            ("skillType", .Text(skill_type.clone())), ("rawXp", .Number(scaled_xp.to_f64())),
+            ("xpAfterEfficiency", .Number(grant.boosted_xp_after_efficiency.to_f64())),
+            ("leveledUp", .Flag(grant.skill_leveled_up)), ("newLevel", .Number(grant.new_level.to_f64())),
+        ])
+
+        let recipe_unlocked: Option<realm.json.Json> = .None
+        if mob_family_id is .Some(fid) {
+            let _ = tx.rng.unit()
+            if realm.bossloot.lesson(tx.rng.x) == 1 {
+                recipe_unlocked = roll_boss_recipe_drop(mut tx, c.player_id, fid)?
+            }
+        }
+
+        let keys: Vec<str> = ["totalBossKills", "totalBossDamage"]
+        if recipe_unlocked.is_some() { keys.push("totalRecipesLearned") }
+        let unlocked = realm.shared.progress.check(mut tx, c.player_id, keys, mob_family_id)?
+        realm.shared.progress.emit(mut tx, c.player_id, unlocked, mut live)?
+
+        let reward: realm.json.Json = .Object([("loot", .List(move loot)), ("xp", xp_obj)])
+        if recipe_unlocked is .Some(rec) {
+            if reward is .Object(_) {
+                let .Object(fields) = std.mem.replace(mut reward, .Null) else { assert false }
+                fields.push(("recipeUnlocked", rec.clone()))
+                reward = .Object(move fields)
+            }
+        }
+        out_fields.push((c.player_id.clone(), move reward))
+    }
+
+    .Object(move out_fields)
+}

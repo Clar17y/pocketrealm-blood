@@ -1,0 +1,116 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.rounds.combat
+
+struct Profile { attributes: realm.attributes.Stats, melee: u32, ranged: u32, magic: u32 }
+
+// Signups and rounds use the Evasion attribute, not the evasion skill.
+fn profiles(
+    mut tx: realm.works.Tx, ids: Vec<str>,
+) -> realm.carry.TreeMap<str, Profile> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT p.id,p.attributes::text,\n        max(s.level) FILTER (WHERE s.skill_type='melee'),\n        max(s.level) FILTER (WHERE s.skill_type='ranged'),\n        max(s.level) FILTER (WHERE s.skill_type='magic')\n        FROM players p LEFT JOIN player_skills s ON s.player_id=p.id AND s.skill_type IN ('melee','ranged','magic')\n        WHERE p.id=ANY($1::text[]) GROUP BY p.id",
+        [.Some(realm.sql.array_of_text(ids))],
+    )?
+    let result: realm.carry.TreeMap<str, Profile> = realm.carry.TreeMap.new()
+    for row in rows.list {
+        let id = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        let raw = realm.rows.common.text(row, 1)? ?? fail .BadRow
+        let attributes = realm.shared.growth.normalize(realm.json.read(realm.carry.bytes(raw)) ?? fail .BadRow)?
+        let _ = result.insert(move id, Profile {
+            attributes,
+            melee: {
+                let at: u64 = 2
+                std.num.clamp(realm.rows.common.int(row, at)? ?? 1, 1, 100).to_u32()
+            },
+            ranged: {
+                let at: u64 = 3
+                std.num.clamp(realm.rows.common.int(row, at)? ?? 1, 1, 100).to_u32()
+            },
+            magic: {
+                let at: u64 = 4
+                std.num.clamp(realm.rows.common.int(row, at)? ?? 1, 1, 100).to_u32()
+            },
+        })
+    }
+    result
+}
+
+fn slot(s: realm.rows.quests.combat_template_slots.CombatTemplateSlot) -> realm.rotations.Slot {
+    let condition: u32 = match s.condition_type {
+        .None => 0
+        .Some(.ResourceBelow) => 1
+        .Some(.ResourceAbove) => 2
+        .Some(.HasBuff) => 3
+        .Some(.HasDebuff) => 4
+        .Some(.NoBuff) => 5
+        .Some(.NoDebuff) => 6
+        .Some(.AnyDebuff) => 7
+        .Some(.AnyMagicDot) => 8
+    }
+    let resource: u32 = match s.resource {
+        .Some(.Stamina) => 1
+        .Some(.Mana) => 2
+        _ => 0
+    }
+    let normal = realm.rotations.data.lookup(s.action_id)
+    let slot = realm.rotations.Slot {
+        normal, condition, resource, threshold: std.num.clamp(s.threshold ?? 0, 0, 100).to_u32(),
+        effect: s.effect_name.clone() ?? "",
+        then: match s.then_action_id {
+            .Some(x) => realm.rotations.data.lookup(x)
+            .None => realm.rotations.data.COUNT
+        },
+    }
+    if realm.rotations.valid(slot) { slot } else {
+        realm.rotations.plain(if normal < realm.rotations.data.COUNT { normal } else { 3 })
+    }
+}
+
+fn slots(raw: [realm.rows.quests.combat_template_slots.CombatTemplateSlot]) -> Vec<realm.rotations.Slot> {
+    let out: Vec<realm.rotations.Slot> = [slot(x) for x in raw]
+    out
+}
+
+fn stats(
+    hp: u32, skill: str, level: u32, a: realm.attributes.Stats, e: realm.shared.gear.Stats,
+) -> realm.damage.Player {
+    let mode: u32 = match skill {
+        "ranged" => 1
+        "magic" => 2
+        _ => 0
+    }
+    realm.damage.player(
+        mode, mode, std.num.min(level, 100), std.num.min(level, 100), std.num.min(level, 100),
+        {
+            let v = e.attack
+            std.num.min(v.to_u32(), 1_000_000)
+        },
+        {
+            let v = e.ranged_power
+            std.num.min(v.to_u32(), 1_000_000)
+        },
+        {
+            let v = e.magic_power
+            std.num.min(v.to_u32(), 1_000_000)
+        },
+        std.num.min(a.strength, 160), std.num.min(a.dexterity, 160), std.num.min(a.intelligence, 160),
+        {
+            let v = e.accuracy
+            std.num.min(v.to_u32(), 1_000_000)
+        },
+        std.num.min(hp, 1_000_000), std.num.min(hp, 1_000_000),
+        {
+            let v = e.armor
+            std.num.min(v.to_u32(), 1_000_000)
+        },
+        {
+            let v = e.magic_defence
+            std.num.min(v.to_u32(), 1_000_000)
+        },
+        {
+            let v = e.dodge
+            std.num.min(v.to_u32(), 1_000_000)
+        },
+        std.num.min(a.evasion, 160), e.crit_chance, e.crit_damage,
+    )
+}

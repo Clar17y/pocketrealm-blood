@@ -1,0 +1,29 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.support.friendships
+
+const COLUMNS: str = "id,sender_id,receiver_id,status,(extract(epoch from created_at)*1000)::bigint AS rattle_created_at,(extract(epoch from accepted_at)*1000)::bigint AS rattle_accepted_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "friendships", projection: COLUMNS.clone(), unique: ["sender_id+receiver_id"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "sender_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "receiver_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "status", cast: "text", key: 0, fill: .Database,
+            definition: "character varying(16) NOT NULL 'pending'::character varying",
+        },
+        realm.rows.common.Column {
+            name: "created_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+        realm.rows.common.Column {
+            name: "accepted_at", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NULL -",
+        },
+    ],
+}

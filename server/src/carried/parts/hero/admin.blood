@@ -1,0 +1,127 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.hero.admin
+
+fn realm.parts.hero.Hero.outside_limits(me: realm.parts.hero.Hero) -> realm.works.Done {
+    me.error(400, "VALIDATION_ERROR", "Character XP or attribute total exceeds the supported limit")
+}
+
+fn realm.parts.hero.Hero.admin(
+    me: realm.parts.hero.Hero, mut tx: realm.works.Tx,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let player = me.player
+    let (details, reply): (realm.json.Json, realm.json.Json) = match me.action {
+        .SetSkills(names, level, multiple) => {
+            if level > 100 { fail .BadRow }
+            let xp = realm.progression.threshold(level)
+            let now = tx.now
+            // An upsert may touch each skill only once. Start a new batch at each repeat.
+            let items: Vec<str> = [x.clone() for x in names]
+            let pending = realm.carry.walk(move items)
+            while pending.peek().is_some() {
+                let batch: Vec<str> = []
+                while pending.next_if({ name => !batch.contains(name) }) is .Some(name) { batch.push(name.clone()) }
+                let saved = tx.ask(
+                    "INSERT INTO player_skills(id,player_id,skill_type,level,xp,last_xp_reset_at)\n                        SELECT gen_random_uuid()::text,$1::text,skill,$3::integer,$4::bigint,TIMESTAMP 'epoch'+$5::bigint*INTERVAL '1 ms'\n                        FROM unnest($2::text[]) WITH ORDINALITY AS skills(skill,pos) ORDER BY pos\n                        ON CONFLICT(player_id,skill_type) DO UPDATE SET level=excluded.level,xp=excluded.xp",
+                    [.Some(player.clone()), .Some(realm.sql.array_of_text(batch)), .Some("$level"), .Some("$xp"), .Some("$now")],
+                )?
+                if saved.rows_affected() != .Some(batch.len()) { fail .BadRow }
+            }
+            let (action, key, value): (str, str, realm.json.Json) = if multiple {
+                ("set_skill_levels", "skillTypes", .List(realm.json.Json.list_of_text(names.clone())))
+            } else {
+                ("set_skill_level", "skillType", .Text((realm.carry.first(names) ?? fail .BadRow).to_owned()))
+            }
+            let details: realm.json.Json = .Object([("action", .Text(action.clone())), ("level", .Number(level.to_f64()))])
+            realm.parts.hero.append(mut details, key, value.clone())
+            let updates = realm.shared.bag.updates(mut tx, player, [.Skills, .Resources])?
+            let response: realm.json.Json = .Object([("success", .Flag(true))])
+            realm.parts.hero.append(mut response, key, move value)
+            realm.parts.hero.append(mut response, "level", .Number(level.to_f64()))
+            realm.parts.hero.append(mut response, "stateUpdates", move updates)
+            (move details, move response)
+        }
+        .SetAttributes(balance, attributes) => {
+            let p = realm.shared.growth.progression(mut tx, player)? ?? fail .BadRow
+            let merged = realm.parts.hero.profile.attributes(p.attributes)
+            if attributes is .Some(fields) {
+                if merged is .Object(_) {
+                    let .Object(values) = std.mem.replace(mut merged, .Null) else { assert false }
+                    for (name, number) in fields {
+                        if number > 160.0 {
+                            let result: realm.works.Done = me.outside_limits()
+                            merged = .Object(move values)
+                            return result
+                        }
+                        if values.find_index({ it => it.0 == name }) is .Some(at) { values[at].1 = .Number(number) }
+                    }
+                    merged = .Object(move values)
+                }
+            }
+            let audit: realm.json.Json = .Object([("action", .Text("set_attributes")), ("attributes", merged.clone())])
+            if balance is .Some(n) {
+                if n > 160.0 { return me.outside_limits() }
+                p.attribute_points = n.to_i32()
+                realm.parts.hero.append(mut audit, "attributePoints", .Number(n))
+            }
+            if !realm.attributes.funded(realm.shared.growth.normalize(merged)?, p.attribute_points.to_u32(), true, 56) {
+                return me.outside_limits()
+            }
+            let data: Option<str> = match attributes {
+                .Some(item) => .Some(realm.parts.encode(merged))
+                .None => .None
+            }
+            let _ = tx.ask(
+                "UPDATE players SET attributes=COALESCE($2::jsonb,attributes),attribute_points=$3::integer\n                    WHERE id=$1::text",
+                [.Some(player.clone()), data.clone(), .Some("${p.attribute_points}")],
+            )?
+            let updates = realm.shared.bag.updates(mut tx, player, [.Hp, .Resources])?
+            realm.parts.hero.append(mut updates, "characterProgression", realm.parts.hero.profile.progression(p, false))
+            (move audit, .Object([
+                ("success", .Flag(true)), ("attributes", merged),
+                ("attributePoints", .Number(p.attribute_points.to_f64())), ("stateUpdates", updates),
+            ]))
+        }
+        .Level(_) | .Xp(_) => {
+            let p = realm.shared.growth.progression(mut tx, player)? ?? fail .BadRow
+            let (level, xp): (u32, i64) = match me.action {
+                .Level(n) if n <= 100 => (n, realm.progression.threshold(n).to_i64())
+                .Xp(amount) => {
+                    let xp = p.character_xp.to_f64() + amount
+                    if !(xp >= 0.0 && xp <= 1_000_000_000.0) { return me.outside_limits() }
+                    (realm.progression.level_from_xp(xp.to_u64()), xp.to_i64())
+                }
+                _ => fail .BadRow
+            }
+            let gained = std.num.max(level.to_i32().saturating_sub(p.character_level), 0)
+            let .Some(points) = (try p.attribute_points.checked_add(gained)).ok() else { return me.outside_limits() }
+            if !realm.attributes.funded(p.attributes, points.to_u32(), true, 56) { return me.outside_limits() }
+            p.attribute_points = points
+            p.character_level = level.to_i32()
+            p.character_xp = xp
+            let _ = tx.ask(
+                "UPDATE players SET character_xp=$2::bigint,character_level=$3::integer,attribute_points=$4::integer\n                    WHERE id=$1::text",
+                [.Some(player.clone()), .Some("$xp"), .Some("$level"), .Some("${p.attribute_points}")],
+            )?
+            let updates: realm.json.Json = .Object([("characterProgression", realm.parts.hero.profile.progression(p, false))])
+            if me.action is .Xp(amount) {
+                (.Object([
+                    ("action", .Text("grant_xp")), ("amount", .Number(amount)), ("newLevel", .Number(level.to_f64())),
+                    ("levelUps", .Number(gained.to_f64())),
+                ]), .Object([
+                    ("success", .Flag(true)), ("characterXp", .Number(xp.to_f64())),
+                    ("characterLevel", .Number(level.to_f64())), ("levelUps", .Number(gained.to_f64())),
+                    ("stateUpdates", updates),
+                ]))
+            } else {
+                (.Object([("action", .Text("set_level")), ("level", .Number(level.to_f64()))]), .Object([
+                    ("success", .Flag(true)), ("level", .Number(level.to_f64())), ("characterXp", .Number(xp.to_f64())),
+                    ("stateUpdates", updates),
+                ]))
+            }
+        }
+        _ => fail .BadRow
+    }
+    let _ = realm.shared.progress.log(mut tx, player, "admin_action", 0, details)?
+    realm.parts.json(200, reply)
+}

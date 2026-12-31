@@ -1,0 +1,397 @@
+/// JSON values: read after RFC 8259, written as `JSON.stringify` writes them.
+namespace realm.json
+
+/// Objects keep the order of their members. JavaScript puts names that are whole numbers first, in rising order.
+/// Whoever builds an object with such names has to do so too.
+@derive(Eq)
+enum Json {
+    Null
+    Flag(bool)
+    Number(f64)
+    Text(str)
+    List(Vec<Json>)
+    Object(Vec<(str, Json)>)
+}
+
+/// The original's deepest answer has 11 levels.
+priv const DEEPEST: u32 = 32
+
+/// Something that is no JSON.
+struct Bad {}
+
+/// The member of this name. If there are several, the last one counts, as in `JSON.parse`.
+fn Json.get(value: Json, name: str) -> Option<view Json> from { value } {
+    let .Object(members) = value else { return .None }
+    let i = members.len()
+    while i > 0 {
+        i -= 1
+        if members[i].0 == name { return .Some(members[i].1) }
+    }
+    .None
+}
+
+/// Takes the members out of an object, to change them and put them back.
+fn take_fields(mut value: Json) -> Vec<(str, Json)> {
+    match std.mem.replace(mut value, .Null) {
+        .Object(members) => members
+        other => {
+            value = move other
+            []
+        }
+    }
+}
+
+/// Takes the items out of a list, to change them and put them back.
+fn take_items(mut value: Json) -> Vec<Json> {
+    match std.mem.replace(mut value, .Null) {
+        .List(items) => items
+        other => {
+            value = move other
+            []
+        }
+    }
+}
+
+/// Takes the value of a member out, to change it. `put_back` returns it to its place.
+fn take_out(mut value: Json, name: str) -> Option<(u64, Json)> {
+    if !(value is .Object(_)) { return .None }
+    let members = take_fields(mut value)
+    let place = members.len()
+    // The last member of a name counts.
+    while place > 0 && members[place - 1].0 != name { place -= 1 }
+    let out: Option<(u64, Json)> = if place == 0 { .None } else {
+        .Some((place - 1, std.mem.replace(mut members[place - 1].1, .Null)))
+    }
+    value = .Object(move members)
+    out
+}
+
+fn put_back(mut value: Json, place: u64, move member: Json) {
+    if !(value is .Object(_)) { return }
+    let members = take_fields(mut value)
+    if place < members.len() { members[place].1 = move member }
+    value = .Object(move members)
+}
+
+// Values from the rules' own values
+
+fn Json.list_of_text(xs: [str]) -> Vec<Json> { [Json.Text(x.clone()) for x in xs] }
+fn Json.list_of_number(xs: [f64]) -> Vec<Json> { [Json.Number(x) for x in xs] }
+fn Json.list_of_flag(xs: [bool]) -> Vec<Json> { [Json.Flag(x) for x in xs] }
+fn Json.list_of_whole(xs: [u32]) -> Vec<Json> { [Json.Number(x.to_f64()) for x in xs] }
+fn Json.list_of_large(xs: [u64]) -> Vec<Json> { [Json.Number(x.to_f64()) for x in xs] }
+
+// Writing
+
+/// A number as ECMA-262 writes it: from 21 digits before the point on, and from six zeros after it on, with an
+/// exponent. Zero has no sign, and what is no number becomes `null`.
+fn push_number(mut out: Vec<u8>, value: f64) {
+    if value == 0.0 {
+        out.push('0')
+        return
+    }
+    if !value.is_finite() {
+        out.push_str("null")
+        return
+    }
+    let text = ""
+    text.push_f64_shortest_compact(value)
+    let e = text.find("e") ?? {
+        out.push_str(text)
+        return
+    }
+    if value < 0.0 { out.push('-') }
+    let digits: Vec<u8> = []
+    for i in 0..e {
+        let b = text.byte(i)
+        if b >= '0' && b <= '9' { digits.push(b) }
+    }
+    let exponent = std.num.parse_i64(text[e + 1..]) ?? 0
+    push_digits(mut out, digits, exponent)
+}
+
+/// Digits with the point after the first one, moved by an exponent.
+priv fn push_digits(mut out: Vec<u8>, digits: [u8], exponent: i64) {
+    let count = digits.len()
+    if exponent >= 21 || exponent < -6 {
+        out.push(digits[0])
+        if count > 1 {
+            out.push('.')
+            out.push_bytes(digits[1..])
+        }
+        out.push('e')
+        out.push(if exponent < 0 { '-' } else { '+' })
+        out.push_str("${exponent.unsigned_abs()}")
+    } else if exponent < 0 {
+        out.push_str("0.")
+        push_zeros(mut out, exponent.unsigned_abs() - 1)
+        out.push_bytes(digits)
+    } else {
+        let whole = exponent.to_u64() + 1
+        if whole >= count {
+            out.push_bytes(digits)
+            push_zeros(mut out, whole - count)
+        } else {
+            out.push_bytes(digits[..whole])
+            out.push('.')
+            out.push_bytes(digits[whole..])
+        }
+    }
+}
+
+priv fn push_zeros(mut out: Vec<u8>, count: u64) { for _ in 0..count { out.push('0') } }
+
+/// Only quotes, backslashes and the 32 control characters are escaped.
+fn push_text(mut out: Vec<u8>, text: str) {
+    out.push('"')
+    let bytes: [u8] = text
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 32 && b != '"' && b != '\\' { continue }
+        out.push_bytes(bytes[from..i])
+        from = i + 1
+        out.push('\\')
+        match b {
+            '"' => out.push('"')
+            '\\' => out.push('\\')
+            8 => out.push('b')
+            9 => out.push('t')
+            10 => out.push('n')
+            12 => out.push('f')
+            13 => out.push('r')
+            _ => {
+                let low = b % 16
+                out.push_str("u00")
+                out.push('0' + b / 16)
+                out.push(if low < 10 { '0' + low } else { 'a' - 10 + low })
+            }
+        }
+    }
+    out.push_bytes(bytes[from..])
+    out.push('"')
+}
+
+fn push_value(mut out: Vec<u8>, value: Json) {
+    match value {
+        .Null => out.push_str("null")
+        .Flag(yes) => out.push_str(if yes { "true" } else { "false" })
+        .Number(number) => push_number(mut out, number)
+        .Text(text) => push_text(mut out, text)
+        .List(items) => {
+            out.push('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push(',') }
+                push_value(mut out, items[i])
+            }
+            out.push(']')
+        }
+        .Object(members) => {
+            out.push('{')
+            for i in 0..members.len() {
+                if i > 0 { out.push(',') }
+                push_text(mut out, members[i].0)
+                out.push(':')
+                push_value(mut out, members[i].1)
+            }
+            out.push('}')
+        }
+    }
+}
+
+/// The text of a value.
+fn write(value: Json) -> str {
+    let out: Vec<u8> = []
+    push_value(mut out, value)
+    std.text.from_utf8_lossy(out)
+}
+
+// Reading. Each function reads from `at` on and leaves it behind what it has read.
+
+/// The value, if the text is one JSON value with at most 32 lists and objects around each other.
+fn read(text: [u8]) -> Option<Json> {
+    let at: u64 = 0
+    let value = read_value(text, mut at, DEEPEST) ?? return .None
+    skip_spaces(text, mut at)
+    if at == text.len() { .Some(move value) } else { .None }
+}
+
+/// The next byte, or 0 behind the end. No JSON has a 0 outside of a text, and there it is refused too.
+priv fn peek(text: [u8], at: u64) -> u8 { if at < text.len() { text[at] } else { 0 } }
+
+priv fn skip_spaces(text: [u8], mut at: u64) {
+    while at < text.len() {
+        let b = text[at]
+        if b != ' ' && b != '\n' && b != '\r' && b != '\t' { return }
+        at += 1
+    }
+}
+
+priv fn read_word(text: [u8], mut at: u64, word: str) fails { Bad } {
+    let end = at + word.len()
+    if end > text.len() || text[at..end] != std.bytes.of_str(word)[..] { fail Bad {} }
+    at = end
+}
+
+priv fn read_value(text: [u8], mut at: u64, depth: u32) -> Json fails { Bad } {
+    skip_spaces(text, mut at)
+    match peek(text, at) {
+        '"' => {
+            at += 1
+            .Text(read_text(text, mut at)?)
+        }
+        '[' => {
+            if depth == 0 { fail Bad {} }
+            at += 1
+            read_list(text, mut at, depth - 1)?
+        }
+        '{' => {
+            if depth == 0 { fail Bad {} }
+            at += 1
+            read_object(text, mut at, depth - 1)?
+        }
+        'n' => {
+            read_word(text, mut at, "null")?
+            .Null
+        }
+        't' => {
+            read_word(text, mut at, "true")?
+            .Flag(true)
+        }
+        'f' => {
+            read_word(text, mut at, "false")?
+            .Flag(false)
+        }
+        _ => .Number(read_number(text, mut at)?)
+    }
+}
+
+/// From behind the opening bracket.
+priv fn read_list(text: [u8], mut at: u64, depth: u32) -> Json fails { Bad } {
+    let items: Vec<Json> = []
+    skip_spaces(text, mut at)
+    if peek(text, at) == ']' {
+        at += 1
+        return .List(move items)
+    }
+    loop {
+        items.push(read_value(text, mut at, depth)?)
+        skip_spaces(text, mut at)
+        let next = peek(text, at)
+        at += 1
+        if next == ']' { return .List(move items) }
+        if next != ',' { fail Bad {} }
+    }
+}
+
+/// From behind the opening brace.
+priv fn read_object(text: [u8], mut at: u64, depth: u32) -> Json fails { Bad } {
+    let members: Vec<(str, Json)> = []
+    skip_spaces(text, mut at)
+    if peek(text, at) == '}' {
+        at += 1
+        return .Object(move members)
+    }
+    loop {
+        skip_spaces(text, mut at)
+        if peek(text, at) != '"' { fail Bad {} }
+        at += 1
+        let name = read_text(text, mut at)?
+        skip_spaces(text, mut at)
+        if peek(text, at) != ':' { fail Bad {} }
+        at += 1
+        members.push((move name, read_value(text, mut at, depth)?))
+        skip_spaces(text, mut at)
+        let next = peek(text, at)
+        at += 1
+        if next == '}' { return .Object(move members) }
+        if next != ',' { fail Bad {} }
+    }
+}
+
+/// From behind the first quote.
+priv fn read_text(text: [u8], mut at: u64) -> str fails { Bad } {
+    let from = at
+    while at < text.len() && text[at] != '"' && text[at] != '\\' && text[at] >= 32 { at += 1 }
+    if peek(text, at) == '"' {
+        at += 1
+        return std.text.from_utf8_slice(text[from..at - 1]) ?? fail Bad {}
+    }
+    let bytes = text[from..at].to_vec()
+    while at < text.len() {
+        let b = text[at]
+        at += 1
+        if b == '"' { return std.text.from_utf8(bytes) ?? fail Bad {} }
+        if b < 32 { fail Bad {} }
+        if b == '\\' { read_escape(text, mut at, mut bytes)? } else { bytes.push(b) }
+    }
+    fail Bad {}
+}
+
+priv fn read_escape(text: [u8], mut at: u64, mut out: Vec<u8>) fails { Bad } {
+    let kind = peek(text, at)
+    at += 1
+    match kind {
+        '"' | '\\' | '/' => out.push(kind)
+        'b' => out.push(8)
+        'f' => out.push(12)
+        'n' => out.push(10)
+        'r' => out.push(13)
+        't' => out.push(9)
+        'u' => read_letter(text, mut at, mut out)?
+        _ => fail Bad {}
+    }
+}
+
+/// The letter after `\u`. One that takes two halves is written as two escapes, and a half alone is refused.
+priv fn read_letter(text: [u8], mut at: u64, mut out: Vec<u8>) fails { Bad } {
+    let unit = read_unit(text, mut at)?
+    let code = unit
+    if unit / 1024 == 54 {
+        if peek(text, at) != '\\' || peek(text, at + 1) != 'u' { fail Bad {} }
+        at += 2
+        let low = read_unit(text, mut at)?
+        if low / 1024 != 55 { fail Bad {} }
+        code = 65536 + unit % 1024 * 1024 + low % 1024
+    } else if unit / 1024 == 55 { fail Bad {} }
+    out.push_str(std.text.from_scalar(code))
+}
+
+/// Four hexadecimal digits.
+priv fn read_unit(text: [u8], mut at: u64) -> u32 fails { Bad } {
+    let unit: u32 = 0
+    for _ in 0..4 {
+        let b = peek(text, at)
+        let digit = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' {
+            b - 'A' + 10
+        } else { fail Bad {} }
+        unit = unit * 16 + digit.to_u32()
+        at += 1
+    }
+    unit
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn skip_digits(text: [u8], mut at: u64) fails { Bad } {
+    if !is_digit(peek(text, at)) { fail Bad {} }
+    while is_digit(peek(text, at)) { at += 1 }
+}
+
+/// The nearest float. A number that is too large for one becomes an infinity, as in JavaScript.
+priv fn read_number(text: [u8], mut at: u64) -> f64 fails { Bad } {
+    let from = at
+    if peek(text, at) == '-' { at += 1 }
+    if peek(text, at) == '0' { at += 1 } else { skip_digits(text, mut at)? }
+    if peek(text, at) == '.' {
+        at += 1
+        skip_digits(text, mut at)?
+    }
+    if peek(text, at) == 'e' || peek(text, at) == 'E' {
+        at += 1
+        if peek(text, at) == '+' || peek(text, at) == '-' { at += 1 }
+        skip_digits(text, mut at)?
+    }
+    let number = std.text.from_utf8_slice(text[from..at]) ?? fail Bad {}
+    std.num.parse_f64(number) ?? fail Bad {}
+}

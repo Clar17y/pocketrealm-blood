@@ -1,0 +1,257 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.vex.tests
+
+test "offers keep the original prices and order" {
+    let rows: [(str, u32, u32, u32); 6] = [
+        ("wayfarer_aegis", 750, 4, 0), ("spiritbound_aegis", 2500, 6, 1), ("vex_temper_tier_1_3", 1000, 2, 0),
+        ("vex_temper_tier_4_5", 3000, 2, 1), ("fangstone", 1500, 3, 0), ("spiritstone", 3500, 3, 1),
+    ]
+    for i in 0..rows.len() {
+        let key = rows[i].0
+        let coins = rows[i].1
+        let count = rows[i].2
+        let kind = rows[i].3
+        let i = i.to_u32()
+        let o = realm.carry.sure(realm.vex.offers.offer(i))
+        assert (o.key.clone(), realm.vex.gold(i), realm.vex.trophies(i), realm.vex.trophy(i)) == (key.clone(), coins, count, kind)
+        assert !o.name.is_empty() && !o.description.is_empty() && !o.summary.is_empty()
+        assert std.slice.all(o.details[..3], { d => !d.is_empty() })
+    }
+    for i in [6u32, 7, std.u32.MAX] {
+        assert realm.vex.offers.offer(i).is_none()
+        assert (realm.vex.gold(i), realm.vex.trophies(i)) == (0, 0)
+    }
+}
+
+test "each lasting piece suits exactly one tempering" {
+    for kind in 0u32..400 {
+        let lasting = realm.wardrobe.data.piece(kind) is .Some(p) && p.durability > 0
+        assert (realm.vex.fits(2, kind) != realm.vex.fits(3, kind)) == lasting
+        assert !(realm.vex.fits(2, kind) && realm.vex.fits(3, kind))
+        assert realm.vex.temper(kind, 0).is_some() == lasting
+        assert realm.vex.fits(1, kind) == (kind == 137)
+        assert realm.vex.fits(4, kind) == (kind == 33 || kind == 34)
+        assert realm.vex.fits(5, kind) == (kind == 35 || kind == 36)
+        assert !realm.vex.fits(0, kind) && !realm.vex.fits(6, kind)
+    }
+    assert realm.vex.fits(2, 137) && realm.vex.fits(3, 138)
+}
+
+test "limits of both tempering ranges" {
+    for (offer, tier, wanted) in [
+        (2u32, 0u32, false), (2, 1, true), (2, 3, true), (2, 4, false), (3, 3, false), (3, 4, true),
+        (3, 5, true), (3, 6, false),
+    ] {
+        assert realm.vex.suits(offer, 1, tier, 40) == wanted
+        assert !realm.vex.suits(offer, 1, tier, 0)
+    }
+}
+
+test "the list names the first missing thing" {
+    assert realm.vex.blocked(0, 749, 0, 0, 0) == 1
+    assert realm.vex.blocked(0, 750, 3, 0, 0) == 2
+    assert realm.vex.blocked(0, 750, 4, 0, 0) == 0
+    assert realm.vex.blocked(1, 2499, 5, 0, 0) == 1
+    assert realm.vex.blocked(1, 2500, 5, 0, 0) == 2
+    assert realm.vex.blocked(1, 2500, 6, 0, 0) == 3
+    assert realm.vex.blocked(4, 1500, 3, 2, 0) == 4
+    assert realm.vex.blocked(4, 1500, 3, 2, 1) == 0
+}
+
+test "tempering rounds a fifth up and never lowers" {
+    for (r#from, to) in [
+        (40u32, 48u32), (60, 72), (70, 84), (80, 96), (90, 108), (100, 120), (110, 132), (120, 144), (130, 156),
+        (140, 168), (150, 180), (200, 240), (1, 2), (4, 5), (0, 0),
+    ] {
+        assert realm.vex.reinforced(r#from) == to
+        assert realm.vex.tempered(r#from, 0) == to
+        assert realm.vex.tempered(r#from, to) == to
+        assert realm.vex.tempered(r#from, to + 1) == to + 1
+    }
+}
+
+test "awards can be tempered and backpacks cannot" {
+    for (kind, r#from, to) in [(41u32, 70u32, 84u32), (137, 100, 120), (138, 97, 168), (138, 200, 200), (144, 200, 240), (162, 9, 240)] { assert realm.vex.temper(kind, r#from) == .Some(to) }
+    for kind in [0u32, 139, 143, 163, std.u32.MAX] { assert realm.vex.temper(kind, 9) == .None }
+}
+
+test "a stone marks only its four templates" {
+    for high in [0u32, 1, 208, 0xff_ffff] {
+        for low in 0u32..256 {
+            let code = high * 256 + low
+            let fits = low >= 33 && low <= 36
+            let marked = realm.vex.set(code)
+            assert marked == (if fits { code + 130 } else { code })
+            if fits { assert realm.vex.split(marked) == (code, true) }
+            let stoned = low >= 163 && low <= 166
+            assert realm.vex.split(code) == (if stoned { (code - 130, true) } else { (code, false) })
+        }
+    }
+}
+
+test "stones add their listed stats" {
+    let fang = realm.vex.Stone { attack: 2, magic_power: 0, accuracy: 2, armour: 1, magic_defence: 0, health: 3 }
+    let spirit = realm.vex.Stone { attack: 0, magic_power: 3, accuracy: 2, armour: 0, magic_defence: 2, health: 4 }
+    let none = realm.vex.Stone { attack: 0, magic_power: 0, accuracy: 0, armour: 0, magic_defence: 0, health: 0 }
+    let each: [u32; 6] = [32, 33, 34, 35, 36, 37]
+    assert realm.carry.same([realm.vex.stone(each[0]), realm.vex.stone(each[1]), realm.vex.stone(each[2]), realm.vex.stone(each[3]), realm.vex.stone(each[4]), realm.vex.stone(each[5])], [none, fang, fang, spirit, spirit, none])
+}
+
+test "a reroll spends a stone for good" {
+    let each: [u32; 3] = [0, 1, 2]
+    assert realm.carry.same([{
+        let s = each[0]
+        realm.vex.reworked(false, s)
+    }, {
+        let s = each[1]
+        realm.vex.reworked(false, s)
+    }, {
+        let s = each[2]
+        realm.vex.reworked(false, s)
+    }], [0, 1, 2])
+    let all_of: [u32; 3] = [0, 1, 2]
+    assert realm.carry.same([{
+        let s = all_of[0]
+        realm.vex.reworked(true, s)
+    }, {
+        let s = all_of[1]
+        realm.vex.reworked(true, s)
+    }, {
+        let s = all_of[2]
+        realm.vex.reworked(true, s)
+    }], [0, 2, 2])
+    assert realm.vex.taken(4, false, realm.vex.reworked(true, realm.vex.ACTIVE)) && realm.vex.taken(5, false, 2)
+    assert !realm.vex.taken(4, true, 0) && realm.vex.taken(2, true, 0) && realm.vex.taken(3, true, 0) && !realm.vex.taken(3, false, 2)
+    assert !realm.vex.taken(0, true, 1) && !realm.vex.taken(1, true, 1)
+}
+
+test "both shields are soulbound and an upgraded one can be worn early" {
+    let each: [u32; 4] = [136, 137, 138, 139]
+    assert realm.carry.same([realm.vex.soulbound(each[0]), realm.vex.soulbound(each[1]), realm.vex.soulbound(each[2]), realm.vex.soulbound(each[3])], [false, true, true, false])
+    let all_of: [u32; 4] = [136, 137, 138, 139]
+    assert realm.carry.same([realm.vex.worn_as(all_of[0]), realm.vex.worn_as(all_of[1]), realm.vex.worn_as(all_of[2]), realm.vex.worn_as(all_of[3])], [136, 137, 137, 139])
+}
+
+test "trophies must come from victories" {
+    assert realm.vex.paid([0; 6]) == (0, 0, 0)
+    assert realm.vex.paid([1; 6]) == (12_250, 9, 11)
+    assert realm.vex.paid([1, 2, 3, 4, 5, 6]) == (750 + 5000 + 3000 + 12_000 + 7500 + 21_000, 25, 38)
+    let r#all = std.u32.MAX.to_u64()
+    assert realm.vex.paid([std.u32.MAX; 6]) == (12_250 * r#all, 9 * r#all, 11 * r#all)
+    assert realm.vex.earned(0, 0) && !realm.vex.earned(1, 0) && realm.vex.earned(8, 2) && !realm.vex.earned(9, 2)
+    assert realm.vex.earned(4 * r#all, std.u32.MAX) && !realm.vex.earned(4 * r#all + 1, std.u32.MAX)
+}
+
+test "victories open a boss page in three steps" {
+    let each: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, std.u32.MAX]
+    let steps: [(bool, bool, bool, u32, u32, u32); 8] = [{
+        let wins = each[0]
+        let p = realm.vex.page(wins)
+        (p.health, p.stats, p.rotation, p.progress, p.before_stats, p.before_rotation)
+    }, {
+        let wins = each[1]
+        let p = realm.vex.page(wins)
+        (p.health, p.stats, p.rotation, p.progress, p.before_stats, p.before_rotation)
+    }, {
+        let wins = each[2]
+        let p = realm.vex.page(wins)
+        (p.health, p.stats, p.rotation, p.progress, p.before_stats, p.before_rotation)
+    }, {
+        let wins = each[3]
+        let p = realm.vex.page(wins)
+        (p.health, p.stats, p.rotation, p.progress, p.before_stats, p.before_rotation)
+    }, {
+        let wins = each[4]
+        let p = realm.vex.page(wins)
+        (p.health, p.stats, p.rotation, p.progress, p.before_stats, p.before_rotation)
+    }, {
+        let wins = each[5]
+        let p = realm.vex.page(wins)
+        (p.health, p.stats, p.rotation, p.progress, p.before_stats, p.before_rotation)
+    }, {
+        let wins = each[6]
+        let p = realm.vex.page(wins)
+        (p.health, p.stats, p.rotation, p.progress, p.before_stats, p.before_rotation)
+    }, {
+        let wins = each[7]
+        let p = realm.vex.page(wins)
+        (p.health, p.stats, p.rotation, p.progress, p.before_stats, p.before_rotation)
+    }]
+    assert realm.carry.same_by(steps, [
+        (false, false, false, 0, 3, 5), (true, false, false, 1, 2, 4), (true, false, false, 2, 1, 3),
+        (true, true, false, 3, 0, 2), (true, true, false, 4, 0, 1), (true, true, true, 5, 0, 0),
+        (true, true, true, 5, 0, 0), (true, true, true, 5, 0, 0),
+    ], { a, b => a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && a.3 == b.3 && a.4 == b.4 && a.5 == b.5 })
+}
+
+test "rounds count from one" {
+    assert !realm.vex.shown(0, 9) && !realm.vex.shown(1, 0) && realm.vex.shown(1, 1) && realm.vex.shown(4, 9) && !realm.vex.shown(5, 4)
+    assert realm.carry.same(({
+        let boss: u32 = 0
+        let each: [u32; 4] = [1, 2, 3, 4]
+        [{
+            let r = each[0]
+            realm.carry.sure(realm.vex.bosses.action(boss, r)).name.clone()
+        }, {
+            let r = each[1]
+            realm.carry.sure(realm.vex.bosses.action(boss, r)).name.clone()
+        }, {
+            let r = each[2]
+            realm.carry.sure(realm.vex.bosses.action(boss, r)).name.clone()
+        }, {
+            let r = each[3]
+            realm.carry.sure(realm.vex.bosses.action(boss, r)).name.clone()
+        }]
+    }), ["Attack", "Attack", "Enrage", "Attack"])
+    assert realm.carry.same(({
+        let boss: u32 = 1
+        let all_of: [u32; 4] = [1, 2, 3, 4]
+        [{
+            let r = all_of[0]
+            realm.carry.sure(realm.vex.bosses.action(boss, r)).name.clone()
+        }, {
+            let r = all_of[1]
+            realm.carry.sure(realm.vex.bosses.action(boss, r)).name.clone()
+        }, {
+            let r = all_of[2]
+            realm.carry.sure(realm.vex.bosses.action(boss, r)).name.clone()
+        }, {
+            let r = all_of[3]
+            realm.carry.sure(realm.vex.bosses.action(boss, r)).name.clone()
+        }]
+    }), ["Magic Attack", "Weaken", "Arcane Storm", "Heal"])
+    assert ({
+        let boss: u32 = 0
+        let each2: [u32; 4] = [1, 2, 3, 4]
+        [{
+            let r = each2[0]
+            realm.carry.sure(realm.vex.bosses.action(boss, r)).telegraphed
+        }, {
+            let r = each2[1]
+            realm.carry.sure(realm.vex.bosses.action(boss, r)).telegraphed
+        }, {
+            let r = each2[2]
+            realm.carry.sure(realm.vex.bosses.action(boss, r)).telegraphed
+        }, {
+            let r = each2[3]
+            realm.carry.sure(realm.vex.bosses.action(boss, r)).telegraphed
+        }]
+    }, {
+        let boss: u32 = 1
+        let each3: [u32; 4] = [1, 2, 3, 4]
+        [{
+            let r = each3[0]
+            realm.carry.sure(realm.vex.bosses.action(boss, r)).telegraphed
+        }, {
+            let r = each3[1]
+            realm.carry.sure(realm.vex.bosses.action(boss, r)).telegraphed
+        }, {
+            let r = each3[2]
+            realm.carry.sure(realm.vex.bosses.action(boss, r)).telegraphed
+        }, {
+            let r = each3[3]
+            realm.carry.sure(realm.vex.bosses.action(boss, r)).telegraphed
+        }]
+    }) == ([false; 4], [false, false, true, false])
+    for (boss, round) in [(0u32, 0u32), (0, realm.vex.bosses.ROUNDS + 1), (1, 0), (1, realm.vex.bosses.ROUNDS + 1), (2, 1)] { assert realm.vex.bosses.action(boss, round) == .None }
+}

@@ -1,0 +1,33 @@
+namespace realm.shared.champion
+
+/// Why a payment is refused, and what the log says about it.
+struct Rejection { refusal: realm.api.Refusal, cause: Option<realm.works.Failure> }
+
+/// Stripe answered with something that nobody expects.
+fn unusable(cause: str) -> Rejection {
+    Rejection { refusal: internal(), cause: .Some(realm.works.Failure.new(.Broken, cause, "")) }
+}
+
+/// A message from Stripe, once its signature is right. None if it is about something else than a payment.
+fn webhook(
+    secret: [u8], raw: [u8], header: str, now: u64, request: str, seed: u32,
+) -> Option<Delivery> fails { Rejection } {
+    let tag = realm.shared.champion.pure.signature(secret, raw, header, now / 1000) ?? fail unusable("signature")
+    let verified = false
+    for part in std.text.split(header, ",") {
+        let .Ok(candidate) = try part.strip_prefix("v1=") else { continue }
+        // Every candidate is compared, whatever the others said.
+        let equal = std.crypto.ct_eq(tag, candidate)
+        verified = verified || equal
+    }
+    if !verified { fail unusable("signature") }
+    let event = realm.json.read(raw) ?? fail unusable("answer")
+    let .Some(data) = event.get("data") else { fail unusable("answer") }
+    if data is .Null { fail unusable("answer") }
+    let .Some(session) = data.get("object") else { return .None }
+    if !realm.shared.champion.pure.eligible(realm.shared.champion.pure.text(event, "type")) { return .None }
+    if realm.shared.champion.pure.text(session, "object") != .Some("checkout.session") { return .None }
+    if !(realm.shared.champion.pure.paid(session) ?? fail unusable("answer")) { return .None }
+    let player = realm.shared.champion.pure.owner(session) ?? fail Rejection { refusal: missing(), cause: .None }
+    .Some(delivery(session, player, .Some(event.clone()), request, seed))
+}

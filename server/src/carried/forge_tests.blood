@@ -1,0 +1,37 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.forge.tests
+
+test "exact pool order ranges and radix boundaries" {
+    // Belt, neck, ring, Wraith Bow, Spectral Robe and backpack.
+    for (kind, index, key, points) in [
+        (2u32, 5u32, 12u32, 1u32), (5, 1, 5, 1), (6, 1, 8, 1), (6, 17, 6, 1), (30, 1, 2, 1), (30, 2, 3, 2),
+        (30, 7, 3, 7), (30, 8, 10, 3), (116, 3, 9, 2), (116, 5, 9, 4), (143, 1, 12, 4), (143, 9, 12, 12),
+    ] {
+        let code = index * 65536 + 0xd000 + kind
+        let d = realm.forge.Details { kind, rarity: 2, picks: [(key, points), (0, 0), (0, 0), (0, 0)] }
+        assert realm.forge.encode(d) == .Some(code)
+        assert realm.forge.decode(code) == .Some(d)
+    }
+    let max = realm.forge.Details { kind: 32, rarity: 5, picks: [(8, 1); 4] }
+    assert realm.forge.encode(max) == .Some(0xd783_e720)
+    assert realm.forge.decode(0xd783_e720) == .Some(max)
+    assert realm.smith.decode(0xd783_e720) == .None
+    // Every positive digit for every obtainable kind, with replacement.
+    let total: u32 = 0
+    for kind in 1u32..=143 {
+        let count: u32 = 0
+        for i in 1u32..25 {
+            let code = i * 65536 + 0xd000 + kind
+            if realm.forge.decode(code) is .Some(d) {
+                count += 1
+                assert count == i
+                assert realm.forge.encode(d) == .Some(code)
+                let four = realm.forge.Details { kind, rarity: 5, picks: [d.picks[0]; 4] }
+                assert realm.forge.decode(realm.carry.sure(realm.forge.encode(four))) == .Some(four)
+            }
+        }
+        assert count > 0
+        total += count
+    }
+    assert total == 1624
+}

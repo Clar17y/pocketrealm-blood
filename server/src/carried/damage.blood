@@ -1,0 +1,110 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.damage
+
+struct Player {
+    skill: u32,
+    hp: u32,
+    cap: u32,
+    attack: u32,
+    accuracy: u32,
+    defence: u32,
+    magic_defence: u32,
+    dodge: u32,
+    evasion: u32,
+    low: u32,
+    high: u32,
+    speed: u32,
+    magical: u32,
+    crit_chance: f64,
+    crit_damage: f64,
+}
+
+fn fp_u32(n: u32) -> f64 { n.to_f64() }
+
+fn fp_u64(n: u64) -> f64 { n.to_f64() }
+
+fn frac(n: u32, d: u32) -> f64 { fp_u32(n) / fp_u32(d) }
+
+fn select_skill(mode: u32, weapon: u32, melee: u32, ranged: u32, magic: u32) -> u32 {
+    if mode < 3 {
+        mode
+    } else if weapon < 3 {
+        weapon
+    } else if melee < std.num.max(ranged, magic) {
+        if ranged < magic { 2 } else { 1 }
+    } else {
+        0
+    }
+}
+
+fn pick_stat(k: u32, a: u32, b: u32, c: u32) -> u32 { if k == 0 { a } else if k == 1 { b } else { c } }
+
+fn compute_low(attack: u32) -> u32 { 1 + attack / 5 }
+
+fn compute_high(attack: u32) -> u32 { 5 + attack / 2 }
+
+fn compute_accuracy(level: u32, equipment: u32, attribute: u32) -> u32 { level / 2 + equipment + attribute }
+
+fn is_magical(skill: u32) -> u32 { if skill == 2 { 1 } else { 0 } }
+
+fn compute_critical(bonus: f64, draw: f64) -> u32 {
+    let chance: f64 = fp_u32(0).max(fp_u32(1).min(frac(1, 20) + bonus))
+    if draw < chance { 1 } else { 0 }
+}
+
+fn compute_reduction(defence: f64) -> f64 {
+    let safe: f64 = fp_u32(0).max(defence)
+    safe / (safe + fp_u32(100))
+}
+
+fn compute_multiplier(crit: u32, bonus: f64) -> f64 { if 0 < crit { fp_u32(0).max(frac(3, 2) + bonus) } else { fp_u32(1) } }
+
+fn scale_raw(raw: u64, crit: u32, factor: f64) -> f64 {
+    let base: f64 = fp_u64(raw)
+    if 0 < crit { (base * factor).floor() } else { base }
+}
+
+fn mitigate_damage(amount: f64, reduction: f64) -> u32 {
+    let factor: f64 = fp_u32(1) - reduction
+    let truncated: u32 = (amount * factor).to_u32()
+    std.num.max(truncated, 1)
+}
+
+// The action and interaction multipliers have already been applied. Floor
+// the critical product separately, before applying defence reduction.
+fn mitigate_scaled_with_bonuses(
+    raw: u32, armour: u32, draw: f64, chance_bonus: f64, damage_bonus: f64,
+) -> u32 {
+    let crit = compute_critical(chance_bonus, draw)
+    let amount = scale_raw(raw.to_u64(), crit, compute_multiplier(crit, damage_bonus))
+    mitigate_damage(amount, compute_reduction(fp_u32(armour)))
+}
+
+// The caller has already rolled and scaled the attack. No bonus modifiers apply.
+fn mitigate_scaled(raw: u32, armour: u32, draw: f64) -> u32 {
+    let zero = fp_u32(0)
+    mitigate_scaled_with_bonuses(raw, armour, draw, zero, zero)
+}
+
+fn player(
+    mode: u32, weapon: u32, melee: u32, ranged: u32, magic: u32, attack_power: u32, ranged_power: u32,
+    magic_power: u32, strength: u32, dexterity: u32, intelligence: u32, equipment_accuracy: u32, hp: u32,
+    cap: u32, armor: u32, magic_defence: u32, dodge: u32, evasion: u32, crit_chance: f64, crit_damage: f64,
+) -> Player {
+    let skill = select_skill(mode, weapon, melee, ranged, magic)
+    let level = pick_stat(skill, melee, ranged, magic)
+    let power = pick_stat(skill, attack_power, ranged_power, magic_power)
+    let attribute = pick_stat(skill, strength, dexterity, intelligence)
+    let attack = level + power + attribute
+    let accuracy = compute_accuracy(level, equipment_accuracy, attribute)
+    let clamped_hp = std.num.min(hp, cap)
+    let low = compute_low(attack)
+    let high = compute_high(attack)
+    let speed = evasion / 10
+    let magical = is_magical(skill)
+
+    Player {
+        skill, hp: clamped_hp, cap, attack, accuracy, defence: armor, magic_defence, dodge, evasion, low, high,
+        speed, magical, crit_chance, crit_damage,
+    }
+}

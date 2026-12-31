@@ -1,0 +1,42 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.world.player_recipes
+
+const COLUMNS: str = "player_id,recipe_id,(extract(epoch from learned_at)*1000)::bigint AS rattle_learned_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "player_recipes", projection: COLUMNS.clone(), unique: [],
+    columns: [
+        realm.rows.common.Column {
+            name: "player_id", cast: "text", key: 1, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "recipe_id", cast: "text", key: 2, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "learned_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+    ],
+}
+
+@derive(Default)
+struct PlayerRecipe { player_id: str, recipe_id: str, learned_at: i64 }
+
+impl realm.rows.common.Record for PlayerRecipe {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> PlayerRecipe fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        PlayerRecipe {
+            player_id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            recipe_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            learned_at: realm.rows.common.ms(row, 2)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: PlayerRecipe) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.player_id.clone()))
+        values.push(.Some(me.recipe_id.clone()))
+        values.push(.Some("${me.learned_at}"))
+        values
+    }
+}

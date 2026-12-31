@@ -1,0 +1,188 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.foes
+
+/// Equal potions with no other of their kind between them in the bag. A season has its own copy of each potion under another ID.
+struct Bottle { index: u32, id: str, name: str, count: u32 }
+
+const PREFIXES: [str; 11] = ["", "weak", "frail", "tough", "gigantic", "swift", "ferocious", "shaman", "venomous", "ancient", "spectral"]
+
+fn display(name: str, prefix: Option<str>) -> str {
+    match (match prefix {
+        .Some(s) => {
+            let items: Vec<std.text.Char> = [x for x in s.chars()]
+            match (match realm.carry.first(items) {
+                .Some(first) => Option<(std.text.Char, str)>.Some((first.to_owned(), s.clone()))
+                .None => Option<(std.text.Char, str)>.None
+            }) {
+                .Some(it) => Option<(std.text.Char, str)>.Some(it.clone())
+                .None => Option<(std.text.Char, str)>.None
+            }
+        }
+        .None => Option<(std.text.Char, str)>.None
+    }) {
+        .Some((first, s)) => {
+            let part: str = s.get_view(1, s.len()).cloned() ?? ""
+            "${realm.carry.letter(realm.carry.char_to_ascii_uppercase(first))}$part $name"
+        }
+        .None => name.clone()
+    }
+}
+
+fn scaled(value: f64, multiplier: f64) -> u32 fails { realm.works.Fault } {
+    let v = (value * multiplier.max(0.1)).round().max(1.0)
+    if !v.is_finite() || v > 1_000_000.0 { fail .BadRow }
+    v.to_u32()
+}
+
+/// The catalogue gives the monster its kind and its spells, `row` gives all numbers.
+fn stats(
+    m: realm.roster.Mob, row: realm.rows.world.mob_templates.MobTemplate, hp: f64, damage: f64,
+) -> realm.roster.Mob fails { realm.works.Fault } {
+    let m = m.clone()
+    m.hp = scaled(row.hp.to_f64(), hp)?
+    m.low = scaled(row.damage_min.to_f64(), damage)?
+    m.high = scaled(row.damage_max.to_f64(), damage)?
+    m.accuracy = positive(row.accuracy)?
+    m.defence = positive(row.defence)?
+    m.magic_defence = positive(row.magic_defence)?
+    m.evasion = positive(row.evasion)?
+    m.level = positive(row.level)?
+    m.magic = row.damage_type == "magic"
+    m.xp = std.num.max(row.xp_reward, 0).to_u32()
+    if m.low > m.high { fail .BadRow }
+    m
+}
+
+fn positive(value: i32) -> u32 fails { realm.works.Fault } { realm.carry.i32_to_u32(value) ?? fail .BadRow }
+
+/// The kind of a potion in the bag. Its stored amount decides, because a world keeps the amounts it was seeded with.
+fn kind(potion: realm.json.Json) -> Option<u32> fails { realm.works.Fault } {
+    let .Some(.Number(heal)) = potion.get("healAmount") else { fail .BadRow }
+    let action: u32 = match text(potion, "potionType")? {
+        "hp" => 6
+        "stamina" => 7
+        "mana" => 8
+        "cleanse" => 9
+        "buff_defence" => 10
+        "buff_attack" => 11
+        _ => fail .BadRow
+    }
+    let found: Option<u32> = for i in 0u32..17 {
+        let (a, n, _) = realm.shared.hand.tactics.data.potion(i)
+        if a == action && (a >= 9 || n.to_f64() == heal) { break .Some(i) }
+    } else { .None }
+    found
+}
+
+fn stock(items: [realm.json.Json]) -> ([u32; 17], Vec<Bottle>) fails { realm.works.Fault } {
+    let quantities: [u32; 17] = [0; 17]
+    let bottles: Vec<Bottle> = []
+    for item in items[..] {
+        let name = text(item, "name")?
+        let id = text(item, "templateId")?
+        let index = kind(item)? ?? fail .BadRow
+        let at: u64 = index.to_u64()
+        if !(at < quantities.len()) { fail .BadRow }
+        quantities[at] = quantities[at].checked_add(1) ?? fail .BadRow
+        let found: Option<u64> = for i in 0..bottles.len() {
+            let b = bottles[bottles.len() - 1 - i]
+            if b.index == index { break .Some(bottles.len() - 1 - i) }
+        } else { .None }
+        if found is .Some(place) && bottles[place].id == id {
+            bottles[place].count = bottles[place].count.saturating_add(1)
+        } else {
+            bottles.push(Bottle { index, name: name.clone(), id: id.clone(), count: 1 })
+        }
+    }
+    (quantities, move bottles)
+}
+
+/// The potion that follows `drunk` others of its kind. They go in the order of the bag.
+fn dose(bottles: [Bottle], kind: u32, drunk: u32) -> Bottle fails { realm.works.Fault } {
+    let left = drunk
+    for b in bottles {
+        if b.index == kind {
+            if left < b.count { return b.clone() }
+            left = left.saturating_sub(b.count)
+        }
+    }
+    fail .BadRow
+}
+
+/// The next potion of this kind. `before` counts what was drunk of each kind.
+fn take(bottles: [Bottle], kind: u32, mut before: [u32; 17]) -> Bottle fails { realm.works.Fault } {
+    let at: u64 = kind.to_u64()
+    if !(at < before.len()) { fail .BadRow }
+    let bottle = dose(bottles, kind, before[at])?
+    before[at] = before[at].saturating_add(1)
+    bottle.clone()
+}
+
+/// What each step of a fight drinks.
+fn drunk(
+    steps: [realm.shared.hand.tactics.Step], bottles: [Bottle],
+) -> Vec<Option<Bottle>> fails { realm.works.Fault } {
+    let before: [u32; 17] = [0; 17]
+    let out: Vec<Option<Bottle>> = []
+    for s in steps {
+        out.push(if s.potion == realm.shared.hand.tactics.NO_POTION { .None } else {
+            .Some(take(bottles, s.potion, mut before)?)
+        })
+    }
+    out
+}
+
+/// Does a fight give what this potion stores? `kind` looks at the amount. A buff also has a strength and a length, and a
+/// cleansing potion the number of wounds that it closes. A missing number counts as in the original.
+fn known(potion: realm.json.Json) -> bool fails { realm.works.Fault } {
+    let .Some(kind) = realm.shared.foes.kind(potion)? else { return false }
+    let (action, amount, rounds) = realm.shared.hand.tactics.data.potion(kind)
+    // An Elixir of Power stores a share, and the rules count percentage points.
+    let unit: f64 = if action == 11 { 100.0 } else { 1.0 }
+    match action {
+        9 => ({
+            let key = "buffValue"
+            let usual: f64 = 1.0
+            match potion.get(key) {
+                .Some(.Number(n)) => n
+                _ => usual
+            }
+        }) == 1.0
+        10 | 11 => ({
+            let key = "buffValue"
+            let usual: f64 = 0.0
+            match potion.get(key) {
+                .Some(.Number(n)) => n
+                _ => usual
+            }
+        }) * unit == amount.to_f64() && ({
+            let key = "buffDuration"
+            let usual: f64 = 5.0
+            match potion.get(key) {
+                .Some(.Number(n)) => n
+                _ => usual
+            }
+        }) == rounds.to_f64()
+        _ => true
+    }
+}
+
+/// Replace the field, or add it at the end.
+fn put(mut value: realm.json.Json, name: str, move field: realm.json.Json) {
+    if value is .Object(_) {
+        let .Object(fields) = std.mem.replace(mut value, .Null) else { assert false }
+        if fields.find_index({ it => it.0 == name }) is .Some(at) {
+            fields[at].1 = move field
+        } else {
+            fields.push((name.clone(), move field))
+        }
+        value = .Object(move fields)
+    }
+}
+
+fn text(value: realm.json.Json, key: str) -> str fails { realm.works.Fault } {
+    match value.get(key) {
+        .Some(.Text(s)) => s.clone()
+        _ => fail .BadRow
+    }
+}

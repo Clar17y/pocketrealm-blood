@@ -1,0 +1,98 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.tactics.journal
+
+@derive(Copy, Eq)
+enum Kind {
+    Recovery,
+    Stance,
+    Avoided,
+    Miss,
+    Hit,
+    Spell,
+    Potion,
+    NoPotion,
+    Sick,
+    NoTarget,
+    Fall,
+    Harm,
+    Cure,
+}
+
+@derive(Copy, Eq)
+struct Check {
+    face: u32,
+    accuracy: i64,
+    dodge: u32,
+    evasion: u32,
+    chance: u64,
+    sample: u64,
+    raw: u32,
+    critical: bool,
+    multiplier: u64,
+    magic: bool,
+    defence: u32,
+    reduction: u32,
+}
+
+fn check(face: u32, accuracy: i64, dodge: u32, evasion: u32, chance: f64, sample: f64) -> Check {
+    Check {
+        face, accuracy, dodge, evasion, chance: chance.to_bits(), sample: sample.to_bits(), raw: 0,
+        critical: false, multiplier: 0, magic: false, defence: 0, reduction: 0,
+    }
+}
+
+fn Check.landed(
+    me: Check, raw: u32, critical: bool, bonus: f64, magic: bool, defence: u32, armour: u32,
+) -> Check {
+    let multiplier: f64 = if critical {
+        (realm.tactics.fp(3) / realm.tactics.fp(2) + bonus).max(realm.tactics.fp(0))
+    } else { realm.tactics.fp(1) }
+    Check {
+        raw, critical, multiplier: multiplier.to_bits(), magic, defence,
+        reduction: realm.tactics.absorbed(raw, multiplier, armour), ..me,
+    }
+}
+
+@derive(Eq)
+struct Event {
+    round: u32,
+    kind: Kind,
+    enemy: bool,
+    check: Option<Check>,
+    damage: u32,
+    gain: u32,
+    tick: str,
+    hp: [u32; 2],
+    stamina: u64,
+    mana: u64,
+}
+
+fn realm.tactics.State.note(
+    mut me: realm.tactics.State, kind: Kind, enemy: bool, check: Option<Check>, damage: u32, gain: u32,
+    tick: str,
+) {
+    if me.record {
+        me.events.push(Event {
+            round: me.round, kind, enemy, check, damage, gain, tick: tick.clone(), hp: [me.hp, me.enemy],
+            stamina: me.stamina.to_bits(), mana: me.mana.to_bits(),
+        })
+    }
+}
+
+fn realm.tactics.State.action(
+    mut me: realm.tactics.State, enemy: bool, attack: bool, spell: bool, check: Option<Check>, damage: u32,
+    gain: u32,
+) {
+    if !me.record { return }
+    let kind: Kind = if !attack {
+        if spell { .Spell } else { .Stance }
+    } else if check.is_none() {
+        .Avoided
+    } else if damage == 0 {
+        .Miss
+    } else {
+        .Hit
+    }
+    me.note(kind, enemy, check, damage, gain, "")
+    if damage > 0 && (me.hp == 0 || me.enemy == 0) { me.note(.Fall, enemy, .None, 0, 0, "") }
+}

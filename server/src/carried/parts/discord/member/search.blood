@@ -1,0 +1,184 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.discord.member.search
+
+@derive(Copy, Eq)
+enum Kind { Wiki, Item, Mob, Resource }
+
+struct Group { name: str, ids: Vec<str>, season: Option<str>, order: (u8, i64) }
+
+fn groups(
+    mut tx: realm.works.Tx, kind: Kind,
+) -> realm.carry.TreeMap<str, Group> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let source: str = match kind {
+        .Item => "SELECT name,id,season_id,id AS ordering FROM item_templates"
+        .Mob => "SELECT name,id,season_id,id AS ordering FROM mob_templates"
+        .Resource => {
+            "SELECT n.resource_type AS name,n.id,z.season_id,n.zone_id AS ordering FROM resource_nodes n\n            JOIN zones z ON z.id=n.zone_id"
+        }
+        .Wiki => fail .BadRow
+    }
+    let groups: realm.carry.TreeMap<str, Group> = realm.carry.TreeMap.new()
+    let sql = "WITH names AS ($source)\n        SELECT n.name,n.id,n.season_id,(extract(epoch FROM s.starts_at)*1000)::bigint,\n            n.season_id=(SELECT id FROM seasons WHERE status='active' LIMIT 1)\n        FROM names n LEFT JOIN seasons s ON s.id=n.season_id ORDER BY n.name,n.ordering"
+    for row in (tx.ask(sql, [])?).list {
+        let name = realm.parts.discord.member.required(row, 0)?
+        let season = realm.rows.common.text(row, 2)?
+        let active = realm.rows.common.flag(row, 4)? ?? false
+        let order: (u8, i64) = (if active { 2 } else if season.is_none() { 1 } else { 0 }, realm.rows.common.ms(row, 3)? ?? 0)
+        let at = groups.slot(realm.parts.discord.member.pure.normalize(name), Group { name: name.clone(), ids: [], season: season.clone(), order })
+        if kind == .Resource { groups.vals[at].name = move name }
+        if order > groups.vals[at].order {
+            groups.vals[at].ids.clear()
+            groups.vals[at].season = season.clone()
+            groups.vals[at].order = order
+        }
+        if groups.vals[at].season == season {
+            groups.vals[at].ids.push(realm.parts.discord.member.required(row, 1)?)
+        }
+    }
+    groups
+}
+
+fn lookup(
+    mut tx: realm.works.Tx, kind: Kind, query: str, web: str,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    if kind == .Wiki {
+        return realm.parts.json(200, realm.parts.discord.member.pure.wiki.search(query, web))
+    }
+    let needle = realm.parts.discord.member.pure.normalize(query)
+    let ranked: Vec<(u64, Group)> = []
+    let map: realm.carry.TreeMap<str, Group> = groups(mut tx, kind)?
+    for i in 0..map.keys.len() {
+        let key = map.keys[i].clone()
+        let group = map.vals[i].clone()
+        if realm.parts.discord.member.pure.priority(needle, key) is .Some(order) {
+            ranked.push((order, move group))
+        }
+    }
+    ranked.sort_by({ a, b => a.0.cmp(b.0).then(realm.carry.lower(a.1.name).cmp(realm.carry.lower(b.1.name))) })
+    let suggestions: Vec<str> = []
+    let card: realm.json.Json = match realm.carry.first(ranked) {
+        .Some(pair) if pair.0 == 0 && kind == .Item => item(mut tx, pair.1.ids)?
+        .Some(both) if both.0 == 0 && kind == .Mob => mob(mut tx, both.1.ids)?
+        .Some(it) if kind == .Resource && it.0 <= 2 => {
+            let matches: Vec<Group> = []
+            let limit: u64 = if it.0 == 0 { 0 } else { 2 }
+            for (order, group) in ranked {
+                if order > limit { break }
+                matches.push(group.clone())
+            }
+            resources(mut tx, query, matches)?
+        }
+        _ => {
+            let some: u64 = 5
+            for k in 0..std.num.min(ranked.len(), some) {
+                let group = ranked[k].1.clone()
+                suggestions.push(move group.name)
+            }
+            // The original writes these fields in the opposite order on a miss. ETags cover those bytes too.
+            return realm.parts.json(
+                200,
+                .Object([("match", .Null), ("suggestions", .List(realm.json.Json.list_of_text(suggestions)))]),
+            )
+        }
+    }
+    realm.parts.json(
+        200,
+        .Object([("suggestions", .List(realm.json.Json.list_of_text(suggestions))), ("match", card)]),
+    )
+}
+
+fn item(mut tx: realm.works.Tx, ids: Vec<str>) -> realm.json.Json
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT jsonb_build_object('name',i.name,'itemType',i.item_type,'slot',i.slot,'tier',i.tier,\n        'weightClass',i.weight_class,'requiredSkill',i.required_skill,'requiredLevel',i.required_level,'sellPrice',i.sell_price,\n        'flavorText',i.flavor_text,'season',CASE WHEN s.id IS NOT NULL THEN jsonb_build_object('name',s.name) END)::text,\n        i.base_stats::text FROM item_templates i LEFT JOIN seasons s ON s.id=i.season_id WHERE i.id=$1",
+        [.Some((realm.carry.first(ids) ?? fail .BadRow).to_owned())],
+    )?
+    let row = rows.get(0) ?? fail .BadRow
+    let .Object(fields) = realm.parts.discord.member.value(row, 0)? else { fail .BadRow }
+    let fields = move fields
+    fields.push(("stats", realm.parts.discord.member.pure.stats(realm.parts.discord.member.value(row, 1)?)))
+    let drops = realm.parts.discord.member.search.drops(mut tx, ids, true)?
+    let recipes = tx.ask(
+        "SELECT json_build_object('skillType',r.skill_type,'requiredLevel',r.required_level,\n        'turnCost',r.turn_cost,'xpReward',r.xp_reward,'materials',coalesce((\n            SELECT json_agg(CASE WHEN m.x ? 'quantity' THEN\n                json_build_object('name',coalesce(t.name,'Unknown material'),'quantity',m.x->'quantity')\n                ELSE json_build_object('name',coalesce(t.name,'Unknown material')) END ORDER BY m.n)\n            FROM jsonb_array_elements(CASE WHEN jsonb_typeof(r.materials)='array' THEN r.materials ELSE '[]'::jsonb END)\n            WITH ORDINALITY m(x,n) LEFT JOIN item_templates t ON t.id=m.x->>'templateId'),'[]'::json))::text,\n        r.materials @> '[null]'::jsonb\n        FROM crafting_recipes r WHERE result_template_id=ANY($1::text[]) ORDER BY is_advanced LIMIT 1",
+        [.Some(realm.sql.array_of_text(ids))],
+    )?
+    let craft: Option<realm.json.Json> = match recipes.get(0) {
+        .Some(r) => .Some(realm.carry.now<realm.json.Json>({ =>
+            if realm.rows.common.flag(r, 1)? == .Some(true) { fail .BadRow }
+            realm.parts.discord.member.value(r, 0)?
+        })?)
+        .None => .None
+    }
+    fields.push(("sources", .Object([("drops", .List(move drops)), ("craft", move craft ?? .Null)])))
+    .Object(move fields)
+}
+
+fn mob(mut tx: realm.works.Tx, ids: Vec<str>) -> realm.json.Json
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT json_build_object('name',m.name,'isBoss',m.is_boss,'isExpeditionMob',m.is_expedition_mob,\n        'season',CASE WHEN s.id IS NOT NULL THEN json_build_object('name',s.name) END,'flavorAppearance',m.flavor_appearance)::text,\n        z.name FROM mob_templates m JOIN zones z ON z.id=m.zone_id LEFT JOIN seasons s ON s.id=m.season_id\n        WHERE m.id=ANY($1::text[]) ORDER BY m.name,m.id",
+        [.Some(realm.sql.array_of_text(ids))],
+    )?
+    let .Object(fields) = realm.parts.discord.member.value(rows.get(0) ?? fail .BadRow, 0)? else { fail .BadRow }
+    let fields = move fields
+    let zones: Vec<str> = []
+    for row in rows.list {
+        let zone = realm.parts.discord.member.required(row, 1)?
+        if !zones.contains(zone) { zones.push(move zone) }
+    }
+    fields.push(("zones", .List(realm.json.Json.list_of_text(zones))))
+    fields.push(("drops", .List(drops(mut tx, ids, false)?)))
+    .Object(move fields)
+}
+
+fn drops(
+    mut tx: realm.works.Tx, ids: Vec<str>, item: bool,
+) -> Vec<realm.json.Json> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let (fields, source): (str, str) = if item {
+        ("'mobName',m.name,'zoneName',z.name", "JOIN mob_templates m ON m.id=d.mob_template_id\n            JOIN zones z ON z.id=m.zone_id WHERE d.item_template_id=ANY($1::text[])")
+    } else {
+        ("'itemName',i.name,'itemType',i.item_type,'tier',i.tier", "JOIN item_templates i ON i.id=d.item_template_id WHERE d.mob_template_id=ANY($1::text[])")
+    }
+    let sql = "SELECT json_build_object($fields,'minQty',d.min_quantity,'maxQty',d.max_quantity,\n        'dropRatePct',floor(d.drop_chance::float8*10000+0.5)/100)::text FROM drop_tables d $source\n        ORDER BY floor(d.drop_chance::float8*10000+0.5) DESC,d.ctid"
+    let result: Vec<realm.json.Json> = []
+    for row in (tx.ask(sql, [.Some(realm.sql.array_of_text(ids))])?).list { result.push(realm.parts.discord.member.value(row, 0)?) }
+    result
+}
+
+fn resources(
+    mut tx: realm.works.Tx, query: str, matches: [Group],
+) -> realm.json.Json needs { realm.sql.Database } fails { realm.works.Fault } {
+    let names: Vec<str> = [g.name.clone() for g in matches]
+    let ids: Vec<str> = []
+    for g in matches { for x in g.ids { ids.push(x.clone()) } }
+    let tiers: realm.carry.TreeMap<str, f64> = realm.carry.TreeMap.new()
+    for row in (tx.ask(
+        "SELECT i.name,i.tier FROM item_templates i LEFT JOIN seasons s ON s.id=i.season_id\n        WHERE i.item_type='resource' AND i.name=ANY($1::text[]) ORDER BY i.name,\n        (i.season_id IS NOT DISTINCT FROM (SELECT id FROM seasons WHERE status='active' LIMIT 1)) DESC,\n        (i.season_id IS NULL) DESC,s.starts_at DESC,i.id",
+        [.Some(realm.sql.array_of_text(names))],
+    )?).list {
+        let at = tiers.slot(realm.parts.discord.member.required(row, 0)?, (realm.rows.common.int(row, 1)? ?? fail .BadRow).to_f64())
+        let _ = tiers.vals[at]
+    }
+    let zones: realm.carry.TreeMap<str, Vec<realm.json.Json>> = realm.carry.TreeMap.new()
+    for row in (tx.ask(
+        "SELECT n.resource_type,json_build_object('name',z.name,'skillRequired',n.skill_required,\n        'levelRequired',n.level_required,'baseYield',n.base_yield,'discoveryChancePct',floor(n.discovery_chance::float8*10000+0.5)/100,\n        'minCapacity',n.min_capacity,'maxCapacity',n.max_capacity)::text FROM resource_nodes n JOIN zones z ON z.id=n.zone_id\n        WHERE n.id=ANY($1::text[]) ORDER BY z.difficulty,lower(z.name),n.zone_id",
+        [.Some(realm.sql.array_of_text(ids))],
+    )?).list {
+        let place = zones.slot(realm.parts.discord.member.pure.normalize(realm.parts.discord.member.required(row, 0)?), [])
+        zones.vals[place].push(realm.parts.discord.member.value(row, 1)?)
+    }
+    let cards: Vec<realm.json.Json> = []
+    for name in move names {
+        let list = zones.remove(realm.parts.discord.member.pure.normalize(name)) ?? []
+        let tier = tiers.remove(name)
+        cards.push(.Object([
+            ("name", .Text(move name)),
+            ("tier", match tier {
+                .Some(it) => .Number(it)
+                .None => .Null
+            }),
+            ("zones", .List(move list)),
+        ]))
+    }
+    .Object([("query", .Text(query.clone())), ("resources", .List(move cards))])
+}

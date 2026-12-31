@@ -1,0 +1,83 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.guilds.guild_projects
+
+const TURNS_CONTRIBUTED: str = "turns_contributed"
+const MATERIALS_PROGRESS: str = "materials_progress"
+const STATUS: str = "status"
+const COLUMNS: str = "id,guild_id,project_key,turns_contributed,materials_progress::text AS materials_progress,status,(extract(epoch from started_at)*1000)::bigint AS rattle_started_at,(extract(epoch from completed_at)*1000)::bigint AS rattle_completed_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "guild_projects", projection: COLUMNS.clone(), unique: ["guild_id+project_key"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "guild_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "project_key", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(64) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "turns_contributed", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "materials_progress", cast: "jsonb", key: 0, fill: .Database,
+            definition: "jsonb NOT NULL '{}'::jsonb",
+        },
+        realm.rows.common.Column {
+            name: "status", cast: "text", key: 0, fill: .Database,
+            definition: "character varying(16) NOT NULL 'active'::character varying",
+        },
+        realm.rows.common.Column {
+            name: "started_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+        realm.rows.common.Column {
+            name: "completed_at", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NULL -",
+        },
+    ],
+}
+
+@derive(Default)
+struct GuildProject {
+    id: str,
+    guild_id: str,
+    project_key: str,
+    turns_contributed: i32,
+    materials_progress: str,
+    status: str,
+    started_at: i64,
+    completed_at: Option<i64>,
+}
+
+impl realm.rows.common.Record for GuildProject {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> GuildProject fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        GuildProject {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            guild_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            project_key: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            turns_contributed: realm.rows.common.int(row, 3)? ?? fail .BadRow,
+            materials_progress: realm.rows.common.text(row, 4)? ?? fail .BadRow,
+            status: realm.rows.common.text(row, 5)? ?? fail .BadRow,
+            started_at: realm.rows.common.ms(row, 6)? ?? fail .BadRow, completed_at: realm.rows.common.ms(row, 7)?,
+        }
+    }
+    fn values(me: GuildProject) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.guild_id.clone()))
+        values.push(.Some(me.project_key.clone()))
+        values.push(.Some("${me.turns_contributed}"))
+        values.push(.Some(me.materials_progress.clone()))
+        values.push(.Some(me.status.clone()))
+        values.push(.Some("${me.started_at}"))
+        values.push(match me.completed_at {
+            .Some(x) => .Some("$x")
+            .None => .None
+        })
+        values
+    }
+}

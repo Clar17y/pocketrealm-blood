@@ -1,0 +1,125 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.battle.training
+
+fn by_skill(given: [u32; 3]) -> realm.json.Json {
+    let melee = given[0]
+    let ranged = given[1]
+    let magic = given[2]
+    .Object([("melee", .Number(melee.to_f64())), ("ranged", .Number(ranged.to_f64())), ("magic", .Number(magic.to_f64()))])
+}
+
+/// The name of the wait, in the table and in Redis.
+fn key(player: str) -> str { "training:cooldown:$player" }
+
+fn remaining(mut tx: realm.works.Tx, key: str) -> u64
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let result = tx.ask("SELECT until_ms FROM rattle.cooldowns WHERE subject=$1::text", [.Some(key.clone())])?
+    let .Some(row) = result.get(0) else { return 0 }
+    let until = std.num.max(realm.rows.common.big(row, 0)? ?? fail .BadRow, 0).to_u64()
+    realm.parts.battle.rules.seconds(until.saturating_sub(tx.now).saturating_add(500))
+}
+
+/// The stamina and mana at the end. The hero also pays for an action that the last blow of the enemy interrupts, and no
+/// event tells of that.
+fn rest(battle: realm.shared.hand.tactics.Battle) -> (f64, f64) fails { realm.works.Fault } {
+    let last = realm.carry.last(battle.events) ?? fail .BadRow
+    let stamina = std.f64.from_bits(last.stamina)
+    let mana = std.f64.from_bits(last.mana)
+    let .Some(step) = match realm.carry.last(battle.steps) {
+        .Some(step) => if !step.executed { Option<realm.shared.hand.tactics.Step>.Some(step.to_owned()) } else { Option<realm.shared.hand.tactics.Step>.None }
+        .None => Option<realm.shared.hand.tactics.Step>.None
+    } else { return (stamina, mana) }
+    let action = realm.rotations.data.action(step.action) ?? fail .BadRow
+    ((stamina - action.stamina.to_f64()).max(0.0), (mana - action.mana.to_f64()).max(0.0))
+}
+
+fn realm.parts.battle.Battle.cooldown(
+    me: realm.parts.battle.Battle, mut tx: realm.works.Tx,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let seconds = std.num.max(remaining(mut tx, key(me.player))?, me.wait)
+    realm.parts.json(200, .Object([("cooldownSeconds", .Number(seconds.to_f64()))]))
+}
+
+fn realm.parts.battle.Battle.train(
+    me: realm.parts.battle.Battle, mut tx: realm.works.Tx, mob_id: str, prefix: Option<str>,
+    since: realm.carry.Instant,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Clock, std.sys.Random } fails { realm.works.Fault } {
+    let player = me.player
+    let location = tx.ask(
+        "SELECT p.current_zone_id,z.zone_type,p.username FROM players p LEFT JOIN zones z ON z.id=p.current_zone_id\n            WHERE p.id=$1::text",
+        [.Some(player.clone())],
+    )?
+    let .Some(row) = location.get(0) else { return me.error(400, "NO_ZONE", "Not in a zone") }
+    if (match realm.rows.common.text(row, 0)? {
+        .Some(id) => id.is_empty()
+        .None => true
+    }) { return me.error(400, "NO_ZONE", "Not in a zone") }
+    if realm.rows.common.text(row, 1)? != .Some("town") {
+        return me.error(403, "NOT_IN_TOWN", "Must be in a town for this action")
+    }
+    let key = realm.parts.battle.training.key(player)
+    let seconds = std.num.max(remaining(mut tx, key)?, me.wait)
+    if seconds > 0 {
+        return me.error(429, "TRAINING_COOLDOWN", "Training cooldown: ${seconds}s remaining")
+    }
+    let known = tx.ask(
+        "SELECT kills FROM player_bestiary WHERE player_id=$1::text AND mob_template_id=$2::text",
+        [.Some(player.clone()), .Some(mob_id.clone())],
+    )?
+    if known.is_empty() {
+        return me.error(400, "MOB_NOT_IN_BESTIARY", "You have not encountered this mob")
+    }
+    let prefix: Option<str> = match prefix {
+        .Some(s) => if !s.is_empty() { .Some(s.clone()) } else { .None }
+        .None => .None
+    }
+    if prefix is .Some(name) {
+        let seen = tx.ask(
+            "SELECT kills FROM player_bestiary_prefixes\n                WHERE player_id=$1::text AND mob_template_id=$2::text AND prefix=$3::text",
+            [.Some(player.clone()), .Some(mob_id.clone()), .Some(name.clone())],
+        )?
+        if seen.is_empty() {
+            return me.error(400, "PREFIX_NOT_IN_BESTIARY", "You have not encountered this prefix variant")
+        }
+    }
+    let .Some(mob) = realm.parts.battle.wild.find(mut tx, mob_id)? else { return me.error(404, "NOT_FOUND", "Mob not found") }
+    let zone = realm.shared.ground.zone(mut tx, .Id(mob.zone_id.clone()))? ?? fail .BadRow
+    let opponent = realm.parts.battle.load.mob(mob, zone.name, 1.0, 1.0)?
+    let modifier = realm.parts.battle.sites.prefix(prefix)
+    let name = realm.parts.battle.load.variant(mob.name, modifier)
+    let username = realm.rows.common.text(row, 2)? ?? fail .BadRow
+    let hp = realm.shared.pools.hp(mut tx, player)? ?? fail .BadRow
+    if hp.current == 0 {
+        return me.error(400, "NO_HP", "Cannot fight with 0 HP. Rest to recover health.")
+    }
+    let prep = realm.shared.fighters.practice(mut tx, player, hp.gear)?
+    let result = realm.parts.battle.load.play(
+        mut tx, username, hp, prep, opponent, name, modifier, 0, 0, realm.shared.growth.CombatBuffs.default(),
+    )?
+    // The worker sampled its clock just before running this attempt.
+    let elapsed = realm.carry.u128_to_u64(since.elapsed().as_millis()) ?? fail .BadRow
+    let until = realm.carry.u64_to_i64(tx.now.saturating_add(elapsed).saturating_add(60_000)) ?? fail .BadRow
+    let _ = tx.ask(
+        "INSERT INTO rattle.cooldowns(subject,until_ms) VALUES ($1::text,$2::bigint)\n            ON CONFLICT (subject) DO UPDATE SET until_ms=EXCLUDED.until_ms",
+        [.Some(key.clone()), .Some("$until")],
+    )?
+    tx.after_commit(.Begin { key: move key, seconds: 60 })
+    let battle = move result.battle
+    let (stamina, mana) = rest(battle)?
+    let fight = move battle.fight
+    let combat: realm.json.Json = .Object([
+        ("outcome", .Text(realm.parts.battle.outcome(fight.outcome))),
+        ("combatantAMaxHp", .Number(hp.max.to_f64())), ("combatantBMaxHp", .Number(fight.maximum.to_f64())),
+        ("combatantAHpRemaining", .Number(fight.hp.to_f64())),
+        ("combatantBHpRemaining", .Number(fight.enemy.to_f64())),
+        ("combatantAMaxStamina", .Number(prep.resources.stamina.max.to_f64())), ("combatantBMaxStamina", .Null),
+        ("combatantAStaminaRemaining", .Number(stamina)), ("combatantBStaminaRemaining", .Null),
+        ("combatantAMaxMana", .Number(prep.resources.mana.max.to_f64())), ("combatantBMaxMana", .Null),
+        ("combatantAManaRemaining", .Number(mana)), ("combatantBManaRemaining", .Null),
+        ("log", .List(move result.log)), ("potionsConsumed", .List(move result.used)),
+        ("totalRounds", .Number(fight.rounds.to_f64())), ("damageByScalingStat", by_skill(battle.damage)),
+        ("resourceCostByScalingStat", by_skill(battle.cost)),
+    ])
+    realm.parts.json(200, .Object([("combat", combat), ("cooldownSeconds", .Number(60.0))]))
+}

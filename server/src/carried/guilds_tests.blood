@@ -1,0 +1,109 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.guilds.tests
+
+test "room grows with every second level" {
+    for (level, members) in [(1u32, 10u32), (2, 11), (3, 11), (10, 15), (25, 22), (1000, 510)] { assert realm.guilds.room(level) == members }
+}
+
+test "founding names the first failed check" {
+    assert realm.guilds.founding(3, 2, 0, 20, false, false, realm.guilds.PRICE) == 0
+    assert realm.guilds.founding(32, 4, 200, 100, false, false, std.u64.MAX) == 0
+    // Every later check also fails, so the number shows the order.
+    assert realm.guilds.founding(2, 1, 201, 19, true, true, 0) == 1
+    assert realm.guilds.founding(33, 1, 201, 19, true, true, 0) == 1
+    assert realm.guilds.founding(3, 1, 201, 19, true, true, 0) == 2
+    assert realm.guilds.founding(3, 5, 201, 19, true, true, 0) == 2
+    assert realm.guilds.founding(3, 2, 201, 19, true, true, 0) == 3
+    assert realm.guilds.founding(3, 2, 200, 19, true, true, 0) == 4
+    assert realm.guilds.founding(3, 2, 200, 20, true, true, 0) == 5
+    assert realm.guilds.founding(3, 2, 200, 20, false, true, 0) == 6
+    assert realm.guilds.founding(3, 2, 200, 20, false, false, realm.guilds.PRICE - 1) == 7
+}
+
+test "both ways in check in their own order" {
+    assert realm.guilds.joining(false, true, 10, realm.guilds.OPEN, 0, 9, 10) == 0
+    assert realm.guilds.joining(false, true, 100, realm.guilds.OPEN, 100, 0, 10) == 0
+    assert realm.guilds.joining(true, false, 9, realm.guilds.CLOSED, 100, 10, 10) == 5
+    assert realm.guilds.joining(false, false, 9, realm.guilds.CLOSED, 100, 10, 10) == 8
+    assert realm.guilds.joining(false, true, 9, realm.guilds.CLOSED, 100, 10, 10) == 4
+    assert realm.guilds.joining(false, true, 10, realm.guilds.CLOSED, 100, 10, 10) == 9
+    assert realm.guilds.joining(false, true, 10, realm.guilds.REQUEST, 100, 10, 10) == 9
+    assert realm.guilds.joining(false, true, 10, realm.guilds.OPEN, 11, 10, 10) == 10
+    assert realm.guilds.joining(false, true, 11, realm.guilds.OPEN, 11, 10, 10) == 11
+
+    assert realm.guilds.requesting(false, 10, true, realm.guilds.REQUEST, 9, 10, 10, false) == 0
+    assert realm.guilds.requesting(true, 9, false, realm.guilds.OPEN, 10, 10, 11, true) == 5
+    assert realm.guilds.requesting(false, 9, false, realm.guilds.OPEN, 10, 10, 11, true) == 4
+    assert realm.guilds.requesting(false, 10, false, realm.guilds.OPEN, 10, 10, 11, true) == 8
+    assert realm.guilds.requesting(false, 10, true, realm.guilds.OPEN, 10, 10, 11, true) == 12
+    assert realm.guilds.requesting(false, 10, true, realm.guilds.CLOSED, 10, 10, 11, true) == 12
+    assert realm.guilds.requesting(false, 10, true, realm.guilds.REQUEST, 10, 10, 11, true) == 11
+    assert realm.guilds.requesting(false, 10, true, realm.guilds.REQUEST, 9, 10, 11, true) == 10
+    assert realm.guilds.requesting(false, 11, true, realm.guilds.REQUEST, 9, 10, 11, true) == 13
+}
+
+test "answers need an officer and an open request" {
+    assert realm.guilds.answering(0, false, true, 10, 10, true) == 14
+    assert realm.guilds.answering(realm.guilds.MEMBER, false, true, 10, 10, true) == 16
+    for role in [realm.guilds.OFFICER, realm.guilds.LEADER] {
+        assert realm.guilds.answering(role, false, true, 10, 10, true) == 17
+        assert realm.guilds.answering(role, true, true, 10, 10, true) == 11
+        assert realm.guilds.answering(role, true, true, 9, 10, true) == 18
+        assert realm.guilds.answering(role, true, true, 9, 10, false) == 0
+        // Declining never looks at room or another membership.
+        assert realm.guilds.answering(role, true, false, 10, 10, true) == 0
+    }
+}
+
+test "every pair of roles" {
+    // Requester across, target down: none, member, officer, leader.
+    let removed: [[u32; 4]; 4] = [[14, 16, 0, 0], [14, 16, 0, 0], [14, 16, 23, 0], [14, 16, 22, 22]]
+    for target in 0u32..4 {
+        for role in 0u32..4 {
+            let expected = removed[target.to_u64()][role.to_u64()]
+            assert realm.guilds.removing(false, role, true, target) == expected
+            assert realm.guilds.removing(true, role, true, target) == 20
+            let right: u32 = if role == 0 { 14 } else if role < realm.guilds.LEADER { 15 } else { 0 }
+            let up: u32 = if right != 0 { right } else if target == realm.guilds.MEMBER { 0 } else { 24 }
+            let down: u32 = if right != 0 { right } else if target == realm.guilds.OFFICER { 0 } else { 25 }
+            assert realm.guilds.promoting(role, true, target) == up
+            assert realm.guilds.demoting(role, true, target) == down
+        }
+    }
+    for (role, code) in [(0u32, 14u32), (realm.guilds.MEMBER, 15), (realm.guilds.OFFICER, 15), (realm.guilds.LEADER, 21)] {
+        assert realm.guilds.promoting(role, false, realm.guilds.MEMBER) == code
+        assert realm.guilds.demoting(role, false, realm.guilds.OFFICER) == code
+        assert realm.guilds.handing(role, false) == code
+    }
+    assert realm.guilds.removing(false, realm.guilds.OFFICER, false, realm.guilds.LEADER) == 21
+    assert realm.guilds.handing(realm.guilds.LEADER, true) == 0
+    assert realm.guilds.handover(false) == (realm.guilds.OFFICER, realm.guilds.LEADER)
+    assert realm.guilds.handover(true) == (realm.guilds.OFFICER, realm.guilds.OFFICER)
+}
+
+test "only the recorded leader must stay" {
+    assert realm.guilds.leaving(0, true) == 14
+    assert realm.guilds.leaving(0, false) == 14
+    for role in [realm.guilds.MEMBER, realm.guilds.OFFICER, realm.guilds.LEADER] {
+        assert realm.guilds.leaving(role, true) == 19
+        assert realm.guilds.leaving(role, false) == 0
+    }
+}
+
+test "settings and disbanding" {
+    assert realm.guilds.settling(0, false, 21, 201) == 14
+    assert realm.guilds.settling(realm.guilds.MEMBER, false, 21, 201) == 16
+    for role in [realm.guilds.OFFICER, realm.guilds.LEADER] {
+        assert realm.guilds.settling(role, false, 21, 201) == 26
+        assert realm.guilds.settling(role, true, 21, 201) == 27
+        assert realm.guilds.settling(role, true, 20, 201) == 3
+        assert realm.guilds.settling(role, true, 20, 200) == 0
+        assert realm.guilds.settling(role, true, 0, 0) == 0
+    }
+    for (role, code) in [(0u32, 14u32), (realm.guilds.MEMBER, 15), (realm.guilds.OFFICER, 15)] {
+        assert realm.guilds.closing(role, true) == code
+        assert realm.guilds.closing(role, false) == code
+    }
+    assert realm.guilds.closing(realm.guilds.LEADER, false) == 26
+    assert realm.guilds.closing(realm.guilds.LEADER, true) == 0
+}

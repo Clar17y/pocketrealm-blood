@@ -1,0 +1,77 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.vex
+
+// The server leaves this out, but tests need it.
+
+const WAYFARER: u32 = 137
+const SPIRITBOUND: u32 = 138
+
+/// The state of a stone that still gives its stats. Zero is none, two is spent.
+const ACTIVE: u32 = 1
+
+fn suits(offer: u32, kind: u32, tier: u32, durability: u32) -> bool {
+    match offer {
+        1 => kind == WAYFARER
+        2 => durability > 0 && tier >= 1 && tier <= 3
+        3 => durability > 0 && tier >= 4 && tier <= 5
+        4 => kind >= 33 && kind <= 34
+        5 => kind >= 35 && kind <= 36
+        _ => false
+    }
+}
+
+/// Whether the offer can use a piece of this template at all.
+fn fits(offer: u32, kind: u32) -> bool {
+    match realm.wardrobe.data.piece(kind) {
+        .Some(p) => suits(offer, kind, p.tier, p.durability)
+        .None => false
+    }
+}
+
+/// The new maximum, to which the piece is also filled.
+fn temper(kind: u32, maximum: u32) -> Option<u32> {
+    let p = realm.wardrobe.data.piece(kind)?
+    if p.durability == 0 { return .None }
+    .Some(tempered(p.durability, maximum))
+}
+
+fn soulbound(kind: u32) -> bool { kind == WAYFARER || kind == SPIRITBOUND }
+
+/// The template whose level a worn piece once needed. An upgraded shield stays
+/// on the arm, even below its own level.
+fn worn_as(kind: u32) -> u32 { if kind == SPIRITBOUND { WAYFARER } else { kind } }
+
+/// The gear code recorded while a piece's stone works. Every other template
+/// keeps its code.
+fn set(code: u32) -> u32 {
+    let kind = code % 256
+    if kind >= 33 && kind <= 36 { code + MARK } else { code }
+}
+
+/// What the Forge leaves of a stone. Zero is none, one works and two is spent.
+fn reworked(reroll: bool, stone: u32) -> u32 { if reroll && stone == ACTIVE { 2 } else { stone } }
+
+fn prices(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32) -> u64 {
+    750 * a.to_u64() + 2500 * b.to_u64() + 1000 * c.to_u64() + 3000 * d.to_u64() + 1500 * e.to_u64() + 3500 * f.to_u64()
+}
+
+fn fangs(a: u32, c: u32, e: u32) -> u64 { 4 * a.to_u64() + 2 * c.to_u64() + 3 * e.to_u64() }
+
+fn essences(b: u32, d: u32, f: u32) -> u64 { 6 * b.to_u64() + 2 * d.to_u64() + 3 * f.to_u64() }
+
+/// Gold, fangs and essences paid for all purchases of a character.
+fn paid(bought: [u32; 6]) -> (u64, u64, u64) {
+    let a = bought[0]
+    let b = bought[1]
+    let c = bought[2]
+    let d = bought[3]
+    let e = bought[4]
+    let f = bought[5]
+    (prices(a, b, c, d, e, f), fangs(a, c, e), essences(b, d, f))
+}
+
+/// Whether so many victories can have paid all trophies held and spent.
+fn earned(total: u64, wins: u32) -> bool { total <= 4 * wins.to_u64() }
+
+/// Whether a monster's page names the boss move of this round, counted from one.
+fn shown(round: u32, survived: u32) -> bool { round > 0 && round <= survived }

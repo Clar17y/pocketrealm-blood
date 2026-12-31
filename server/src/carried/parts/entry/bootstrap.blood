@@ -1,0 +1,102 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.entry.bootstrap
+
+const SKILLS: str = "SELECT json_build_object('id', id, 'skillType', skill_type, 'level', level, 'xp', xp, 'dailyXpGained', CASE WHEN last_xp_reset_at <= TIMESTAMP 'epoch' + $2::bigint * INTERVAL '1 ms' - INTERVAL '12 hours' THEN 0 ELSE daily_xp_gained END, 'lastXpResetAt', to_char(last_xp_reset_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'))::text FROM player_skills WHERE player_id = $1"
+
+// Full template list until shared/fighters provides the view of inactive templates too.
+const COMBAT: str = "SELECT json_build_object('id', t.id, 'playerId', t.player_id, 'name', t.name, 'isActive', t.is_active, 'slots', coalesce((SELECT json_agg(json_strip_nulls(json_build_object('id', s.id, 'sortOrder', s.sort_order, 'actionId', s.action_id, 'condition', CASE WHEN s.condition_type IS NOT NULL THEN json_build_object('type', s.condition_type, 'resource', s.resource, 'threshold', s.threshold, 'effectName', s.effect_name) END, 'thenActionId', CASE WHEN s.condition_type IS NOT NULL THEN s.then_action_id END)) ORDER BY s.sort_order) FROM combat_template_slots s WHERE s.template_id = t.id), '[]'::json), 'createdAt', to_char(t.created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), 'updatedAt', to_char(t.updated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'))::text FROM combat_templates t WHERE t.player_id = $1 ORDER BY t.created_at"
+
+fn zone_events(
+    mut tx: realm.works.Tx, current: Option<str>,
+) -> realm.json.Json needs { realm.sql.Database } fails { realm.works.Fault } {
+    let events: Vec<realm.json.Json> = []
+    if current is .Some(zone) {
+        for event in move realm.shared.events.active(mut tx, .Some(zone.clone()))? { events.push(realm.shared.events.manage.to_json(event)?) }
+    }
+    .Object([("events", .List(move events))])
+}
+
+fn energy(pool: realm.shared.pools.Pool) -> realm.json.Json {
+    .Object([
+        ("current", .Number(pool.current.to_f64())), ("max", .Number(pool.max.to_f64())),
+        ("regenPerRound", .Number(pool.regen_per_round)), ("regenPerSecond", .Number(pool.regen_per_second)),
+        ("restHealPerTurn", .Number(pool.rest_heal_per_turn)),
+    ])
+}
+
+fn pools(
+    mut tx: realm.works.Tx, id: str,
+) -> (realm.json.Json, realm.json.Json) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let player = realm.shared.pools.load(mut tx, id)? ?? fail .BadRow
+    let h = realm.shared.pools.hp_from(mut tx, player)?
+    let r = realm.shared.pools.resources_from(mut tx, player, .None)?
+    let hp: realm.json.Json = .Object([
+        ("currentHp", .Number(h.current.to_f64())), ("maxHp", .Number(h.max.to_f64())),
+        ("regenPerSecond", .Number(h.regen_per_second)),
+        ("lastHpRegenAt", .Text(realm.online.turns.iso_ms(h.last)?)), ("isRecovering", .Flag(h.recovering)),
+        ("recoveryCost", match h.recovery_cost {
+            .Some(x) => .Number(x.to_f64())
+            .None => .Null
+        }),
+    ])
+    let resources: realm.json.Json = .Object([
+        ("stamina", energy(r.stamina)), ("mana", energy(r.mana)),
+        ("lastStaminaRegenAt", .Text(realm.online.turns.iso_ms(r.stamina.last)?)),
+        ("lastManaRegenAt", .Text(realm.online.turns.iso_ms(r.mana.last)?)),
+    ])
+    (move hp, move resources)
+}
+
+fn realm.parts.entry.Request.bootstrap(
+    me: realm.parts.entry.Request, mut tx: realm.works.Tx,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let id = me.player()?
+    let now = tx.now
+    let .Some(player) = realm.parts.entry.profile.profile(mut tx, id)? else { return me.error(realm.api.refusal(404, "NOT_FOUND", "Player not found")) }
+    realm.shared.gear.ensure_slots(mut tx, id)?
+    let points = realm.shared.growth.skill_points(mut tx, id)?
+    let .Some((map, current)) = realm.parts.entry.zones.map(mut tx, id)? else {
+        let error = me.error(realm.api.refusal(500, "NO_ZONES_CONFIGURED", "No zones configured. Run database seed."))
+        error.save_refusal = true
+        return error
+    }
+    let .Some(bank) = realm.online.turns.state(mut tx, id)? else {
+        let error = me.error(realm.api.refusal(404, "NOT_FOUND", "Turn bank not found"))
+        error.save_refusal = true
+        return error
+    }
+    let turns: realm.json.Json = .Object([
+        ("currentTurns", .Number(bank.turns.to_f64())),
+        ("timeToCapMs", match bank.wait {
+            .Some(x) => .Number(x.to_f64())
+            .None => .Null
+        }),
+        ("lastRegenAt", .Text(realm.online.turns.iso(bank.last))),
+    ])
+    let skills: realm.json.Json = .Object([("skills", realm.parts.entry.zones.list(tx.ask(SKILLS, [.Some(id.clone()), .Some("$now")])?)?)])
+    let talents: realm.json.Json = .Object([
+        ("playerId", .Text(id.clone())), ("totalPointsEarned", .Number(points.earned.to_f64())),
+        ("totalPointsSpent", .Number(points.spent.to_f64())),
+        ("availablePoints", .Number(points.available.to_f64())), ("allocations", points.allocations),
+        ("unlockedActions", .List(realm.json.Json.list_of_text(points.unlocked_actions))),
+        ("trees", realm.shared.growth.trees.trees()?),
+    ])
+    let templates = realm.parts.entry.catalogue.templates(mut tx)?
+    let (inventory, equipment) = realm.parts.entry.catalogue.inventory(mut tx, id, templates)?
+    let crafting = realm.parts.entry.catalogue.crafting(mut tx, id, current, templates)?
+    let (hp, resources) = pools(mut tx, id)?
+    let (guild, cooldowns) = realm.parts.entry.guild.read(mut tx, id)?
+    let events = zone_events(mut tx, current)?
+    let combat: realm.json.Json = .Object([("templates", realm.parts.entry.zones.list(tx.ask(COMBAT, [.Some(id.clone())])?)?)])
+    let buffs = realm.shared.bag.updates(mut tx, id, [.Buffs])?
+    realm.parts.json(
+        200,
+        .Object([
+            ("turns", turns), ("player", player), ("skills", skills), ("zones", map), ("inventory", inventory),
+            ("equipment", equipment), ("hp", hp), ("resources", resources), ("skillPoints", talents),
+            ("buffs", buffs), ("expeditionCooldowns", cooldowns), ("zoneEvents", events), ("crafting", crafting),
+            ("templates", combat), ("guild", guild),
+        ]),
+    )
+}

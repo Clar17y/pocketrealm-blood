@@ -1,0 +1,162 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.rounds.round_tests
+
+fn gear() -> realm.shared.gear.Stats {
+    realm.shared.gear.Stats { accuracy: 7.0, health: 4.0, ..realm.shared.gear.Stats.default() }
+}
+
+fn starter() -> realm.attributes.Stats {
+    realm.attributes.Stats { vitality: 0, strength: 0, dexterity: 0, intelligence: 0, luck: 0, evasion: 0 }
+}
+
+fn wolf_fighter(hp: u32) -> realm.bossfight.Member {
+    let stats = starter()
+    let form = realm.styles.Form { ranged: 20, magic: 20, broken: 0 }
+    let fighter = realm.carry.sure((try realm.bossfight.fighter(stats, 20, 0, [0; 12], form, realm.parts.rounds.combat.slots([]))).ok())
+    fighter.stats = realm.parts.rounds.combat.stats(104, "melee", 20, stats, gear())
+    let now = realm.bossfight.Carried { hp, stamina: 139.0, mana: 110.0, threat: 0, turn: 1 }
+    realm.bossfight.Member { fighter: move fighter, now }
+}
+
+test "wolf defeat and party wipe" {
+    for (round, hp, member_hp, seed, remaining, damage, alive) in [(1u32, 1u32, 100u32, 0xcfb76fb1u32, 0u32, [6u32, 0], 100u32), (4, 300, 1, 0xfb363f5a, 286, [8, 6], 0)] {
+        let boss = realm.bossfight.Boss { mob: realm.bossfight.ALPHA_WOLF, hp, cap: 300, round }
+        let party: [realm.bossfight.Member; 2] = [wolf_fighter(member_hp), wolf_fighter(member_hp)]
+        let result = realm.carry.sure((try realm.bossfight.resolve(boss, party, seed)).ok())
+        assert result.hp == remaining
+        assert result.turns.len() == 2
+        for i in 0..std.num.min(result.turns.len(), damage.len()) {
+            let t = result.turns[i]
+            let expected = damage[i]
+            assert (t.damage, t.after.hp, t.after.turn) == (expected, alive, 2)
+        }
+    }
+}
+
+fn raider(
+    a: realm.attributes.Stats, hp: u32, stamina: f64, turn: u32,
+) -> realm.shared.hand.raidfight.Member {
+    let form = realm.styles.Form { ranged: 20, magic: 20, broken: 0 }
+    let zero: f64 = 0.0
+    let fighter = realm.carry.sure((try realm.shared.hand.raidfight.fighter(a, 20, 0, [0; 12], form, zero, zero)).ok())
+    fighter.stats = realm.parts.rounds.combat.stats(hp, "melee", 20, a, gear())
+    realm.shared.hand.raidfight.Member {
+        fighter: move fighter, slots: realm.parts.rounds.combat.slots([]), stock: [0; 17],
+        target: realm.shared.hand.raidfight.NOBODY, ally: realm.shared.hand.raidfight.NOBODY, hp, stamina,
+        mana: 110.0, threat: 0, taunt: 0, turn, active: [], dealt: 0, healed: 0,
+    }
+}
+
+fn area(theme: u32) -> realm.shared.hand.raidfight.Room { realm.carry.sure((try realm.parts.rounds.raid_party.area(.Null, theme, [])).ok()) }
+
+fn foe(theme: u32, id: u32) -> realm.shared.hand.raidfight.Foe {
+    realm.shared.hand.raidfight.foe(id, realm.carry.sure(realm.shared.hand.raidfight.enemy(theme, id)))
+}
+
+test "bandit camp rooms in party order" {
+    let area = realm.parts.rounds.round_tests.area(2)
+    let names: Vec<(str, str)> = [("b", "BirchLeaf"), ("a", "AmberOak")]
+    let cases: Vec<(u32, Vec<u32>, u32, [u64; 2])> = [
+        (0xaf387443, [0, 1, 1, 1], 3, [22, 27]), (0x3f481e3d, [0, 0, 0, 1], 2, [22, 24]),
+        (0xcd4dde11, [1, 1, 1, 0], 2, [25, 23]), (0x000cf7e3, [2, 2, 2], 2, [29, 6]),
+        (0x512d228a, [7], 1, [8, 0]),
+    ]
+    let stats = realm.attributes.Stats { vitality: 80, strength: 40, dexterity: 20, intelligence: 0, luck: 0, evasion: 20 }
+    let turn: u32 = 1
+    for index in 0..cases.len() {
+        let seed = cases[index].0
+        let codes = cases[index].1
+        let rounds = cases[index].2
+        let damage = cases[index].3
+        let foes: Vec<realm.shared.hand.raidfight.Foe> = []
+        for i in 0..codes.len() {
+            let code = codes[i]
+            let foe = realm.parts.rounds.round_tests.foe(2, i.to_u32() * 8 + code)
+            foe.hp = 1
+            foes.push(move foe)
+        }
+        let each: [(); 2] = [(); 2]
+        let team: [realm.shared.hand.raidfight.Member; 2] = [raider(stats, 504, 160.0, turn), raider(stats, 504, 160.0, turn)]
+        let report = realm.carry.sure((try realm.shared.hand.raidfight.sweep(area, mut foes, mut team, seed)).ok())
+        assert foes.is_empty()
+        assert report.rounds == rounds
+        turn += rounds
+        for k in 0..std.num.min(team.len(), damage.len()) {
+            let m = team[k]
+            let expected = damage[k]
+            assert (m.turn, m.dealt, m.healed) == (turn, expected, 0)
+        }
+        let logs = realm.carry.sure((try realm.parts.rounds.raid_log.logs(report, 2, index.to_u32(), 1, names, [])).ok())
+        assert logs.len() == rounds.to_u64()
+        for log in move logs {
+            assert (match log.get("phases") {
+                .Some(p) => match p.get("outcome") {
+                    .Some(x) => Option<realm.json.Json>.Some(x.to_owned())
+                    .None => Option<realm.json.Json>.None
+                }
+                .None => Option<realm.json.Json>.None
+            }).is_some()
+        }
+    }
+}
+
+fn recruits() -> [realm.shared.hand.raidfight.Member; 3] {
+    let each: [(); 3] = [(); 3]
+    [raider(starter(), 104, 139.0, 1), raider(starter(), 104, 139.0, 1), raider(starter(), 104, 139.0, 1)]
+}
+
+test "forced round keeps the room" {
+    let names: Vec<(str, str)> = [("c", "CedarFox"), ("b", "BirchLeaf"), ("a", "AmberOak")]
+    let camp = area(2)
+    let team = recruits()
+    team[0].hp = 31
+    team[2].ally = 1
+    let foes: Vec<realm.shared.hand.raidfight.Foe> = [foe(2, id) for id in [0u32, 9, 17, 24]]
+    let report = realm.carry.sure((try realm.shared.hand.raidfight.advance(camp, 1, mut foes, mut team, 0x2a803593)).ok())
+    assert foes.len() == 4
+    let items: [(u32, u64); 3] = [(31u32, 0u64), (42, 3), (104, 3)]
+    for i in 0..std.num.min(team.len(), items.len()) {
+        let m = team[i]
+        let expected = items[i]
+        assert (m.hp, m.dealt) == expected
+    }
+    let logs = realm.carry.sure((try realm.parts.rounds.raid_log.logs(report, 2, 0, 1, names, [])).ok())
+    assert logs.len() == 1
+    let phases = realm.carry.sure(logs[0].get("phases").cloned())
+    let .Some(.List(moves)) = phases.get("mobActions") else { assert false }
+    assert moves.len() == 4
+    let list: [i32; 4] = [15i32, 18, 17, 12]
+    for k in 0..std.num.min(moves.len(), list.len()) {
+        let action = moves[k]
+        let damage = list[k]
+        assert action.get("actionId").cloned() == .Some(.Text("boss_physical_attack"))
+        let .Some(.List(hits)) = action.get("targets") else { assert false }
+        assert hits.len() == 1
+        assert hits[0].get("playerId").cloned() == .Some(.Text("b"))
+        assert hits[0].get("damageTaken").cloned() == .Some(.Number(damage.to_f64()))
+    }
+}
+
+test "wipe stops the sweep" {
+    let names: Vec<(str, str)> = [("c", "CedarFox"), ("b", "BirchLeaf"), ("a", "AmberOak")]
+    let grove = area(3)
+    let team = recruits()
+    let foes: Vec<realm.shared.hand.raidfight.Foe> = [foe(3, id) for id in [0u32, 8, 17, 25]]
+    let report = realm.carry.sure((try realm.shared.hand.raidfight.sweep(grove, mut foes, mut team, 0x8f7d5a1f)).ok())
+    let items: [u64; 3] = [18u64, 16, 26]
+    for i in 0..std.num.min(team.len(), items.len()) {
+        let m = team[i]
+        let expected = items[i]
+        assert (m.hp, m.dealt) == (0, expected)
+    }
+    let logs = realm.carry.sure((try realm.parts.rounds.raid_log.logs(report, 3, 0, 1, names, [])).ok())
+    assert logs.len() == 5
+    let list: [i32; 5] = [3i32, 3, 2, 2, 0]
+    for k in 0..std.num.min(logs.len(), list.len()) {
+        let log = logs[k]
+        let alive = list[k]
+        let outcome = realm.carry.sure(realm.carry.sure(log.get("phases").cloned()).get("outcome").cloned())
+        assert outcome.get("playersAlive").cloned() == .Some(.Number(alive.to_f64()))
+        assert outcome.get("wipe").cloned() == .Some(.Flag(alive == 0))
+    }
+}

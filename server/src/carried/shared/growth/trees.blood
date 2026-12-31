@@ -1,0 +1,97 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.growth.trees
+
+fn append(mut value: realm.json.Json, name: str, move field: realm.json.Json) {
+    if value is .Object(_) {
+        let .Object(fields) = std.mem.replace(mut value, .Null) else { assert false }
+        fields.push((name.clone(), move field))
+        value = .Object(move fields)
+    }
+}
+
+// The local talent catalogue keeps the description. The website also reads these fields
+// from packages/shared/src/constants/talentTreeDefinitions.ts.
+fn passive(id: str, description: str) -> realm.json.Json fails { realm.works.Fault } {
+    let (stat, value, percent): (str, f64, bool) = match id {
+        "melee_iron_skin" => ("defence", 5.0, true)
+        "melee_endurance_training" => ("maxStamina", 10.0, true)
+        "melee_stamina_surge" => ("staminaRegen", 15.0, true)
+        "melee_weapon_mastery" => ("weaponDamage", 10.0, true)
+        "melee_unbreakable" => ("maxHp", 20.0, true)
+        "melee_iron_will" => ("debuffDuration", -1.0, false)
+        "melee_champions_resolve" => ("staminaRegenAndPool", 25.0, true)
+        "ranged_quick_draw" => ("critChance", 5.0, true)
+        "ranged_keen_eye" => ("accuracy", 10.0, true)
+        "ranged_steady_hands" => ("critDamage", 15.0, true)
+        "ranged_evasive_maneuver" => ("dodge", 10.0, true)
+        "ranged_quick_reflexes" => ("counterCost", -10.0, false)
+        "ranged_fleet_foot" => ("evasion", 15.0, true)
+        "ranged_windwalker" => ("dodgeAndEvasion", 25.0, true)
+        "magic_arcane_focus" => ("maxMana", 10.0, true)
+        "magic_mana_flow" => ("manaRegen", 15.0, true)
+        "magic_spell_penetration" => ("magicPenetration", 15.0, true)
+        "magic_mind_shield" => ("wardCost", -10.0, false)
+        "magic_archmage" => ("manaRegenAndPool", 25.0, true)
+        "survival_improved_defend" => ("defendReduction", 0.10, false)
+        "survival_first_aid" => ("potionEffectiveness", 10.0, true)
+        "survival_toughness" => ("maxHp", 5.0, true)
+        "survival_quick_recovery" => ("potionSickness", -1.0, false)
+        "survival_resourceful" => ("allRegen", 10.0, true)
+        "survival_brace" => ("physicalDamageReduction", 10.0, true)
+        "survival_second_wind" => ("lowHpRegen", 3.0, true)
+        "survival_last_stand" => ("lastStand", 1.0, false)
+        "survival_thick_skin" => ("magicDamageReduction", 10.0, true)
+        "survival_undying" => ("undying", 1.0, false)
+        "survival_bulwark" => ("bulwark", 1.0, false)
+        _ => fail .BadRow
+    }
+    let bonus: realm.json.Json = .Object([("stat", .Text(stat.clone())), ("value", .Number(value))])
+    if percent { append(mut bonus, "isPercent", .Flag(true)) }
+    append(mut bonus, "description", .Text(description.clone()))
+    bonus
+}
+
+fn tree(index: u32) -> str {
+    match index {
+        0 => "melee"
+        1 => "ranged"
+        2 => "magic"
+        _ => "survival"
+    }
+}
+
+fn parents(node: realm.talents.data.Node) -> Vec<str> {
+    let result: Vec<str> = []
+    for index in [node.first, node.second] {
+        if realm.talents.data.node(index) is .Some(parent) { result.push(parent.id.clone()) }
+    }
+    result
+}
+
+fn trees() -> realm.json.Json fails { realm.works.Fault } {
+    let result: realm.json.Json = .Object([])
+    for group in 0u32..4 {
+        let nodes: Vec<realm.json.Json> = []
+        for index in 0..realm.talents.data.COUNT {
+            let node = realm.talents.data.node(index) ?? fail .BadRow
+            if node.tree != group { continue }
+            let value: realm.json.Json = .Object([
+                ("id", .Text(node.id.clone())), ("tree", .Text(tree(group))), ("tier", .Number(node.tier.to_f64())),
+                ("name", .Text(node.name.clone())), ("description", .Text(node.description.clone())),
+                ("pointCost", .Number(node.cost.to_f64())),
+            ])
+            if node.gate > 0 {
+                append(
+                    mut value, "skillLevelGate",
+                    .Object([("skill", .Text(tree(group))), ("level", .Number(node.gate.to_f64()))]),
+                )
+            }
+            append(mut value, "prerequisites", .List(realm.json.Json.list_of_text(parents(node))))
+            if !node.action.is_empty() { append(mut value, "unlocksAction", .Text(node.action.clone())) }
+            if !node.passive.is_empty() { append(mut value, "passiveBonus", passive(node.id, node.passive)?) }
+            nodes.push(move value)
+        }
+        append(mut result, tree(group), .List(move nodes))
+    }
+    result
+}

@@ -1,0 +1,114 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.events.world_events
+
+const COLUMNS: str = "id,type,zone_id,title,description,effect_type,effect_value,target_mob_id,target_family,target_resource,(extract(epoch from started_at)*1000)::bigint AS rattle_started_at,(extract(epoch from expires_at)*1000)::bigint AS rattle_expires_at,status,created_by"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "world_events", projection: COLUMNS.clone(), unique: [],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "type", cast: "text", key: 0, fill: .Required, definition: "character varying(16) NOT NULL -",
+        },
+        realm.rows.common.Column { name: "zone_id", cast: "text", key: 0, fill: .Required, definition: "text NULL -" },
+        realm.rows.common.Column {
+            name: "title", cast: "text", key: 0, fill: .Required, definition: "character varying(128) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "description", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "effect_type", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "effect_value", cast: "double precision", key: 0, fill: .Required,
+            definition: "double precision NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "target_mob_id", cast: "text", key: 0, fill: .Required, definition: "text NULL -",
+        },
+        realm.rows.common.Column {
+            name: "target_family", cast: "text", key: 0, fill: .Required, definition: "text NULL -",
+        },
+        realm.rows.common.Column {
+            name: "target_resource", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(64) NULL -",
+        },
+        realm.rows.common.Column {
+            name: "started_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+        realm.rows.common.Column {
+            name: "expires_at", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NULL -",
+        },
+        realm.rows.common.Column {
+            name: "status", cast: "text", key: 0, fill: .Database,
+            definition: "character varying(16) NOT NULL 'active'::character varying",
+        },
+        realm.rows.common.Column {
+            name: "created_by", cast: "text", key: 0, fill: .Database,
+            definition: "character varying(32) NOT NULL 'system'::character varying",
+        },
+    ],
+}
+
+@derive(Default)
+struct WorldEvent {
+    id: str,
+    kind: str,
+    zone_id: Option<str>,
+    title: str,
+    description: str,
+    effect_type: str,
+    effect_value: f64,
+    target_mob_id: Option<str>,
+    target_family: Option<str>,
+    target_resource: Option<str>,
+    started_at: i64,
+    expires_at: Option<i64>,
+    status: str,
+    created_by: str,
+}
+
+impl realm.rows.common.Record for WorldEvent {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> WorldEvent fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        WorldEvent {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            kind: realm.rows.common.text(row, 1)? ?? fail .BadRow, zone_id: realm.rows.common.text(row, 2)?,
+            title: realm.rows.common.text(row, 3)? ?? fail .BadRow,
+            description: realm.rows.common.text(row, 4)? ?? fail .BadRow,
+            effect_type: realm.rows.common.text(row, 5)? ?? fail .BadRow,
+            effect_value: realm.rows.common.real(row, 6)? ?? fail .BadRow,
+            target_mob_id: realm.rows.common.text(row, 7)?, target_family: realm.rows.common.text(row, 8)?,
+            target_resource: realm.rows.common.text(row, 9)?,
+            started_at: realm.rows.common.ms(row, 10)? ?? fail .BadRow, expires_at: realm.rows.common.ms(row, 11)?,
+            status: realm.rows.common.text(row, 12)? ?? fail .BadRow,
+            created_by: realm.rows.common.text(row, 13)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: WorldEvent) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.kind.clone()))
+        values.push(me.zone_id.clone())
+        values.push(.Some(me.title.clone()))
+        values.push(.Some(me.description.clone()))
+        values.push(.Some(me.effect_type.clone()))
+        values.push(.Some(realm.sql.real(me.effect_value)))
+        values.push(me.target_mob_id.clone())
+        values.push(me.target_family.clone())
+        values.push(me.target_resource.clone())
+        values.push(.Some("${me.started_at}"))
+        values.push(match me.expires_at {
+            .Some(x) => .Some("$x")
+            .None => .None
+        })
+        values.push(.Some(me.status.clone()))
+        values.push(.Some(me.created_by.clone()))
+        values
+    }
+}

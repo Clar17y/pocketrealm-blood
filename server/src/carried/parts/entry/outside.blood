@@ -1,0 +1,50 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.entry.outside
+
+fn handles(path: str) -> bool {
+    path is "/api/v1/notifications/status" | "/api/v1/notifications/subscribe" | "/api/v1/notifications/unsubscribe" | "/api/v1/premium/purchases" | "/api/v1/premium/checkout" | "/api/v1/premium/confirm" | "/api/v1/admin/premium/purchases/:playerId"
+}
+
+const SUBSCRIBE: str = "INSERT INTO push_subscriptions (id, player_id, endpoint, p256dh, auth) VALUES (gen_random_uuid()::text, $1, $2, $3, $4) ON CONFLICT (player_id, endpoint) DO UPDATE SET p256dh = EXCLUDED.p256dh, auth = EXCLUDED.auth"
+const PURCHASES: str = "SELECT json_build_object('id', id, 'playerId', player_id, 'provider', provider, 'providerSessionId', provider_session_id, 'providerPaymentIntentId', provider_payment_intent_id, 'productType', product_type, 'status', status, 'amount', amount, 'currency', currency, 'championDaysGranted', champion_days_granted, 'grantedFrom', to_char(granted_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), 'grantedUntil', to_char(granted_until, 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), 'metadata', metadata, 'createdAt', to_char(created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'))::text FROM premium_purchases WHERE player_id = $1 ORDER BY created_at DESC"
+
+fn realm.parts.entry.Request.outside(
+    me: realm.parts.entry.Request, mut tx: realm.works.Tx,
+) -> realm.works.Done needs { realm.push.Push, realm.sql.Database } fails { realm.works.Fault } {
+    let player = me.player()?
+    let body: realm.json.Json = match (me.input.clone(), me.path.clone()) {
+        (.Subscribe { endpoint, p256dh, auth }, _) => {
+            let _ = tx.ask(SUBSCRIBE, [.Some(player.clone()), .Some(endpoint.clone()), .Some(p256dh.clone()), .Some(auth.clone())])?
+            .Object([("success", .Flag(true))])
+        }
+        (.Unsubscribe { endpoint }, _) => {
+            let _ = tx.ask(
+                "DELETE FROM push_subscriptions WHERE player_id = $1 AND endpoint = $2",
+                [.Some(player.clone()), .Some(endpoint.clone())],
+            )?
+            .Object([("success", .Flag(true))])
+        }
+        (.Empty, "/api/v1/notifications/status") => {
+            let rows = tx.ask("SELECT id FROM push_subscriptions WHERE player_id = $1 LIMIT 1", [.Some(player.clone())])?
+            .Object([("subscribed", .Flag(!rows.is_empty())), ("vapidPublicKey", match realm.push.public_key() {
+                .Some(x) => .Text(x.clone())
+                .None => .Null
+            })])
+        }
+        (.Empty, "/api/v1/premium/purchases") | (.Id { .. }, "/api/v1/admin/premium/purchases/:playerId") => {
+            let target: str = if me.input is .Id { id } { id.clone() } else { player.clone() }
+            let rows = tx.ask(PURCHASES, [.Some(target.clone())])?
+            .Object([
+                ("purchases", .List(realm.rows.common.map_rows(rows, { row => try { realm.parts.entry.views.value(row, 0)? } })?)),
+            ])
+        }
+        (.Empty, "/api/v1/premium/checkout") | (.Confirm { .. }, _) => {
+            if me.input is .Empty && (tx.ask("SELECT id FROM players WHERE id = $1", [.Some(player.clone())])?).is_empty() {
+                return me.error(realm.api.refusal(404, "NOT_FOUND", "Player not found"))
+            }
+            return me.error(realm.api.refusal(503, "STRIPE_NOT_CONFIGURED", "Stripe is not configured"))
+        }
+        _ => fail .BadRow
+    }
+    realm.parts.json(200, body)
+}

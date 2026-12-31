@@ -1,0 +1,178 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.world.gathering
+
+struct Query { zone: Option<str>, resource: Option<str>, skill: Option<str>, page: u64, size: u64 }
+
+struct Node {
+    id: str,
+    template: str,
+    zone: str,
+    name: str,
+    kind: str,
+    skill: str,
+    level: i32,
+    base: i32,
+    max: i32,
+    remaining: i32,
+    decayed: i32,
+    at: i64,
+}
+
+const NODES: str = "SELECT p.id,n.id,z.id,z.name,n.resource_type,n.skill_required,n.level_required,n.base_yield,n.max_capacity,\n    p.remaining_capacity,p.decayed_capacity,(extract(epoch FROM p.discovered_at)*1000)::bigint\n    FROM player_resource_nodes p JOIN resource_nodes n ON n.id=p.resource_node_id JOIN zones z ON z.id=n.zone_id\n    WHERE p.player_id=$1::text AND ($2::text IS NULL OR p.id=$2) AND ($3::text IS NULL OR z.id=$3)\n      AND ($4::text IS NULL OR n.resource_type=$4 OR n.resource_type LIKE '%_' || $4)\n      AND ($5::text IS NULL OR n.skill_required=$5) ORDER BY p.discovered_at DESC,p.ctid"
+
+fn size(left: i32, max: i32) -> str {
+    if max == 0 { return "Huge" }
+    let ratio = left.to_f64() / max.to_f64()
+    if ratio <= 0.25 {
+        "Tiny"
+    } else if ratio <= 0.5 {
+        "Small"
+    } else if ratio <= 0.75 {
+        "Medium"
+    } else if ratio <= 0.9 {
+        "Large"
+    } else {
+        "Huge"
+    }
+}
+
+fn category(name: str) -> str {
+    let lower = realm.carry.lower(realm.carry.trim(name))
+    let found: Option<str> = for part in realm.carry.rsplit(lower, "_") { if !part.is_empty() { break .Some(part.clone()) } } else { .None }
+    found.clone() ?? lower.clone()
+}
+
+fn scroll(value: f64) -> realm.json.Json {
+    .Object([
+        ("title", .Text("Gathering Yield Scroll")), ("effectType", .Text("yield_up")),
+        ("effectValue", .Number(value)), ("isGlobal", .Flag(false)),
+    ])
+}
+
+fn Node.read(r: realm.sql.Row) -> Node fails { realm.works.Fault } {
+    Node {
+        id: realm.parts.world.string(r, 0)?, template: realm.parts.world.string(r, 1)?,
+        zone: realm.parts.world.string(r, 2)?, name: realm.parts.world.string(r, 3)?,
+        kind: realm.parts.world.string(r, 4)?, skill: realm.parts.world.string(r, 5)?,
+        level: realm.parts.world.integer(r, 6)?, base: realm.parts.world.integer(r, 7)?,
+        max: realm.parts.world.integer(r, 8)?, remaining: realm.parts.world.integer(r, 9)?,
+        decayed: realm.parts.world.integer(r, 10)?, at: realm.rows.common.ms(r, 11)? ?? fail .BadRow,
+    }
+}
+
+fn Node.capacity(me: Node, now: u64) -> (i32, i32) {
+    let elapsed: u64 = if me.at < 0 {
+        now.saturating_add(me.at.unsigned_abs())
+    } else {
+        now.saturating_sub(me.at.to_u64())
+    }
+    let target = (elapsed.to_f64() / 3_600_000.0 * 0.65).floor().to_i32()
+    let lost = std.num.max(target.saturating_sub(me.decayed), 0)
+    (std.num.max(me.remaining.saturating_sub(lost), 0), target)
+}
+
+fn Node.save(
+    me: Node, mut tx: realm.works.Tx, player: str, left: i32, target: i32,
+) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let result: realm.sql.Rows = if left <= 0 {
+        tx.ask(
+            "DELETE FROM player_resource_nodes WHERE player_id=$1::text AND id=$2::text\n                AND remaining_capacity=$3::integer AND decayed_capacity=$4::integer",
+            [.Some(player.clone()), .Some(me.id.clone()), .Some("${me.remaining}"), .Some("${me.decayed}")],
+        )?
+    } else {
+        tx.ask(
+            "UPDATE player_resource_nodes SET remaining_capacity=$5::integer,decayed_capacity=$6::integer\n                WHERE player_id=$1::text AND id=$2::text AND remaining_capacity=$3::integer AND decayed_capacity=$4::integer",
+            [
+                .Some(player.clone()), .Some(me.id.clone()), .Some("${me.remaining}"), .Some("${me.decayed}"),
+                .Some("$left"), .Some("$target"),
+            ],
+        )?
+    }
+    if result.rows_affected() != .Some(1) { fail .Replan }
+}
+
+fn Node.r#view(
+    move me: Node, move badges: Vec<realm.json.Json>,
+) -> realm.json.Json fails { realm.works.Fault } {
+    let at = realm.online.turns.iso(realm.carry.i64_to_u64(me.at) ?? fail .BadRow)
+    .Object([
+        ("id", .Text(move me.id)), ("templateId", .Text(move me.template)), ("zoneId", .Text(move me.zone)),
+        ("zoneName", .Text(move me.name)), ("resourceType", .Text(me.kind.clone())),
+        ("resourceTypeCategory", .Text(category(me.kind))), ("skillRequired", .Text(move me.skill)),
+        ("levelRequired", .Number(me.level.to_f64())), ("baseYield", .Number(me.base.to_f64())),
+        ("remainingCapacity", .Number(me.remaining.to_f64())), ("maxCapacity", .Number(me.max.to_f64())),
+        ("sizeName", .Text(size(me.remaining, me.max))), ("discoveredAt", .Text(move at)),
+        ("weathered", .Flag(me.decayed > 0)), ("eventModifiers", .List(move badges)),
+    ])
+}
+
+fn realm.parts.world.World.node(
+    me: realm.parts.world.World, mut tx: realm.works.Tx, id: str,
+) -> Option<Node> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let none: Option<str> = .None
+    match (tx.ask(NODES, [.Some(me.player.clone()), .Some(id.clone()), none.clone(), none.clone(), none.clone()])?).get(0) {
+        .Some(x) => .Some(Node.read(x)?)
+        .None => .None
+    }
+}
+
+fn realm.parts.world.World.nodes(
+    me: realm.parts.world.World, mut tx: realm.works.Tx, query: Query,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let results = tx.ask(
+        NODES,
+        [.Some(me.player.clone()), .None, query.zone.clone(), query.resource.clone(), query.skill.clone()],
+    )?
+    let visible: Vec<Node> = []
+    let zones: realm.carry.TreeSet<(str, str)> = realm.carry.TreeSet.new()
+    let kinds: realm.carry.TreeSet<str> = realm.carry.TreeSet.new()
+    for row in results.list {
+        let node = Node.read(row)?
+        let (left, target) = node.capacity(tx.now)
+        if target > node.decayed {
+            node.save(mut tx, me.player, left, target)?
+            node.remaining = left
+            node.decayed = target
+        }
+        if node.remaining <= 0 { continue }
+        let _ = zones.insert((node.name.clone(), node.zone.clone()))
+        let _ = kinds.insert(category(node.kind))
+        visible.push(move node)
+    }
+    let total = visible.len()
+    let page_size = std.num.max(query.size, 1)
+    let pages = std.num.max(realm.carry.div_ceil_u64(total, page_size), 1)
+    let page = std.num.min(query.page, pages)
+    let offset = page.saturating_sub(1).saturating_mul(page_size)
+    let nodes: Vec<realm.json.Json> = []
+    let by_zone: realm.carry.TreeMap<str, Vec<realm.shared.events.Event>> = realm.carry.TreeMap.new()
+    let world: Vec<realm.shared.events.Event> = if total > 0 {
+        realm.shared.events.active(mut tx, .None)?
+    } else { [] }
+    let buff: f64 = match realm.shared.growth.buff(mut tx, me.player, "gathering_yield")? {
+        .Some(b) => b.bonus
+        .None => 0.0
+    }
+    for i in 0..std.num.min(visible.len().saturating_sub(offset), page_size) {
+        let node = visible[i + offset].clone()
+        if !by_zone.has(node.zone) {
+            let _ = by_zone.insert(node.zone.clone(), realm.shared.events.active(mut tx, .Some(node.zone.clone()))?)
+        }
+        let local = by_zone.get(node.zone) ?? fail .BadRow
+        let badges = (realm.shared.events.effects(local[..], world, .None, .Some(node.kind.clone()))?).badges.clone()
+        if buff > 0.0 { badges.push(scroll(buff)) }
+        nodes.push(node.r#view(move badges)?)
+    }
+    let zones2: Vec<realm.json.Json> = []
+    for (name, id) in zones.items {
+        zones2.push(.Object([("id", .Text(id.clone())), ("name", .Text(name.clone()))]))
+    }
+    let pagination: realm.json.Json = .Object([
+        ("page", .Number(page.to_f64())), ("pageSize", .Number(page_size.to_f64())),
+        ("total", .Number(total.to_f64())), ("totalPages", .Number(pages.to_f64())),
+        ("hasNext", .Flag(query.page < pages)), ("hasPrevious", .Flag(query.page > 1)),
+    ])
+    let out = realm.carry.list(kinds.items)
+    let filters: realm.json.Json = .Object([("zones", .List(move zones2)), ("resourceTypes", .List(realm.json.Json.list_of_text(out)))])
+    realm.parts.json(200, .Object([("nodes", .List(move nodes)), ("pagination", pagination), ("filters", filters)]))
+}

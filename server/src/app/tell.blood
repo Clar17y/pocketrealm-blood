@@ -1,0 +1,208 @@
+/// What becomes of the answer of an action. This runs once for each action, on the worker, after the transaction.
+namespace realm.app.tell
+
+enum Tell {
+    /// A client waits for it. `season` says that the kept rankings may be wrong now.
+    Do { ticket: realm.door.Ticket, trace: realm.app.log.Trace, season: bool, catch_up: Option<u32> },
+    /// A client waits for it, and nothing else follows.
+    Reply { ticket: realm.door.Ticket, trace: realm.app.log.Trace },
+    /// A paid grant. After it the client gets the state of the purchase.
+    Confirm {
+        ticket: realm.door.Ticket, trace: realm.app.log.Trace, since: u64, ready: u64, status: realm.shared.champion.Status,
+    },
+    /// One of the due rounds that a page plays before its own action.
+    Rounds {
+        ticket: realm.door.Ticket, trace: realm.app.log.Trace, since: realm.carry.Instant, scan: realm.parts.rounds.clock.CatchUp,
+        act: realm.acts.Act,
+    },
+    /// A guard has asked the database. The request goes on from there.
+    Lookup { ticket: realm.door.Ticket, admission: realm.app.entry.Admission },
+    /// Nobody waits for any of these. Only the live messages of a `Job` still go out.
+    Job(realm.app.log.Trace),
+    Later(realm.app.log.Trace),
+    Visit { trace: realm.app.log.Trace, player: str, now: u64 },
+    Sweep { trace: realm.app.log.Trace, job: realm.app.schedule.Cleanup },
+    Batch { batch: realm.app.schedule.Batch, trace: realm.app.log.Trace },
+    /// The clock's own look for due rounds, and one of the rounds that it has found.
+    Scan { bosses: bool, seed: u32 },
+    Played { bosses: bool, id: str },
+    Chat(realm.app.log.Trace),
+    Pin { trace: realm.app.log.Trace, socket: str, actor: realm.jwt.Claims, event: str, value: realm.json.Json },
+    /// Where a player is, for the rooms of a connection.
+    Member { socket: str, serial: u64 },
+    /// Who of these is still in a zone or a guild.
+    Members { room: str, players: Vec<str> },
+}
+
+/// Whether somebody misses it if the server ends without it. The clock does its own jobs again, and by then no page is open
+/// that could want to know who is where.
+fn Tell.is_missed(me: Tell) -> bool {
+    !(me is .Job(_) | .Sweep { .. } | .Batch { .. } | .Scan { .. } | .Played { .. } | .Member { .. } | .Members { .. })
+}
+
+/// The board has no place, so nobody hears of anything. A page that waits for its rounds gives back what it holds.
+fn Tell.over(me: Tell)
+    needs { realm.parts.awards.leaderboard.Seats, realm.parts.battle.rooms.Pending, realm.parts.rounds.orders.Book } {
+    if me is .Rounds { act, .. } { act.over() }
+}
+
+/// The action comes along, because some of them carry a result that is no answer.
+fn told(move tell: Tell, move act: realm.acts.Act, move result: Result<realm.works.Done, realm.works.Failure>)
+    needs { realm.board.Board, realm.memory.Memory, realm.app.inbox.Inbox, realm.door.Bell, realm.link.Redis, realm.push.Push,
+        realm.app.schedule.Notes, realm.app.entry.Visits, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    match move tell {
+        .Do { ticket, trace, season, catch_up } => {
+            // Also after a failure, because a merge commits in portions.
+            if season { realm.parts.awards.kept.forget() }
+            match move result {
+                .Ok(done) => {
+                    realm.app.messages.revoke(mut done)
+                    let next: Option<u32> = if done.status == 200 { catch_up } else { .None }
+                    reply(ticket, .Ok(move done), trace)
+                    if next is .Some(seed) {
+                        realm.app.schedule.submit(realm.app.log.Trace.background(trace.id, "events"), realm.parts.rounds.spawn_job(seed))
+                    }
+                }
+                .Err(failure) => reply(ticket, .Err(move failure), trace)
+            }
+        }
+        .Reply { ticket, trace } => reply(ticket, move result, trace)
+        .Confirm { ticket, trace, since, ready, status } => {
+            if !(result is .Ok(done) && done.status == 200) {
+                reply(ticket, move result, trace)
+                return
+            }
+            // Both steps share the wait from Stripe's answer and the original request deadline.
+            if !realm.board.put_after(since, ready, .Status(move status), .Reply { ticket, trace: trace.clone() }) {
+                reply(ticket, .Err(realm.app.full()), trace)
+            }
+        }
+        .Rounds { ticket, trace, since, scan, act: page } => {
+            match move result {
+                .Ok(done) => realm.app.messages.send(move done.live)
+                .Err(failure) => realm.app.log.Trace.background(trace.id, "rounds").failed(failure)
+            }
+            match move act {
+                .Scan(found) => scan.found(move found)
+                _ => ()
+            }
+            realm.app.inbox.Inbox.follow(realm.app.inbox.Following {
+                ticket, since, trace: move trace, dispatch: .Rounds(move scan, move page),
+            })
+            realm.door.Bell.ring()
+        }
+        .Lookup { ticket, admission } => {
+            let status: Result<u16, realm.works.Failure> = match move result {
+                .Ok(done) => .Ok(done.status)
+                .Err(failure) => .Err(move failure)
+            }
+            realm.app.inbox.Inbox.resume(realm.app.inbox.Resumed { ticket, admission: move admission, result: move status })
+            realm.door.Bell.ring()
+        }
+        .Job(trace) => match move result {
+            .Ok(done) => {
+                trace.answered(done.status, done.body, .None)
+                realm.app.messages.send(move done.live)
+            }
+            .Err(failure) => trace.failed(failure)
+        }
+        .Later(trace) => match result {
+            .Ok(done) => trace.answered(done.status, done.body, .None)
+            .Err(failure) => trace.failed(failure)
+        }
+        .Visit { trace, player, now } => {
+            if result is .Err(failure) { trace.failed(failure) }
+            if !(result is .Ok(done) && done.status == 204) { realm.app.entry.Visits.forget(player, now) }
+        }
+        .Sweep { trace, job } => realm.app.schedule.swept(job, trace, result)
+        .Batch { batch, trace } => batch.finished(trace, move result)
+        .Scan { bosses, seed } => {
+            let well = result.is_ok()
+            let found: Option<realm.carry.TreeSet<str>> = match move act {
+                .Scan(scan) => if well { .Some(move scan.ids) } else { .None }
+                _ => .None
+            }
+            realm.parts.rounds.clock.scanned(bosses, found, seed, { id, move round =>
+                if !realm.board.put(move round, .Played { bosses, id: id.clone() }) { realm.parts.rounds.clock.played(bosses, id, 503) }
+            })
+        }
+        .Played { bosses, id } => {
+            let status: u16 = match move result {
+                .Ok(done) => {
+                    realm.app.messages.send(move done.live)
+                    done.status
+                }
+                .Err(_) => 500
+            }
+            realm.parts.rounds.clock.played(bosses, id, status)
+        }
+        .Chat(trace) => {
+            match move result {
+                .Ok(done) => {
+                    trace.answered(done.status, done.body, .None)
+                    realm.app.messages.send(move done.live)
+                }
+                .Err(failure) => trace.failed(failure)
+            }
+            posted()
+        }
+        .Pin { trace, socket, actor, event, value } => {
+            if result is .Err(failure) { trace.failed(failure) }
+            let admin = result is .Ok(done) && done.status == 200
+            match move realm.app.chat.pinned(move socket, actor, event, value, admin) {
+                .Some(live) => realm.app.messages.send([move live])
+                .None => ()
+            }
+            posted()
+        }
+        .Member { socket, serial } => {
+            let member: Option<realm.online.live.Membership> = match move realm.app.messages.body("membership", move result) {
+                .Some(place) => .Some(realm.online.live.Membership {
+                    zone: realm.app.messages.field(place, "zone"), guild: realm.app.messages.field(place, "guild"),
+                })
+                .None => .None
+            }
+            realm.app.inbox.Inbox.answer(.Give(.Membership(move socket, serial, move member)))
+            realm.door.Bell.ring()
+        }
+        .Members { room, players } => {
+            let members: Option<realm.carry.TreeMap<str, bool>> = match move realm.app.messages.body("delivery", move result) {
+                .Some(answer) => realm.app.messages.members(move players, move answer)
+                .None => .None
+            }
+            realm.app.inbox.Inbox.answer(.Members(move room, move members))
+            realm.door.Bell.ring()
+        }
+    }
+}
+
+// The main loop collects this before it looks at the saved messages, so there is no gap before the room owns them.
+fn posted() needs { realm.app.inbox.Inbox, realm.door.Bell } {
+    realm.app.inbox.Inbox.answer(.Posted)
+    realm.door.Bell.ring()
+}
+
+/// First the client gets its answer, then the live messages go out.
+fn reply(ticket: realm.door.Ticket, move result: Result<realm.works.Done, realm.works.Failure>, trace: realm.app.log.Trace)
+    needs { realm.memory.Memory, realm.app.inbox.Inbox, realm.door.Bell, realm.push.Push, std.sys.Clock, std.sys.Stdio } {
+    match move result {
+        .Ok(done) => {
+            trace.answered(done.status, done.body, .None)
+            let live = std.mem.take(mut done.live)
+            realm.door.Bell.answer(ticket, realm.app.answer(move done, trace.id.clone(), .None))
+            realm.app.messages.send(move live)
+        }
+        .Err(failure) => {
+            let answer = match failure.why {
+                .Busy => realm.app.busy(trace.id.clone())
+                .Unknown => {
+                    let why = realm.api.refusal(500, "RESULT_UNKNOWN", "The result is unknown")
+                    realm.app.answer(realm.parts.refused(why, trace.id), trace.id.clone(), .None)
+                }
+                .Broken => realm.app.answer(realm.parts.refused(realm.app.entry.internal(), trace.id), trace.id.clone(), .None)
+            }
+            trace.answered(answer.status, answer.body, .Some(move failure))
+            realm.door.Bell.answer(ticket, move answer)
+        }
+    }
+}

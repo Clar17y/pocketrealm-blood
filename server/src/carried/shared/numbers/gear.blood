@@ -1,0 +1,28 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.numbers.gear
+
+/// Shields have a weight too, but ask for nothing.
+const PLACES: [str; 6] = ["head", "chest", "gloves", "belt", "legs", "boots"]
+
+/// The attribute and how many points of it a player needs to put this piece on. None instead of 0 points.
+fn realm.shared.numbers.table.Numbers.asks(
+    me: realm.shared.numbers.table.Numbers, piece: realm.rows.items.item_templates.ItemTemplate,
+) -> Option<(str, u32)> {
+    let weapon = piece.item_type == "weapon"
+    let kind: str = if weapon {
+        piece.required_skill.clone()?
+    } else if realm.carry.contains(PLACES, piece.slot.clone()?) {
+        piece.weight_class.clone()?
+    } else {
+        return .None
+    }
+    let attribute: str = match (weapon, kind.clone()) {
+        (true, "melee") | (false, "heavy") => "strength"
+        (true, "ranged") | (false, "medium") => "dexterity"
+        (true, "magic") | (false, "light") => "intelligence"
+        _ => return .None
+    }
+    let level = realm.carry.i32_to_u32(piece.required_level) ?? 0
+    let points = realm.shared.numbers.points(level, if weapon { me.weapon } else { me.armor })
+    if points > 0 { .Some((attribute.clone(), points)) } else { .None }
+}

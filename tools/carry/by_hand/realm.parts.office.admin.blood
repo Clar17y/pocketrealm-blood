@@ -1,0 +1,75 @@
+namespace realm.parts.office.admin
+
+// In place of Rattle's LATENCY_SAMPLES, BALANCES.
+
+/// How long the requests of this minute took.
+shareable service Samples {
+    fn add(action: str, method: str, route: str, status: u16, ms: f64);
+    fn take() -> realm.carry.TreeMap<(str, str, str), SampleBucket>;
+}
+
+layer Samples.Live: Samples {
+    let minute: std.sync.Shared<std.sync.Mutex<realm.carry.TreeMap<(str, str, str), SampleBucket>>> =
+        std.sync.Shared.new_mutex(realm.carry.TreeMap.new())
+
+    fn add(action: str, method: str, route: str, status: u16, ms: f64) {
+        minute.with_mutex({ mut all =>
+            let at = all.slot((action.clone(), method.clone(), route.clone()), SampleBucket.default())
+            all.vals[at].add(status, ms)
+        })
+    }
+    fn take() -> realm.carry.TreeMap<(str, str, str), SampleBucket> {
+        minute.with_mutex({ mut all => std.mem.replace(mut all, realm.carry.TreeMap.new()) })
+    }
+}
+
+fn SampleBucket.add(mut me: SampleBucket, status: u16, ms: f64) {
+    me.durations_ms.push(ms)
+    if status >= 500 {
+        me.server_err = me.server_err.saturating_add(1)
+    } else if status >= 400 {
+        me.client_err = me.client_err.saturating_add(1)
+    } else {
+        me.success = me.success.saturating_add(1)
+    }
+}
+
+/// Record one timed HTTP request into the current minute's in-memory latency bucket.
+fn record_latency(method: str, route: str, status: u16, elapsed: realm.carry.Span) needs { Samples } {
+    let route = match route {
+        "/api/v1/inventory/loot/:sessionId" => "/api/v1/inventory/loot/:id"
+        "/api/v1/pvp/history/:matchId" => "/api/v1/pvp/history/:id"
+        other => other
+    }
+    let .Some(action) = realm.parts.office.pure.classify_latency_action(method, route) else { return }
+    Samples.add(action, method, route, status, (elapsed.ns.to_f64() / 1_000_000.0).min(std.i32.MAX.to_f64()))
+}
+
+/// Build an action that flushes accumulated request latency samples to `api_latency_snapshots`.
+fn flush_latency(now: u64, sessions: u64, players: u64, memory_mb: f64) -> Option<realm.acts.Act> needs { Samples } {
+    let buckets = Samples.take()
+    if buckets.keys.is_empty() { return .None }
+    .Some(.FlushLatency(FlushLatency { now, sessions, players, memory_mb, buckets: move buckets }))
+}
+
+/// One response per validated period.
+shareable service Balances {
+    fn find(period: str) -> Option<(u64, realm.works.Done)>;
+    fn put(period: str, now: u64, answer: realm.works.Done);
+}
+
+layer Balances.Live: Balances {
+    let kept: std.sync.Shared<std.sync.Mutex<std.Map<str, (u64, realm.works.Done)>>> = std.sync.Shared.new_mutex(std.Map.new())
+
+    fn find(period: str) -> Option<(u64, realm.works.Done)> { kept.with_mutex({ mut all => all.get_cloned_str(period) }) }
+    fn put(period: str, now: u64, answer: realm.works.Done) {
+        kept.with_mutex({ mut all => all.insert(period.clone(), (now, answer.clone())) })
+    }
+}
+
+fn kept_balance(period: str, now: u64) -> Option<realm.works.Done> needs { Balances } {
+    let (at, answer) = Balances.find(period)?
+    if now >= at && now - at < 600_000 { .Some(move answer) } else { .None }
+}
+
+fn keep_balance(period: str, now: u64, answer: realm.works.Done) needs { Balances } { Balances.put(period, now, answer) }

@@ -1,0 +1,223 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.foes.journal
+
+fn actor(enemy: bool) -> str { if enemy { "combatantB" } else { "combatantA" } }
+
+fn mob_id(name: str) -> str {
+    match name {
+        "Normal Attack" => "normal_attack"
+        "Defend" => "defend"
+        _ => {
+            let id = "mob_spell_"
+            for c in name.chars() {
+                id.push_char(if realm.carry.char_is_ascii_alphanumeric(c) { realm.carry.char_to_ascii_lowercase(c) } else { std.text.Char('_') })
+            }
+            id
+        }
+    }
+}
+
+fn interaction(s: realm.shared.hand.tactics.Step, action: realm.rotations.data.Action) -> str {
+    let parts: Vec<str> = []
+    let spell = !(s.mob_action is "Normal Attack" | "Defend")
+    if s.action == 4 && !spell && s.mob_attack || s.action == 5 && spell { parts.push("B blocked") }
+    if s.mob_channel && action.category == "offensive" { parts.push("A channeling bonus") }
+    if action.channeling && s.mob_attack { parts.push("B channeling bonus") }
+    if s.action == 3 { parts.push("A defending") }
+    if s.mob_action == "Defend" { parts.push("B defending") }
+    if parts.is_empty() { "normal" } else { std.text.join(parts, ", ") }
+}
+
+fn check(mut row: realm.json.Json, e: realm.shared.hand.tactics.journal.Event) {
+    let .Some(c) = e.check else { return }
+    realm.shared.foes.put(mut row, "roll", .Number(c.face.to_f64()))
+    realm.shared.foes.put(mut row, "hitChance", .Number(std.f64.from_bits(c.chance)))
+    realm.shared.foes.put(mut row, "hitRollValue", .Number(std.f64.from_bits(c.sample)))
+    realm.shared.foes.put(mut row, "attackerHitScore", .Number(std.num.max(c.accuracy, 1).to_f64()))
+    realm.shared.foes.put(mut row, "defenderAvoidScore", .Number(c.dodge.saturating_add(c.evasion).to_f64()))
+    if e.kind == .Hit {
+        realm.shared.foes.put(mut row, "damage", .Number(e.damage.to_f64()))
+        realm.shared.foes.put(mut row, "rawDamage", .Number(c.raw.to_f64()))
+        realm.shared.foes.put(mut row, "isCritical", .Flag(c.critical))
+        if c.critical {
+            realm.shared.foes.put(mut row, "critMultiplier", .Number(std.f64.from_bits(c.multiplier)))
+        }
+        if e.gain > 0 { realm.shared.foes.put(mut row, "leechHeal", .Number(e.gain.to_f64())) }
+    }
+    realm.shared.foes.put(mut row, "accuracyModifier", .Number(c.accuracy.to_f64()))
+    realm.shared.foes.put(mut row, "targetDodge", .Number(c.dodge.to_f64()))
+    realm.shared.foes.put(mut row, "targetEvasion", .Number(c.evasion.to_f64()))
+    if e.kind == .Hit {
+        realm.shared.foes.put(
+            mut row, if c.magic { "targetMagicDefence" } else { "targetDefence" }, .Number(c.defence.to_f64()),
+        )
+        realm.shared.foes.put(
+            mut row, if c.magic { "magicDefenceReduction" } else { "armorReduction" },
+            .Number(c.reduction.to_f64()),
+        )
+    }
+}
+
+fn effects(mut row: realm.json.Json, s: realm.shared.hand.tactics.Step, enemy: bool) -> Vec<str> {
+    let applied: Vec<realm.json.Json> = []
+    let descriptions: Vec<str> = []
+    for a in s.effects {
+        if a.name.is_empty() || a.caster_enemy != enemy { continue }
+        let modifier = a.modifier.to_f64()
+        if a.stat == "attackPercent" { modifier /= 100.0 }
+        applied.push(.Object([
+            ("stat", .Text(a.stat.clone())), ("modifier", .Number(modifier)),
+            ("duration", .Number(a.duration.to_f64())), ("target", .Text(actor(a.enemy))),
+        ]))
+        if a.stat != "potionSickness" {
+            let sign: str = if modifier > 0.0 { "+" } else { "" }
+            descriptions.push("${a.stat} $sign${realm.carry.number(modifier)} (${a.duration} rds)")
+        }
+    }
+    if !applied.is_empty() { realm.shared.foes.put(mut row, "effectsApplied", .List(move applied)) }
+    descriptions
+}
+
+fn drink(
+    mut row: realm.json.Json, s: realm.shared.hand.tactics.Step, e: realm.shared.hand.tactics.journal.Event,
+    who: str, name: str, move details: Vec<str>,
+) -> str {
+    realm.shared.foes.put(mut row, "spellName", .Text(name.clone()))
+    if s.action == 9 {
+        let removed: Vec<realm.json.Json> = []
+        let labels: Vec<str> = []
+        for effect in s.cleansed {
+            if effect.is_empty() { continue }
+            labels.push("1x $effect")
+            removed.push(.Object([("name", .Text(effect.clone())), ("target", .Text(actor(false))), ("stacksRemoved", .Number(1.0))]))
+        }
+        realm.shared.foes.put(mut row, "effectsCleansed", .List(move removed))
+        let part: str = std.text.join(labels, ", ")
+        return "$who drinks $name! Cleanses $part!"
+    }
+    if s.action >= 10 {
+        let text: str = if details.is_empty() { "buff cap reached" } else { std.text.join(details, ", ") }
+        return "$who drinks $name! $text"
+    }
+    let (kind, label): (str, str) = match s.action {
+        7 => ("stamina", "Stamina")
+        8 => ("mana", "Mana")
+        _ => ("hp", "HP")
+    }
+    realm.shared.foes.put(mut row, "healAmount", .Number(e.gain.to_f64()))
+    realm.shared.foes.put(mut row, "healResourceType", .Text(kind.clone()))
+    "$who drinks a $name! +${e.gain} $label"
+}
+
+fn entry(
+    e: realm.shared.hand.tactics.journal.Event, s: realm.shared.hand.tactics.Step, player: str, mob: str,
+    bottle: Option<realm.shared.foes.Bottle>,
+) -> realm.json.Json fails { realm.works.Fault } {
+    let hp = e.hp[0]
+    let enemy = e.hp[1]
+    let (who, target): (str, str) = if e.enemy { (mob.clone(), player.clone()) } else { (player.clone(), mob.clone()) }
+    let action = realm.rotations.data.action(s.action) ?? fail .BadRow
+    let name: str = if e.enemy { s.mob_action.clone() } else { action.name.clone() }
+    let choice = !(e.kind is .Recovery | .Harm | .Cure)
+    let row: realm.json.Json = .Object([
+        ("round", .Number(e.round.to_f64())), ("combatantAHpAfter", .Number(hp.to_f64())),
+        ("combatantBHpAfter", .Number(enemy.to_f64())),
+        ("combatantAStaminaAfter", .Number(std.f64.from_bits(e.stamina))), ("combatantBStaminaAfter", .Null),
+        ("combatantAManaAfter", .Number(std.f64.from_bits(e.mana))), ("combatantBManaAfter", .Null),
+        ("combatantAAction", .Text(if choice { action.id.clone() } else { "" })),
+        ("combatantBAction", .Text(if choice { mob_id(s.mob_action) } else { "" })),
+    ])
+    let pinned: bool = if e.enemy { s.mob_action == "Defend" } else { s.reason == 5 }
+    if choice {
+        realm.shared.foes.put(mut row, "wasExhausted", .Flag(!e.enemy && s.exhausted))
+        realm.shared.foes.put(mut row, "interactionResult", .Text(interaction(s, action)))
+        if pinned { realm.shared.foes.put(mut row, "forcedActionReason", .Text("pinned")) }
+    }
+    realm.shared.foes.put(mut row, "actor", .Text(actor(e.enemy)))
+    realm.shared.foes.put(mut row, "actorName", .Text(who.clone()))
+    realm.shared.foes.put(
+        mut row, "action",
+        .Text(match e.kind {
+            .Recovery => "regen"
+            .Harm | .Cure | .Spell => "spell"
+            .Stance => "defend"
+            .Potion | .NoPotion | .NoTarget | .Sick => if s.action == 9 { "cleanse" } else { "potion" }
+            _ => "attack"
+        }),
+    )
+    check(mut row, e)
+    let details: Vec<str> = if e.kind is .Hit | .Miss | .Spell | .Potion { effects(mut row, s, e.enemy) } else { [] }
+    let message: str = match e.kind {
+        .Recovery => "Resources regenerate."
+        .Fall => "$target falls defeated!"
+        .Avoided => "$target avoids $who's $name!"
+        .Miss => "$who uses $name but misses $target!"
+        .Hit => {
+            let text = "$who uses $name on $target for ${e.damage} damage!"
+            if e.check is .Some(c) && c.critical { text.push(" CRITICAL HIT!") }
+            if e.gain > 0 { text.push(" Leeches ${e.gain} HP!") }
+            text
+        }
+        .Harm => {
+            realm.shared.foes.put(mut row, "spellName", .Text(e.tick.clone()))
+            realm.shared.foes.put(mut row, "damage", .Number(e.damage.to_f64()))
+            realm.shared.foes.put(mut row, "tickType", .Text("dot_tick"))
+            let kind: str = if e.tick == "Bleed" { "physical" } else { "magic" }
+            "${e.tick} deals ${e.damage} $kind damage to $target"
+        }
+        .Cure => {
+            realm.shared.foes.put(mut row, "spellName", .Text(e.tick.clone()))
+            realm.shared.foes.put(mut row, "healAmount", .Number(e.gain.to_f64()))
+            realm.shared.foes.put(mut row, "tickType", .Text("hot_tick"))
+            "${e.tick} heals $who for ${e.gain} HP"
+        }
+        .Stance if pinned => "$who is pinned and forced to defend!"
+        .Stance => "$who uses $name!"
+        .Spell => {
+            realm.shared.foes.put(mut row, "spellName", .Text(name.clone()))
+            if e.gain > 0 {
+                realm.shared.foes.put(mut row, "healAmount", .Number(e.gain.to_f64()))
+                realm.carry.insert(mut details, 0, "+${e.gain} HP")
+            }
+            let text = "$who uses $name!"
+            if !details.is_empty() {
+                let part: str = std.text.join(details, ", ")
+                text.push(" — $part")
+            }
+            text
+        }
+        .Potion => drink(mut row, s, e, who, (bottle.clone() ?? fail .BadRow).name, move details)
+        .Sick => "$who tries to drink a potion but is still sick!"
+        .NoTarget => "$who tries to cleanse but has no debuffs to remove!"
+        .NoPotion => {
+            let kind: str = match s.action {
+                9 => "cleanse potion"
+                10 | 11 => "buff potion"
+                _ => "potion"
+            }
+            "$who tries to drink a $kind but has none left!"
+        }
+    }
+    realm.shared.foes.put(mut row, "message", .Text(move message))
+    row
+}
+
+/// `drunk` has what each step drinks.
+fn render(
+    battle: realm.shared.hand.tactics.Battle, player: str, mob: str,
+    drunk: [Option<realm.shared.foes.Bottle>],
+) -> Vec<realm.json.Json> fails { realm.works.Fault } {
+    let log: Vec<realm.json.Json> = []
+    for e in battle.events {
+        let index = (e.round.checked_sub(1) ?? fail .BadRow).to_u64()
+        let step = battle.steps.get_view(index) ?? fail .BadRow
+        log.push(entry(
+            e, step, player, mob,
+            match realm.carry.at(drunk, index).cloned() {
+                .Some(x) => x.clone()
+                .None => .None
+            },
+        )?)
+    }
+    realm.shared.fighters.wire.map_log(log)?
+}

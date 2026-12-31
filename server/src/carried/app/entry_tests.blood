@@ -1,0 +1,14 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.app.entry
+
+test "decode segments after matching and group query values" {
+    let (_, params) = realm.carry.sure(realm.api.routes.find(.Get, "/api/v1/boss/a+b%2Fc"))
+    assert address(move params) == .Some(.Object([("id", .Text("a+b/c"))]))
+    let expected: realm.json.Json = .List([.Text("x y"), .Text("x+y"), .Text("")])
+    let fields = query("status=x+y&limit=5&%73tatus=x%2By&status")
+    assert fields.get("status").cloned() == .Some(expected.clone())
+    assert fields.get("limit").cloned() == .Some(.Text("5"))
+    assert decode("%ff", false).is_none() && decode("a%0", true).is_none()
+    assert query("x=%&a+b=%zz+%41&c=%ff") == .Object([("x", .Text("%")), ("a b", .Text("%zz %41")), ("c", .Text("%ff"))])
+    assert query("=2&%5f_proto__=1&d=") == .Object([("d", .Text(""))])
+}

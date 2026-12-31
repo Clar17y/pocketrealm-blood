@@ -1,0 +1,62 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.quests.roulette_rounds
+
+const COLUMNS: str = "id,spin_number,result,(extract(epoch from started_at)*1000)::bigint AS rattle_started_at,(extract(epoch from resolved_at)*1000)::bigint AS rattle_resolved_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "roulette_rounds", projection: COLUMNS.clone(), unique: [],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "spin_number", cast: "integer", key: 0, fill: .Database,
+            definition: "integer NOT NULL nextval('roulette_rounds_spin_number_seq'::regclass)",
+        },
+        realm.rows.common.Column {
+            name: "result", cast: "integer", key: 0, fill: .Required, definition: "integer NULL -",
+        },
+        realm.rows.common.Column {
+            name: "started_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+        realm.rows.common.Column {
+            name: "resolved_at", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NULL -",
+        },
+    ],
+}
+
+@derive(Default)
+struct RouletteRound {
+    id: str,
+    spin_number: i32,
+    result: Option<i32>,
+    started_at: i64,
+    resolved_at: Option<i64>,
+}
+
+impl realm.rows.common.Record for RouletteRound {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> RouletteRound fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        RouletteRound {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            spin_number: realm.rows.common.int(row, 1)? ?? fail .BadRow, result: realm.rows.common.int(row, 2)?,
+            started_at: realm.rows.common.ms(row, 3)? ?? fail .BadRow, resolved_at: realm.rows.common.ms(row, 4)?,
+        }
+    }
+    fn values(me: RouletteRound) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some("${me.spin_number}"))
+        values.push(match me.result {
+            .Some(x) => .Some("$x")
+            .None => .None
+        })
+        values.push(.Some("${me.started_at}"))
+        values.push(match me.resolved_at {
+            .Some(it) => .Some("$it")
+            .None => .None
+        })
+        values
+    }
+}

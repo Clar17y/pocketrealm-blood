@@ -1,0 +1,35 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.artisan
+
+// The server leaves this out, but tests need it.
+
+const MAX_STOCK: u32 = 1_000_000
+
+@derive(Copy, Eq)
+struct Stack {
+    carried: u32,
+    stored: u32,
+    /// Carried units preceding the stash row in creation order, zero without a stash.
+    older: u32,
+}
+
+fn fifo(row: Stack, quantity: u32) -> Stack {
+    if quantity <= row.older {
+        return Stack { carried: row.carried - quantity, stored: row.stored, older: row.older - quantity }
+    }
+    let rest = quantity - row.older
+    if rest < row.stored {
+        return Stack { carried: row.carried - row.older, stored: row.stored - rest, older: 0 }
+    }
+    Stack { carried: row.carried - (quantity - row.stored), stored: 0, older: 0 }
+}
+
+/// Material demand can exceed the limit on the number of crafts.
+fn consume(row: Stack, quantity: u32) -> Stack fails { realm.carry.Why } {
+    if quantity == 0 { fail realm.carry.Why { text: "INVALID_QUANTITY" } }
+    if row.carried > MAX_STOCK || row.stored > MAX_STOCK || row.older > row.carried || row.stored == 0 && row.older != 0 {
+        fail realm.carry.Why { text: "INVALID_STATE" }
+    }
+    if quantity > row.carried + row.stored { fail realm.carry.Why { text: "INSUFFICIENT_ITEMS" } }
+    fifo(row, quantity)
+}

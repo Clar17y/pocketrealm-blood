@@ -1,0 +1,199 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.rounds.shop
+
+const SLOTS: [str; 5] = ["head", "chest", "gloves", "legs", "boots"]
+
+/// Three sets with a piece for each of `SLOTS`.
+struct Set { id: str, names: [str; 5] }
+
+const SETS: [Set; 3] = [
+    Set {
+        id: "vanguard",
+        names: ["Vanguard Helm", "Vanguard Cuirass", "Vanguard Gauntlets", "Vanguard Greaves", "Vanguard Sabatons"],
+    },
+    Set {
+        id: "sharpshooter",
+        names: [
+            "Sharpshooter Hood", "Sharpshooter Vest", "Sharpshooter Bracers", "Sharpshooter Leggings",
+            "Sharpshooter Treads",
+        ],
+    },
+    Set {
+        id: "arcanist",
+        names: ["Arcanist Circlet", "Arcanist Robes", "Arcanist Wraps", "Arcanist Trousers", "Arcanist Slippers"],
+    },
+]
+
+/// The bonuses for two and for four pieces of a set, with the percentages of the table.
+fn promises(set: str, given: [u32; 5]) -> [str; 2] {
+    let health = given[0]
+    let critical = given[1]
+    let double = given[2]
+    let mana = given[3]
+    let splash = given[4]
+    match set {
+        "vanguard" => ["+$health% max HP", "Counter triggers AoE taunt"]
+        "sharpshooter" => ["+$critical% crit chance", "$double% double-hit"]
+        _ => ["+$mana% mana regen", "Heal splash $splash% to lowest HP"]
+    }
+}
+
+struct Piece { set: Set, name: str, slot: str, price: u32 }
+
+fn Piece.id(me: Piece) -> str { "${me.set.id}_${me.slot}" }
+
+fn pieces() -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for set in SETS {
+        for k in 0..std.num.min(set.names.len(), SLOTS.len()) {
+            let name = set.names[k]
+            let slot = SLOTS[k]
+            let i = k.to_u32()
+            out.push(Piece { set: set.clone(), name: name.clone(), slot: slot.clone(), price: realm.raids.price(i) })
+        }
+    }
+    out
+}
+
+/// Does the shop sell an item of this name for this slot?
+fn sold(name: str, slot: str) -> bool { std.slice.any(pieces(), { piece => piece.name == name && piece.slot == slot }) }
+
+struct Template { id: str, wear: i32, stats: realm.json.Json }
+
+/// The item template of each name. One of the player's season comes before the permanent one, then the smallest id counts.
+fn templates(
+    mut tx: realm.works.Tx, season: Option<str>,
+) -> realm.carry.TreeMap<str, Template> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let names: Vec<str> = [piece.name.clone() for piece in pieces()]
+    let found: realm.carry.TreeMap<str, Template> = realm.carry.TreeMap.new()
+    for row in (tx.ask(
+        "SELECT DISTINCT ON (name) name,id,max_durability,base_stats::text FROM item_templates\n        WHERE name=ANY($1::text[]) AND (season_id IS NULL OR season_id=$2::text) ORDER BY name,season_id,id",
+        [.Some(realm.sql.array_of_text(names)), season.clone()],
+    )?).list {
+        let _ = found.insert(realm.rows.common.text(row, 0)? ?? fail .BadRow, Template {
+            id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            wear: realm.rows.common.int(row, 2)? ?? fail .BadRow,
+            stats: match realm.rows.common.text(row, 3)? {
+                .Some(raw) => match realm.json.read(realm.carry.bytes(raw)) {
+                    .Some(x) => x
+                    .None => fail .BadRow
+                }
+                .None => fail .BadRow
+            },
+        })
+    }
+    found
+}
+
+fn visit(
+    mut tx: realm.works.Tx, player: str, buy: Option<str>, request: str,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT p.expedition_tokens, z.zone_type, p.season_id FROM players p LEFT JOIN zones z ON z.id=p.current_zone_id\n        WHERE p.id=$1::text",
+        [.Some(player.clone())],
+    )?
+    let .Some(row) = rows.get(0) else {
+        return {
+            let status: u16 = 404
+            let code = "NOT_FOUND"
+            let message = "Player not found"
+            realm.parts.refused(realm.api.refusal(status, code, message), request)
+        }
+    }
+    let balance = realm.rows.common.int(row, 0)? ?? fail .BadRow
+    let season = realm.rows.common.text(row, 2)?
+    let .Some(id) = buy else {
+        let found = templates(mut tx, season)?
+        let percents = (realm.shared.numbers.table.read(mut tx)?).percents()
+        // Nobody can buy an item without a template.
+        let items: Vec<realm.json.Json> = []
+        for piece in pieces() {
+            if found.remove(piece.name) is .Some(template) {
+                let list = promises(piece.set.id, percents)
+                let two = list[0].clone()
+                let four = list[1].clone()
+                items.push(.Object([
+                    ("id", .Text(piece.id())), ("setId", .Text(piece.set.id.clone())), ("name", .Text(piece.name.clone())),
+                    ("slot", .Text(piece.slot.clone())), ("tokenCost", .Number(piece.price.to_f64())),
+                    ("setBonus2pc", .Text(move two)), ("setBonus4pc", .Text(move four)), ("stats", template.stats),
+                ]))
+            }
+        }
+        return realm.parts.json(200, .Object([("items", .List(move items)), ("tokens", .Number(balance.to_f64()))]))
+    }
+    let hit: Option<Piece> = for piece in move pieces() { if piece.id() == id { break .Some(move piece) } } else { .None }
+    let .Some(piece) = move hit else {
+        return {
+            let status: u16 = 400
+            let code = "INVALID_ITEM"
+            let message = "Invalid shop item"
+            realm.parts.refused(realm.api.refusal(status, code, message), request)
+        }
+    }
+    if balance < piece.price.to_i32() {
+        return {
+            let status: u16 = 400
+            let code = "INSUFFICIENT_TOKENS"
+            let message = "Insufficient expedition tokens"
+            realm.parts.refused(realm.api.refusal(status, code, message), request)
+        }
+    }
+    if realm.rows.common.text(row, 1)? != .Some("town") {
+        return {
+            let status: u16 = 400
+            let code = "NOT_IN_TOWN"
+            let message = "Must be in a town to use the expedition shop"
+            realm.parts.refused(realm.api.refusal(status, code, message), request)
+        }
+    }
+    let bag = realm.shared.bag.state(mut tx, player)?
+    if bag.used_slots >= bag.capacity {
+        return {
+            let status: u16 = 400
+            let code = "INVENTORY_FULL"
+            let message = "Inventory is full"
+            realm.parts.refused(realm.api.refusal(status, code, message), request)
+        }
+    }
+    let all_of: realm.carry.TreeMap<str, Template> = templates(mut tx, season)?
+    let .Some(template) = all_of.remove(piece.name) else {
+        return {
+            let status: u16 = 500
+            let code = "TEMPLATE_NOT_FOUND"
+            let message = "Item template not found — expedition shop items must be seeded"
+            realm.parts.refused(realm.api.refusal(status, code, message), request)
+        }
+    }
+    let durability = template.wear.checked_mul(2) ?? fail .BadRow
+    let changed = tx.ask(
+        "UPDATE players SET expedition_tokens=expedition_tokens-$2::integer\n        WHERE id=$1::text AND expedition_tokens >= $2::integer RETURNING expedition_tokens",
+        [.Some(player.clone()), .Some("${piece.price}")],
+    )?
+    let .Some(after) = changed.get(0) else {
+        return {
+            let status: u16 = 400
+            let code = "INSUFFICIENT_TOKENS"
+            let message = "Insufficient expedition tokens"
+            realm.parts.refused(realm.api.refusal(status, code, message), request)
+        }
+    }
+    let created = realm.rows.common.create(
+        realm.rows.items.items.Item {
+            owner_id: player.clone(), template_id: move template.id, rarity: "epic",
+            current_durability: .Some(durability.to_f64()), max_durability: .Some(durability), is_soulbound: true,
+            ..realm.rows.items.items.Item.default(),
+        },
+        mut tx, ["rarity", "is_soulbound"],
+    )?
+    realm.parts.json(
+        200,
+        .Object([
+            ("item", .Object([
+                ("id", .Text(move created.id)), ("name", .Text(piece.name.clone())),
+                ("slot", .Text(piece.slot.clone())), ("rarity", .Text("epic")), ("isSoulbound", .Flag(true)),
+            ])),
+            ("tokensRemaining", .Number((realm.rows.common.int(after, 0)? ?? fail .BadRow).to_f64())),
+        ]),
+    )
+}

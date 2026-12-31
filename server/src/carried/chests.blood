@@ -1,0 +1,129 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.chests
+
+struct Reward {
+    tier: u32,
+    rolls: u32,
+    factor: f64,
+    base: u32,
+    reported: u32,
+    extra: u32,
+    signature: u32,
+    recipe: f64,
+    advanced: f64,
+    passed: u32,
+    unlocked: u32,
+    grant: u32,
+    picked: u64,
+    trace: u32,
+}
+
+fn fp(n: u32) -> f64 { n.to_f64() }
+
+fn frac(n: u32, d: u32) -> f64 { fp(n) / fp(d) }
+
+fn compute_tier(rooms: u32) -> u32 { std.num.min(rooms.saturating_sub(1), 3) }
+
+fn compute_low(k: u32) -> u32 { if k < 1 { 1 } else if k < 2 { 2 } else if k < 3 { 3 } else { 5 } }
+
+fn compute_high(k: u32) -> u32 { if k < 1 { 2 } else if k < 2 { 4 } else if k < 3 { 6 } else { 9 } }
+
+fn compute_recipe(k: u32) -> f64 {
+    if k < 1 {
+        frac(1, 250)
+    } else if k < 2 {
+        frac(3, 200)
+    } else if k < 3 {
+        frac(1, 25)
+    } else {
+        frac(3, 50)
+    }
+}
+
+fn compute_advanced(k: u32) -> f64 {
+    if k < 1 {
+        frac(1, 100)
+    } else if k < 2 {
+        frac(3, 100)
+    } else if k < 3 {
+        frac(2, 25)
+    } else {
+        frac(3, 25)
+    }
+}
+
+fn compute_material(k: u32, draw: f64) -> u32 {
+    let roll: f64 = fp(0).max(fp(1).min(draw))
+    let lo: u32 = compute_low(k)
+    let hi: u32 = compute_high(k)
+    let width: u32 = hi - lo + 1
+    let offset: f64 = (roll * fp(width)).floor()
+    (offset + fp(lo)).to_u32()
+}
+
+fn compute_hit(chance: f64, draw: f64) -> u32 { if draw < chance { 1 } else { 0 } }
+
+fn compute_auto_factor(rooms: u32, bonus: u32) -> f64 {
+    let part: f64 = if 0 < rooms { frac(bonus, rooms) } else { fp(0) }
+    fp(1) + part * frac(1, 2)
+}
+
+fn compute_promoted(elites: u32, bosses: u32) -> f64 { fp(elites) * frac(1, 5) + fp(bosses) * frac(1, 2) }
+
+fn compute_attempts(rolls: u32, factor: f64) -> u32 {
+    let scaled: f64 = fp(rolls) * factor
+    let ceiled: f64 = scaled.ceil()
+    ceiled.to_u32()
+}
+
+fn compute_adjusted(chance: f64, factor: f64) -> f64 { chance * factor }
+
+fn compute_combined(factor: f64, elites: u32, bosses: u32) -> f64 { factor + compute_promoted(elites, bosses) }
+
+fn compute_signature(enabled: u32, elites: u32, bosses: u32) -> u32 { if 0 < enabled { 1 + (elites + 2 * bosses) } else { 0 } }
+
+fn compute_extra(enabled: u32, reported: u32, base: u32) -> u32 { if 0 < enabled { reported.saturating_sub(base) } else { 0 } }
+
+fn compute_unlocked(passed: u32, count: u32, known: u32) -> u32 { if 0 < passed && known < count { 1 } else { 0 } }
+
+fn compute_grant(unlock: u32, count: u32, chance: f64, draw: f64) -> u32 { if 0 < unlock { 1 } else if draw < chance && 0 < count { 2 } else { 0 } }
+
+fn compute_offset(count: u32, draw: f64) -> u32 { (draw * fp(count)).to_u32() }
+
+fn compute_picked(code: u32, count: u32, known: u32, draw: f64) -> u64 {
+    if code < 1 { 0 } else if code == 1 {
+        let idx: u32 = compute_offset(count - known, draw)
+        1 + known.to_u64() + idx.to_u64()
+    } else {
+        let idx: u32 = compute_offset(count, draw)
+        1 + idx.to_u64()
+    }
+}
+
+fn compute_trace(code: u32) -> u32 { if code < 1 { 124 } else if code == 1 { 123 } else { 1245 } }
+
+fn rewards(
+    rooms: u32, bonus: u32, elites: u32, bosses: u32, signature: u32, eligible: u32, count: u32, known: u32,
+    material_draw: f64, recipe_draw: f64, advanced_draw: f64, choice_draw: f64,
+) -> Reward {
+    let tier = compute_tier(rooms)
+    let rolls = compute_material(tier, material_draw)
+    let factor = compute_auto_factor(rooms, bonus)
+    let base = compute_attempts(rolls, factor)
+    let total_factor = compute_combined(factor, elites, bosses)
+    let reported = compute_attempts(rolls, total_factor)
+    let extra = compute_extra(eligible, reported, base)
+    let sig = compute_signature(signature, elites, bosses)
+    let recipe = compute_adjusted(compute_recipe(tier), factor)
+    let advanced = compute_adjusted(compute_advanced(tier), factor)
+    let passed = compute_hit(recipe, recipe_draw)
+    let unlocked = compute_unlocked(passed, count, known)
+    let grant = compute_grant(unlocked, count, advanced, advanced_draw)
+    let picked = compute_picked(grant, count, known, choice_draw)
+    let trace = compute_trace(grant)
+
+    Reward {
+        tier, rolls, factor, base, reported, extra, signature: sig, recipe, advanced, passed, unlocked, grant,
+        picked, trace,
+    }
+}

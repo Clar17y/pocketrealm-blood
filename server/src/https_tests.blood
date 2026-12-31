@@ -1,0 +1,151 @@
+/// The cases of the Rattle server for answers from outside, and what the addresses of a player may reach.
+namespace realm.https
+
+const HINT: str = "HTTP/1.1 103 Early Hints\r\nLink: ignored\r\n\r\n"
+
+/// The whole answer that these bytes make, however they arrive.
+fn response(text: str, limit: u64) -> Option<Answer> {
+    let bytes = std.bytes.of_str(text)
+    let whole = arriving(bytes, limit, bytes.len() + 1)
+    let pieces = if bytes.len() < 1000 { arriving(bytes, limit, 1) } else { arriving(bytes, limit, 997) }
+    assert whole == pieces
+    whole
+}
+
+fn arriving(bytes: [u8], limit: u64, step: u64) -> Option<Answer> {
+    let reading = Reading.new(limit)
+    let at = 0u64
+    while at < bytes.len() {
+        let end = std.num.min(at + step, bytes.len())
+        reading.put(bytes[at..end])
+        at = end
+        match try reading.go() {
+            .Ok(true) => return .Some(reading.answer())
+            .Ok(false) => if reading.is_full() { return .None }
+            .Err(_) => return .None
+        }
+    }
+    if reading.is_over() { .Some(reading.answer()) } else { .None }
+}
+
+// In place of Rattle's realm.https.tests.informational.
+test "short answers before the real one" {
+    for (count, status) in [(1u64, 201u16), (1, 410), (4, 201), (5, 410)] {
+        let raw = "${std.text.repeat(HINT, count)}HTTP/1.1 $status Final\r\nContent-Length: 2\r\n\r\nok"
+        let answer = response(raw, raw.len())
+        if count > 4 { assert answer.is_none() } else {
+            assert answer == .Some(Answer { status, headers: [("content-length", "2")], body: std.bytes.of_str("ok") })
+        }
+        assert response(raw, raw.len() - 1).is_none()
+    }
+    assert response("HTTP/1.1 101 Switching\r\n\r\nHTTP/1.1 200 OK\r\n\r\n", LARGEST).is_none()
+    assert response(HINT, LARGEST).is_none()
+}
+
+// In place of Rattle's realm.https.tests.framing.
+test "where an answer ends" {
+    let .Some(reply) = response("HTTP/1.1 401 Bad\r\nContent-Length: 0\r\n\r\n", LARGEST) else { assert false }
+    assert reply.status == 401
+    assert reply.headers == [("content-length", "0")]
+    let .Some(reply) = response("HTTP/1.1 429 Wait\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n1\r\ny\r\n0\r\n\r\n", LARGEST) else { assert false }
+    assert reply.status == 429
+    assert reply.body == std.bytes.of_str("xy")
+    assert response("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nx", LARGEST).is_none()
+    assert response("HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n${std.text.repeat("x", 65536)}", LARGEST).is_none()
+}
+
+// In place of Rattle's realm.https.tests.page_and_truncation.
+test "long, broken and cut answers" {
+    let page = "HTTP/1.1 200 OK\r\nContent-Length: 90000\r\n\r\n${std.text.repeat("x", 90000)}"
+    let .Some(reply) = response(page, 1048576) else { assert false }
+    assert reply.body.len() == 90000
+    assert response(page, LARGEST).is_none()
+    assert response(page, page.len()).is_some()
+    assert response(page, page.len() - 1).is_none()
+    let extended = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;part=1\r\n{}\r\n0\r\n\r\n"
+    let .Some(reply) = response(extended, LARGEST) else { assert false }
+    assert reply.status == 200 && reply.body == std.bytes.of_str("{}")
+    assert response(extended[..extended.len() - 8].clone(), LARGEST).is_none()
+    let closed = "HTTP/1.0 200 OK\r\n\r\nok"
+    let .Some(reply) = response(closed, closed.len() + 1) else { assert false }
+    assert reply.status == 200 && reply.body == std.bytes.of_str("ok")
+    assert response(closed, closed.len()).is_none()
+    for broken in [
+        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 0\r\n\r\nx",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 1\r\n\r\nx",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\nContent-Length: 0\n\n", "HTTP/2 200 OK\r\n\r\n", "HTTP/1.1 20 OK\r\n\r\n", "HTTP/1.1\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nno colon\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}x\r\n0\r\n\r\n", "\n", "",
+    ] { assert response(broken, 1048576).is_none() }
+    assert response("HTTP/1.1 204\r\n\r\n", LARGEST).is_some()
+    // These two never have a body, so nobody waits for one.
+    for (status, header) in [(204u16, "Content-Length: 5"), (304, "Content-Length: 5"), (304, "Transfer-Encoding: chunked"), (304, "A: b")] {
+        let reading = Reading.new(LARGEST)
+        reading.put(std.bytes.of_str("HTTP/1.1 $status Word\r\n$header\r\n\r\n"))
+        assert reading.go()?
+        let answer = reading.answer()
+        assert answer.status == status && answer.body.is_empty()
+    }
+}
+
+fn address(text: str) -> std.sys.IpAddr { std.sys.IpAddr.parse(text) ?? { assert false } }
+
+// In place of Rattle's realm.https.tests.reach_after_resolution.
+test "only public places" {
+    for host in [
+        "0.0.0.0", "127.0.0.1", "10.1.1.1", "172.31.255.255", "192.168.1.1", "169.254.1.1", "100.64.1.1", "192.0.2.1", "198.18.0.1",
+        "224.1.1.1", "255.255.255.255", "::1", "::ffff:127.0.0.1", "fe80::1", "fc00::1", "ff02::1", "2001:db8::1", "2002:7f00:1::1",
+        "192.0.0.1", "192.88.99.1", "198.51.100.1", "203.0.113.1", "240.0.0.1", "64:ff9b::1", "2001::1", "3fff:fff::1",
+    ] { assert !fits(.Public, [address(host)]) && fits(.Any, [address(host)]) }
+    assert fits(.Public, [address("1.1.1.1")]) && fits(.Public, [address("2606:4700:4700::1111")])
+    assert fits(.Public, [address("2001:4860:4860::8888")])
+    assert !fits(.Public, [address("::1"), address("1.1.1.1")])
+    assert !fits(.Public, [address("1.1.1.1"), address("::1")])
+}
+
+/// What the lookup of a name gives. It writes down whose name it is.
+layer Answers(found: Option<Vec<str>>): realm.names.Names needs { realm.pretend.Diary } {
+    fn find(name: str, kind: realm.names.Kind, end: u64) -> Option<Vec<str>> {
+        realm.pretend.Diary.note("$name ${if kind == .Own { "own" } else { "foreign" }}")
+        found.clone()
+    }
+    fn work(kind: realm.names.Kind) {}
+    fn more() -> bool { false }
+}
+
+fn addresses(host: Host, found: Option<Vec<str>>) -> Option<Vec<std.sys.IpAddr>> needs { Road, realm.pretend.Diary } {
+    provide { Answers(found) } { host.addresses(std.sys.Clock.now() + 1_000_000_000) }
+}
+
+// In place of a part of Rattle's realm.https.tests.pending_lookup. The rest stands in `realm.names`.
+test "a host has its addresses in time or none" {
+    provide { Road, realm.pretend.Diary.Live } {
+        let .Some((host, _)) = Host.foreign("https://push.example/a", .Public) else { assert false }
+        assert addresses(host, .None) == .None && addresses(host, .Some([])) == .Some([])
+        assert addresses(host, .Some(["2001:4860:4860::8888", "127.0.0.1"])) == .Some([address("2001:4860:4860::8888"), address("127.0.0.1")])
+        let .Some((own, _)) = Host.own("https://mail.example/a") else { assert false }
+        assert addresses(own, .Some(["127.0.0.1"])) == .Some([address("127.0.0.1")])
+        assert realm.pretend.told() == "push.example foreign, push.example foreign, push.example foreign, mail.example own"
+        // An address needs no lookup.
+        let .Some((host, _)) = Host.foreign("https://1.1.1.1/a", .Public) else { assert false }
+        assert addresses(host, .None) == .Some([address("1.1.1.1")]) && realm.pretend.told() == ""
+    }
+}
+
+// In place of a part of Rattle's realm.https.tests.pending_lookup.
+test "a host and what the server asks it" {
+    let .Some((host, path)) = Host.foreign("https://push.example?route=a/b", .Public) else { assert false }
+    assert host.authority == "push.example" && host.host == "push.example" && host.port == 443
+    assert path == "/?route=a/b"
+    assert Host.own("http://push.example/").is_none()
+    assert Host.own("https://-push.example/").is_none()
+    let ask = Ask { method: "POST", path: "/a", headers: [("One", "1"), ("Two", "2")], body: std.bytes.of_str("body") }
+    assert ask.head("push.example") == .Some("POST /a HTTP/1.1\r\nHost: push.example\r\nOne: 1\r\nTwo: 2\r\nConnection: close\r\nContent-Length: 4\r\n\r\n")
+    for (method, path, value) in [("GET\r\n", "/", "1"), ("GET", "a", "1"), ("GET", "/\n", "1"), ("GET", "/", "1\r\nThree: 3")] {
+        let ask = Ask { method: method.clone(), path: path.clone(), headers: [("One", value.clone())], body: [] }
+        assert ask.head("push.example").is_none()
+    }
+}

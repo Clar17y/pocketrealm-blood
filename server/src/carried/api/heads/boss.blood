@@ -1,0 +1,26 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.api.heads.boss
+
+fn get_id_round_num(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let address = realm.api.check.Fields.new(call.address)
+    let id = address.at("id").text(mut address).uuid(mut address).get()
+    let num = address.at("num").coerced(mut address).least(mut address, 1).get()
+    address.end()?
+    .BossRound { id: move id, num }
+}
+
+fn post_boss_id_signup(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let address = realm.api.check.Fields.new(call.address)
+    let id = address.at("id").text(mut address).uuid(mut address).get()
+    address.end() ?? fail signup_error()
+    let body = realm.api.check.Fields.new(call.body)
+    let auto_sign_up: bool = match body.at("autoSignUp").given() {
+        .Some(it) => it.flag(mut body)
+        .None => false
+    }
+    body.end() ?? fail signup_error()
+    .Signup { id: move id, auto_sign_up }
+}
+
+// The sign-up handler catches even the schema exception.
+fn signup_error() -> realm.api.Refusal { realm.api.refusal(500, "BOSS_SIGNUP_FAILED", "Failed to sign up for boss round") }

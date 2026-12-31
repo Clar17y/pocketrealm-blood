@@ -1,0 +1,67 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.app.chat
+
+fn text(value: realm.json.Json, name: str) -> Option<str> { if value.get(name)? is .Text(s) { .Some(s.clone()) } else { .None } }
+
+fn cooldown(world: bool) -> u64 { if world { 2000 } else { 1000 } }
+
+fn error(code: str, message: str) -> realm.json.Json { .Object([("code", .Text(code.clone())), ("message", .Text(message.clone()))]) }
+
+fn live(move to: realm.works.Target, name: str, value: realm.json.Json) -> realm.works.Live { realm.works.Live { to: move to, event: name.clone(), json: realm.parts.encode(value) } }
+
+/// The answer to a message that has come too early.
+fn early(move socket: str) -> realm.online.live.Input {
+    .Direct(move socket, "chat:error", error("RATE_LIMITED", "Sending too fast, slow down."))
+}
+
+/// What becomes of a pin or of its removal once the role is known. An incomplete one has no answer.
+fn pinned(
+    move socket: str, actor: realm.jwt.Claims, event: str, value: realm.json.Json, admin: bool,
+) -> Option<realm.works.Live> needs { std.sys.Random } {
+    let pin = event == "chat:pin"
+    if !admin {
+        let part: str = if pin { "pin" } else { "unpin" }
+        let message = "Only admins can $part messages."
+        return .Some(live(.Socket(move socket), "chat:error", error("FORBIDDEN", message)))
+    }
+    let channel = text(value, "channelId")?
+    let message: Option<str> = if pin { .Some(text(value, "message")?) } else { .None }
+    let id: Option<str> = if pin {
+        .Some(realm.jwt.names.uuid((try realm.crypto.array_16()).ok()?))
+    } else { .None }
+    .Some(live(
+        .Room("chat:$channel"), "chat:pinned",
+        .Object([
+            ("id", match move id {
+                .Some(x) => .Text(move x)
+                .None => .Null
+            }),
+            ("message", match message {
+                .Some(it) => .Text(it.clone())
+                .None => .Null
+            }),
+            ("pinnedBy", .Text(actor.username.clone())), ("channelId", .Text(channel.clone())),
+        ]),
+    ))
+}
+
+// By hand, from tools/carry/by_hand.
+
+const MOST: u64 = 65_536
+
+/// When each player may send to each kind of channel again.
+@derive(Default)
+struct Rates { a: std.BTreeMap<(str, str), u64> }
+
+/// Asked before the database, because nobody who sends too fast may keep it busy.
+fn Rates.admits(mut me: Rates, player: str, kind: str, now: u64) -> bool {
+    if me.a.len() >= MOST {
+        let waiting: std.BTreeMap<(str, str), u64> = std.BTreeMap.new()
+        me.a.for_each({ who, end => if end > now { waiting.insert(who.clone(), end) } })
+        me.a = move waiting
+    }
+    let key: (str, str) = (player.clone(), kind.clone())
+    if me.a.len() >= MOST || me.a.get_cloned(key) is .Some(end) && end > now { return false }
+    me.a.insert(move key, now.saturating_add(cooldown(kind == "world")))
+    true
+}

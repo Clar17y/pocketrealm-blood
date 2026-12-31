@@ -1,0 +1,19 @@
+namespace realm.shared.progress
+
+/// The database keeps 16 digits of a fraction inside stored JSON. From the middle between two such numbers it goes to the
+/// one with the even last digit, where Blood's own function would always go away from zero.
+fn stored_number(n: f64) -> f64 fails { realm.works.Fault } {
+    if n.fract() == 0.0 { return n }
+    let text = std.text.fmt_f64_sci(n, 16)
+    if realm.carry.split_once(text, "e") is .Some((digits, power)) {
+        // A fraction is a whole number that was halved so many times. Each time gave it one more digit, and the last one
+        // is a 5. So if these are all its digits, it stands in the middle.
+        let bits = n.to_bits()
+        let halves = 1_075 - ((bits >> 52) & 0x7ff).to_i64() - (bits | (1u64 << 52)).trailing_zeros().to_i64()
+        let (last, before) = (digits.len() - 1, digits.byte(digits.len() - 2))
+        if (std.num.parse_i64(power) ?? 99) == 16 - halves && before % 2 == 0 {
+            return std.num.parse_f64("${digits[..last]}e$power") ?? fail .BadRow
+        }
+    }
+    std.num.parse_f64(std.text.fmt_f64_sci(n, 15)) ?? fail .BadRow
+}

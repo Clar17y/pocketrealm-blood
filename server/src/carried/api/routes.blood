@@ -1,0 +1,1177 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.api.routes
+
+@derive(Copy, Eq)
+enum Method { Get, Post, Put, Patch, Delete }
+
+/// How often one sender may use the routes that share a limiter.
+struct Limiter { name: str, most: u32, seconds: u32, message: str }
+
+fn limiter(name: str, most: u32, seconds: u32, message: str) -> Limiter { Limiter { name: name.clone(), most, seconds, message: message.clone() } }
+
+const OFTEN: str = "Too many requests, please try again later"
+
+const REGISTER: Limiter = limiter("register", 5, 900, "Too many registration attempts, please try again later")
+const LOGIN: Limiter = limiter("login", 10, 900, "Too many login attempts, please try again later")
+const CONFIRMATION_MAIL: Limiter = limiter("resend-verification", 3, 3600, "Too many verification requests, please try again later")
+const RESET_MAIL: Limiter = limiter("forgot-password", 5, 3600, "Too many password reset requests, please try again later")
+const PVP: Limiter = limiter("pvp", 10, 60, OFTEN)
+const COMBAT: Limiter = limiter("combat", 30, 60, OFTEN)
+const CRAFTING: Limiter = limiter("crafting", 20, 60, OFTEN)
+const EXPLORATION: Limiter = limiter("exploration", 30, 60, OFTEN)
+const CASINO: Limiter = limiter("casino", 30, 60, OFTEN)
+
+enum Guard {
+    Bot,
+    SignedIn,
+    /// The season of the player still runs.
+    Season,
+    Admin,
+    Limit(Limiter),
+}
+
+/// Seasons and limiters need the database and the time, so they aren't asked here yet.
+fn Guard.check(me: Guard, call: realm.api.Call) fails { realm.api.Refusal } {
+    match (me.clone(), call.sender) {
+        (.Bot, .Bot) => ()
+        (.Bot, _) => fail realm.api.refusal(401, "BOT_UNAUTHORIZED", "Bot API key missing or invalid")
+        (.SignedIn, .Nobody | .Bot) => { fail realm.api.refusal(401, "UNAUTHORIZED", "Missing or invalid authorization header") }
+        (.SignedIn, .Unknown) => fail realm.api.refusal(401, "INVALID_TOKEN", "Invalid or expired token")
+        (.Admin, .Player) => fail realm.api.refusal(403, "FORBIDDEN", "Admin access required")
+        _ => ()
+    }
+}
+
+struct Route {
+    method: Method,
+    path: str,
+    guards: Vec<Guard>,
+    /// The original looks at the state before it refuses the fields. The part gets `Input::Refused`.
+    state_first: bool,
+    head: realm.api.heads.Head,
+}
+
+const ROUTES: Vec<Route> = [
+    Route {
+        method: .Get, path: "/api/v1/achievements", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_achievements.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/achievements/title", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_title.clone(),
+    },
+    Route {
+        method: .Put, path: "/api/v1/achievements/title", guards: [.SignedIn], state_first: false,
+        head: .PutTitle,
+    },
+    Route {
+        method: .Get, path: "/api/v1/achievements/unclaimed-count", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_unclaimed_count.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/achievements/:id/claim", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.post_achievements_id_claim.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/admin/analytics/balance", guards: [.SignedIn, .Admin], state_first: false,
+        head: .GetAnalyticsBalance,
+    },
+    Route {
+        method: .Get, path: "/api/v1/admin/analytics/latency", guards: [.SignedIn, .Admin], state_first: false,
+        head: .GetAnalyticsLatency,
+    },
+    Route {
+        method: .Get, path: "/api/v1/admin/analytics/latency/actions", guards: [.SignedIn, .Admin],
+        state_first: false, head: .GetAnalyticsLatencyActions,
+    },
+    Route {
+        method: .Post, path: "/api/v1/admin/boss/spawn", guards: [.SignedIn, .Admin], state_first: false,
+        head: .PostBossSpawn,
+    },
+    Route {
+        method: .Post, path: "/api/v1/admin/encounter/spawn", guards: [.SignedIn, .Admin], state_first: false,
+        head: .PostEncounterSpawn,
+    },
+    Route {
+        method: .Get, path: "/api/v1/admin/events/active", guards: [.SignedIn, .Admin], state_first: false,
+        head: realm.api.heads.Head.get_events_active.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/admin/events/spawn", guards: [.SignedIn, .Admin], state_first: false,
+        head: .PostEventsSpawn,
+    },
+    Route {
+        method: .Get, path: "/api/v1/admin/events/templates", guards: [.SignedIn, .Admin], state_first: false,
+        head: realm.api.heads.Head.get_events_templates.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/admin/events/:id/cancel", guards: [.SignedIn, .Admin], state_first: false,
+        head: realm.api.heads.Head.post_events_id_cancel.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/admin/expedition/fill", guards: [.SignedIn, .Admin], state_first: false,
+        head: realm.api.heads.Head.post_expedition_fill.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/admin/expedition/reset-cooldowns", guards: [.SignedIn, .Admin],
+        state_first: false, head: realm.api.heads.Head.post_expedition_reset_cooldowns.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/admin/guild/treasury", guards: [.SignedIn, .Admin], state_first: false,
+        head: .PostGuildTreasury,
+    },
+    Route {
+        method: .Post, path: "/api/v1/admin/items/grant", guards: [.SignedIn, .Admin], state_first: false,
+        head: .PostItemsGrant,
+    },
+    Route {
+        method: .Get, path: "/api/v1/admin/items/templates", guards: [.SignedIn, .Admin], state_first: false,
+        head: .GetItemsTemplates,
+    },
+    Route {
+        method: .Get, path: "/api/v1/admin/mob-families", guards: [.SignedIn, .Admin], state_first: false,
+        head: realm.api.heads.Head.get_mob_families.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/admin/mobs", guards: [.SignedIn, .Admin], state_first: false,
+        head: realm.api.heads.Head.get_mobs.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/admin/player/attributes", guards: [.SignedIn, .Admin], state_first: false,
+        head: .PostPlayerAttributes,
+    },
+    Route {
+        method: .Post, path: "/api/v1/admin/player/level", guards: [.SignedIn, .Admin], state_first: false,
+        head: .PostPlayerLevel,
+    },
+    Route {
+        method: .Post, path: "/api/v1/admin/player/xp", guards: [.SignedIn, .Admin], state_first: false,
+        head: .PostPlayerXp,
+    },
+    Route {
+        method: .Post, path: "/api/v1/admin/premium/grant", guards: [.SignedIn, .Admin], state_first: false,
+        head: .PostPremiumGrant,
+    },
+    Route {
+        method: .Get, path: "/api/v1/admin/resource-nodes", guards: [.SignedIn, .Admin], state_first: false,
+        head: realm.api.heads.Head.get_resource_nodes.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/admin/resource-nodes/spawn", guards: [.SignedIn, .Admin],
+        state_first: false, head: .PostResourceNodesSpawn,
+    },
+    Route {
+        method: .Get, path: "/api/v1/admin/scheduler-status", guards: [.SignedIn, .Admin], state_first: false,
+        head: realm.api.heads.Head.get_scheduler_status.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/admin/seasons", guards: [.SignedIn, .Admin], state_first: false,
+        head: realm.api.heads.Head.get_seasons.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/admin/seasons", guards: [.SignedIn, .Admin], state_first: false,
+        head: .PostSeasons,
+    },
+    Route {
+        method: .Post, path: "/api/v1/admin/seasons/:id/activate", guards: [.SignedIn, .Admin],
+        state_first: false, head: realm.api.heads.Head.post_seasons_id_activate.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/admin/seasons/:id/bootstrap", guards: [.SignedIn, .Admin],
+        state_first: false, head: realm.api.heads.Head.post_seasons_id_bootstrap.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/admin/seasons/:id/end", guards: [.SignedIn, .Admin], state_first: false,
+        head: realm.api.heads.Head.post_seasons_id_end.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/admin/seasons/:id/evaluate-rewards", guards: [.SignedIn, .Admin],
+        state_first: false, head: realm.api.heads.Head.post_seasons_id_evaluate_rewards.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/admin/seasons/:id/merge", guards: [.SignedIn, .Admin], state_first: false,
+        head: realm.api.heads.Head.post_seasons_id_merge.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/admin/set-skill-level", guards: [.SignedIn, .Admin], state_first: false,
+        head: .PostSetSkillLevel,
+    },
+    Route {
+        method: .Post, path: "/api/v1/admin/set-skill-levels", guards: [.SignedIn, .Admin], state_first: false,
+        head: .PostSetSkillLevels,
+    },
+    Route {
+        method: .Post, path: "/api/v1/admin/tokens/grant", guards: [.SignedIn, .Admin], state_first: false,
+        head: .PostTokensGrant,
+    },
+    Route {
+        method: .Post, path: "/api/v1/admin/turns/grant", guards: [.SignedIn, .Admin], state_first: false,
+        head: .PostTurnsGrant,
+    },
+    Route {
+        method: .Get, path: "/api/v1/admin/zones", guards: [.SignedIn, .Admin], state_first: false,
+        head: realm.api.heads.Head.get_zones.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/admin/zones/discover-all", guards: [.SignedIn, .Admin],
+        state_first: false, head: realm.api.heads.Head.post_zones_discover_all.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/admin/zones/teleport", guards: [.SignedIn, .Admin], state_first: false,
+        head: .PostZonesTeleport,
+    },
+    Route {
+        method: .Post, path: "/api/v1/auth/change-email", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.change_email.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/auth/change-password", guards: [.SignedIn], state_first: false,
+        head: .ChangePassword,
+    },
+    Route {
+        method: .Get, path: "/api/v1/auth/characters", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_characters.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/auth/forgot-password", guards: [.Limit(RESET_MAIL.clone())],
+        state_first: false, head: .ForgotPassword,
+    },
+    Route {
+        method: .Post, path: "/api/v1/auth/join-season", guards: [.SignedIn], state_first: false,
+        head: .JoinSeason,
+    },
+    Route {
+        method: .Post, path: "/api/v1/auth/login", guards: [.Limit(LOGIN.clone())], state_first: false,
+        head: realm.api.heads.Head.login.clone(),
+    },
+    Route { method: .Post, path: "/api/v1/auth/logout", guards: [], state_first: false, head: .PostLogout },
+    Route { method: .Post, path: "/api/v1/auth/refresh", guards: [], state_first: false, head: .Refresh },
+    Route {
+        method: .Post, path: "/api/v1/auth/register", guards: [.Limit(REGISTER.clone())], state_first: false,
+        head: .Register,
+    },
+    Route {
+        method: .Post, path: "/api/v1/auth/resend-verification",
+        guards: [.SignedIn, .Limit(CONFIRMATION_MAIL.clone())], state_first: false,
+        head: realm.api.heads.Head.post_resend_verification.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/auth/reset-password", guards: [], state_first: false,
+        head: .ResetPassword,
+    },
+    Route {
+        method: .Get, path: "/api/v1/auth/season-archives", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_season_archives.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/auth/switch-player", guards: [.SignedIn], state_first: false,
+        head: .PostSwitchPlayer,
+    },
+    Route { method: .Post, path: "/api/v1/auth/verify-email", guards: [], state_first: false, head: .VerifyEmail },
+    Route {
+        method: .Get, path: "/api/v1/bestiary", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_bestiary.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/bestiary/bosses", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_bosses.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/bestiary/expeditions", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_expeditions.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/boss/active", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_boss_active.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/boss/history", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_boss_history.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/boss/:id", guards: [.SignedIn], state_first: true,
+        head: realm.api.heads.Head.get_boss_id.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/boss/:id/round/:num", guards: [.SignedIn], state_first: false,
+        head: .GetIdRoundNum,
+    },
+    Route {
+        method: .Post, path: "/api/v1/boss/:id/signup", guards: [.SignedIn, .Season], state_first: true,
+        head: .PostBossIdSignup,
+    },
+    Route {
+        method: .Post, path: "/api/v1/casino/exchange", guards: [.SignedIn, .Season, .Limit(CASINO.clone())],
+        state_first: false, head: .ExchangeTurns,
+    },
+    Route {
+        method: .Post, path: "/api/v1/casino/roulette/bet",
+        guards: [.SignedIn, .Season, .Limit(CASINO.clone())], state_first: false, head: .Bet,
+    },
+    Route {
+        method: .Get, path: "/api/v1/casino/roulette/history", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_roulette_history.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/casino/roulette/round", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_roulette_round.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/casino/roulette/stats", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_roulette_stats.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/chat/activity/npc-reaction", guards: [.SignedIn], state_first: false,
+        head: .GetActivityNpcReaction,
+    },
+    Route {
+        method: .Get, path: "/api/v1/chat/history", guards: [.SignedIn], state_first: false,
+        head: .GetChatHistory,
+    },
+    Route {
+        method: .Get, path: "/api/v1/combat/logs", guards: [.SignedIn, .Season], state_first: false,
+        head: .GetLogs,
+    },
+    Route {
+        method: .Get, path: "/api/v1/combat/logs/:id", guards: [.SignedIn, .Season], state_first: false,
+        head: realm.api.heads.Head.get_logs_id.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/combat/logs/:id/fights", guards: [.SignedIn, .Season], state_first: false,
+        head: realm.api.heads.Head.get_logs_id_fights.clone(),
+    },
+    Route { method: .Get, path: "/api/v1/combat/sites", guards: [.SignedIn], state_first: false, head: .GetSites },
+    Route {
+        method: .Post, path: "/api/v1/combat/sites/abandon", guards: [.SignedIn, .Season], state_first: false,
+        head: .PostSitesAbandon,
+    },
+    Route {
+        method: .Post, path: "/api/v1/combat/sites/:id/abandon", guards: [.SignedIn, .Season],
+        state_first: false, head: realm.api.heads.Head.post_sites_id_abandon.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/combat/sites/:id/auto-resolve", guards: [.SignedIn, .Season],
+        state_first: false, head: realm.api.heads.Head.post_sites_id_auto_resolve.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/combat/sites/:id/round", guards: [.SignedIn, .Season], state_first: false,
+        head: .PostSitesIdRound,
+    },
+    Route {
+        method: .Post, path: "/api/v1/combat/sites/:id/start-room", guards: [.SignedIn, .Season],
+        state_first: false, head: realm.api.heads.Head.post_sites_id_start_room.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/combat/start", guards: [.SignedIn, .Season, .Limit(COMBAT.clone())],
+        state_first: true, head: .Fight,
+    },
+    Route {
+        method: .Post, path: "/api/v1/crafting/craft", guards: [.SignedIn, .Limit(CRAFTING.clone()), .Season],
+        state_first: false, head: .PostCraft,
+    },
+    Route {
+        method: .Post, path: "/api/v1/crafting/forge/reroll",
+        guards: [.SignedIn, .Limit(CRAFTING.clone()), .Season], state_first: false,
+        head: realm.api.heads.Head.post_forge_reroll.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/crafting/forge/upgrade",
+        guards: [.SignedIn, .Limit(CRAFTING.clone()), .Season], state_first: false,
+        head: realm.api.heads.Head.post_forge_upgrade.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/crafting/recipes", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_recipes.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/crafting/salvage", guards: [.SignedIn, .Limit(CRAFTING.clone()), .Season],
+        state_first: false, head: realm.api.heads.Head.post_salvage.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/crafting/salvage/batch",
+        guards: [.SignedIn, .Limit(CRAFTING.clone()), .Season], state_first: false,
+        head: realm.api.heads.Head.post_salvage_batch.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/equipment/equip", guards: [.SignedIn], state_first: false,
+        head: .PostEquip,
+    },
+    Route {
+        method: .Post, path: "/api/v1/equipment/init", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.post_init.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/equipment/unequip", guards: [.SignedIn], state_first: false,
+        head: .PostUnequip,
+    },
+    Route {
+        method: .Get, path: "/api/v1/events", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_events.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/events/zone/:zoneId", guards: [.SignedIn], state_first: false,
+        head: .GetZoneZoneId,
+    },
+    Route {
+        method: .Get, path: "/api/v1/events/:id", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_events_id.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/expedition/active", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_expedition_active.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/expedition/cooldowns", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_cooldowns.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/expedition/history", guards: [.SignedIn], state_first: true,
+        head: realm.api.heads.Head.get_expedition_history.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/expedition/launch", guards: [.SignedIn, .Season], state_first: false,
+        head: .PostLaunch,
+    },
+    Route {
+        method: .Get, path: "/api/v1/expedition/shop", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_expedition_shop.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/expedition/shop/purchase", guards: [.SignedIn, .Season],
+        state_first: false, head: .PostShopPurchase,
+    },
+    Route {
+        method: .Get, path: "/api/v1/expedition/:id", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_expedition_id.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/expedition/:id/abandon", guards: [.SignedIn, .Season], state_first: false,
+        head: realm.api.heads.Head.post_id_abandon.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/expedition/:id/auto-resolve", guards: [.SignedIn, .Season],
+        state_first: false, head: realm.api.heads.Head.post_id_auto_resolve.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/expedition/:id/force-round", guards: [.SignedIn, .Season],
+        state_first: false, head: realm.api.heads.Head.post_id_force_round.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/expedition/:id/force-start", guards: [.SignedIn, .Season],
+        state_first: false, head: realm.api.heads.Head.post_id_force_start.clone(),
+    },
+    Route {
+        method: .Patch, path: "/api/v1/expedition/:id/heal-target", guards: [.SignedIn, .Season],
+        state_first: false, head: .PatchIdHealTarget,
+    },
+    Route {
+        method: .Post, path: "/api/v1/expedition/:id/recover", guards: [.SignedIn, .Season], state_first: false,
+        head: realm.api.heads.Head.post_id_recover.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/expedition/:id/signup", guards: [.SignedIn, .Season], state_first: false,
+        head: realm.api.heads.Head.post_expedition_id_signup.clone(),
+    },
+    Route {
+        method: .Patch, path: "/api/v1/expedition/:id/target", guards: [.SignedIn, .Season], state_first: false,
+        head: .PatchIdTarget,
+    },
+    Route {
+        method: .Get, path: "/api/v1/exploration/estimate", guards: [.SignedIn, .Limit(EXPLORATION.clone())],
+        state_first: false, head: .EstimateExploration,
+    },
+    Route {
+        method: .Post, path: "/api/v1/exploration/start",
+        guards: [.SignedIn, .Limit(EXPLORATION.clone()), .Season], state_first: true, head: .Explore,
+    },
+    Route {
+        method: .Get, path: "/api/v1/friends", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_friends.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/friends/block", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_block.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/friends/block", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.post_block.clone(),
+    },
+    Route {
+        method: .Delete, path: "/api/v1/friends/block/:id", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.delete_block_id.clone(),
+    },
+    Route { method: .Post, path: "/api/v1/friends/mail", guards: [.SignedIn], state_first: false, head: .PostMail },
+    Route {
+        method: .Get, path: "/api/v1/friends/mail/inbox", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_mail_inbox.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/friends/mail/sent", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_mail_sent.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/friends/mail/unread-count", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_mail_unread_count.clone(),
+    },
+    Route {
+        method: .Delete, path: "/api/v1/friends/mail/:id", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.delete_mail_id.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/friends/mail/:id", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_mail_id.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/friends/request", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.post_request.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/friends/request/search", guards: [.SignedIn], state_first: false,
+        head: .PostRequestSearch,
+    },
+    Route {
+        method: .Get, path: "/api/v1/friends/requests/incoming", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_requests_incoming.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/friends/requests/outgoing", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_requests_outgoing.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/friends/requests/:id/accept", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.post_requests_id_accept.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/friends/requests/:id/decline", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.post_requests_id_decline.clone(),
+    },
+    Route {
+        method: .Delete, path: "/api/v1/friends/:id", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.delete_friends_id.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/friends/:id/profile", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_id_profile.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/friends/:id/spar", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.post_id_spar.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/game/bootstrap", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_bootstrap.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/gathering/mine", guards: [.SignedIn, .Season], state_first: false,
+        head: .PostMine,
+    },
+    Route {
+        method: .Get, path: "/api/v1/gathering/nodes", guards: [.SignedIn], state_first: false, head: .GetNodes,
+    },
+    Route {
+        method: .Get, path: "/api/v1/guild", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_guild.clone(),
+    },
+    Route { method: .Post, path: "/api/v1/guild", guards: [.SignedIn], state_first: false, head: .FoundGuild },
+    Route { method: .Get, path: "/api/v1/guild/search", guards: [.SignedIn], state_first: false, head: .GetSearch },
+    Route {
+        method: .Delete, path: "/api/v1/guild/:id", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.delete_guild_id.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/guild/:id", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_guild_id.clone(),
+    },
+    Route { method: .Patch, path: "/api/v1/guild/:id", guards: [.SignedIn], state_first: false, head: .ChangeGuild },
+    Route {
+        method: .Get, path: "/api/v1/guild/:id/contracts", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_id_contracts.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/guild/:id/demote", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.post_id_demote.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/guild/:id/join", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.post_id_join.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/guild/:id/kick", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.post_id_kick.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/guild/:id/leave", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.post_id_leave.clone(),
+    },
+    Route { method: .Get, path: "/api/v1/guild/:id/log", guards: [.SignedIn], state_first: true, head: .GetIdLog },
+    Route {
+        method: .Get, path: "/api/v1/guild/:id/projects", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_id_projects.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/guild/:id/projects/start", guards: [.SignedIn], state_first: false,
+        head: .PostIdProjectsStart,
+    },
+    Route {
+        method: .Post, path: "/api/v1/guild/:id/projects/:projectId/contribute/materials", guards: [.SignedIn],
+        state_first: false, head: .ContributeMaterials,
+    },
+    Route {
+        method: .Post, path: "/api/v1/guild/:id/projects/:projectId/contribute/turns", guards: [.SignedIn],
+        state_first: false, head: .ContributeTurns,
+    },
+    Route {
+        method: .Post, path: "/api/v1/guild/:id/promote", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.post_id_promote.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/guild/:id/request", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.post_id_request.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/guild/:id/requests", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_id_requests.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/guild/:id/requests/:requestId/accept", guards: [.SignedIn],
+        state_first: false, head: realm.api.heads.Head.post_id_requests_request_id_accept.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/guild/:id/requests/:requestId/reject", guards: [.SignedIn],
+        state_first: false, head: realm.api.heads.Head.post_id_requests_request_id_reject.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/guild/:id/specialization", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_id_specialization.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/guild/:id/specialization/respec", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.respec_path.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/guild/:id/specialization/select", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.choose_path.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/guild/:id/transfer", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.post_id_transfer.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/guild/:id/upgrades", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_id_upgrades.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/guild/:id/upgrades/activate", guards: [.SignedIn], state_first: false,
+        head: .PostIdUpgradesActivate,
+    },
+    Route {
+        method: .Get, path: "/api/v1/hp", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_hp.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/hp/recover", guards: [.SignedIn, .Season], state_first: false,
+        head: realm.api.heads.Head.post_recover.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/hp/rest", guards: [.SignedIn, .Season], state_first: false,
+        head: .PostHpRest,
+    },
+    Route {
+        method: .Get, path: "/api/v1/hp/rest/estimate", guards: [.SignedIn], state_first: false,
+        head: .GetRestEstimate,
+    },
+    Route {
+        method: .Get, path: "/api/v1/inventory", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_inventory.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/inventory/loot/claim", guards: [.SignedIn], state_first: false,
+        head: .PostLootClaim,
+    },
+    Route {
+        method: .Get, path: "/api/v1/inventory/loot/:sessionId", guards: [.SignedIn], state_first: false,
+        head: .GetLootSessionId,
+    },
+    Route {
+        method: .Post, path: "/api/v1/inventory/repair", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.post_repair.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/inventory/repair-equipped", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.post_repair_equipped.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/inventory/sell", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.post_sell.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/inventory/sell/bulk", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.post_sell_bulk.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/inventory/stash", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_stash.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/inventory/stash/deposit", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.post_stash_deposit.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/inventory/stash/deposit/batch", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.post_stash_deposit_batch.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/inventory/stash/withdraw", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.post_stash_withdraw.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/inventory/stash/withdraw/batch", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.post_stash_withdraw_batch.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/inventory/use", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.post_use.clone(),
+    },
+    Route {
+        method: .Delete, path: "/api/v1/inventory/:id", guards: [.SignedIn], state_first: false,
+        head: .DeleteInventoryId,
+    },
+    Route {
+        method: .Get, path: "/api/v1/leaderboard/categories", guards: [], state_first: false,
+        head: realm.api.heads.Head.get_categories.clone(),
+    },
+    Route { method: .Get, path: "/api/v1/leaderboard/crowns", guards: [], state_first: false, head: .GetCrowns },
+    Route {
+        method: .Get, path: "/api/v1/leaderboard/public-summary", guards: [], state_first: false,
+        head: realm.api.heads.Head.get_public_summary.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/leaderboard/:category", guards: [], state_first: false, head: .GetCategory,
+    },
+    Route {
+        method: .Get, path: "/api/v1/player", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_player.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/player/attributes", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_attributes.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/player/attributes", guards: [.SignedIn], state_first: false,
+        head: .SpendAttributePoints,
+    },
+    Route {
+        method: .Get, path: "/api/v1/player/buffs", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_buffs.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/player/equipment", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_equipment.clone(),
+    },
+    Route {
+        method: .Patch, path: "/api/v1/player/settings", guards: [.SignedIn], state_first: false,
+        head: .ChangeSettings,
+    },
+    Route {
+        method: .Get, path: "/api/v1/player/skills", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_skills.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/player/starter-weapon", guards: [.SignedIn], state_first: false,
+        head: .ClaimStarterWeapon,
+    },
+    Route {
+        method: .Patch, path: "/api/v1/player/tutorial", guards: [.SignedIn], state_first: false,
+        head: .AdvanceTutorial,
+    },
+    Route {
+        method: .Get, path: "/api/v1/notifications/status", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_notifications_status.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/notifications/subscribe", guards: [.SignedIn], state_first: false,
+        head: .PostSubscribe,
+    },
+    Route {
+        method: .Delete, path: "/api/v1/notifications/unsubscribe", guards: [.SignedIn], state_first: false,
+        head: .DeleteUnsubscribe,
+    },
+    Route {
+        method: .Get, path: "/api/v1/premium/purchases", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_purchases.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/premium/checkout", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.post_checkout.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/premium/confirm", guards: [.SignedIn], state_first: false,
+        head: .PostConfirm,
+    },
+    Route {
+        method: .Get, path: "/api/v1/discord/link", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_link.clone(),
+    },
+    Route { method: .Post, path: "/api/v1/discord/link", guards: [.SignedIn], state_first: false, head: .PostLink },
+    Route {
+        method: .Get, path: "/api/v1/premium/status", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_status.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/pvp/challenge", guards: [.SignedIn, .Limit(PVP.clone()), .Season],
+        state_first: true, head: realm.api.heads.Head.post_challenge.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/pvp/history", guards: [.SignedIn, .Limit(PVP.clone())], state_first: false,
+        head: realm.api.heads.Head.get_pvp_history.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/pvp/history/:matchId", guards: [.SignedIn, .Limit(PVP.clone())],
+        state_first: false, head: .GetHistoryMatchId,
+    },
+    Route {
+        method: .Get, path: "/api/v1/pvp/ladder", guards: [.SignedIn, .Limit(PVP.clone())], state_first: false,
+        head: realm.api.heads.Head.get_ladder.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/pvp/notifications", guards: [.SignedIn, .Limit(PVP.clone())],
+        state_first: false, head: realm.api.heads.Head.get_notifications.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/pvp/notifications/count", guards: [.SignedIn, .Limit(PVP.clone())],
+        state_first: false, head: realm.api.heads.Head.get_notifications_count.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/pvp/notifications/read", guards: [.SignedIn, .Limit(PVP.clone())],
+        state_first: false, head: .PostNotificationsRead,
+    },
+    Route {
+        method: .Get, path: "/api/v1/pvp/notifications/scouts", guards: [.SignedIn, .Limit(PVP.clone())],
+        state_first: false, head: realm.api.heads.Head.get_notifications_scouts.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/pvp/notifications/scouts/count", guards: [.SignedIn, .Limit(PVP.clone())],
+        state_first: false, head: realm.api.heads.Head.get_notifications_scouts_count.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/pvp/notifications/scouts/read", guards: [.SignedIn, .Limit(PVP.clone())],
+        state_first: false, head: .PostNotificationsScoutsRead,
+    },
+    Route {
+        method: .Get, path: "/api/v1/pvp/rating", guards: [.SignedIn, .Limit(PVP.clone())], state_first: false,
+        head: realm.api.heads.Head.get_rating.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/pvp/scout", guards: [.SignedIn, .Limit(PVP.clone()), .Season],
+        state_first: true, head: realm.api.heads.Head.post_scout.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/quests", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_quests.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/quests/bonus", guards: [.SignedIn, .Season], state_first: false,
+        head: realm.api.heads.Head.post_bonus.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/quests/:id/claim", guards: [.SignedIn, .Season], state_first: false,
+        head: realm.api.heads.Head.post_quests_id_claim.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/quests/:id/reroll", guards: [.SignedIn, .Season], state_first: false,
+        head: realm.api.heads.Head.post_id_reroll.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/resources", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_resources.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/resources/estimate", guards: [.SignedIn], state_first: false,
+        head: .GetEstimate,
+    },
+    Route {
+        method: .Post, path: "/api/v1/resources/rest", guards: [.SignedIn, .Season], state_first: false,
+        head: .PostResourcesRest,
+    },
+    Route {
+        method: .Get, path: "/api/v1/seasons/active", guards: [], state_first: false,
+        head: realm.api.heads.Head.get_seasons_active.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/seasons/archives", guards: [], state_first: false,
+        head: realm.api.heads.Head.get_archives.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/seasons/:id/hall-of-fame", guards: [], state_first: false,
+        head: realm.api.heads.Head.get_id_hall_of_fame.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/shop", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_shop.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/shop/purchase/:itemId", guards: [.SignedIn, .Season], state_first: false,
+        head: .PostPurchaseItemId,
+    },
+    Route {
+        method: .Get, path: "/api/v1/skillpoints", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_skillpoints.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/skillpoints/allocate", guards: [.SignedIn], state_first: false,
+        head: .PostAllocate,
+    },
+    Route {
+        method: .Post, path: "/api/v1/skillpoints/respec", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.post_respec.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/support/tickets", guards: [.SignedIn, .Admin], state_first: false,
+        head: realm.api.heads.Head.list_tickets.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/support/tickets", guards: [.SignedIn], state_first: false,
+        head: .OpenTicket,
+    },
+    Route {
+        method: .Get, path: "/api/v1/support/tickets/export", guards: [.SignedIn, .Admin], state_first: false,
+        head: realm.api.heads.Head.export_tickets.clone(),
+    },
+    Route {
+        method: .Patch, path: "/api/v1/support/tickets/:publicId", guards: [.SignedIn, .Admin],
+        state_first: false, head: .ChangeTicket,
+    },
+    Route {
+        method: .Get, path: "/api/v1/templates", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_templates.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/templates", guards: [.SignedIn], state_first: false,
+        head: .CreateTemplate,
+    },
+    Route {
+        method: .Get, path: "/api/v1/templates/active", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_templates_active.clone(),
+    },
+    Route {
+        method: .Delete, path: "/api/v1/templates/:id", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.delete_templates_id.clone(),
+    },
+    Route {
+        method: .Patch, path: "/api/v1/templates/:id", guards: [.SignedIn], state_first: false,
+        head: .ChangeTemplate,
+    },
+    Route {
+        method: .Post, path: "/api/v1/templates/:id/activate", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.post_id_activate.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/training/cooldown", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_cooldown.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/training/fight", guards: [.SignedIn, .Season], state_first: true,
+        head: .PostFight,
+    },
+    Route {
+        method: .Get, path: "/api/v1/turns", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_turns.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/vex/exchanges", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_exchanges.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/vex/exchanges/:exchangeKey/purchase", guards: [.SignedIn, .Season],
+        state_first: false, head: .PostExchangesExchangeKeyPurchase,
+    },
+    Route {
+        method: .Get, path: "/api/v1/zones", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.get_travel.clone(),
+    },
+    Route {
+        method: .Post, path: "/api/v1/zones/travel", guards: [.SignedIn, .Season], state_first: false,
+        head: .Travel,
+    },
+    Route {
+        method: .Delete, path: "/api/v1/discord/link", guards: [.SignedIn], state_first: false,
+        head: realm.api.heads.Head.delete_link.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/admin/premium/purchases/:playerId", guards: [.SignedIn, .Admin],
+        state_first: false, head: .GetAdminPurchases,
+    },
+    Route {
+        method: .Get, path: "/api/v1/discord/duels/:duelId/replay", guards: [.Bot], state_first: false,
+        head: .DuelReplay,
+    },
+    Route {
+        method: .Get, path: "/api/v1/discord/items/lookup", guards: [.Bot], state_first: false,
+        head: realm.api.heads.Head.lookup_item.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/discord/links/unsynced", guards: [.Bot], state_first: false,
+        head: .Unsynced,
+    },
+    Route {
+        method: .Get, path: "/api/v1/discord/mobs/lookup", guards: [.Bot], state_first: false,
+        head: realm.api.heads.Head.lookup_mob.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/discord/notifications/pending", guards: [.Bot], state_first: false,
+        head: realm.api.heads.Head.pending_notes.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/discord/notifications/preferences", guards: [.Bot], state_first: false,
+        head: .GetPreferences,
+    },
+    Route {
+        method: .Get, path: "/api/v1/discord/resources/lookup", guards: [.Bot], state_first: false,
+        head: realm.api.heads.Head.lookup_resource.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/discord/support/tickets/:publicId/action-context", guards: [.Bot],
+        state_first: false, head: .TicketContext,
+    },
+    Route {
+        method: .Get, path: "/api/v1/discord/support/tickets/unposted", guards: [.Bot], state_first: false,
+        head: realm.api.heads.Head.unposted.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/discord/users/:discordUserId/profile", guards: [.Bot], state_first: false,
+        head: realm.api.heads.Head.user_profile.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/discord/users/:discordUserId/rank/:category", guards: [.Bot],
+        state_first: false, head: .UserRank,
+    },
+    Route {
+        method: .Get, path: "/api/v1/discord/users/:discordUserId/skills", guards: [.Bot], state_first: false,
+        head: realm.api.heads.Head.user_skills.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/discord/users/:discordUserId/turns", guards: [.Bot], state_first: false,
+        head: realm.api.heads.Head.user_turns.clone(),
+    },
+    Route {
+        method: .Get, path: "/api/v1/discord/wiki/search", guards: [.Bot], state_first: false,
+        head: .WikiSearch,
+    },
+    Route { method: .Post, path: "/api/v1/discord/duels", guards: [.Bot], state_first: false, head: .NewDuel },
+    Route {
+        method: .Post, path: "/api/v1/discord/duels/:duelId/message", guards: [.Bot], state_first: false,
+        head: .DuelMessage,
+    },
+    Route {
+        method: .Post, path: "/api/v1/discord/duels/:duelId/resolve", guards: [.Bot], state_first: false,
+        head: .DuelResolve,
+    },
+    Route {
+        method: .Post, path: "/api/v1/discord/link-codes", guards: [.Bot], state_first: false, head: .LinkCodes,
+    },
+    Route {
+        method: .Post, path: "/api/v1/discord/links/:id/synced", guards: [.Bot], state_first: false,
+        head: .Synced,
+    },
+    Route {
+        method: .Post, path: "/api/v1/discord/notifications/ack", guards: [.Bot], state_first: false,
+        head: .AckNotes,
+    },
+    Route {
+        method: .Post, path: "/api/v1/discord/notifications/preferences", guards: [.Bot], state_first: false,
+        head: .PutPreference,
+    },
+    Route { method: .Post, path: "/api/v1/discord/reports", guards: [.Bot], state_first: false, head: .Report },
+    Route {
+        method: .Post, path: "/api/v1/discord/support/tickets/:publicId/archive-thread", guards: [.Bot],
+        state_first: false, head: .ArchiveThread,
+    },
+    Route {
+        method: .Post, path: "/api/v1/discord/support/tickets/:publicId/status", guards: [.Bot],
+        state_first: false, head: .TicketStatus,
+    },
+    Route {
+        method: .Post, path: "/api/v1/discord/support/tickets/:publicId/thread", guards: [.Bot],
+        state_first: false, head: .TicketThread,
+    },
+    Route {
+        method: .Post, path: "/api/v1/discord/support/tickets/:publicId/triage-message", guards: [.Bot],
+        state_first: false, head: .TriageMessage,
+    },
+    Route {
+        method: .Post, path: "/api/v1/discord/xp/adjustments", guards: [.Bot], state_first: false,
+        head: .XpAdjustment,
+    },
+    Route {
+        method: .Post, path: "/api/v1/discord/xp/messages", guards: [.Bot], state_first: false,
+        head: .XpMessage,
+    },
+    Route { method: .Post, path: "/api/v1/discord/xp/role-sync", guards: [.Bot], state_first: false, head: .XpRole },
+    Route {
+        method: .Post, path: "/api/v1/premium/webhook/stripe", guards: [], state_first: false,
+        head: realm.api.heads.Head.stripe_hook.clone(),
+    },
+    Route {
+        method: .Get, path: "/health", guards: [], state_first: false,
+        head: realm.api.heads.Head.get_health.clone(),
+    },
+    Route {
+        method: .Get, path: "/health/live", guards: [], state_first: false,
+        head: realm.api.heads.Head.get_live.clone(),
+    },
+    Route {
+        method: .Get, path: "/health/ready", guards: [], state_first: false,
+        head: realm.api.heads.Head.get_ready.clone(),
+    },
+]
+
+/// Only the first match needs to own its address fields.
+fn find(method: Method, path: str) -> Option<(Route, realm.json.Json)> {
+    for route in ROUTES {
+        if route.method == method && fits(route.path, path) {
+            let address: Vec<(str, realm.json.Json)> = []
+            let items: Vec<str> = [x.clone() for x in std.text.split(path, "/")]
+            let parts = realm.carry.walk(move items)
+            for wanted in std.text.split(route.path, "/") {
+                let part = parts.next()?
+                if (try wanted.strip_prefix(":")).ok() is .Some(name) {
+                    address.push((name.clone(), .Text(part.clone())))
+                }
+            }
+            return .Some((route.clone(), .Object(move address)))
+        }
+    }
+    .None
+}
+
+/// What is decided before the rules. `Ok` means that they are asked.
+fn check(route: Route, call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    for guard in route.guards { guard.check(call)? }
+    match try route.head.check(call) {
+        .Err(refusal) if route.state_first => .Refused(move refusal)
+        checked => checked?
+    }
+}
+
+// By hand, from tools/carry/by_hand.
+
+/// Whether a path has the form of a route. A part that begins with a colon stands for any part that isn't empty.
+/// Every request asks this for nearly all routes, so it reads both texts in place instead of cutting them into parts.
+fn fits(form: str, path: str) -> bool {
+    let wanted: [u8] = form
+    let given: [u8] = path
+    let (i, k) = (0u64, 0u64)
+    while i < wanted.len() {
+        if wanted[i] == ':' && (i == 0 || wanted[i - 1] == '/') {
+            let start = k
+            while k < given.len() && given[k] != '/' { k += 1 }
+            if k == start { return false }
+            while i < wanted.len() && wanted[i] != '/' { i += 1 }
+        } else {
+            if k == given.len() || given[k] != wanted[i] { return false }
+            i += 1
+            k += 1
+        }
+    }
+    k == given.len()
+}

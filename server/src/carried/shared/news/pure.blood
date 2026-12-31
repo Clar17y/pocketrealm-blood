@@ -1,0 +1,275 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.news.pure
+
+/// Only these game actions send a notice to an individual player.
+enum Notice { Scout(str), Attack(str), Defeat(str), Recruiting(u32), Finished(i32, Option<i32>) }
+
+fn notice(item: Notice) -> (str, realm.json.Json) {
+    match item {
+        .Scout(name) => ("pvp_scout", .Object([("scouterName", .Text(name.clone()))]))
+        .Attack(name) => ("pvp_attack", .Object([("attackerName", .Text(name.clone()))]))
+        .Defeat(name) => ("boss_defeated", .Object([("bossName", .Text(name.clone()))]))
+        .Recruiting(tier) => ("expedition_recruiting", .Object([("tier", .Number(tier.to_f64()))]))
+        .Finished(tier, attempts) => {
+            let tier = tier.to_f64()
+            ("expedition_finished", match attempts {
+                .None => .Object([("tier", .Number(tier)), ("outcome", .Text("victory"))])
+                .Some(n) => .Object([("tier", .Number(tier)), ("outcome", .Text("failed")), ("attempts", .Number(n.to_f64()))])
+            })
+        }
+    }
+}
+
+fn appearance(boss: str, zone: str) -> realm.json.Json { .Object([("bossName", .Text(boss.clone())), ("zoneName", .Text(zone.clone()))]) }
+
+const MAX_MESSAGE_LENGTH: u64 = 200
+const HISTORY_LIMIT: i64 = 50
+const WORLD_RATE_LIMIT_MS: u64 = 2_000
+const ZONE_RATE_LIMIT_MS: u64 = 1_000
+const ACTIVITY_COOLDOWN_MS: u64 = 60_000
+const NPC_REACTION_LOOKBACK_MS: u64 = 48 * 3_600_000
+const NPC_REACTION_PAGE_SIZE: i64 = 25
+const NPC_REACTION_MAX_PAGES: u64 = 8
+const SYSTEM_PLAYER_ID: str = "00000000-0000-0000-0000-000000000000"
+const SYSTEM_USERNAME: str = "System"
+
+@derive(Eq)
+struct TitleDisplay { title: str, title_tier: Option<u32>, title_style: Option<str> }
+
+@derive(Copy, Eq)
+struct Relevance { relevant: bool, prefer_own: bool }
+
+/// Strip C0 controls (except tab, LF, CR), DEL and C1 controls.
+fn sanitize_user_text(input: str) -> str {
+    let out: str = ""
+    for ch in input.chars() {
+        let code = realm.carry.code(ch)
+        let bad = code <= 0x1F && code != 0x09 && code != 0x0A && code != 0x0D || code == 0x7F || code >= 0x80 && code <= 0x9F
+        if !bad { out.push_char(ch) }
+    }
+    out
+}
+
+fn utf16_len(input: str) -> u64 {
+    let total: u64 = 0
+    for ch in input.chars() { total = total.saturating_add(realm.carry.char_len_utf16(ch)) }
+    total
+}
+
+/// Truncate to at most `max_units` UTF-16 code units without splitting a scalar value.
+fn truncate_utf16(input: str, max_units: u64) -> str {
+    let out: str = ""
+    let used: u64 = 0
+    for ch in input.chars() {
+        let step = realm.carry.char_len_utf16(ch)
+        let next = used.saturating_add(step)
+        if next > max_units { break }
+        out.push_char(ch)
+        used = next
+    }
+    out
+}
+
+/// Escape `\` , `%` and `_` for `ILIKE $1 ESCAPE '\'` substring matching.
+fn escape_like(input: str) -> str {
+    let out: str = ""
+    out.push("%")
+    for ch in input.chars() {
+        if ch == '\\' || ch == '%' || ch == '_' { out.push("\\") }
+        out.push_char(ch)
+    }
+    out.push("%")
+    out
+}
+
+fn is_valid_channel_type(kind: str) -> bool { kind is "world" | "zone" | "guild" | "casino" }
+
+fn parse_scoped_channel(kind: str, channel_id: str) -> Option<str> {
+    let rest: str = match kind {
+        "zone" => (try channel_id.strip_prefix("zone:")).ok()?
+        "guild" => (try channel_id.strip_prefix("guild:")).ok()?
+        _ => return .None
+    }
+    if rest.is_empty() { .None } else { .Some(rest.clone()) }
+}
+
+fn chat_rate_limit_ms(channel_type: str) -> u64 { if channel_type == "world" { WORLD_RATE_LIMIT_MS } else { ZONE_RATE_LIMIT_MS } }
+
+fn rate_limit_cutoff(now_ms: u64, window_ms: u64) -> u64 { now_ms.saturating_sub(window_ms) }
+
+fn resolve_title_display(active_title_id: str) -> Option<TitleDisplay> {
+    if active_title_id.is_empty() { return .None }
+    for index in 0..realm.badges.data.COUNT {
+        let .Some(def) = realm.badges.data.definition(index) else { continue }
+        if def.id == active_title_id {
+            if def.honor.is_empty() { return .None }
+            return .Some(TitleDisplay {
+                title: def.honor.clone(), title_tier: if def.tier > 0 { .Some(def.tier) } else { .None },
+                title_style: if def.style.is_empty() { .None } else { .Some(def.style.clone()) },
+            })
+        }
+    }
+    .None
+}
+
+fn rarity_rank(rarity: str) -> Option<u32> {
+    match rarity {
+        "common" => .Some(0)
+        "uncommon" => .Some(1)
+        "rare" => .Some(2)
+        "epic" => .Some(3)
+        "legendary" => .Some(4)
+        _ => .None
+    }
+}
+
+fn is_activity_event_type(value: str) -> bool {
+    value is "rare_loot" | "craft_crit" | "zone_discovery" | "achievement" | "boss_defeat" | "server_milestone"
+}
+
+fn is_activity_scope(value: str) -> bool { value is "zone" | "global" }
+
+fn join(parts: [str]) -> str {
+    let out: str = ""
+    for part in parts { out.push(part) }
+    out
+}
+
+fn format_subject_phrase(subject_name: Option<str>, subject_rarity: Option<str>) -> str {
+    let subject = subject_name.clone() ?? "something noteworthy"
+    match subject_rarity {
+        .Some(rarity) if !rarity.is_empty() => {
+            let cap = capitalise(rarity)
+            join([cap.clone(), " ", subject.clone()])
+        }
+        _ => join([subject.clone()])
+    }
+}
+
+fn with_indefinite_article(noun_phrase: str) -> str {
+    let vowel = realm.carry.first(realm.carry.bytes(noun_phrase)) is .Some(b) && std.text.ascii_lower(b) is 'a' | 'e' | 'i' | 'o' | 'u'
+    if vowel { join(["an ", noun_phrase.clone()]) } else { join(["a ", noun_phrase.clone()]) }
+}
+
+fn format_activity_message(
+    event_type: str, actor_username: Option<str>, subject_name: Option<str>, subject_rarity: Option<str>,
+    zone_name: Option<str>,
+) -> str {
+    let actor = actor_username.clone() ?? "Someone"
+    let subject = subject_name.clone() ?? "something noteworthy"
+    let subject_phrase = format_subject_phrase(subject_name, subject_rarity)
+    match event_type {
+        "rare_loot" => {
+            let phrase = with_indefinite_article(subject_phrase)
+            join([actor.clone(), " found ", phrase.clone(), "."])
+        }
+        "craft_crit" => {
+            let phrase = with_indefinite_article(subject_phrase)
+            join([actor.clone(), " crafted ", phrase.clone(), "."])
+        }
+        "zone_discovery" => join([actor.clone(), " discovered a passage to the ", subject.clone(), "."])
+        "achievement" => join([actor.clone(), " earned the achievement ", subject.clone(), "."])
+        "boss_defeat" => {
+            let boss_subject: str = match zone_name {
+                .Some(zone) if !zone.is_empty() => join([subject.clone(), " in ", zone.clone()])
+                _ => join([subject.clone()])
+            }
+            if actor_username is .Some(s) && !s.is_empty() {
+                join([boss_subject.clone(), " has been defeated. ", actor.clone(), " dealt the final blow."])
+            } else {
+                join([boss_subject.clone(), " has been defeated."])
+            }
+        }
+        "server_milestone" => join([subject.clone()])
+        _ => ""
+    }
+}
+
+fn is_metal_craft_npc(npc_key: str) -> bool {
+    npc_key.starts_with("kessa-") || npc_key is "millbrook-blacksmith" | "thornwall-blacksmith" | "thornwall-weaponsmithing" | "thornwall-armorsmithing" | "thornwall-refining"
+}
+
+fn is_metal_craft_skill(skill: Option<str>) -> bool { skill is .Some("weaponsmithing" | "armorsmithing" | "refining") }
+
+fn is_artisan_craft_skill(skill: Option<str>) -> bool { skill is .Some("leatherworking" | "tailoring" | "weaving" | "tanning") }
+
+fn npc_relevance(npc_key: str, event_type: str, skill_type: Option<str>) -> Relevance {
+    if event_type == "craft_crit" {
+        if is_metal_craft_npc(npc_key) {
+            return Relevance { relevant: is_metal_craft_skill(skill_type), prefer_own: true }
+        }
+        if npc_key.contains("artisan") {
+            return Relevance { relevant: is_artisan_craft_skill(skill_type), prefer_own: true }
+        }
+        if npc_key.contains("jeweller") {
+            return Relevance { relevant: skill_type == .Some("jewelcrafting"), prefer_own: true }
+        }
+        if npc_key.contains("herbalist") {
+            return Relevance { relevant: skill_type == .Some("alchemy"), prefer_own: true }
+        }
+    }
+
+    if event_type == "rare_loot" && npc_key == "millbrook-general-store" {
+        return Relevance { relevant: true, prefer_own: true }
+    }
+
+    if event_type is "boss_defeat" | "zone_discovery" && npc_key == "town-guard" {
+        return Relevance { relevant: true, prefer_own: false }
+    }
+
+    if event_type is "achievement" | "server_milestone" && npc_key == "millbrook-quest-board" {
+        return Relevance { relevant: true, prefer_own: false }
+    }
+
+    Relevance { relevant: false, prefer_own: false }
+}
+
+fn npc_reaction_line(
+    npc_key: str, event_type: str, actor_username: Option<str>, subject_name: Option<str>,
+    subject_rarity: Option<str>, message: str,
+) -> Option<str> {
+    let subject = format_subject_phrase(.Some(subject_name.clone() ?? "work"), subject_rarity)
+    if event_type == "craft_crit" && is_metal_craft_npc(npc_key) {
+        return .Some(join([subject.clone(), ", was it? Good. Means somebody was listening at the anvil."]))
+    }
+    if event_type == "craft_crit" && npc_key.contains("artisan") {
+        return .Some(join([subject.clone(), ". Clean work gets noticed faster than loud work."]))
+    }
+    if event_type == "craft_crit" && npc_key.contains("jeweller") {
+        return .Some(join([subject.clone(), ". Good stones deserve careful hands, and careful hands deserve witnesses."]))
+    }
+    if event_type == "craft_crit" && npc_key.contains("herbalist") {
+        return .Some(join([subject.clone(), ". Label it cleanly and keep the stopper tight. Good remedies deserve both."]))
+    }
+    if event_type == "rare_loot" && npc_key == "millbrook-general-store" {
+        return .Some(join([subject.clone(), " from the wilds? Put it somewhere dry before it becomes my problem."]))
+    }
+    if event_type == "boss_defeat" && npc_key == "town-guard" {
+        let boss = subject_name.clone() ?? "That boss"
+        return .Some(join([boss.clone(), " falling will make tonight's watch easier. For once."]))
+    }
+    if event_type == "zone_discovery" && npc_key == "town-guard" {
+        let place = subject_name.clone() ?? "the wilds"
+        return .Some(join(["A new path to ", place.clone(), " means new patrol routes. Naturally."]))
+    }
+    if event_type == "achievement" && npc_key == "millbrook-quest-board" {
+        let actor = actor_username.clone() ?? "Someone"
+        let mark = subject_name.clone() ?? "a new mark"
+        return .Some(join([actor.clone(), " earned ", mark.clone(), "? Good. I will update the ledger."]))
+    }
+    if event_type == "server_milestone" && npc_key == "millbrook-quest-board" {
+        return .Some(join([subject_name.clone() ?? message.clone()]))
+    }
+    .None
+}
+
+// By hand, from tools/carry/by_hand.
+
+/// The first letter becomes a capital, which can be more than one letter.
+fn capitalise(value: str) -> str {
+    for first in value.chars() {
+        let width = realm.carry.char_len_utf8(first)
+        return "${realm.carry.upper(value[..width])}${value[width..]}"
+    }
+    ""
+}

@@ -1,0 +1,947 @@
+/// The web server: one loop for all sockets, for requests, for replies from other tasks and for upgraded
+/// streams. It does what `realm/online/door` of the Rattle server does. The texts of the headers are in
+/// `realm.door.wire`, which is carried over, and so is the reader of requests, `realm.online.words`.
+namespace realm.door
+
+const READABLE: u32 = 1
+const WRITABLE: u32 = 4
+/// An error, or both directions are closed.
+const BROKEN: u32 = 0x18
+/// The peer has closed its own direction. It can still read.
+const PEER_FIN: u32 = 0x2000
+/// The marks of the listener and the bell in the list of all sockets. Every other mark is the place of a client.
+const LISTENER: u64 = 0xffff_ffff_ffff_ffff
+const BELL: u64 = 0xffff_ffff_ffff_fffe
+/// Events of one look.
+const EVENTS: i32 = 256
+const CHUNK: u64 = 16 * 1024
+const STREAM_ROOM: u64 = 256 * 1024
+const WRITE_BATCH: u64 = 64 * 1024
+const MILLI: u64 = 1_000_000
+const SECOND: u64 = 1_000_000_000
+
+/// The calls of the system that the web server makes.
+layer System = { std.os.EpollSys, std.os.Libc }
+
+/// The request that an answer belongs to, and the address that it counts for.
+@derive(Copy, Eq)
+struct Ticket { place: u64, turn: u64, ip: realm.carry.Wide }
+
+/// No other request ever has the same.
+fn Ticket.number(me: Ticket) -> u64 { me.turn }
+
+fn Ticket.address(me: Ticket) -> realm.carry.Wide { me.ip }
+
+/// A JSON answer, or the raw polling packet for Socket.IO.
+@derive(Default)
+struct Answer {
+    status: u16,
+    id: str,
+    /// Seconds until the client should try again.
+    later: Option<u32>,
+    /// They take the place of the door's headers with the same names.
+    headers: Vec<(str, str)>,
+    body: str,
+}
+
+/// Drain after each look and after accepting an upgrade.
+enum Event { Bytes(Ticket, Vec<u8>), Closed(Ticket) }
+
+/// All times in nanoseconds.
+struct Limits {
+    clients: u64 = 4_096,
+    /// Bytes of one body.
+    body: u64 = 102_400,
+    /// For a whole request, and between two parts of an answer that the client takes.
+    patience: u64 = 10_000_000_000,
+    /// For taking a whole answer.
+    whole: u64 = 120_000_000_000,
+    /// Between two requests.
+    rest: u64 = 75_000_000_000,
+    /// Connections of one address, as the request limits see it.
+    address: u64 = 256,
+    /// New live sessions per address in one second.
+    openings: u32 = 10,
+    /// Extra bytes of all connections together, for large bodies, unfinished messages and slow readers.
+    extra: u64 = 134_217_728,
+}
+
+/// How many connections may become streams. An eighth stays for plain requests.
+fn Limits.streams(me: Limits) -> u64 { me.clients - me.clients / 8 }
+
+/// How many files and sockets the system lets this process open.
+fn files() -> u64 needs { std.os.Libc } { std.os.nofile_soft_limit() }
+
+// --- The bell ---
+
+/// Other tasks put their answers here and wake the loop with the sockets.
+shareable service Bell {
+    fn answer(ticket: Ticket, move answer: Answer)
+    /// Wakes the loop without an answer.
+    fn ring()
+    fn take() -> Vec<(Ticket, Answer)>
+    fn number() -> i32
+}
+
+layer Bell.Live: Bell needs { std.os.EpollSys } fails { std.os.Errno } {
+    let raw: i32 = open_bell()?
+    let kept: std.sync.Shared<std.sync.Mutex<Vec<(Ticket, Answer)>>> = no_answers()
+    fn answer(ticket: Ticket, move answer: Answer) {
+        let slot: Option<Answer> = .Some(move answer)
+        // Somebody has already rung for the others.
+        let first = kept.with_mutex({ mut list =>
+            if slot.take() is .Some(answer) { list.push((ticket, move answer)) }
+            list.len() == 1
+        })
+        if first { strike(raw) }
+    }
+    fn ring() { strike(raw) }
+    fn take() -> Vec<(Ticket, Answer)> {
+        let count = std.os.EventFdBuf { value: 0 }
+        let _ = try std.os.EpollSys.eventfd_read(raw, mut count, 8)
+        kept.with_mutex({ mut list => std.mem.replace(mut list, []) })
+    }
+    fn number() -> i32 { raw }
+}
+
+fn open_bell() -> i32 needs { std.os.EpollSys } fails { std.os.Errno } {
+    std.os.EpollSys.eventfd(0, std.os.EFD_NONBLOCK_CLOEXEC)?
+}
+
+fn no_answers() -> std.sync.Shared<std.sync.Mutex<Vec<(Ticket, Answer)>>> { std.sync.Shared.new_mutex([]) }
+
+fn strike(raw: i32) needs { std.os.EpollSys } {
+    let _ = try std.os.EpollSys.eventfd_write(raw, std.os.EventFdBuf { value: 1 }, 8)
+}
+
+// --- What Express does before the application, in its order ---
+
+struct Policy {
+    stripe: bool,
+    /// The limits count with the clock of the game, which stands still in comparisons.
+    still: bool,
+    origins: Vec<str>,
+    development: bool,
+    /// How many trusted proxies there are in a row, as in Express.
+    proxies: u64,
+    counters: realm.online.limits.Counters,
+    /// How many connections each address has.
+    seats: realm.carry.TreeMap<realm.carry.Wide, u64>,
+    /// The ID and the cause of each 500 that the door has given by itself.
+    faults: Vec<(str, str)>,
+}
+
+/// `allowed` is the text of CORS_ORIGINS.
+fn Policy.new(allowed: str, development: bool, proxies: u64, still: bool) -> Policy {
+    let origins: Vec<str> = []
+    for one in std.text.split(allowed, ",") {
+        let one = realm.carry.trim(one)
+        if !one.is_empty() { origins.push(move one) }
+    }
+    Policy {
+        stripe: false, still, origins: move origins, development, proxies,
+        counters: realm.online.limits.Counters.new(16_384), seats: realm.carry.TreeMap.new(), faults: [],
+    }
+}
+
+/// What to do with a request once its head is there.
+enum Early { Go, Say(Answer), Refuse(str) }
+
+fn address(ip: std.sys.IpAddr) -> realm.carry.Wide {
+    match ip {
+        .V4(four) => realm.carry.Wide { hi: 0, lo: 0xffff_0000_0000 | four.bits().to_u64() }
+        // express-rate-limit groups IPv6 at /56, except for IPv4-mapped addresses.
+        .V6(six) => if six.hi == 0 && six.lo >> 32 == 0xffff { realm.carry.Wide { hi: 0, lo: six.lo } } else {
+            realm.carry.Wide { hi: six.hi & 0xffff_ffff_ffff_ff00, lo: 0 }
+        }
+    }
+}
+
+fn local(origin: str) -> bool {
+    let .Some((scheme, authority)) = realm.carry.split_once(origin, "://") else { return false }
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") { return false }
+    let host = (try authority.strip_suffix(":3002")).ok() ?? return false
+    if host.len() >= 2 && host.starts_with("[") && host.ends_with("]") {
+        return (try std.sys.Ipv6Addr.parse(host[1..host.len() - 1])).is_ok()
+    }
+    let plain = std.slice.all(realm.carry.bytes(host), { c => std.text.is_ascii_alnum(c) || c is '-' | '.' | '_' })
+    !host.is_empty() && plain
+}
+
+fn new_id() -> Option<str> needs { std.sys.Random } {
+    let bytes = (try realm.crypto.array_16()).ok() ?? return .None
+    .Some(realm.jwt.names.uuid(bytes))
+}
+
+/// Moves a connection from one address to another. Returns how many the other one has now.
+fn Policy.seat(mut me: Policy, r#from: Option<realm.carry.Wide>, to: Option<realm.carry.Wide>) -> u64 {
+    if r#from != to {
+        if r#from is .Some(ip) {
+            let count = (me.seats.get(ip).cloned() ?? 0).saturating_sub(1)
+            if count == 0 { let _ = me.seats.remove(ip) } else { me.seats.put(ip, count) }
+        }
+        if to is .Some(ip) { me.seats.put(ip, (me.seats.get(ip).cloned() ?? 0) + 1) }
+    }
+    match to {
+        .Some(ip) => me.seats.get(ip).cloned() ?? 0
+        .None => 0
+    }
+}
+
+fn Policy.refuse(mut me: Policy, id: str, why: str) -> Answer {
+    if me.faults.len() < 1_024 { me.faults.push((id.clone(), why.clone())) }
+    internal(id)
+}
+
+// The clock of the limits, in milliseconds.
+fn Policy.now(me: Policy) -> u64 needs { std.sys.Clock } {
+    if me.still { realm.works.clock() } else { std.sys.Clock.now() / MILLI }
+}
+
+// Each proxy has added the address that it saw at the end.
+fn claimed(lines: [str], proxies: u64) -> Option<str> {
+    let left = proxies
+    let found: Option<str> = .None
+    let i = lines.len()
+    while i > 0 && left > 0 {
+        i -= 1
+        let parts = std.text.split(lines[i], ",")
+        let j = parts.len()
+        while j > 0 && left > 0 {
+            j -= 1
+            left -= 1
+            found = .Some(parts[j].clone())
+        }
+    }
+    found
+}
+
+// Keep a possible 500 pending until the address has a place.
+fn Policy.begin(mut me: Policy, mut head: realm.online.words.Head, peer: realm.carry.Wide)
+    -> (realm.door.wire.Headers, Early) needs { std.sys.Clock, std.sys.Random } {
+    let ip = match claimed(head.forwarded, me.proxies) {
+        .Some(text) => sender(realm.carry.trim(text)) ?? peer
+        .None => peer
+    }
+    let headers = realm.door.wire.Headers.new(mut head, ip)
+    if headers.origin.clone() is .Some(origin) {
+        if !me.origins.contains(origin) && !(me.development && local(origin)) {
+            headers.denied = true
+            if headers.polling {
+                let body = "{\"code\":3,\"message\":\"Bad request\"}"
+                return (move headers, .Say(Answer { status: 400, body, ..Answer.default() }))
+            }
+            return (move headers, .Refuse("origin"))
+        }
+    }
+    if head.request.method == .Options { return (move headers, .Say(Answer { status: 204, ..Answer.default() })) }
+    if headers.polling { return (move headers, .Go) }
+    if head.request.id is .None { head.request.id = new_id() }
+    let .Some(id) = head.request.id.clone() else { return (move headers, .Refuse("random")) }
+    headers.id = move id
+    let limited = if me.stripe && webhook(head.request) {
+        let rate = me.counters.count(me.now(), ip, "stripe-webhook", 60, 60)
+        headers.rate = .Some(rate)
+        late(rate, headers.id, "Too many webhook requests, please try again later")
+    } else if counts(head.request.path) {
+        let rate = me.counters.count(me.now(), ip, "api", 120, 60)
+        headers.rate = .Some(rate)
+        late(rate, headers.id, "Too many requests, please try again later")
+    } else { Option<Answer>.None }
+    match move limited {
+        .Some(answer) => (move headers, .Say(move answer))
+        .None => (move headers, .Go)
+    }
+}
+
+// The extra spend action belongs only to the database concurrency trial.
+fn counts(path: str) -> bool {
+    (path == "/api/v1" || path.starts_with("/api/v1/"))
+        && !(path is "/api/v1/premium/webhook/stripe" | "/api/v1/turns/spend")
+}
+
+fn late(rate: realm.online.limits.Rate, id: str, message: str) -> Option<Answer> {
+    if rate.allowed { return .None }
+    let body = "{\"error\":\"$message\",\"code\":\"RATE_LIMITED\"}"
+    .Some(Answer { status: 429, id: id.clone(), later: .Some(rate.reset), body, ..Answer.default() })
+}
+
+// A proxy may add the port, as in `192.0.2.1:4711` or `[2001:db8::1]:4711`.
+fn sender(text: str) -> Option<realm.carry.Wide> {
+    let host = if text.starts_with("[") {
+        let rest: str = text[1..].clone()
+        let .Some((inner, _)) = realm.carry.split_once(rest, "]") else { return .None }
+        inner
+    } else {
+        match realm.carry.split_once(text, ":") {
+            .Some((host, port)) => if port.contains(":") { text.clone() } else { host.clone() }
+            .None => text.clone()
+        }
+    }
+    let ip = (try std.sys.IpAddr.parse(host)).ok() ?? return .None
+    .Some(address(ip))
+}
+
+fn webhook(request: realm.online.words.Request) -> bool {
+    request.method == .Post
+        && request.path is "/api/v1/premium/webhook/stripe" | "/api/v1/premium/webhook/stripe/"
+}
+
+fn reads_json(request: realm.online.words.Request) -> bool {
+    request.json && !request.path.starts_with("/socket.io/")
+        && !(request.method is .Get | .Head && request.path is "/health" | "/health/live" | "/health/ready")
+}
+
+/// express.json accepts an empty body, but never a JSON scalar.
+fn valid(mut request: realm.online.words.Request) -> bool {
+    if !reads_json(request) || request.body.is_empty() { return true }
+    if request.body.len() >= 3 && request.body[0] == 0xef && request.body[1] == 0xbb && request.body[2] == 0xbf {
+        request.body.drop_front(3)
+    }
+    realm.online.words.json.valid_json(request.body)
+}
+
+/// One address has more connections than it may have.
+fn crowded(id: str) -> Answer {
+    let body = "{\"error\":\"Too many connections, please try again later\",\"code\":\"RATE_LIMITED\"}"
+    Answer { id: id.clone(), status: 429, later: .Some(1), body, ..Answer.default() }
+}
+
+fn internal(id: str) -> Answer {
+    let suffix = if id.is_empty() { "" } else { ",\"requestId\":\"$id\"" }
+    let body = "{\"error\":{\"message\":\"Internal server error\",\"code\":\"INTERNAL_ERROR\"$suffix}}"
+    Answer { id: id.clone(), status: 500, body, ..Answer.default() }
+}
+
+// --- One client ---
+
+struct Incoming { request: realm.online.words.Request, body: realm.online.words.body.Body }
+
+enum Next { Read, Write, Ask(realm.online.words.Request) }
+
+struct Client {
+    /// Whether somebody has this place.
+    here: bool = false,
+    stream: i32 = -1,
+    // No other client ever has the same number, so no late answer finds the wrong one.
+    turn: u64 = 0,
+    bytes: Vec<u8> = [],
+    // Where the search for the end of the head goes on.
+    start: u64 = 0,
+    incoming: Option<Incoming> = .None,
+    peer: realm.carry.Wide = realm.carry.Wide { hi: 0, lo: 0 },
+    // Of its last request. A proxy sends those of many players through one connection.
+    address: Option<realm.carry.Wide> = .None,
+    headers: Option<realm.door.wire.Headers> = .None,
+    upgraded: bool = false,
+    draining: bool = false,
+    // Bytes of its unfinished message that the live part has, and what counts in the sum of all.
+    kept: u64 = 0,
+    charged: u64 = 0,
+    batch: u32 = 0,
+    // The program has its request.
+    asked: bool = false,
+    // Report only the first disconnect while waiting for the application.
+    left: Option<realm.app.log.Trace> = .None,
+    last: bool = false,
+    out: Vec<u8> = [],
+    sent: u64 = 0,
+    // What the system looks for.
+    watched: u32 = 0,
+    since: u64 = 0,
+    // When its answer began.
+    begun: u64 = 0,
+}
+
+fn Client.pending(me: Client) -> bool { me.asked || me.incoming.is_some() || !me.bytes.is_empty() }
+
+fn Client.ticket(me: Client, place: u64) -> Ticket {
+    Ticket { place, turn: me.turn, ip: me.address ?? realm.carry.Wide { hi: 0, lo: 0 } }
+}
+
+/// Try again later.
+fn waits(why: std.os.Errno) -> bool { why.code == std.os.EAGAIN || why.code == std.os.EINTR }
+
+fn Client.read(mut me: Client) -> bool needs { System, std.sys.Clock } {
+    let chunk: [u8; 16384] = [0; 16384]
+    match try std.os.Libc.read(me.stream, mut chunk) {
+        .Ok(n) => {
+            if n <= 0 { return false }
+            if me.bytes.is_empty() && me.incoming.is_none() && me.out.is_empty() { me.since = std.sys.Clock.now() }
+            me.bytes.push_bytes(chunk[..n.to_u64()])
+            true
+        }
+        .Err(why) => waits(why)
+    }
+}
+
+// Avoid resetting the connection over an early error response while the peer is still sending.
+fn Client.discard(me: Client) -> bool needs { System } {
+    let chunk: [u8; 16384] = [0; 16384]
+    match try std.os.Libc.read(me.stream, mut chunk) {
+        .Ok(n) => n > 0
+        .Err(why) => waits(why)
+    }
+}
+
+// One write. A closed connection gives an error here and no signal.
+fn send_some(raw: i32, bytes: [u8]) -> u64 needs { System } fails { std.os.Errno } {
+    let fd = std.os.from_raw(raw)
+    let sent = try std.os.send(fd, bytes)
+    let _ = std.os.into_raw(move fd)
+    sent?
+}
+
+fn finish(raw: i32) -> bool needs { System } { (try std.os.Libc.shutdown(raw, std.os.SHUT_WR)).is_ok() }
+
+fn drop_socket(raw: i32) needs { System } { std.os.close_quiet(std.os.from_raw(raw)) }
+
+fn Client.flush(mut me: Client) -> bool needs { System, std.sys.Clock } {
+    if me.sent > me.out.len() { return false }
+    if me.sent < me.out.len() {
+        let end = me.sent + std.num.min(me.out.len() - me.sent, WRITE_BATCH)
+        match try send_some(me.stream, me.out[me.sent..end]) {
+            .Ok(n) => {
+                if n == 0 { return false }
+                me.sent += n
+                // It moves. The time of a request goes on behind a 100 Continue.
+                if me.incoming.is_none() { me.since = std.sys.Clock.now() }
+            }
+            .Err(why) => return waits(why)
+        }
+        if me.sent < me.out.len() { return true }
+    }
+    me.out = []
+    me.sent = 0
+    // Writing 100 Continue cannot reset the request deadline or close a last request.
+    if me.incoming.is_some() { return true }
+    me.since = std.sys.Clock.now()
+    if me.draining { return finish(me.stream) }
+    !me.last
+}
+
+fn Client.respond(mut me: Client, answer: Answer, limits: Limits) needs { std.sys.Clock } {
+    let last = me.last
+    me.out = match me.headers.take() {
+        .Some(headers) => headers.write(answer, last, limits.rest / SECOND, realm.works.clock() / 1000)
+        .None => realm.door.wire.broken(500)
+    }
+    me.sent = 0
+    me.since = std.sys.Clock.now()
+    me.begun = me.since
+}
+
+fn Client.reject(mut me: Client, status: u16, mut policy: Policy, limits: Limits) needs { std.sys.Clock } {
+    me.last = true
+    me.draining = true
+    me.bytes = []
+    me.since = std.sys.Clock.now()
+    me.begun = me.since
+    me.incoming = .None
+    if status == 413 || status == 500 {
+        let known: Option<(str, bool)> = match me.headers {
+            .Some(headers) => .Some((headers.id.clone(), headers.polling))
+            .None => .None
+        }
+        if known is .Some((id, polling)) {
+            let answer = if status == 413 && polling { Answer { status, ..Answer.default() } } else {
+                policy.refuse(id, if status == 413 { "size" } else { "encoding" })
+            }
+            me.respond(answer, limits)
+            return
+        }
+    }
+    me.out = realm.door.wire.broken(status)
+    me.sent = 0
+}
+
+fn Client.take(mut me: Client, mut policy: Policy, limits: Limits) -> Next
+    needs { std.sys.Clock, std.sys.Random } fails { realm.carry.Code } {
+    if me.incoming.is_none() {
+        let .Some((head, end)) = realm.online.words.scan(me.bytes, mut me.start)? else { return .Read }
+        me.start = 0
+        me.bytes.drop_front(end)
+        me.last = me.last || head.last
+        let (headers, early) = policy.begin(mut head, me.peer)
+        let longest = if headers.polling { 1_000_000 } else { limits.body }
+        let ip: Option<realm.carry.Wide> = .Some(headers.ip)
+        let answer: Option<Answer> = if me.address != ip && policy.seat(me.address, ip) > limits.address {
+            let _ = policy.seat(ip, .None)
+            me.address = .None
+            me.last = true
+            .Some(crowded(headers.id))
+        } else {
+            me.address = ip
+            match move early {
+                .Go => .None
+                .Say(answer) => .Some(move answer)
+                .Refuse(why) => .Some(policy.refuse(headers.id, why))
+            }
+        }
+        me.headers = .Some(move headers)
+        if answer is .Some(answer) {
+            me.draining = head.length > 0 || head.chunked || head.request.upgrade
+            me.last = me.last || me.draining
+            me.respond(answer, limits)
+            return .Write
+        }
+        if head.encoded && reads_json(head.request) { fail realm.carry.Code { code: 500 } }
+        let body = realm.online.words.body.Body.new(head, longest)?
+        let expects = head.expect
+        let realm.online.words.Head { request, .. } = move head
+        me.incoming = .Some(Incoming { request: move request, body: move body })
+        if expects {
+            me.out = std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n")
+            me.sent = 0
+            me.begun = std.sys.Clock.now()
+            return .Write
+        }
+    }
+    let .Some(current) = me.incoming.take() else { fail realm.carry.Code { code: 400 } }
+    let (used, done) = current.body.feed(me.bytes, mut current.request.body)?
+    if used > 0 { me.bytes.drop_front(used) }
+    if !done {
+        me.incoming = .Some(move current)
+        return .Read
+    }
+    let Incoming { request, .. } = move current
+    if !(policy.stripe && webhook(request)) && !valid(mut request) {
+        let id = match me.headers {
+            .Some(headers) => headers.id.clone()
+            .None => fail realm.carry.Code { code: 400 }
+        }
+        me.respond(policy.refuse(id, "json"), limits)
+        return .Write
+    }
+    .Ask(move request)
+}
+
+// --- The door ---
+
+struct Door {
+    limits: Limits,
+    /// Linux's list of all sockets, with the marks as they are here.
+    watch: i32,
+    /// The library's list, with nothing in it but the other one.
+    outer: std.sys.Poller,
+    woken: Vec<std.sys.PollEvent>,
+    listener: Option<i32>,
+    clients: Vec<Client>,
+    free: Vec<u64>,
+    count: u64,
+    live: u64,
+    turn: u64,
+    swept: u64,
+    policy: Policy,
+    happened: Vec<Event>,
+    /// The requests whose client has left before the answer.
+    gone: Vec<realm.app.log.Trace>,
+    paused: bool,
+    held: u64,
+}
+
+/// Takes the listener over.
+fn Door.open(listener: i32, move limits: Limits, move policy: Policy) -> Door
+    needs { System, Bell, std.sys.Clock, std.sys.Poll } fails { std.os.Errno, std.sys.IoError } {
+    std.os.fcntl_nonblocking(listener, true)?
+    let watch = std.os.EpollSys.epoll_create1(std.os.EPOLL_CLOEXEC)?
+    let _ = std.os.EpollSys.epoll_ctl(watch, std.os.EPOLL_CTL_ADD, listener, entry(READABLE, LISTENER))?
+    let _ = std.os.EpollSys.epoll_ctl(watch, std.os.EPOLL_CTL_ADD, Bell.number(), entry(READABLE, BELL))?
+    let outer = std.sys.Poll.open()?
+    std.sys.Poll.register(mut outer, watch, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    Door {
+        limits: move limits, watch, outer: move outer, woken: [], listener: .Some(listener), clients: [], free: [], count: 0, live: 0, turn: 0,
+        swept: std.sys.Clock.now(), policy: move policy, happened: [], gone: [], paused: false, held: 0,
+    }
+}
+
+fn entry(looks_for: u32, mark: u64) -> std.os.EpollEntry { std.os.ep_entry_for(std.os.host_cpu(), looks_for, mark) }
+
+fn Door.change(me: Door, raw: i32, looks_for: u32, mark: u64) -> bool needs { System } {
+    (try std.os.EpollSys.epoll_ctl(me.watch, std.os.EPOLL_CTL_MOD, raw, entry(looks_for, mark))).is_ok()
+}
+
+fn Door.clients(me: Door) -> u64 { me.count }
+
+/// Somebody is sending a request or waits for the answer.
+fn Door.under_way(me: Door) -> bool {
+    std.slice.any(me.clients, { client => client.here && !client.upgraded && !client.draining && client.pending() })
+}
+
+/// Lets nobody else in. Those who are here get their answers, and then the connection ends.
+/// Streams stay until somebody closes them.
+fn Door.shut(mut me: Door) needs { System } {
+    if me.listener.take() is .Some(raw) { drop_socket(raw) }
+    for place in 0..me.clients.len() {
+        if !me.clients[place].here || me.clients[place].upgraded { continue }
+        me.clients[place].last = true
+        if !me.clients[place].pending() && me.clients[place].out.is_empty() { me.leave(place) }
+    }
+}
+
+/// Waits at most this long for something to do, and does it. The new complete requests come back.
+fn Door.look(mut me: Door, millis: u64) -> Vec<(Ticket, realm.online.words.Request)>
+    needs { System, Bell, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    let found = std.os.EpollEvents512 { words: [0; 2048] }
+    let count = me.ready(mut found)
+    if count == 0 && me.happened.is_empty() && millis > 0 {
+        // This way of waiting lets other tasks run on this processor meanwhile.
+        let _ = try std.sys.Poll.wait(mut me.outer, mut me.woken, .Some(std.num.min(millis, 500) * MILLI))
+        count = me.ready(mut found)
+    }
+    let requests: Vec<(Ticket, realm.online.words.Request)> = []
+    let shape = std.os.epoll_layout(std.os.host_cpu())
+    for i in 0..count {
+        let what = std.os.ep_event_flags_in(found.words, shape, i)
+        let mark = std.os.ep_event_data_in(found.words, shape, i)
+        if mark == LISTENER { me.enter() } else if mark == BELL {
+            for (ticket, answer) in move Bell.take() { me.answer(ticket, answer, mut requests) }
+        } else { me.serve(mark, what, mut requests) }
+    }
+    let now = std.sys.Clock.now()
+    if now.saturating_sub(me.swept) >= 500 * MILLI {
+        me.swept = now
+        if me.paused && me.listener is .Some(raw) { me.paused = !me.change(raw, READABLE, LISTENER) }
+        for place in 0..me.clients.len() { if me.is_over(place, now) { me.leave(place) } }
+    }
+    requests
+}
+
+// How many events there are now.
+fn Door.ready(me: Door, mut found: std.os.EpollEvents512) -> u64 needs { System } {
+    std.num.max((try std.os.EpollSys.epoll_wait_512(me.watch, mut found, EVENTS, 0)).ok() ?? 0, 0).to_u64()
+}
+
+fn Door.is_over(me: Door, place: u64, now: u64) -> bool {
+    let client = me.clients[place]
+    if !client.here || client.asked { return false }
+    let waited = now.saturating_sub(client.since)
+    if client.draining { return waited >= SECOND }
+    if client.out.is_empty() && client.bytes.is_empty() && client.incoming.is_none() { return waited >= me.limits.rest }
+    let answers = !client.out.is_empty() && !client.upgraded
+    waited >= me.limits.patience || answers && now.saturating_sub(client.begun) >= me.limits.whole
+}
+
+// Closing the socket also takes it from the list.
+fn Door.leave(mut me: Door, place: u64) needs { System } {
+    if !me.clients[place].here { return }
+    let client = std.mem.replace(mut me.clients[place], Client {})
+    me.held = me.held.saturating_sub(client.charged)
+    let _ = me.policy.seat(client.address, .None)
+    if client.upgraded {
+        me.live = me.live.saturating_sub(1)
+        me.happened.push(.Closed(client.ticket(place)))
+    }
+    if client.left.take() is .Some(trace) { me.gone.push(trace.clone()) }
+    drop_socket(client.stream)
+    me.free.push(place)
+    me.count = me.count.saturating_sub(1)
+}
+
+fn Door.has(me: Door, ticket: Ticket) -> bool {
+    ticket.place < me.clients.len() && me.clients[ticket.place].here && me.clients[ticket.place].turn == ticket.turn
+}
+
+// All together hold too much. Whoever holds most leaves, not the one who came last.
+fn Door.relieve(mut me: Door) needs { System } {
+    while me.held > me.limits.extra {
+        let (most, at) = (0u64, 0u64)
+        for place in 0..me.clients.len() {
+            if me.clients[place].here && me.clients[place].charged > most {
+                most = me.clients[place].charged
+                at = place
+            }
+        }
+        if most == 0 { return }
+        me.leave(at)
+    }
+}
+
+// Every place is taken. The connection that has been quiet longest leaves, and nobody who waits for
+// an answer, reads one or has a stream.
+fn Door.vacate(mut me: Door) needs { System } {
+    let oldest: Option<(u64, u64)> = .None
+    for place in 0..me.clients.len() {
+        let client = me.clients[place]
+        if !client.here || client.upgraded || client.asked || !client.out.is_empty() { continue }
+        let older = match oldest {
+            .Some((_, since)) => client.since < since
+            .None => true
+        }
+        if older { oldest = .Some((place, client.since)) }
+    }
+    if oldest is .Some((place, _)) { me.leave(place) }
+}
+
+// The next connection, which never waits, and its number.
+fn next_client(listener: i32) -> i32 needs { System } fails { std.os.Errno } {
+    let fd = std.os.from_raw(listener)
+    let got = try std.os.accept_nonblocking(fd)
+    let _ = std.os.into_raw(move fd)
+    std.os.into_raw(got?)
+}
+
+fn peer_of(raw: i32) -> realm.carry.Wide needs { System } fails { std.os.Errno } {
+    let place = std.os.sockaddr_in(0, 0)
+    let len = std.os.SockLen { len: 128 }
+    let _ = std.os.Libc.getpeername(raw, mut place, mut len)?
+    match std.os.sockaddr_decode(place, len.len)? {
+        .V4 { ip, .. } => address(.V4(ip))
+        .V6 { ip, .. } => address(.V6(ip))
+    }
+}
+
+fn Door.enter(mut me: Door) needs { System, std.sys.Clock } {
+    // The others of this look also have to get their turn.
+    for _ in 0..64 {
+        let .Some(listener) = me.listener else { return }
+        let raw = match try next_client(listener) {
+            .Ok(raw) => raw
+            .Err(why) => {
+                // In particular, no busy loop on descriptor exhaustion.
+                if why.code != std.os.EAGAIN { me.paused = me.change(listener, 0, LISTENER) }
+                return
+            }
+        }
+        if me.count >= me.limits.clients { me.vacate() }
+        // Nobody has read the request yet, so a client can safely ask again.
+        let peer = (try peer_of(raw)).ok()
+        if me.count >= me.limits.clients || peer.is_none() {
+            drop_socket(raw)
+            continue
+        }
+        let place = me.free.try_pop() ?? me.clients.len()
+        let added = try std.os.EpollSys.epoll_ctl(me.watch, std.os.EPOLL_CTL_ADD, raw, entry(READABLE, place))
+        if added.is_err() {
+            drop_socket(raw)
+            if place < me.clients.len() { me.free.push(place) }
+            continue
+        }
+        let now = std.sys.Clock.now()
+        let client = Client {
+            here: true, stream: raw, turn: me.turn, peer: peer ?? realm.carry.Wide { hi: 0, lo: 0 }, watched: READABLE,
+            since: now, begun: now,
+        }
+        if place < me.clients.len() { me.clients[place] = move client } else { me.clients.push(move client) }
+        me.count += 1
+    }
+}
+
+fn Door.enable_stripe(mut me: Door) { me.policy.stripe = true }
+
+/// Charge just a validated opening, before admitting it to the hub.
+/// Use the hub's elapsed milliseconds even when the HTTP clock stands still.
+fn Door.opening(mut me: Door, ticket: Ticket, elapsed: u64) -> Option<Answer> {
+    me.count_one(ticket, elapsed, "live-open", me.limits.openings, 1, "Too many live sessions, please try again later")
+}
+
+/// Call only at a route's Limit guard. A refusal goes back through reply like any other answer.
+/// It counts for the address of the request, also when the client has left meanwhile.
+fn Door.limit(mut me: Door, ticket: Ticket, name: str, most: u32, seconds: u32, message: str) -> Option<Answer>
+    needs { std.sys.Clock } { me.count_one(ticket, me.policy.now(), name, most, seconds, message) }
+
+fn Door.count_one(mut me: Door, ticket: Ticket, now: u64, name: str, most: u32, seconds: u32, message: str) -> Option<Answer> {
+    let rate = me.policy.counters.count(now, ticket.ip, name, most, seconds)
+    let id = ""
+    if me.has(ticket) && me.clients[ticket.place].asked && me.clients[ticket.place].headers.take() is .Some(headers) {
+        id = headers.id.clone()
+        me.clients[ticket.place].headers = .Some(realm.door.wire.Headers { rate: .Some(rate), ..headers })
+    }
+    late(rate, id, message)
+}
+
+// What the system looks for at this place from now on.
+fn Door.watch_for(mut me: Door, place: u64, looks_for: u32) -> bool needs { System } {
+    if me.clients[place].watched == looks_for { return true }
+    me.clients[place].watched = looks_for
+    me.change(me.clients[place].stream, looks_for, place)
+}
+
+fn Door.charge(mut me: Door, place: u64) {
+    me.held = me.held.saturating_sub(me.clients[place].charged)
+    let body: u64 = match me.clients[place].incoming {
+        .Some(part) => part.request.body.len()
+        .None => 0
+    }
+    me.clients[place].charged = (me.clients[place].out.len() + body + me.clients[place].kept).saturating_sub(CHUNK)
+    me.held += me.clients[place].charged
+}
+
+fn Door.stream_watch(mut me: Door, place: u64) -> bool needs { System } {
+    me.charge(place)
+    let read: u32 = if me.clients[place].last { 0 } else { READABLE }
+    me.watch_for(place, if me.clients[place].out.is_empty() { read } else { read | WRITABLE })
+}
+
+fn Door.stream_event(mut me: Door, place: u64, what: u32) -> bool needs { System, std.sys.Clock } {
+    if what & BROKEN != 0 { return false }
+    if !me.clients[place].last && what & READABLE != 0 {
+        if !me.clients[place].read() { return false }
+        if !me.clients[place].bytes.is_empty() {
+            let bytes = std.mem.replace(mut me.clients[place].bytes, [])
+            me.happened.push(.Bytes(me.clients[place].ticket(place), move bytes))
+        }
+    }
+    what & WRITABLE == 0 || me.clients[place].flush()
+}
+
+fn Door.serve(mut me: Door, place: u64, what: u32, mut requests: Vec<(Ticket, realm.online.words.Request)>)
+    needs { System, std.sys.Clock, std.sys.Random } {
+    if place >= me.clients.len() || !me.clients[place].here { return }
+    if me.clients[place].upgraded {
+        if !me.stream_event(place, what) || !me.stream_watch(place) { me.leave(place) }
+        me.relieve()
+        return
+    }
+    if me.clients[place].asked {
+        // A peer that only shut down writes can still take the reply.
+        if what & PEER_FIN != 0 && me.clients[place].left.take() is .Some(trace) { me.gone.push(trace.clone()) }
+        if what & BROKEN != 0 || !me.watch_for(place, 0) { me.leave(place) }
+        return
+    }
+    if me.clients[place].draining && me.clients[place].out.is_empty() {
+        if !me.clients[place].discard() { me.leave(place) }
+        return
+    }
+    me.clients[place].batch = 0
+    let going = if me.clients[place].out.is_empty() { me.clients[place].read() } else { me.clients[place].flush() }
+    if going { me.next(place, mut requests) } else { me.leave(place) }
+}
+
+/// Register once at dispatch. The ticket may already have retired in this batch.
+fn Door.on_leave(mut me: Door, ticket: Ticket, move trace: realm.app.log.Trace) needs { System } {
+    if me.has(ticket) && me.clients[ticket.place].asked {
+        me.clients[ticket.place].left = .Some(move trace)
+        // Each buffered request needs its own watch, even after a FIN on the previous one.
+        if !me.watch_for(ticket.place, PEER_FIN) { me.leave(ticket.place) }
+        return
+    }
+    me.gone.push(move trace)
+}
+
+fn Door.reply(mut me: Door, ticket: Ticket, move answer: Answer) -> Vec<(Ticket, realm.online.words.Request)>
+    needs { System, std.sys.Clock, std.sys.Random } {
+    let requests: Vec<(Ticket, realm.online.words.Request)> = []
+    me.answer(ticket, answer, mut requests)
+    requests
+}
+
+fn Door.answer(mut me: Door, ticket: Ticket, answer: Answer, mut requests: Vec<(Ticket, realm.online.words.Request)>)
+    needs { System, std.sys.Clock, std.sys.Random } {
+    if !me.has(ticket) || !me.clients[ticket.place].asked { return }
+    let place = ticket.place
+    me.clients[place].asked = false
+    me.clients[place].left = .None
+    // Bytes following an offer are never reinterpreted as HTTP if the application refuses it.
+    let offered = match me.clients[place].headers {
+        .Some(headers) => headers.key.is_some()
+        .None => false
+    }
+    me.clients[place].draining = offered
+    me.clients[place].last = me.clients[place].last || offered
+    me.clients[place].respond(answer, me.limits)
+    // Yield a busy pipeline to the next batch even when the socket never blocks.
+    me.clients[place].batch += 1
+    if me.clients[place].batch >= 4 || me.clients[place].flush() { me.next(place, mut requests) } else { me.leave(place) }
+}
+
+fn Door.next(mut me: Door, place: u64, mut requests: Vec<(Ticket, realm.online.words.Request)>)
+    needs { System, std.sys.Clock, std.sys.Random } {
+    if !me.clients[place].here { return }
+    let interest = if !me.clients[place].out.is_empty() { WRITABLE } else if me.clients[place].draining { READABLE } else {
+        let next = try me.clients[place].take(mut me.policy, me.limits)
+        match move next {
+            .Ok(.Read) => READABLE
+            .Ok(.Write) => WRITABLE
+            .Ok(.Ask(request)) => {
+                me.turn += 1
+                me.clients[place].turn = me.turn
+                me.clients[place].asked = true
+                me.charge(place)
+                requests.push((me.clients[place].ticket(place), move request))
+                return
+            }
+            .Err(why) => {
+                me.clients[place].reject(why.code, mut me.policy, me.limits)
+                WRITABLE
+            }
+        }
+    }
+    me.charge(place)
+    if !me.watch_for(place, interest) { me.leave(place) }
+    me.relieve()
+}
+
+fn Door.events(mut me: Door) -> Vec<Event> { std.mem.replace(mut me.happened, []) }
+
+/// Requests that the door has answered with 500 since the last call: the ID and the cause.
+fn Door.faults(mut me: Door) -> Vec<(str, str)> { std.mem.replace(mut me.policy.faults, []) }
+
+/// Requests whose client has left before the answer, since the last call.
+fn Door.left(mut me: Door) -> Vec<realm.app.log.Trace> { std.mem.replace(mut me.gone, []) }
+
+/// Queue the handshake before any frames. The first read may already include frames.
+fn Door.accept(mut me: Door, ticket: Ticket) -> bool needs { System, std.sys.Clock } {
+    let place = ticket.place
+    if !me.has(ticket) || !me.clients[place].asked || me.clients[place].last || me.live >= me.limits.streams() { return false }
+    let response = match me.clients[place].headers {
+        .Some(headers) => match headers.key {
+            .Some(key) => realm.door.wire.switching(key, headers.origin)
+            .None => Option<Vec<u8>>.None
+        }
+        .None => Option<Vec<u8>>.None
+    }
+    let .Some(response) = move response else { return false }
+    me.clients[place].out = move response
+    me.clients[place].sent = 0
+    me.clients[place].headers = .None
+    me.clients[place].since = std.sys.Clock.now()
+    me.clients[place].asked = false
+    me.clients[place].left = .None
+    me.clients[place].upgraded = true
+    me.live += 1
+    if !me.stream_watch(place) {
+        me.leave(place)
+        return false
+    }
+    if !me.clients[place].bytes.is_empty() {
+        me.happened.push(.Bytes(ticket, std.mem.replace(mut me.clients[place].bytes, [])))
+    }
+    true
+}
+
+fn Door.is_stream(me: Door, ticket: Ticket) -> bool { me.has(ticket) && me.clients[ticket.place].upgraded }
+
+/// A slow reader loses only its own stream.
+fn Door.send(mut me: Door, ticket: Ticket, bytes: [u8]) -> bool needs { System, std.sys.Clock } {
+    let place = ticket.place
+    if !me.is_stream(ticket) || me.clients[place].last { return false }
+    let waiting = me.clients[place].out.len().saturating_sub(me.clients[place].sent)
+    if bytes.len() > STREAM_ROOM.saturating_sub(waiting) {
+        me.leave(place)
+        return false
+    }
+    if me.clients[place].out.is_empty() { me.clients[place].since = std.sys.Clock.now() }
+    if me.clients[place].sent > 0 && me.clients[place].out.len() + bytes.len() > STREAM_ROOM {
+        me.clients[place].out.drop_front(me.clients[place].sent)
+        me.clients[place].sent = 0
+    }
+    me.clients[place].out.push_bytes(bytes)
+    if !me.stream_watch(place) { me.leave(place) }
+    me.relieve()
+    me.has(ticket)
+}
+
+/// The live part keeps so many bytes of an unfinished message of this stream.
+fn Door.hold(mut me: Door, ticket: Ticket, bytes: u64) needs { System } {
+    if !me.is_stream(ticket) { return }
+    me.clients[ticket.place].kept = bytes
+    me.charge(ticket.place)
+    me.relieve()
+}
+
+fn Door.close(mut me: Door, ticket: Ticket) needs { System } {
+    if !me.is_stream(ticket) { return }
+    me.clients[ticket.place].last = true
+    if me.clients[ticket.place].out.is_empty() || !me.stream_watch(ticket.place) { me.leave(ticket.place) }
+}

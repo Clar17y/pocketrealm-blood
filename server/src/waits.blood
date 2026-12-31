@@ -1,0 +1,77 @@
+/// What an action does before and after its own transaction: statements that stand alone, and the waits that count on
+/// every website. Their keys, values and lives are those of the original.
+namespace realm.waits
+
+/// The report of an action that can't go on without Redis. Nothing has changed, and it may work in a moment.
+fn away(e: realm.link.Away) -> realm.works.Failure { realm.works.Failure.new(.Busy, "redis", "") }
+
+fn time(desk: realm.works.Tx) -> i64 { std.num.min(desk.now, 0x7fff_ffff_ffff_ffff).to_i64() }
+
+/// What an action reports about its last statement outside of its transaction.
+fn said<T>(desk: realm.works.Tx, move work: Result<T, realm.works.Fault>) -> T fails { realm.works.Failure } {
+    match move work {
+        .Ok(value) => value
+        .Err(.Db(error)) => {
+            let broken = error is .Refused(code) && code != "55P03" && code != "57014"
+            fail realm.works.Failure.new(if broken { .Broken } else { .Busy }, realm.works.state(error), desk.last())
+        }
+        .Err(.Replan) => fail realm.works.Failure.new(.Busy, "replan", desk.last())
+        .Err(.BadRow) => fail realm.works.Failure.new(.Broken, "row", desk.last())
+    }
+}
+
+// An original sets the life with a second command. If it stops before that, its count has no end and would refuse
+// everybody for good. So whoever looks at such a count gives it one.
+const COUNT: str = "local n=redis.call('INCR',KEYS[1]); if n==1 or redis.call('TTL',KEYS[1])<0 then redis.call('EXPIRE',KEYS[1],ARGV[1]) end; return n"
+const COUNTED: str = "local n=redis.call('GET',KEYS[1]); if n and redis.call('TTL',KEYS[1])<0 then redis.call('EXPIRE',KEYS[1],ARGV[1]) end; return n"
+
+/// Sets a key that only one server may set. False if somebody was faster. The original locks with the value 1, which
+/// names nobody. So only the end of its life or its certain owner may remove such a lock.
+fn claim(store: realm.link.Store, key: [u8], value: [u8], seconds: u32) -> bool
+    needs { realm.link.Redis } fails { realm.link.Away } {
+    let words: Vec<Vec<u8>> = [std.bytes.of_str("SET"), key.to_vec(), value.to_vec()]
+    for word in ["EX", "$seconds", "NX"] { words.push(std.bytes.of_str(word)) }
+    realm.link.is_free(realm.link.Redis.ask(words, realm.link.PATIENCE)?)?
+}
+
+/// Begins a wait of so many milliseconds unless it still runs.
+fn admits(store: realm.link.Store, key: str, ms: u32) -> bool needs { realm.link.Redis } fails { realm.link.Away } {
+    realm.link.is_free(realm.link.Redis.ask(realm.link.command(["SET", key.clone(), "1", "PX", "$ms", "NX"]), realm.link.PATIENCE)?)?
+}
+
+/// Begins a wait, or begins it again.
+fn begin(store: realm.link.Store, key: str, seconds: u32) needs { realm.link.Redis } fails { realm.link.Away } {
+    let _ = realm.link.Redis.ask(realm.link.command(["SET", key.clone(), "1", "EX", "$seconds"]), realm.link.PATIENCE)?
+}
+
+/// The seconds until a wait ends.
+fn left(store: realm.link.Store, key: str) -> u64 needs { realm.link.Redis } fails { realm.link.Away } {
+    // Without a key the answer is -2.
+    std.num.max(number(realm.link.Redis.ask(realm.link.command(["TTL", key.clone()]), realm.link.PATIENCE)?)?, 0).to_u64()
+}
+
+/// Counts one more try. The life of the count begins with the first one.
+fn count(store: realm.link.Store, key: str, seconds: u32) -> i64 needs { realm.link.Redis } fails { realm.link.Away } {
+    tries(COUNT, key, seconds)?
+}
+
+/// The tries so far.
+fn counted(store: realm.link.Store, key: str, seconds: u32) -> i64 needs { realm.link.Redis } fails { realm.link.Away } {
+    tries(COUNTED, key, seconds)?
+}
+
+fn tries(script: str, key: str, seconds: u32) -> i64 needs { realm.link.Redis } fails { realm.link.Away } {
+    number(realm.link.Redis.ask(realm.link.command(["EVAL", script.clone(), "1", key.clone(), "$seconds"]), realm.link.PATIENCE)?)?
+}
+
+fn number(answer: realm.link.Answer) -> i64 fails { realm.link.Away } {
+    match answer {
+        .Number(n) => n
+        .Nothing => 0
+        .Text(bytes) => {
+            let text = std.bytes.to_str(bytes) ?? fail realm.link.Away {}
+            std.num.parse_i64(text) ?? fail realm.link.Away {}
+        }
+        .List(_) => fail realm.link.Away {}
+    }
+}

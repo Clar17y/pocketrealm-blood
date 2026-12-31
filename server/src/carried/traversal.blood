@@ -1,0 +1,27 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.traversal
+
+struct End { used: u64, exit: u32, event: u32 }
+
+fn resume(r: (f64, f64, f64, f64, f64), x: u32, e: u32, draws: [f64], mut out: [u32]) -> End { carry(r, x, e, draws, mut out, 0) }
+
+// Pass the draw count forward so no addition remains after the recursive call.
+fn carry(r: (f64, f64, f64, f64, f64), x: u32, e: u32, draws: [f64], mut out: [u32], prior: u64) -> End {
+    if out.len() == 0 { End { used: prior, exit: x, event: e } } else {
+        let s = realm.exploration.step(
+            r.0, r.1, r.2, r.3, r.4, x, e, draws[0], draws[1], draws[2], draws[3], draws[4], draws[5],
+        )
+        out[0] = s.mask
+        let step_used = s.used.to_u64()
+        let next_draws = draws[step_used..]
+        carry(r, s.next_exit, s.next_event, next_draws, mut out[1..], prior + step_used)
+    }
+}
+
+fn simulate(
+    spawn: f64, site: f64, resource: f64, present: u32, cache: f64, exit: f64, progress: f64, draws: [f64],
+    mut out: [u32],
+) -> End {
+    let r = realm.exploration.rates(0, spawn, site, resource, present, cache, exit, progress)
+    resume((r.ambush, r.site, r.resource, r.cache, r.exit), r.active, 1, draws, mut out)
+}

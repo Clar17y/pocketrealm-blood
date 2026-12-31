@@ -1,0 +1,118 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.forge
+
+@derive(Copy, Eq)
+struct Details {
+    kind: u32,
+    rarity: u32,
+    /// Divide each key 10 or 11 amount by 100 before adding in order.
+    picks: [(u32, u32); 4],
+}
+
+@derive(Copy)
+struct Terms { cost: u32, chance: f64 }
+
+fn eligible(kind: u32) -> bool { kind >= 1 && kind <= 143 }
+
+/// Marker recognition alone says nothing about the validity of the payload.
+fn forged(code: u32) -> bool {
+    let marker = code / 256 % 256
+    marker >= 208 && marker < 240
+}
+
+fn limits(key: u32, base: u32) -> (u32, u32) {
+    if key == 10 { return (3, 5) }
+    if key == 11 { return (10, 20) }
+    (std.num.max(1u32, (base + 5) / 10), std.num.max(1u32, (3 * base + 4) / 10))
+}
+
+// Both directions use the same ordered dictionary. Zero is padding. Fail
+// closed if the catalogue ever outgrows the reserved 24 positive digits.
+fn options(kind: u32) -> Option<([(u32, u32); 25], u32)> {
+    let p: realm.relics.Piece = match realm.wardrobe.data.piece(kind) {
+        .Some(p) => p.clone()
+        .None => return .None
+    }
+    let b = realm.smith.bases(p, realm.wardrobe.data.inventory_slots(kind))
+    if !realm.smith.bounded(b) { return .None }
+    let (item, slot) = realm.smith.category(realm.wardrobe.data.slot(kind))
+    let pool = realm.bonuses.pool(item, slot, b.0, b.1, b.2, b.3, b.4)
+    let table: [(u32, u32); 25] = [(0, 0); 25]
+    let count: u32 = 0
+    let width = realm.bonuses.width(pool)
+    for x in 0..width {
+        let key = pool % 16
+        pool = pool / 16
+        let base = realm.bonuses.base(key, b.0, b.1, b.2, b.3, b.4, b.5, b.6, b.7, b.8, b.9)
+        let (low, high) = limits(key, base)
+        for amount in low..high + 1 {
+            if count >= 24 { return .None }
+            count += 1
+            table[count.to_u64()] = (key, amount)
+        }
+    }
+    .Some((table, count))
+}
+
+fn length(a: u32, b: u32, c: u32, d: u32) -> u32 {
+    if a == 0 || b == 0 && c != 0 || c == 0 && d != 0 { return 0 }
+    if d != 0 { 4 } else if c != 0 { 3 } else if b != 0 { 2 } else { 1 }
+}
+
+fn unpack(code: u32) -> (u32, u32, u32, u32, u32) {
+    let value = (code / 256 % 256 - 208) * 65536 + code / 65536
+    (value / 390625 + 2, value % 25, value / 25 % 25, value / 625 % 25, value / 15625 % 25)
+}
+
+fn decode(code: u32) -> Option<Details> {
+    if !forged(code) {
+        let old: realm.smith.Details = match realm.smith.decode(code) {
+            .Some(d) => d
+            .None => return .None
+        }
+        return .Some(Details { kind: old.kind, rarity: old.rarity, picks: [old.picks[0], old.picks[1], old.picks[2], (0, 0)] })
+    }
+    let kind = realm.smith.kind(code)
+    if !eligible(kind) { return .None }
+    let (rarity, a, b, c, d) = unpack(code)
+    let n = length(a, b, c, d)
+    if rarity > 5 || n == 0 || n >= rarity { return .None }
+    let (table, count): ([(u32, u32); 25], u32) = match options(kind) {
+        .Some(t) => t
+        .None => return .None
+    }
+    if a > count || b > count || c > count || d > count { return .None }
+    .Some(
+        Details { kind, rarity, picks: [table[a.to_u64()], table[b.to_u64()], table[c.to_u64()], table[d.to_u64()]] },
+    )
+}
+
+fn available(reroll: bool, rarity: u32) fails { realm.carry.Why } {
+    if reroll && rarity == 1 { fail realm.carry.Why { text: "MIN_RARITY_REQUIRED" } }
+    if !reroll && rarity == 5 { fail realm.carry.Why { text: "MAX_RARITY" } }
+}
+
+fn decision(
+    k: u32, luck: u32, skill: u32, need: u32, known: bool, buff: u32, protected: bool, word: u32,
+) -> realm.rarity.Forge {
+    realm.rarity.forge(
+        k, luck, skill, need, if known { 1 } else { 0 }, buff, if protected { 1 } else { 0 },
+        realm.wilds.draw(word),
+    )
+}
+
+fn terms(reroll: bool, k: u32, luck: u32, skill: u32, need: u32, known: bool, buff: u32) -> Terms {
+    // The decision word never affects the price or probability.
+    let q = decision(k, luck, skill, need, known, buff, false, 0)
+    if reroll { Terms { cost: q.reroll, chance: 1.0 } } else {
+        Terms { cost: q.price, chance: q.adjusted }
+    }
+}
+
+fn r#quote(
+    reroll: bool, rarity: u32, luck: u32, skill: u32, need: u32, known: bool, buff: u32,
+) -> Terms fails { realm.carry.Why } {
+    if rarity == 0 || rarity > 5 { fail realm.carry.Why { text: "INVALID_ITEM" } }
+    available(reroll, rarity)?
+    terms(reroll, rarity - 1, luck, skill, need, known, buff)
+}

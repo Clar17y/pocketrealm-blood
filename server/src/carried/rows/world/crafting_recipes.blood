@@ -1,0 +1,89 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.world.crafting_recipes
+
+const COLUMNS: str = "id,season_id,skill_type,required_level,result_template_id,is_advanced,soulbound,mob_family_id,turn_cost,materials::text AS materials,xp_reward"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "crafting_recipes", projection: COLUMNS.clone(), unique: [],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column { name: "season_id", cast: "text", key: 0, fill: .Required, definition: "text NULL -" },
+        realm.rows.common.Column {
+            name: "skill_type", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "required_level", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "result_template_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "is_advanced", cast: "boolean", key: 0, fill: .Database, definition: "boolean NOT NULL false",
+        },
+        realm.rows.common.Column {
+            name: "soulbound", cast: "boolean", key: 0, fill: .Database, definition: "boolean NOT NULL false",
+        },
+        realm.rows.common.Column {
+            name: "mob_family_id", cast: "text", key: 0, fill: .Required, definition: "text NULL -",
+        },
+        realm.rows.common.Column {
+            name: "turn_cost", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "materials", cast: "jsonb", key: 0, fill: .Required, definition: "jsonb NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "xp_reward", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+    ],
+}
+
+@derive(Default)
+struct CraftingRecipe {
+    id: str,
+    season_id: Option<str>,
+    skill_type: str,
+    required_level: i32,
+    result_template_id: str,
+    is_advanced: bool,
+    soulbound: bool,
+    mob_family_id: Option<str>,
+    turn_cost: i32,
+    materials: str,
+    xp_reward: i32,
+}
+
+impl realm.rows.common.Record for CraftingRecipe {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> CraftingRecipe fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        CraftingRecipe {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow, season_id: realm.rows.common.text(row, 1)?,
+            skill_type: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            required_level: realm.rows.common.int(row, 3)? ?? fail .BadRow,
+            result_template_id: realm.rows.common.text(row, 4)? ?? fail .BadRow,
+            is_advanced: realm.rows.common.flag(row, 5)? ?? fail .BadRow,
+            soulbound: realm.rows.common.flag(row, 6)? ?? fail .BadRow,
+            mob_family_id: realm.rows.common.text(row, 7)?,
+            turn_cost: realm.rows.common.int(row, 8)? ?? fail .BadRow,
+            materials: realm.rows.common.text(row, 9)? ?? fail .BadRow,
+            xp_reward: realm.rows.common.int(row, 10)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: CraftingRecipe) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(me.season_id.clone())
+        values.push(.Some(me.skill_type.clone()))
+        values.push(.Some("${me.required_level}"))
+        values.push(.Some(me.result_template_id.clone()))
+        values.push(.Some(if me.is_advanced { "t" } else { "f" }))
+        values.push(.Some(if me.soulbound { "t" } else { "f" }))
+        values.push(me.mob_family_id.clone())
+        values.push(.Some("${me.turn_cost}"))
+        values.push(.Some(me.materials.clone()))
+        values.push(.Some("${me.xp_reward}"))
+        values
+    }
+}

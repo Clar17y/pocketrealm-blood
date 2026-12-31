@@ -1,0 +1,81 @@
+namespace realm.parts.awards.leaderboard
+
+// In place of Rattle's SEATED, Seat.Drop, field.
+
+/// How many questions of each player are waiting or running.
+shareable service Seats {
+    /// False if the player has as many as one may have.
+    fn take(player: str) -> bool;
+    fn leave(player: str);
+}
+
+layer Seats.Live: Seats {
+    let taken: std.sync.Shared<std.sync.Mutex<realm.carry.Tally>> = std.sync.Shared.new_mutex(realm.carry.Tally.new())
+
+    fn take(player: str) -> bool {
+        taken.with_mutex({ mut t =>
+            let free = t.count(player) < SEATS
+            if free { let _ = t.add(player) }
+            free
+        })
+    }
+    fn leave(player: str) { taken.with_mutex({ mut t => t.end(player) }) }
+}
+
+/// A place for one question. `Ranking.over` gives it back.
+struct Seat { player: str }
+
+fn Seat.take(player: str) -> Option<Seat> needs { Seats } {
+    if Seats.take(player) { .Some(Seat { player: player.clone() }) } else { .None }
+}
+
+/// The page, with the viewer's own place on it.
+fn Ranking.top(me: Ranking, mut tx: realm.works.Tx) -> realm.json.Json
+    needs { realm.parts.awards.kept.Pages, realm.sql.Database, std.sys.Clock } fails { realm.works.Fault } {
+    let body: realm.json.Json = match me.page {
+        .Some(page) => page.clone()
+        .None => realm.parts.awards.kept.page(
+            me.board, realm.quests.week(tx.now), { => try me.board.calculate(mut tx, .None, false, PAGE_SIZE) },
+        )?
+    }
+    if me.viewer is .None { return body }
+    let (own, _) = me.board.calculate(mut tx, me.viewer, false, 0)?
+    match (realm.json.take_out(mut body, "myRank"), realm.json.take_out(mut own, "myRank")) {
+        (.Some((at, _)), .Some((_, mine))) => realm.json.put_back(mut body, at, move mine)
+        (.Some((at, nobody)), .None) => realm.json.put_back(mut body, at, move nobody)
+        _ => ()
+    }
+    body
+}
+
+fn Ranking.run(me: Ranking, mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.parts.awards.kept.Pages, realm.sql.Database, realm.works.Log, std.sys.Clock, std.sys.Stdio } fails { realm.works.Fault } {
+    let body: realm.json.Json = if me.around { me.board.calculate(mut tx, me.viewer, true, me.size)?.0 } else {
+        let top: realm.json.Json = match try me.top(mut tx) {
+            .Ok(top) => top
+            // A refused statement ends this snapshot. Never try to read a private rank after it.
+            .Err(.Db(.Refused(code))) => {
+                let error: realm.sql.Trouble = .Refused(code.clone())
+                let page = realm.parts.awards.kept.last(me.board, realm.quests.week(tx.now)) ?? fail .Db(error)
+                tx.refused("ranking read", error)
+                page
+            }
+            .Err(fault) => fail move fault
+        }
+        match realm.json.take_out(mut top, "entries") {
+            .Some((at, entries)) => {
+                if entries is .List(_) {
+                    let rows = realm.json.take_items(mut entries)
+                    rows.truncate(me.size)
+                    entries = .List(move rows)
+                }
+                realm.json.put_back(mut top, at, move entries)
+            }
+            .None => ()
+        }
+        top
+    }
+    cached(body, if me.board is .Summary { CACHE_PUBLIC_MEDIUM } else { CACHE_PRIVATE_SHORT })
+}
+
+fn Ranking.over(me: Ranking) needs { Seats } { if me._seat is .Some(seat) { Seats.leave(seat.player) } }

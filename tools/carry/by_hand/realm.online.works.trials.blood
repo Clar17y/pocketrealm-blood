@@ -1,0 +1,56 @@
+const TWICE: str = "INSERT INTO rattle.example(id,n) VALUES(1,0)"
+
+/// What the trial hears of if it is undone.
+const STEP: u64 = 1
+const ACTION: u64 = 2
+
+/// A step that the database refuses leaves the rest of the action as it was. What begins with `>` is meant for the trial.
+fn Example.aside(me: Example, mut tx: realm.works.Tx, attempt: u64) -> realm.works.Done
+    needs { realm.works.Log, realm.sql.Database, realm.parts.rounds.orders.Book, realm.parts.office.wheel.Drawn, std.sys.Stdio }
+    fails { realm.works.Fault } {
+    if me.name == "aside-one" {
+        return tx.aside({ mut _tx => Result<realm.works.Done, realm.works.Fault>.Ok(realm.works.Done.default()) })? ?? fail .Replan
+    }
+    if me.name is "aside-view" | "aside" {
+        let refused = tx.aside({ mut tx => try {
+            let _ = tx.ask("UPDATE rattle.example SET n = n + 10 WHERE id = 1", [])?
+            tx.after_commit(.Say("> wrong delivery"))
+            tx.if_undone(.Number(STEP))?
+            let _ = tx.ask(TWICE, [])?
+            "wrong result"
+        } })?
+        assert refused.is_none()
+    }
+    tx.after_commit(.Say("> saved once"))
+    tx.if_undone(.Number(ACTION))?
+    if me.name == "aside" {
+        // What was asked for before this step stays.
+        let refused = tx.aside({ mut tx => try {
+            tx.after_commit(.Say("> wrong delivery"))
+            tx.after_commit(.Say("> wrong delivery"))
+            tx.ask(TWICE, [])?
+        } })?
+        assert refused.is_none()
+    }
+    let event = tx.aside({ mut tx => try {
+        tx.after_commit(.Say("> saved inside"))
+        let _ = tx.ask("UPDATE rattle.example SET n = n + 1 WHERE id = 1", [])?
+        if attempt == 0 {
+            match me.name {
+                "aside-deadlock" => { let _ = tx.ask("DO $$$$ BEGIN RAISE SQLSTATE '40P01'; END $$$$", [])? }
+                "aside-conflict" => { let _ = tx.ask("DO $$$$ BEGIN RAISE SQLSTATE '40001'; END $$$$", [])? }
+                "aside-lost" => { let _ = tx.ask("SELECT pg_terminate_backend(pg_backend_pid())", [])? }
+                "aside-slow" => { let _ = tx.ask("DO $$$$ BEGIN RAISE SQLSTATE '57014'; END $$$$", [])? }
+                "aside-lock" => { let _ = tx.ask("DO $$$$ BEGIN RAISE SQLSTATE '55P03'; END $$$$", [])? }
+                "aside-replan" => fail .Replan
+                "aside-row" => fail .BadRow
+                _ => ()
+            }
+        }
+        realm.works.Live { to: .Room("trial"), event: "kept", json: "null" }
+    } })?
+    tx.after_commit(.Say("> saved last"))
+    let live: Vec<realm.works.Live> = []
+    if move event is .Some(event) { live.push(event.clone()) }
+    realm.works.Done { status: 200, body: me.name.clone(), live: move live, ..realm.works.Done.default() }
+}

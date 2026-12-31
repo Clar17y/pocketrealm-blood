@@ -1,0 +1,349 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.battle.siteplay.tests
+
+const BARE: [u32; 12] = [0; 12]
+const RAT: realm.dens.Slot = realm.dens.Slot { mob: 0, role: 0, prefix: 0, room: 1 }
+
+fn someone(vitality: u32, hp: u32) -> realm.parts.battle.siteplay.round.Hero {
+    let stats = realm.attributes.Stats { vitality, strength: 0, dexterity: 0, intelligence: 0, luck: 0, evasion: 0 }
+    let form = realm.carry.sure((try realm.styles.award_snapshot(0, BARE, 97, 97, 0)).ok())
+    realm.carry.sure((try realm.parts.battle.siteplay.round.hero(stats, hp, 97, 0, BARE, form)).ok())
+}
+
+fn fight(
+    party: [realm.dens.Slot], stock: [u32; 17], by_hand: bool,
+) -> realm.parts.battle.siteplay.round.Fight {
+    let h = someone(104, 600)
+    let stamina = h.stamina
+    let mana = h.mana
+    realm.carry.sure((try realm.parts.battle.siteplay.round.open(move h, [], party, stamina, mana, stock, 7, by_hand)).ok())
+}
+
+fn when(condition: u32, resource: u32, threshold: u32, then: u32, normal: u32) -> realm.rotations.Slot {
+    let slot = realm.rotations.plain(normal)
+    let next: (u32, u32, u32, u32) = (condition, resource, threshold, then)
+    slot.condition = next.0
+    slot.resource = next.1
+    slot.threshold = next.2
+    slot.then = next.3
+    slot
+}
+
+test "the reserved words are the next ones" {
+    for seed in [0u32, 1, 42, 2_147_483_648, std.u32.MAX] {
+        let word = seed
+        for x in 0..realm.parts.battle.siteplay.RESERVED { word = realm.wilds.next(word) }
+        assert realm.parts.battle.siteplay.reserve(seed) == word
+    }
+}
+
+test "refusals keep the order of the original" {
+    assert (try realm.parts.battle.siteplay.admit(false, false, 1, true, 1)) == .Ok(())
+    assert (try realm.parts.battle.siteplay.admit(true, true, 0, false, 0)) == .Err(realm.carry.Why { text: "IS_RECOVERING" })
+    assert (try realm.parts.battle.siteplay.admit(false, true, 0, false, 0)) == .Err(realm.carry.Why { text: "OVER_ENCUMBERED" })
+    assert (try realm.parts.battle.siteplay.admit(false, false, 0, false, 0)) == .Err(realm.carry.Why { text: "NO_HP" })
+    assert (try realm.parts.battle.siteplay.admit(false, false, 1, false, 0)) == .Err(realm.carry.Why { text: "WRONG_ZONE" })
+    assert (try realm.parts.battle.siteplay.admit(false, false, 1, true, 0)) == .Err(realm.carry.Why { text: "SITE_DECAYED" })
+}
+
+test "training waits a minute and needs a known creature" {
+    assert (try realm.parts.battle.siteplay.train(true, 0, true, true, 1)) == .Ok(())
+    assert (try realm.parts.battle.siteplay.train(false, 1, false, false, 0)) == .Err(realm.carry.Why { text: "NOT_IN_TOWN" })
+    assert (try realm.parts.battle.siteplay.train(true, 1, false, false, 0)) == .Err(realm.carry.Why { text: "TRAINING_COOLDOWN" })
+    assert (try realm.parts.battle.siteplay.train(true, 0, false, false, 0)) == .Err(realm.carry.Why { text: "MOB_NOT_IN_BESTIARY" })
+    assert (try realm.parts.battle.siteplay.train(true, 0, true, false, 0)) == .Err(realm.carry.Why { text: "PREFIX_NOT_IN_BESTIARY" })
+    assert (try realm.parts.battle.siteplay.train(true, 0, true, true, 0)) == .Err(realm.carry.Why { text: "NO_HP" })
+    let now: u64 = 1_700_000_000_000
+    assert realm.carry.same([
+        realm.parts.battle.siteplay.wait(now, now), realm.parts.battle.siteplay.wait(now, now + 1),
+        realm.parts.battle.siteplay.wait(now, now + 59_999),
+        realm.parts.battle.siteplay.wait(now, now + 60_000), realm.parts.battle.siteplay.wait(0, now),
+    ], [60, 60, 1, 0, 0])
+    assert realm.carry.same([realm.parts.battle.siteplay.wait(now, 0), realm.parts.battle.siteplay.wait(std.u64.MAX, std.u64.MAX)], [1_700_000_060, 0])
+}
+
+test "training drinks nothing" {
+    // Below half health the first step asks for a potion, otherwise for Defend.
+    let slots: [realm.rotations.Slot; 1] = [when(1, 0, 50, 6, 3)]
+    let stats = realm.attributes.Stats { vitality: 5, strength: 0, dexterity: 0, intelligence: 0, luck: 0, evasion: 0 }
+    let form = realm.carry.sure((try realm.styles.award_snapshot(0, BARE, 1, 1, 0)).ok())
+    let hurt: realm.shared.hand.tactics.Battle = {
+        let hp: u32 = 40
+        realm.carry.sure((try realm.parts.battle.siteplay.training(stats, hp, 100, 50, 1, 0, BARE, form, 0, 0, 7, slots, realm.talents.EMPTY)).ok())
+    }
+    assert (hurt.consumed, hurt.steps[0].intended, hurt.steps[0].action) == ([0; 17], 6, 3)
+    assert hurt.fight.maximum == realm.carry.sure(realm.roster.data.mob(0)).hp
+    // A stronger variant is healthy too.
+    let giant = realm.carry.sure((try realm.parts.battle.siteplay.training(stats, 125, 100, 50, 1, 0, BARE, form, 0, 4, 7, slots, realm.talents.EMPTY)).ok())
+    assert giant.fight.maximum > hurt.fight.maximum
+    assert (try realm.parts.battle.siteplay.training(stats, 0, 100, 50, 1, 0, BARE, form, 0, 0, 7, slots, realm.talents.EMPTY)).is_err()
+}
+
+test "a room ends at its limits" {
+    assert realm.carry.same([
+        realm.parts.battle.siteplay.verdict(false, 1, 1, 99),
+        realm.parts.battle.siteplay.verdict(false, 1, 1, 100),
+        realm.parts.battle.siteplay.verdict(false, 0, 1, 100),
+    ], [0, 2, 1])
+    assert realm.carry.same([
+        realm.parts.battle.siteplay.verdict(true, 1, 1, 999),
+        realm.parts.battle.siteplay.verdict(true, 1, 1, 1000),
+        realm.parts.battle.siteplay.verdict(true, 0, 1, 1000),
+    ], [0, 2, 1])
+    assert realm.carry.same([
+        realm.parts.battle.siteplay.verdict(true, 0, 0, 1), realm.parts.battle.siteplay.verdict(false, 0, 0, 1),
+        realm.parts.battle.siteplay.verdict(true, 1, 0, 1),
+    ], [3, 1, 2])
+}
+
+test "settlement rules hold at the extremes" {
+    assert realm.carry.same([realm.parts.battle.siteplay.price(0), realm.parts.battle.siteplay.price(5)], [0, 250])
+    assert realm.carry.same([
+        realm.parts.battle.siteplay.kept(2, true, 31), realm.parts.battle.siteplay.kept(2, false, 5),
+        realm.parts.battle.siteplay.kept(1, true, 31), realm.parts.battle.siteplay.kept(3, true, 31),
+    ], [0, 5, 31, 31])
+    assert realm.carry.same([
+        realm.parts.battle.siteplay.bonus(3, 1), realm.parts.battle.siteplay.bonus(1, 3),
+        realm.parts.battle.siteplay.bonus(0, 0),
+    ], [2, 0, 0])
+    assert realm.parts.battle.siteplay.earned([std.u32.MAX; 5], [1; 5]) == 5 * std.u32.MAX.to_u64()
+    assert realm.parts.battle.siteplay.earned([7, 9], [0, 2]) == 9
+    assert realm.parts.battle.siteplay.earned([7, 9], [1]) == 7
+    assert realm.carry.same([
+        realm.parts.battle.siteplay.expired(5, 5 + 302_400_000),
+        realm.parts.battle.siteplay.expired(5, 6 + 302_400_000), realm.parts.battle.siteplay.expired(6, 5),
+    ], [false, true, false])
+    assert realm.carry.same([
+        realm.parts.battle.siteplay.locked(true, 3, 3), realm.parts.battle.siteplay.locked(true, 3, 4),
+        realm.parts.battle.siteplay.locked(false, 3, 3),
+    ], [true, false, false])
+}
+
+test "a fight refuses impossible starts" {
+    assert ({
+        let party: Vec<realm.dens.Slot> = Vec.filled(5, RAT)
+        let stamina: u32 = 0
+        let mana: u32 = 0
+        (try realm.parts.battle.siteplay.round.open(someone(5, 9), [], party, stamina, mana, [0; 17], 0, true)).err().map({ move e => e.text })
+    }) == .None
+    assert ({
+        let party: Vec<realm.dens.Slot> = []
+        let stamina: u32 = 0
+        let mana: u32 = 0
+        (try realm.parts.battle.siteplay.round.open(someone(5, 9), [], party, stamina, mana, [0; 17], 0, true)).err().map({ move e => e.text })
+    }) == .Some("invalid room size")
+    assert ({
+        let party: Vec<realm.dens.Slot> = Vec.filled(6, RAT)
+        let stamina: u32 = 0
+        let mana: u32 = 0
+        (try realm.parts.battle.siteplay.round.open(someone(5, 9), [], party, stamina, mana, [0; 17], 0, true)).err().map({ move e => e.text })
+    }) == .Some("invalid room size")
+    assert ({
+        let party: Vec<realm.dens.Slot> = [RAT]
+        let stamina: u32 = 9_999
+        let mana: u32 = 0
+        (try realm.parts.battle.siteplay.round.open(someone(5, 9), [], party, stamina, mana, [0; 17], 0, true)).err().map({ move e => e.text })
+    }) == .Some("invalid stamina")
+    assert ({
+        let party: Vec<realm.dens.Slot> = [RAT]
+        let stamina: u32 = 0
+        let mana: u32 = 9_999
+        (try realm.parts.battle.siteplay.round.open(someone(5, 9), [], party, stamina, mana, [0; 17], 0, true)).err().map({ move e => e.text })
+    }) == .Some("invalid combat stats")
+    for wrong in [
+        realm.dens.Slot { prefix: 11, ..RAT }, realm.dens.Slot { role: 3, ..RAT },
+        realm.dens.Slot { mob: 14, ..RAT }, realm.dens.Slot { mob: 999, ..RAT },
+    ] {
+        assert ({
+            let party: Vec<realm.dens.Slot> = [RAT, wrong]
+            let stamina: u32 = 0
+            let mana: u32 = 0
+            (try realm.parts.battle.siteplay.round.open(someone(5, 9), [], party, stamina, mana, [0; 17], 0, true)).err().map({ move e => e.text })
+        }) == .Some("invalid room occupant")
+    }
+}
+
+test "world events change the enemies for the whole fight" {
+    let family = realm.carry.sure(realm.roster.data.mob(RAT.mob)).family
+    let usual: (u32, u32, u32, u32) = {
+        let events: Vec<(u32, u32)> = []
+        let h = someone(104, 600)
+        let stamina = h.stamina
+        let mana = h.mana
+        let f = realm.carry.sure((try realm.parts.battle.siteplay.round.open(
+            move h, events, [realm.dens.Slot { role: 1, ..RAT }], stamina, mana, [0; 17], 7, true,
+        )).ok())
+        for x in 0i32..12 {
+            realm.carry.sure((try realm.parts.battle.siteplay.round.round(mut f, realm.rotations.plain(3), 0)).ok())
+        }
+        (f.foes[0].cap, f.foes[0].xp, {
+            let rows = f.log[..6]
+            let sum: u32 = 0
+            for r in rows { for r in r.replies { sum += r.damage } }
+            sum
+        }, {
+            let rows = f.log[6..]
+            let total: u32 = 0
+            for r in rows { for r in r.replies { total += r.damage } }
+            total
+        })
+    }
+    // More enemies, a better harvest and the trouble of another family.
+    assert ({
+        let events: Vec<(u32, u32)> = [(10, 0), (60, family + 1), (0, 0)]
+        let h = someone(104, 600)
+        let stamina = h.stamina
+        let mana = h.mana
+        let f = realm.carry.sure((try realm.parts.battle.siteplay.round.open(
+            move h, events, [realm.dens.Slot { role: 1, ..RAT }], stamina, mana, [0; 17], 7, true,
+        )).ok())
+        for it in 0i32..12 {
+            realm.carry.sure((try realm.parts.battle.siteplay.round.round(mut f, realm.rotations.plain(3), 0)).ok())
+        }
+        (f.foes[0].cap, f.foes[0].xp, {
+            let rows = f.log[..6]
+            let sum2: u32 = 0
+            for r in rows { for r in r.replies { sum2 += r.damage } }
+            sum2
+        }, {
+            let rows = f.log[6..]
+            let sum3: u32 = 0
+            for r in rows { for r in r.replies { sum3 += r.damage } }
+            sum3
+        })
+    }) == usual
+    let (cap, xp, early, late): (u32, u32, u32, u32) = {
+        let events: Vec<(u32, u32)> = [(8, 0), (12, family), (58, family)]
+        let h = someone(104, 600)
+        let stamina = h.stamina
+        let mana = h.mana
+        let f = realm.carry.sure((try realm.parts.battle.siteplay.round.open(
+            move h, events, [realm.dens.Slot { role: 1, ..RAT }], stamina, mana, [0; 17], 7, true,
+        )).ok())
+        for item in 0i32..12 {
+            realm.carry.sure((try realm.parts.battle.siteplay.round.round(mut f, realm.rotations.plain(3), 0)).ok())
+        }
+        (f.foes[0].cap, f.foes[0].xp, {
+            let rows = f.log[..6]
+            let sum4: u32 = 0
+            for r in rows { for r in r.replies { sum4 += r.damage } }
+            sum4
+        }, {
+            let rows = f.log[6..]
+            let sum5: u32 = 0
+            for r in rows { for r in r.replies { sum5 += r.damage } }
+            sum5
+        })
+    }
+    assert cap > usual.0 && xp == usual.1 && early > usual.2 && late > usual.3
+    let (cap, xp, early, late): (u32, u32, u32, u32) = {
+        let events: Vec<(u32, u32)> = [(14, family), (7, 0)]
+        let h = someone(104, 600)
+        let stamina = h.stamina
+        let mana = h.mana
+        let f = realm.carry.sure((try realm.parts.battle.siteplay.round.open(
+            move h, events, [realm.dens.Slot { role: 1, ..RAT }], stamina, mana, [0; 17], 7, true,
+        )).ok())
+        for x2 in 0i32..12 {
+            realm.carry.sure((try realm.parts.battle.siteplay.round.round(mut f, realm.rotations.plain(3), 0)).ok())
+        }
+        (f.foes[0].cap, f.foes[0].xp, {
+            let rows = f.log[..6]
+            let sum6: u32 = 0
+            for r in rows { for r in r.replies { sum6 += r.damage } }
+            sum6
+        }, {
+            let rows = f.log[6..]
+            let sum7: u32 = 0
+            for r in rows { for r in r.replies { sum7 += r.damage } }
+            sum7
+        })
+    }
+    assert cap < usual.0 && xp == usual.1 && early < usual.2 && late < usual.3
+}
+
+test "a manual fight ends after a thousand rounds" {
+    let f = fight([RAT; 1], [0; 17], true)
+    let careful = when(1, 0, 50, 36, 3)
+    let start = f.seed
+    while f.outcome == 0 {
+        realm.carry.sure((try realm.parts.battle.siteplay.round.round(mut f, careful, 0)).ok())
+    }
+    assert (f.rounds, f.outcome, f.log.len()) == (1_000, 2, 1_000)
+    assert f.hp > 0 && f.foes[0].hp > 0
+    assert (try realm.parts.battle.siteplay.round.round(mut f, careful, 0)) == .Err(realm.carry.Why { text: "FIGHT_OVER" })
+    assert f.rounds == 1_000
+    let word = start
+    let found: bool = for x in 0..realm.parts.battle.siteplay.RESERVED {
+        word = realm.wilds.next(word)
+        if word == f.seed { break true }
+    } else { false }
+    assert found
+}
+
+test "an invalid slot changes nothing" {
+    let f = fight([RAT; 2], [0; 17], true)
+    let unnamed = when(3, 0, 0, 1, 0)
+    unnamed.effect = ""
+    let items: Vec<realm.rotations.Slot> = [realm.rotations.plain(50), when(1, 3, 50, 1, 0), when(0, 0, 0, 1, 0), move unnamed]
+    for slot in move items {
+        assert (try realm.parts.battle.siteplay.round.round(mut f, slot, 1)) == .Err(realm.carry.Why { text: "INVALID_SLOT" })
+        assert (f.rounds, f.seed, f.log.len()) == (0, 7, 0)
+    }
+}
+
+test "a dead or unknown target falls back to the weakest" {
+    let f = fight([RAT; 3], [0; 17], true)
+    f.foes[0].hp = 0
+    f.foes[2].hp = 1
+    for chosen in [0u32, 1, 4, std.u32.MAX] { assert realm.parts.battle.siteplay.target(chosen.to_u64(), [0, 12, 1]) == 3 }
+    assert realm.parts.battle.siteplay.target(2, [0, 12, 1]) == 2
+    assert realm.parts.battle.siteplay.target(1, []) == 0
+    realm.carry.sure((try realm.parts.battle.siteplay.round.round(mut f, realm.rotations.plain(0), 1)).ok())
+    assert f.log[0].strikes[0].foe == 3
+}
+
+test "sickness and empty stacks stop the next potion" {
+    let stock: [u32; 17] = [0; 17]
+    stock[0] = 2
+    let f = fight([RAT], stock, true)
+    f.hp = 300
+    let reasons: Vec<u32> = []
+    for x in 0i32..12 {
+        realm.carry.sure((try realm.parts.battle.siteplay.round.round(mut f, realm.rotations.plain(6), 0)).ok())
+        reasons.push(realm.carry.sure(realm.carry.last(f.log).cloned()).reason)
+    }
+    // Sickness lasts four rounds and counts the one of the potion itself.
+    assert realm.carry.same(reasons, [
+        0, realm.parts.battle.siteplay.round.REFUSED, realm.parts.battle.siteplay.round.REFUSED,
+        realm.parts.battle.siteplay.round.REFUSED, 0, realm.parts.battle.siteplay.round.REFUSED,
+        realm.parts.battle.siteplay.round.REFUSED, realm.parts.battle.siteplay.round.REFUSED,
+        realm.parts.battle.siteplay.round.REFUSED, realm.parts.battle.siteplay.round.REFUSED,
+        realm.parts.battle.siteplay.round.REFUSED, realm.parts.battle.siteplay.round.REFUSED,
+    ])
+    assert (f.consumed[0], f.stock[0]) == (2, 2)
+}
+
+test "a replaced potion pays and recovers twice" {
+    let h = someone(104, 600)
+    let mana = h.mana
+    let f = realm.carry.sure((try realm.parts.battle.siteplay.round.open(move h, [], [RAT], 50, mana, [0; 17], 7, true)).ok())
+    realm.carry.sure((try realm.parts.battle.siteplay.round.round(mut f, when(2, 0, 1, 6, 0), 0)).ok())
+    assert (f.log[0].intended, f.log[0].action, f.log[0].reason) == (6, 0, realm.parts.battle.siteplay.round.REPLACED)
+    let energy = realm.resources.read_pool(1, 97, 97, 1, 0, 0, 0, 0).combat
+    assert f.stamina == realm.parts.battle.siteplay.fp(50) - realm.parts.battle.siteplay.fp(10) + energy - realm.parts.battle.siteplay.fp(10) + energy
+}
+
+test "a template repeats and an empty one plays light attack" {
+    let slots: [realm.rotations.Slot; 3] = [realm.rotations.plain(1), realm.rotations.plain(2), realm.rotations.plain(3)]
+    let order: Vec<u32> = [realm.parts.battle.siteplay.round.played(slots, n).normal for n in 1u32..8]
+    assert realm.carry.same(order, [1, 2, 3, 1, 2, 3, 1])
+    assert realm.parts.battle.siteplay.round.played([], 5) == realm.rotations.plain(0)
+    assert !realm.parts.battle.siteplay.round.carries(slots) && realm.parts.battle.siteplay.round.carries([realm.rotations.plain(0), realm.rotations.plain(9)]) && realm.parts.battle.siteplay.round.carries([when(1, 0, 50, 11, 0)])
+    let f = fight([RAT; 5], [0; 17], false)
+    realm.carry.sure((try realm.parts.battle.siteplay.round.resolve(mut f, [])).ok())
+    assert f.outcome != 0 && std.slice.all(f.log, { r => r.intended == 0 })
+    let before = f.rounds
+    realm.carry.sure((try realm.parts.battle.siteplay.round.resolve(mut f, [])).ok())
+    assert f.rounds == before
+}

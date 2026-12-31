@@ -1,0 +1,257 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.accounts.tests
+
+const HOUR: u64 = 3_600_000
+const DAY: u64 = 24 * HOUR
+
+test "a window belongs to its first attempt" {
+    let w: realm.accounts.Window = realm.accounts.Window.default()
+    for n in 1u64..=12 {
+        let (next, open) = realm.accounts.admit(w, 5 + n, realm.accounts.SIGN_IN)
+        assert (next.count, next.since, open) == (n.to_u32(), 6, n <= 10)
+        w = next
+    }
+    // Refused attempts count but do not prolong the window.
+    let last = 6 + realm.accounts.SIGN_IN.span - 1
+    assert realm.accounts.admit(w, last, realm.accounts.SIGN_IN) == (realm.accounts.Window { count: 13, since: 6 }, false)
+    assert realm.accounts.admit(w, last + 1, realm.accounts.SIGN_IN) == (realm.accounts.Window { count: 1, since: last + 1 }, true)
+    for (limit, most) in [(realm.accounts.SIGN_IN, 10u32), (realm.accounts.RECOVERY, 3)] {
+        let full = realm.accounts.Window { count: most - 1, since: 0 }
+        assert realm.accounts.admit(full, 0, limit).1 && !realm.accounts.admit(realm.accounts.Window { count: most, since: 0 }, 0, limit).1
+    }
+    // A clock that ran backwards must not open a fresh window.
+    let ahead = realm.accounts.Window { count: 10, since: 500 }
+    assert realm.accounts.admit(ahead, 499, realm.accounts.SIGN_IN) == (realm.accounts.Window { count: 11, since: 500 }, false)
+    let full = realm.accounts.Window { count: std.u32.MAX, since: 0 }
+    assert realm.accounts.admit(full, 1, realm.accounts.SIGN_IN) == (full, false)
+    assert realm.accounts.admit(full, std.u64.MAX, realm.accounts.SIGN_IN) == (realm.accounts.Window { count: 1, since: std.u64.MAX }, true)
+}
+
+test "five failures lock until the first is fifteen minutes old" {
+    let w: realm.accounts.Window = realm.accounts.Window.default()
+    for n in 0u64..5 {
+        assert !realm.accounts.locked(w, 1_000 * n)
+        w = realm.accounts.r#fail(w, 1_000 * n)
+    }
+    assert realm.accounts.locked(w, 4_000) && realm.accounts.locked(w, 899_999)
+    assert !realm.accounts.locked(w, 900_000)
+    assert realm.accounts.r#fail(w, 900_000) == realm.accounts.Window { count: 1, since: 900_000 }
+    // Four slow failures expire together, so a fifth starts again.
+    let four = realm.accounts.Window { count: 4, since: 0 }
+    assert realm.accounts.locked(realm.accounts.r#fail(four, 899_999), 899_999) && !realm.accounts.locked(realm.accounts.r#fail(four, 900_000), 900_000)
+}
+
+test "a lock answers before the password" {
+    for matching in [false, true] {
+        assert realm.accounts.entry(false, false, matching) == realm.accounts.REFUSED
+        assert realm.accounts.entry(false, true, matching) == realm.accounts.REFUSED
+        assert realm.accounts.entry(true, true, matching) == realm.accounts.LOCKED
+    }
+    assert (realm.accounts.entry(true, false, true), realm.accounts.entry(true, false, false)) == (realm.accounts.OPENED, realm.accounts.COUNTED)
+}
+
+test "secrets match only when every byte does" {
+    let secret: [u8; 32] = [7; 32]
+    assert realm.accounts.same(secret, secret) && realm.accounts.same([], [])
+    for i in 0u64..32 {
+        let other = secret
+        other[i] = other[i] ^ 1
+        assert !realm.accounts.same(secret, other) && !realm.accounts.same(other, secret)
+    }
+    assert !realm.accounts.same(secret, secret[..31]) && !realm.accounts.same(secret[1..], secret) && !realm.accounts.same([], secret)
+}
+
+test "a recovery code works once within its hour" {
+    let fresh = realm.accounts.Ticket { unused: true, issued: 9 }
+    assert realm.accounts.redeem(fresh, false, 9) == (fresh, false)
+    let (spent, accepted) = realm.accounts.redeem(fresh, true, 9 + HOUR)
+    assert accepted && !spent.unused
+    assert realm.accounts.redeem(spent, true, 10) == (spent, false)
+    for now in [8u64, 10 + HOUR, std.u64.MAX] { assert realm.accounts.redeem(fresh, true, now) == (fresh, false) }
+}
+
+test "a session ends after a day unused or thirty days" {
+    assert realm.accounts.active(5, 5, 5) && realm.accounts.active(5, 5, 4 + DAY) && !realm.accounts.active(5, 5, 5 + DAY)
+    let last = 5 + 30 * DAY
+    assert realm.accounts.active(5, last - 1, last - 1) && !realm.accounts.active(5, last - 1, last) && !realm.accounts.active(5, last, last)
+    assert !realm.accounts.active(6, 5, 7) && !realm.accounts.active(5, 7, 6)
+    assert realm.accounts.active(std.u64.MAX, std.u64.MAX, std.u64.MAX) && !realm.accounts.active(0, std.u64.MAX, std.u64.MAX)
+}
+
+test "settings accept only the original values" {
+    let items: Vec<(Vec<u32>, Vec<u32>, Vec<u32>)> = [
+        ([1, 2], [100, 200, 1000], [0, 99, 101, 150, 1001, 1100]),
+        ([4], [100, 110, 2490, 2500], [0, 10, 90, 99, 105, 2501, 2510]),
+        ([5], [25, 50, 75, 100], [0, 1, 24, 26, 125]), ([8, 9, 10], [0, 1, 5], [6, 100]),
+        ([3, 6, 7, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20], [0, 1], [2, 100]),
+    ]
+    for (ids, good, bad) in move items {
+        for id in ids {
+            assert std.slice.all(good, { v => realm.accounts.allowed(id, v) })
+            assert !std.slice.any(bad, { v => realm.accounts.allowed(id, v) }) && !realm.accounts.allowed(id, std.u32.MAX)
+            assert realm.accounts.allowed(id, realm.accounts.initial(id))
+        }
+    }
+    for id in [0u32, 21, std.u32.MAX] {
+        let found: bool = for v in 0u32..=2500 { if realm.accounts.allowed(id, v) { break true } } else { false }
+        assert !found
+    }
+    let defaults: Vec<u32> = [realm.accounts.initial(x) for x in 1..=realm.accounts.SETTINGS]
+    assert realm.carry.same(defaults, [800, 800, 0, 100, 100, 0, 1, 2, 2, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
+}
+
+test "confirmations ask at the threshold and below a quarter of health" {
+    for threshold in 0u32..=5 {
+        for rarity in 1u32..=5 {
+            assert realm.accounts.asks(threshold, rarity) == (threshold != 0 && rarity >= threshold)
+        }
+    }
+    assert realm.accounts.hurt(0, 1) && !realm.accounts.hurt(0, 0) && realm.accounts.hurt(24, 100) && !realm.accounts.hurt(25, 100) && realm.accounts.hurt(25, 101)
+    assert !realm.accounts.hurt(std.u32.MAX, std.u32.MAX) && realm.accounts.hurt(std.u32.MAX / 4, std.u32.MAX)
+}
+
+test "quick rest covers the slowest pool in tens" {
+    let full: realm.accounts.Need = {
+        let missing: u32 = 0
+        let rate: f64 = 2.0
+        realm.accounts.Need { missing, rate }
+    }
+    assert realm.accounts.quick_rest(
+        100,
+        {
+            let missing: u32 = 75
+            let rate: f64 = 2.0
+            realm.accounts.Need { missing, rate }
+        },
+        full, full, 20, 100,
+    ) == 50
+    assert realm.accounts.quick_rest(
+        100,
+        {
+            let missing: u32 = 75
+            let rate: f64 = 2.0
+            realm.accounts.Need { missing, rate }
+        },
+        full, full, 20, 43,
+    ) == 43
+    assert realm.accounts.quick_rest(
+        25,
+        {
+            let missing: u32 = 80
+            let rate: f64 = 2.0
+            realm.accounts.Need { missing, rate }
+        },
+        full, full, 20, 100,
+    ) == 20
+    for (energy, magic) in [
+        ({
+            let missing: u32 = 100
+            let rate: f64 = 5.0
+            realm.accounts.Need { missing, rate }
+        }, full),
+        (full, {
+            let missing: u32 = 60
+            let rate: f64 = 3.0
+            realm.accounts.Need { missing, rate }
+        }),
+    ] { assert realm.accounts.quick_rest(25, full, energy, magic, 10, 100) == 30 }
+    // 100 missing health at two a turn, for each share.
+    for (percent, turns) in [(25u32, 20u64), (50, 30), (75, 40), (100, 50)] {
+        assert realm.accounts.quick_rest(
+            percent,
+            {
+                let missing: u32 = 100
+                let rate: f64 = 2.0
+                realm.accounts.Need { missing, rate }
+            },
+            full, full, 0, 9_999,
+        ) == turns
+    }
+    assert realm.accounts.quick_rest(
+        25,
+        {
+            let missing: u32 = 100
+            let rate: f64 = 2.0
+            realm.accounts.Need { missing, rate }
+        },
+        {
+            let missing: u32 = 51
+            let rate: f64 = 5.0
+            realm.accounts.Need { missing, rate }
+        },
+        full, 0, 9_999,
+    ) == 20
+    assert realm.accounts.quick_rest(
+        25,
+        {
+            let missing: u32 = 100
+            let rate: f64 = 2.0
+            realm.accounts.Need { missing, rate }
+        },
+        full,
+        {
+            let missing: u32 = 93
+            let rate: f64 = 3.0
+            realm.accounts.Need { missing, rate }
+        },
+        0, 9_999,
+    ) == 40
+    assert realm.accounts.quick_rest(
+        25,
+        {
+            let missing: u32 = 1
+            let rate: f64 = 2.0
+            realm.accounts.Need { missing, rate }
+        },
+        full, full, 0, 9_999,
+    ) == 10
+    assert realm.accounts.quick_rest(
+        100,
+        {
+            let missing: u32 = 100
+            let rate: f64 = 2.0
+            realm.accounts.Need { missing, rate }
+        },
+        full, full, 0, 34,
+    ) == 34
+    assert realm.accounts.quick_rest(
+        100,
+        {
+            let missing: u32 = 100
+            let rate: f64 = 2.0
+            realm.accounts.Need { missing, rate }
+        },
+        full, full, 0, 0,
+    ) == 0
+    // Ten effective turns cost thirteen at 20%. Only then round and cap.
+    for (hp, stamina, mana) in [
+        ({
+            let missing: u32 = 80
+            let rate: f64 = 2.0
+            realm.accounts.Need { missing, rate }
+        }, full, full),
+        (full, {
+            let missing: u32 = 50
+            let rate: f64 = 5.0
+            realm.accounts.Need { missing, rate }
+        }, full),
+        (full, full, {
+            let missing: u32 = 30
+            let rate: f64 = 3.0
+            realm.accounts.Need { missing, rate }
+        }),
+    ] {
+        assert realm.accounts.quick_rest(25, hp, stamina, mana, 0, 50) == 10
+        assert realm.accounts.quick_rest(25, hp, stamina, mana, 20, 50) == 20
+        assert realm.accounts.quick_rest(25, hp, stamina, mana, 20, 13) == 13
+    }
+    assert realm.accounts.quick_rest(
+        100,
+        {
+            let missing: u32 = 75
+            let rate: f64 = 2.0
+            realm.accounts.Need { missing, rate }
+        },
+        full, full, 20, 50,
+    ) == 50
+}

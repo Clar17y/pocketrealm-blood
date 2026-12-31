@@ -1,0 +1,105 @@
+/// The command that looks at a database before a server may use it, with a pretended PostgreSQL.
+namespace realm.app.check
+
+/// Both outputs stand in the diary.
+layer Both: std.sys.Stdio needs { std.sys.Stdio, realm.pretend.Diary } {
+    fn eprintln(s: str) { realm.pretend.Diary.note("err $s") }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        realm.pretend.Diary.note("out ${std.text.trim(std.text.from_utf8_lossy(bytes.to_vec()))}")
+    }
+    ..
+}
+
+layer World = {
+    Both, realm.memory.Memory, realm.names.Names.Direct, realm.pretend.Diary.Live, crypto.Unaudited, tls.Disabled, std.sys.Clock.Live,
+    std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Null,
+}
+
+/// What PostgreSQL says about exactly the tables of the game, except for the one with this name.
+fn tables(without: str) -> Vec<realm.pretend.Rule> {
+    let columns: Vec<Vec<Option<str>>> = []
+    let keys: Vec<Vec<Option<str>>> = []
+    for table in realm.rows.generated.TABLES {
+        if table.name == without { continue }
+        let name: Option<str> = .Some(table.name.clone())
+        let primary: Vec<(u64, str)> = []
+        for column in table.columns {
+            columns.push([name.clone(), .Some(column.name.clone()), .Some(column.definition.clone()), .Some("")])
+            if column.key != 0 { primary.push((column.key, column.name.clone())) }
+        }
+        primary.sort()
+        keys.push([name.clone(), .Some("t"), .Some(std.text.join([pair.1.clone() for pair in primary], "+"))])
+        for key in table.unique { keys.push([name.clone(), .Some("f"), .Some(key.clone())]) }
+    }
+    let labels: Vec<Vec<Option<str>>> = [[.Some(pair.0.clone()), .Some(pair.1.clone())] for pair in realm.rows.generated.ENUMS]
+    [
+        realm.pretend.Rule { begins: realm.rows.catalog.COLUMNS.clone(), reply: .Rows(move columns) },
+        realm.pretend.Rule { begins: realm.rows.catalog.KEYS.clone(), reply: .Rows(move keys) },
+        realm.pretend.Rule { begins: realm.rows.catalog.LABELS.clone(), reply: .Rows(move labels) },
+    ]
+}
+
+/// Whether the content is right, and what the command says about it.
+fn looks(move rules: Vec<realm.pretend.Rule>) -> (bool, Vec<str>) needs {
+    realm.pretend.Diary, realm.memory.Memory, realm.names.Names, crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll,
+    std.sys.Random, std.sys.Stdio, std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    let listener = realm.pretend.port()?
+    defer std.sys.Net.close_quiet(move listener)
+    let is_right = provide { realm.sql.Database.Live(realm.pretend.way(listener)?) } {
+        scope {
+            let database: std.tasks.Task<(), std.tasks.NoError> = fork { realm.pretend.serve(listener, rules.clone()) }
+            let tx = realm.works.Tx.new()
+            tx.end = std.sys.Clock.now() + realm.works.BUDGET
+            let is_right = looked(mut tx) ?? { assert false }
+            tx.close()
+            database.cancel()
+            is_right
+        }
+    }
+    let said = realm.pretend.Diary.read()
+    said.retain({ line => line.starts_with("out ") || line.starts_with("err ") })
+    (is_right, move said)
+}
+
+fn rows(begins: str, move rows: Vec<Vec<Option<str>>>) -> realm.pretend.Rule {
+    realm.pretend.Rule { begins: begins.clone(), reply: .Rows(move rows) }
+}
+
+test "what is wrong with the content goes to the usual output" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World } {
+        let (is_right, said) = looks(tables(""))?
+        assert std.text.join(said, "; ") == ""
+        assert is_right
+        // Two numbers outside of their limits, one that is missing, and one that this server doesn't know.
+        let rules = tables("")
+        rules.push(rows(realm.shared.numbers.table.THERE, [[.Some("1")]]))
+        let numbers: Vec<Vec<Option<str>>> = [[.Some("OTHER"), .Some("7")]]
+        let .Object(usual) = realm.shared.numbers.table.Numbers.default().shown() else { assert false }
+        for (key, value) in usual {
+            let .Number(value) = value else { assert false }
+            match key {
+                "EXPLORATION_CONSTANTS.TRAVEL_AMBUSH_CHANCE_PER_TURN" => numbers.push([.Some(key.clone()), .Some("0.5")])
+                "EQUIPMENT_CONSTANTS.ARMOR_ATTRIBUTE_PER_LEVEL" => numbers.push([.Some(key.clone()), .Some("-1")])
+                "EQUIPMENT_CONSTANTS.WEAPON_ATTRIBUTE_PER_LEVEL" => ()
+                _ => numbers.push([.Some(key.clone()), .Some("$value")])
+            }
+        }
+        rules.push(rows(realm.shared.numbers.table.ROWS, move numbers))
+        let (is_right, said) = looks(move rules)?
+        assert !is_right
+        assert said == [
+            "out game_numbers.value \"EXPLORATION_CONSTANTS.TRAVEL_AMBUSH_CHANCE_PER_TURN\"",
+            "out game_numbers.value \"EQUIPMENT_CONSTANTS.ARMOR_ATTRIBUTE_PER_LEVEL\"",
+            "out game_numbers.value \"EQUIPMENT_CONSTANTS.WEAPON_ATTRIBUTE_PER_LEVEL\"",
+        ]
+        // A zone that the game doesn't know.
+        let rules = tables("")
+        rules.push(realm.pretend.Rule { begins: "FETCH", reply: .Rows([[.Some("z\"1"), .Some("Nowhere")]]), times: 1 })
+        let (is_right, said) = looks(move rules)?
+        assert !is_right && said == ["out Nowhere \"z\\\"1\""]
+        // Without the right tables nobody looks at their content.
+        let (is_right, said) = looks(tables("zones"))?
+        assert !is_right && said == ["err missing table zones"]
+    }
+}

@@ -1,0 +1,169 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.battle.wild
+
+fn find(
+    mut tx: realm.works.Tx, id: str,
+) -> Option<realm.rows.world.mob_templates.MobTemplate>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let sql = "${realm.rows.world.mob_templates.TABLE.select()} WHERE id=$1::text"
+    match (tx.ask(sql, [.Some(id.clone())])?).get(0) {
+        .Some(x) => .Some(realm.rows.world.mob_templates.MobTemplate.read(x)?)
+        .None => .None
+    }
+}
+
+fn tier(
+    mut tx: realm.works.Tx, zone: realm.rows.items.zones.Zone, percent: f64,
+) -> (i32, i32) fails { realm.works.Fault } {
+    // The town of a season stores the null of JSON, not of SQL.
+    let tiers: realm.json.Json = match (match zone.exploration_tiers {
+        .Some(it) => Option<realm.json.Json>.Some(realm.parts.battle.parse(it)?)
+        .None => Option<realm.json.Json>.None
+    }) {
+        .None | .Some(.Null) => {
+            .Object([("1", .Number(0.0)), ("2", .Number(25.0)), ("3", .Number(50.0)), ("4", .Number(75.0))])
+        }
+        .Some(stored) => stored
+    }
+    let .Object(entries) = move tiers else { fail .BadRow }
+    let min = std.i32.MAX
+    let max: i32 = 0
+    let current: i32 = 0
+    for (id, value) in move entries {
+        let .Ok(i) = try realm.carry.parse_i32(id) else { continue }
+        min = std.num.min(min, i)
+        max = std.num.max(max, i)
+        if (match value { .Number(n) if n <= percent => true, _ => false }) {
+            current = std.num.max(current, i)
+        }
+    }
+    if max <= 0 { return (current, current) }
+    let x = tx.rng.unit()
+    let delta: i32 = if x < 0.1 { -2 } else if x < 0.25 { -1 } else if x < 0.75 { 0 } else if x < 0.9 { 1 } else { 2 }
+    let picked = current.saturating_add(delta)
+    (current, if picked < min { current } else { std.num.min(picked, max) })
+}
+
+fn choose(
+    mut tx: realm.works.Tx, zone: realm.rows.items.zones.Zone, percent: f64,
+) -> Option<realm.rows.world.mob_templates.MobTemplate>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let sql = "${realm.rows.world.mob_templates.TABLE.select()} WHERE zone_id=$1::text"
+    let rows: Vec<realm.rows.world.mob_templates.MobTemplate> = []
+    for row in (tx.ask(sql, [.Some(zone.id.clone())])?).list { rows.push(realm.rows.world.mob_templates.MobTemplate.read(row)?) }
+    let (current, picked) = tier(mut tx, zone, percent)?
+    for id in [picked, current] {
+        if (std.slice.any(rows, { m => m.exploration_tier == id })) {
+            rows.retain({ m => m.exploration_tier == id })
+            break
+        }
+    }
+    let best: Option<i32> = .None
+    for m in rows {
+        if best is .Some(b) && !(m.exploration_tier >= b) { continue }
+        best = .Some(m.exploration_tier)
+    }
+    let highest = best ?? 0
+    if highest <= 0 { return .None }
+    let several = std.slice.any(rows, { m => m.exploration_tier != highest })
+    let total: f64 = 0.0
+    for m in rows {
+        total += std.num.max(m.encounter_weight, 0).to_f64() * (if several && m.exploration_tier == highest { 2.0 } else { 1.0 })
+    }
+    if total == 0.0 { return .None }
+    let cursor = tx.rng.unit() * total
+    let found: Option<realm.rows.world.mob_templates.MobTemplate> = for m in move rows {
+        cursor -= std.num.max(m.encounter_weight, 0).to_f64() * (if several && m.exploration_tier == highest { 2.0 } else { 1.0 })
+        if cursor <= 0.0 { break .Some(move m) }
+    } else { .None }
+    found
+}
+
+fn injury(
+    mut tx: realm.works.Tx, player: str, mob: realm.rows.world.mob_templates.MobTemplate,
+) -> Option<realm.rows.events.persisted_mobs.PersistedMob>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let sql = "${realm.rows.events.persisted_mobs.TABLE.select()} WHERE player_id=$1::text AND zone_id=$2::text AND mob_template_id=$3::text LIMIT 1"
+    match (tx.ask(sql, [.Some(player.clone()), .Some(mob.zone_id.clone()), .Some(mob.id.clone())])?).get(0) {
+        .Some(x) => .Some(realm.rows.events.persisted_mobs.PersistedMob.read(x)?)
+        .None => .None
+    }
+}
+
+fn encounter(
+    mut tx: realm.works.Tx, player: str, mob: realm.rows.world.mob_templates.MobTemplate,
+) -> Option<(realm.rows.events.persisted_mobs.PersistedMob, u32)>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some(row) = injury(mut tx, player, mob)? else { return .None }
+    let now = tx.now
+    let word = realm.wilds.next(tx.rng.x)
+    let check = realm.escape.encounter(
+        1, std.num.max(row.current_hp, 0).to_u32(), std.num.max(row.max_hp, 0).to_u32(),
+        std.num.max(row.damaged_at, 0).to_u64(), now, realm.wilds.draw(word),
+    )
+    if check.deleted == 1 { realm.rows.common.delete(row, mut tx)? }
+    if check.used == 1 { let _ = tx.rng.unit() }
+    if check.returned == 0 { return .None }
+    // Regeneration belongs to the fight. A guarded delete needs the unchanged row.
+    .Some((move row, check.returned))
+}
+
+fn save(
+    mut tx: realm.works.Tx, player: str, mob: realm.rows.world.mob_templates.MobTemplate, hp: u32, max: u32,
+) needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    if hp >= max {
+        let _ = tx.ask(
+            "DELETE FROM persisted_mobs WHERE player_id=$1::text AND mob_template_id=$2::text AND zone_id=$3::text",
+            [.Some(player.clone()), .Some(mob.id.clone()), .Some(mob.zone_id.clone())],
+        )?
+        return
+    }
+    let old = injury(mut tx, player, mob)?
+    let row = realm.rows.events.persisted_mobs.PersistedMob {
+        id: match old {
+            .Some(r) => r.id.clone()
+            .None => ""
+        },
+        player_id: player.clone(), zone_id: mob.zone_id.clone(), mob_template_id: mob.id.clone(),
+        current_hp: realm.carry.u32_to_i32(hp) ?? fail .BadRow,
+        max_hp: realm.carry.u32_to_i32(max) ?? fail .BadRow,
+        damaged_at: realm.carry.u64_to_i64(tx.now) ?? fail .BadRow,
+    }
+    if old is .Some(before) {
+        realm.rows.common.patch(
+            before, mut tx, row,
+            [
+                realm.rows.events.persisted_mobs.CURRENT_HP.clone(), realm.rows.events.persisted_mobs.MAX_HP.clone(),
+                realm.rows.events.persisted_mobs.DAMAGED_AT.clone(),
+            ],
+            true,
+        )?
+    } else {
+        let _ = realm.rows.common.create(row, mut tx, [realm.rows.events.persisted_mobs.DAMAGED_AT.clone()])?
+    }
+}
+
+fn modifiers(
+    mut tx: realm.works.Tx, zone: str, family: Option<str>,
+) -> (realm.shared.events.Effects, Vec<realm.json.Json>)
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let local = realm.shared.events.active(mut tx, .Some(zone.clone()))?
+    let global = realm.shared.events.active(mut tx, .None)?
+    let effects = realm.shared.events.effects(local, global, family, .None)?
+    if family.is_none() { effects.badges.clear() }
+    let active: Vec<realm.json.Json> = []
+    let items: Vec<realm.shared.events.Event> = []
+    for x in local { items.push(x.clone()) }
+    for it in global { items.push(it.clone()) }
+    for event in items {
+        let row = event.row
+        let applied: bool = for b in effects.badges {
+            if (match b.get("title") { .Some(.Text(t)) if t == row.title => true, _ => false }) && (match b.get("effectType") { .Some(.Text(t)) if t == row.effect_type => true, _ => false }) { break true }
+        } else { false }
+        active.push(.Object([
+            ("title", .Text(row.title.clone())), ("effectType", .Text(row.effect_type.clone())),
+            ("effectValue", .Number(row.effect_value)), ("appliedToThisMob", .Flag(applied)),
+        ]))
+    }
+    (move effects, move active)
+}

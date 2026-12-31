@@ -1,0 +1,196 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.world.travel
+
+fn road(mut rng: realm.works.Draw, numbers: realm.shared.numbers.table.Numbers, turns: u32) -> Vec<u32> {
+    let (hits, last) = numbers.road(turns, rng.x)
+    rng.x = last
+    rng.count = rng.count.saturating_add(turns.to_u64())
+    hits
+}
+
+fn realm.parts.world.World.snapshot(
+    me: realm.parts.world.World, mut tx: realm.works.Tx,
+) -> realm.json.Json needs { realm.sql.Database } fails { realm.works.Fault } {
+    let bank = tx.ask(
+        "SELECT current_turns,(extract(epoch FROM last_regen_at)*1000)::bigint\n            FROM turn_banks WHERE player_id=$1::text",
+        [.Some(me.player.clone())],
+    )?
+    let .Some(row) = bank.get(0) else { return .Null }
+    let last = realm.rows.common.ms(row, 1)? ?? fail .BadRow
+    .Object([
+        ("currentTurns", .Number((realm.parts.world.integer(row, 0)?).to_f64())), ("timeToCapMs", .Null),
+        ("lastRegenAt", .Text(realm.online.turns.iso(realm.carry.i64_to_u64(last) ?? fail .BadRow))),
+    ])
+}
+
+/// Everything that the town shows, also what the player knew before.
+fn realm.parts.world.World.enter(
+    me: realm.parts.world.World, mut tx: realm.works.Tx, town: str,
+) -> Vec<realm.json.Json> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let ids = me.discover_town(mut tx, town)?
+    let out: Vec<realm.json.Json> = []
+    for row in (tx.ask("SELECT id,name FROM zones WHERE id=ANY($1::text[])", [.Some(realm.sql.array_of_text(ids))])?).list {
+        out.push(.Object([("id", .Text(realm.parts.world.string(row, 0)?)), ("name", .Text(realm.parts.world.string(row, 1)?))]))
+    }
+    out
+}
+
+fn realm.parts.world.World.arrive(
+    me: realm.parts.world.World, mut tx: realm.works.Tx, r#from: str, dest: realm.rows.items.zones.Zone,
+) -> Vec<realm.json.Json> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let town = dest.zone_type == "town"
+    let discovered: Vec<realm.json.Json> = if town { me.enter(mut tx, dest.id)? } else { [] }
+    let _ = tx.ask(
+        "UPDATE players SET current_zone_id=$2::text,last_travelled_from_zone_id=$3::text,\n            home_town_id=CASE WHEN $4::boolean THEN $2::text ELSE home_town_id END WHERE id=$1::text",
+        [.Some(me.player.clone()), .Some(dest.id.clone()), .Some(r#from.clone()), .Some(if town { "t" } else { "f" })],
+    )?
+    let _ = realm.shared.progress.track(mut tx, me.player, "zone_travel", 1, realm.shared.progress.Metadata.default())?
+    discovered
+}
+
+fn realm.parts.world.World.travel(
+    me: realm.parts.world.World, mut tx: realm.works.Tx, dest: str, mut dues: realm.shared.settle.Dues,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let player = tx.ask(
+        "SELECT current_zone_id,last_travelled_from_zone_id FROM players WHERE id=$1::text",
+        [.Some(me.player.clone())],
+    )?
+    let row = player.get(0) ?? fail .BadRow
+    let .Some(r#from) = match realm.rows.common.text(row, 0)? {
+        .Some(id) => if !id.is_empty() { Option<str>.Some(move id) } else { Option<str>.None }
+        .None => Option<str>.None
+    } else { return me.error(400, "NO_CURRENT_ZONE", "Player has no current zone") }
+    if dest == r#from { return me.error(400, "ALREADY_IN_ZONE", "Already in this zone") }
+    let hp = realm.shared.pools.hp(mut tx, me.player)? ?? fail .BadRow
+    if hp.recovering || hp.current == 0 {
+        return me.error(400, "IS_RECOVERING", "Cannot travel while recovering")
+    }
+    let free = realm.rows.common.text(row, 1)? == .Some(dest.clone())
+    me.available(mut tx, { mut tx => try { me.depart(mut tx, r#from, dest, free, hp, mut dues)? } })?
+}
+
+fn realm.parts.world.World.depart(
+    me: realm.parts.world.World, mut tx: realm.works.Tx, r#from: str, dest: str, free: bool,
+    hp: realm.shared.pools.Hp, mut dues: realm.shared.settle.Dues,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    if realm.shared.bag.assert_not_over_encumbered(mut tx, me.player)? is .Err(error) {
+        return realm.parts.refused(error, me.request)
+    }
+    if !me.discovered(mut tx, dest)? {
+        return me.error(400, "ZONE_NOT_DISCOVERED", "Zone not discovered")
+    }
+    let path = tx.ask(
+        "SELECT id FROM zone_connections WHERE from_zone_id=$1::text AND to_zone_id=$2::text",
+        [.Some(r#from.clone()), .Some(dest.clone())],
+    )?
+    if path.is_empty() { return me.error(400, "NO_CONNECTION", "No path to that zone") }
+    let origin = realm.shared.ground.zone(mut tx, .Id(r#from.clone()))? ?? fail .BadRow
+    let destination = realm.shared.ground.zone(mut tx, .Id(dest.clone()))? ?? fail .BadRow
+    let cost: u32 = 0
+    let tax: realm.json.Json = .Null
+    let live: Vec<realm.works.Live> = []
+    let spent: u32 = 0
+    let kills: u32 = 0
+    let families: Vec<str> = []
+    let refunded: u32 = 0
+    let aborted = false
+    let respawn: Option<realm.json.Json> = .None
+    let grants: realm.shared.bag.Granted = realm.shared.bag.Granted.default()
+    let events: Vec<realm.json.Json> = []
+    let pending: Option<str> = .None
+    if !free {
+        let town = origin.zone_type == "town"
+        let base: i32 = if town { destination.travel_cost } else { origin.travel_cost }
+        let discount = (realm.shared.tax.modifiers(mut tx, me.player)?).travel_cost_reduction
+        let fare: u32 = if discount > 0.0 {
+            (base.to_f64() * (1.0 - discount)).round().max(1.0).to_u32()
+        } else {
+            realm.carry.i32_to_u32(base) ?? fail .BadRow
+        }
+        let rate = realm.shared.tax.rate(mut tx, me.player)?
+        cost = realm.shared.tax.inflated_cost(fare, rate.percent)?
+        if cost > 0 {
+            if me.spend(mut tx, cost)? is .Err(done) { return done.clone() }
+            let r#quote = realm.shared.tax.assess(move rate, cost)
+            tax = realm.shared.tax.info(r#quote)?
+            dues.tax = .Some(move r#quote)
+        } else if (realm.online.turns.state(mut tx, me.player)?).is_none() {
+            return me.error(404, "NOT_FOUND", "Turn bank not found")
+        }
+        spent = cost
+        let hits: Vec<u32> = if town { [] } else {
+            let numbers = realm.shared.numbers.table.read(mut tx)?
+            road(mut tx.rng, numbers, fare)
+        }
+        if !hits.is_empty() {
+            let prepared = realm.shared.fighters.prepare(mut tx, me.player, .None, hp)?
+            let party = realm.parts.world.ambush.Party.new(move prepared, hp, .None)
+            let progress = realm.shared.ground.exploration(mut tx, me.player, r#from)?
+            let tiers = realm.parts.world.site.tiers(origin)?
+            let here = realm.shared.events.active(mut tx, .Some(r#from.clone()))?
+            let global = realm.shared.events.active(mut tx, .None)?
+            let context = realm.parts.world.ambush.Context {
+                zone: origin.clone(), progress: progress.percent, tiers: tiers.clone(), selected: 0, tracking: .None,
+                here: here.clone(), global: global.clone(), guided: false, road: true,
+            }
+            for turn in hits {
+                party.fight(mut tx, me, context, turn, mut events, mut live)?
+                if party.stopped is .Some(stop) {
+                    aborted = true
+                    spent = stop
+                    refunded = realm.parts.world.rules.unused(fare, stop)
+                    if refunded > 0 { let _ = me.refund(mut tx, refunded)? }
+                    break
+                }
+            }
+            party.save(mut tx, me.player)?
+            party.travel_logs(mut tx, me.player)?
+            grants = move party.granted
+            kills = party.kills
+            families = move party.families
+            // One session for the whole road. Those of the single fights stay unknown, as in the original.
+            if !party.overflow.is_empty() {
+                pending = .Some(realm.shared.bag.store_pending(mut tx, me.player, party.overflow)?)
+            }
+            respawn = move party.respawn
+        }
+    }
+    let (id, name, kind, discovered): (str, str, str, Vec<realm.json.Json>) = if respawn is .Some(town) {
+        let id = realm.shared.foes.text(town, "townId")?
+        (id.clone(), realm.shared.foes.text(town, "townName")?, "town", me.enter(mut tx, id)?)
+    } else if aborted {
+        (r#from.clone(), origin.name.clone(), origin.zone_type.clone(), [])
+    } else {
+        let discoveries = me.arrive(mut tx, r#from, destination)?
+        (dest.clone(), destination.name.clone(), destination.zone_type.clone(), move discoveries)
+    }
+    if !free {
+        let keys: Vec<str> = []
+        if respawn.is_some() { keys.push("totalDeaths") }
+        if spent > 0 { keys.push("totalTurnsSpent") }
+        if kills > 0 {
+            realm.carry.extend(mut keys, ["totalKills", "totalUniqueMonsterKills", "totalBestiaryCompleted"])
+        }
+        if !discovered.is_empty() { keys.push("totalZonesDiscovered") }
+        let counters: [(str, u32); 2] = [("totalTurnsSpent", spent), ("totalDeaths", if respawn.is_some() { 1 } else { 0 })]
+        realm.shared.progress.achieve(mut tx, me.player, counters, .Some(keys.clone()), families, mut live)?
+    }
+    let updates = me.combat_updates(mut tx, kills, if !free && !aborted { .Some(grants.clone()) } else { .None })?
+    realm.shared.foes.put(mut updates, "currentZoneId", .Text(id.clone()))
+    let body: realm.json.Json = .Object([
+        ("zone", .Object([("id", .Text(id.clone())), ("name", .Text(name.clone())), ("zoneType", .Text(kind.clone()))])),
+        ("turns", me.snapshot(mut tx)?), ("travelCost", .Number(cost.to_f64())),
+        ("breadcrumbReturn", .Flag(free)), ("events", .List(move events)), ("aborted", .Flag(aborted)),
+        ("refundedTurns", .Number(refunded.to_f64())), ("respawnedTo", respawn.clone() ?? .Null),
+        ("newDiscoveries", .List(move discovered)), ("tax", tax), ("stateUpdates", updates),
+    ])
+    if pending is .Some(id) {
+        realm.shared.foes.put(mut body, "pendingLootSessionId", .Text(id.clone()))
+    }
+    let done = realm.parts.json(200, body)
+    for x in 0..kills { dues.kill() }
+    done.live = move live
+    done
+}

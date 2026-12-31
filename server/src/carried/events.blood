@@ -1,0 +1,126 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.events
+
+struct Mob { same: u32, hp: u32, low: u32, high: u32 }
+
+struct Plan {
+    unit_cost: u32,
+    actions: u32,
+    status: u32,
+    spent: u64,
+    unclamped: u32,
+    raw: u32,
+    quantity: u32,
+    remaining: u32,
+    excess: u32,
+    depleted: u32,
+}
+
+fn fp(n: u32) -> f64 { n.to_f64() }
+
+fn frac(n: u32, d: u32) -> f64 { fp(n) / fp(d) }
+
+fn update(channel: u32, prior: f64, code: u32) -> f64 {
+    let tag: u32 = code / 1001
+    let pct: u32 = code % 1001
+    let value: f64 = frac(pct, 100)
+    if tag == 2 * channel + 1 {
+        let factor: f64 = fp(1) + value
+        prior * factor
+    } else if tag == 2 * channel + 2 {
+        let floor_factor: f64 = frac(1, 10)
+        let diff: f64 = fp(1) - value
+        let factor: f64 = floor_factor.max(diff)
+        prior * factor
+    } else { prior }
+}
+
+fn fold(channel: u32, events: [u32]) -> f64 {
+    let state: f64 = fp(1)
+    for code in events { state = update(channel, state, code) }
+    state
+}
+
+fn identity_flag(hp_multiplier: f64, damage_multiplier: f64) -> u32 {
+    let one: f64 = fp(1)
+    if hp_multiplier == one && damage_multiplier == one { 1 } else { 0 }
+}
+
+fn apply_multiplier(same: u32, value: u32, multiplier: f64) -> u32 {
+    if 0 < same { value } else {
+        let clamped: f64 = frac(1, 10).max(multiplier)
+        let scaled: f64 = fp(value) * clamped
+        let rounded: f64 = scaled.round()
+        let floored: u32 = rounded.to_u32()
+        std.num.max(floored, 1)
+    }
+}
+
+fn mob(hp: u32, low: u32, high: u32, hp_multiplier: f64, damage_multiplier: f64) -> Mob {
+    let same = identity_flag(hp_multiplier, damage_multiplier)
+    let hp_out = apply_multiplier(same, hp, hp_multiplier)
+    let low_out = apply_multiplier(same, low, damage_multiplier)
+    let high_out = apply_multiplier(same, high, damage_multiplier)
+
+    Mob { same, hp: hp_out, low: low_out, high: high_out }
+}
+
+fn cost(event: f64) -> f64 {
+    if event < fp(1) {
+        let ratio: f64 = fp(30) / event
+        ratio.ceil()
+    } else { fp(30) }
+}
+
+fn compute_actions(turns: u32, capacity: u32, per_action: f64, event: f64, event_cost: f64) -> u32 {
+    let affordable_ratio: f64 = fp(turns) / event_cost
+    let affordable: u32 = affordable_ratio.to_u32()
+    let needed_ratio: f64 = fp(capacity) / per_action
+    let needed_ceil: f64 = needed_ratio.ceil()
+    let needed: u32 = needed_ceil.to_u32()
+    std.num.min(affordable, needed)
+}
+
+fn compute_status(actions: u32) -> u32 { if 0 < actions { 1 } else { 0 } }
+
+fn compute_spent(actions: u32, unit_cost: u32) -> u64 {
+    let a: u64 = actions.to_u64()
+    let c: u64 = unit_cost.to_u64()
+    a * c
+}
+
+fn compute_unclamped(actions: u32, per_action: f64) -> u32 {
+    if 0 < actions {
+        let prod: f64 = fp(actions) * per_action
+        let floored: u32 = prod.to_u32()
+        std.num.max(floored, 1)
+    } else { 0 }
+}
+
+fn compute_quantity(actions: u32, raw: u32, event: f64) -> u32 {
+    if 0 < actions {
+        if fp(1) < event {
+            let prod: f64 = fp(raw) * event
+            let floored: u32 = prod.to_u32()
+            std.num.max(floored, 1)
+        } else { raw }
+    } else { 0 }
+}
+
+fn compute_depleted(actions: u32, capacity: u32, quantity: u32) -> u32 { if 0 < actions { if quantity < capacity { 0 } else { 1 } } else { 0 } }
+
+fn gather(turns: u32, capacity: u32, per_action: f64, event: f64) -> Plan {
+    let event_cost = cost(event)
+    let unit_cost: u32 = event_cost.to_u32()
+    let actions = compute_actions(turns, capacity, per_action, event, event_cost)
+    let status = compute_status(actions)
+    let spent = compute_spent(actions, unit_cost)
+    let unclamped = compute_unclamped(actions, per_action)
+    let raw = std.num.min(capacity, unclamped)
+    let quantity = compute_quantity(actions, raw, event)
+    let remaining = capacity.saturating_sub(quantity)
+    let excess = quantity.saturating_sub(capacity)
+    let depleted = compute_depleted(actions, capacity, quantity)
+
+    Plan { unit_cost, actions, status, spent, unclamped, raw, quantity, remaining, excess, depleted }
+}

@@ -1,0 +1,306 @@
+/// Random events for the live connections of one server: its browsers, its database and the other servers.
+namespace realm.random.live
+
+const KEY: str = "key"
+
+struct World {
+    hub: realm.online.live.Hub,
+    others: realm.online.live.others.Others,
+    /// Requests that wait for their only answer, and those that are streams now.
+    open: Vec<u64> = [],
+    streams: Vec<u64> = [],
+    sids: Vec<str> = ["none"],
+    sockets: Vec<str> = ["none"],
+    /// Questions to the database and to the other servers.
+    lookups: Vec<(str, u64)> = [],
+    questions: Vec<str> = ["me-1"],
+    turn: u64 = 0,
+    elapsed: u64 = 0,
+    /// Who has signed in, what they have written, and what has come from others.
+    signed: u64 = 0,
+    chats: u64 = 0,
+    given: u64 = 0,
+}
+
+fn World.new() -> World {
+    let me = World { hub: realm.online.live.Hub.new(12, std.bytes.of_str(KEY)), others: realm.online.live.others.Others.new(.Some("me")) }
+    me.hub.share()
+    me.others.joined(0)
+    me
+}
+
+fn World.time(me: World) -> realm.online.live.Time { realm.online.live.Time { elapsed: me.elapsed, unix: 1_000_000 + me.elapsed } }
+
+fn drops(mut all: Vec<u64>, ticket: u64) {
+    let at = all.index_of(ticket) ?? { assert false }
+    let _ = all.try_remove(at)
+}
+
+/// Every request gets one answer, and only streams get something after it.
+fn World.step(mut me: World, move input: realm.online.live.Input) {
+    for effect in move me.hub.step(me.time(), move input) {
+        match effect {
+            .Reply(ticket, _, _) => drops(mut me.open, ticket)
+            .Accept(ticket) => {
+                drops(mut me.open, ticket)
+                me.streams.push(ticket)
+            }
+            .Send(ticket, _) => assert me.streams.contains(ticket)
+            .Close(ticket) => drops(mut me.streams, ticket)
+            .Held(_, _) => ()
+            .Lookup { socket, serial, .. } => {
+                me.signed += 1
+                me.lookups.push((socket.clone(), serial))
+            }
+            .Chat { .. } => { me.chats += 1 }
+            .Presence => me.others.due()
+        }
+    }
+}
+
+// The browsers
+
+const SAYS: str = "42[\"chat:send\",{\"channelType\":\"world\",\"channelId\":\"world\",\"message\":\" hi é \"}]"
+const PACKETS: [str; 25] = [
+    "2probe", "5", "3", "2", "41", "1", "6", "40", "40{}", "40{\"token\":null}", "42[\"chat:refresh-rooms\"]", "42[\"chat:join-casino\"]",
+    "42[\"chat:switch-zone\",{\"zoneId\":\"z1\"}]", "42[\"chat:leave-casino\"]",
+    "42[\"chat:send\",{\"channelType\":\"zone\",\"channelId\":\"z1\",\"message\":\"x\"}]",
+    "42[\"chat:pin\",{\"channelId\":\"world\",\"message\":\"m\"}]", "42[\"chat:unpin\",{}]", "42[]", "42[\"connect\"]", "42{}", "0{}", "44{}", "43",
+    "42[\"x\",[[[[[]]]]],1e999,\"\\ud800\"]", "",
+]
+
+fn packet(mut dice: realm.random.Dice, time: realm.online.live.Time) -> Vec<u8> {
+    match dice.pick(6) {
+        0 | 1 => {
+            let player = "p${dice.pick(5)}"
+            let actor = realm.jwt.Claims { account: "a$player", player: move player, username: "u", season: .None, role: "player", name: .None }
+            let token = realm.jwt.issue(actor, time.unix / 1_000, 5 + dice.pick(900), std.bytes.of_str(KEY))
+            std.bytes.of_str("40{\"token\":\"${std.text.from_utf8_lossy(token)}\"}")
+        }
+        2 => dice.breaks(realm.carry.bytes(dice.one(PACKETS)))
+        3 => std.bytes.of_str(SAYS)
+        _ => std.bytes.of_str(dice.one(PACKETS))
+    }
+}
+
+/// One frame of a stream. Its first four bits say whether it is the last part, and the others what it is.
+fn frame(mut dice: realm.random.Dice, bytes: [u8]) -> Vec<u8> {
+    // Mostly text.
+    let kind = [2u8, 8, 9, 10, 0, 3, 1][std.num.min(dice.pick(24), 6)]
+    let out: Vec<u8> = [if dice.once_in(8) { kind } else { kind | 128 }]
+    if bytes.len() < 126 { out.push(128 | bytes.len().to_u8()) } else {
+        out.push(254)
+        out.push_u16_be(bytes.len().to_u16())
+    }
+    let mask: Vec<u8> = [dice.pick(256).to_u8() for _ in 0..4]
+    out.push_bytes(mask)
+    for i in 0..bytes.len() { out.push(bytes[i] ^ mask[i % 4]) }
+    if dice.once_in(12) { dice.breaks(out) } else { out }
+}
+
+fn World.asks(mut me: World, mut dice: realm.random.Dice) {
+    me.turn += 1
+    let ticket = me.turn
+    me.open.push(ticket)
+    // Mostly for the newest session.
+    let sid = if dice.once_in(5) { dice.one(me.sids) } else { me.sids[me.sids.len() - 1].clone() }
+    match dice.pick(8) {
+        0 | 1 => {
+            let (sid, socket) = ("sid$ticket", "socket$ticket")
+            me.sids.push(sid.clone())
+            me.sockets.push(socket.clone())
+            me.step(.Open { ticket, address: realm.carry.wide(dice.pick(3)), websocket: dice.once_in(2), sid: move sid, socket: move socket })
+        }
+        2 | 3 => me.step(.Poll(ticket, move sid))
+        4 | 5 | 6 => {
+            let body = packet(mut dice, me.time())
+            for _ in 0..dice.pick(3) {
+                body.push(0x1e)
+                body.append_move(packet(mut dice, me.time()))
+            }
+            me.step(.Post(ticket, move sid, move body))
+        }
+        _ => me.step(.Upgrade(ticket, move sid))
+    }
+}
+
+fn World.sends(mut me: World, mut dice: realm.random.Dice) {
+    if me.streams.is_empty() { return }
+    let ticket = me.streams[dice.pick(me.streams.len())]
+    let bytes: Vec<u8> = []
+    for _ in 0..1 + dice.pick(4) {
+        let packet = packet(mut dice, me.time())
+        bytes.append_move(frame(mut dice, packet))
+    }
+    let sent: u64 = 0
+    while sent < bytes.len() && me.streams.contains(ticket) {
+        let end = std.num.min(sent + 1 + dice.pick(200), bytes.len())
+        me.step(.Bytes(ticket, bytes[sent..end].to_vec()))
+        sent = end
+    }
+}
+
+/// A connection breaks.
+fn World.breaks(mut me: World, mut dice: realm.random.Dice) {
+    me.step(.Tick)
+    let of_streams = dice.once_in(2)
+    let count = if of_streams { me.streams.len() } else { me.open.len() }
+    if count == 0 { return }
+    let at = dice.pick(count)
+    let ticket = (if of_streams { me.streams.try_remove(at) } else { me.open.try_remove(at) }) ?? { assert false }
+    me.step(.Gone(ticket))
+}
+
+// The database
+
+fn World.finds(mut me: World, mut dice: realm.random.Dice) {
+    if me.lookups.is_empty() { return }
+    let (socket, serial) = me.lookups.try_remove(0) ?? { assert false }
+    let there = realm.online.live.Membership {
+        zone: if dice.once_in(3) { .None } else { .Some("z1") }, guild: if dice.once_in(3) { .None } else { .Some("g1") },
+    }
+    me.step(.Membership(move socket, serial, if dice.once_in(6) { .None } else { .Some(move there) }))
+}
+
+fn members(mut dice: realm.random.Dice, players: [str]) -> Option<realm.carry.TreeMap<str, bool>> {
+    if dice.once_in(5) { return .None }
+    let all: realm.carry.TreeMap<str, bool> = realm.carry.TreeMap.new()
+    for player in players { let _ = all.insert(player.clone(), !dice.once_in(3)) }
+    .Some(move all)
+}
+
+// The other servers
+
+fn room(mut dice: realm.random.Dice) -> str {
+    dice.one(["chat:world", "chat:zone:z1", "chat:zone:z2", "chat:guild:g1", "chat:casino", "p1", "p2", "ap1", "", "x"])
+}
+
+fn event(mut dice: realm.random.Dice) -> str { dice.one(["chat:message", "chat:pinned", "chat:presence", "x", "session:revoked"]) }
+
+fn content(mut dice: realm.random.Dice) -> realm.json.Json {
+    .Object([("channelId", .Text(dice.one(["world", "zone:z1"]))), ("id", dice.value()), ("message", dice.value())])
+}
+
+/// Online numbers.
+fn numbers(mut dice: realm.random.Dice) -> realm.json.Json {
+    let count: realm.json.Json = .Number(dice.pick(9).to_f64())
+    .Object([
+        ("worldOnline", dice.value()), ("zoneOnline", .Object([("z1", count.clone()), ("z2", dice.value())])), ("ownWorldOnline", count.clone()),
+        ("ownZoneOnline", .Object([("z1", count.clone())])),
+    ])
+}
+
+/// A channel, and what comes through it.
+fn says(mut dice: realm.random.Dice, question: str) -> (str, Vec<u8>) {
+    let who = "other${dice.pick(3)}"
+    let rooms: Vec<str> = [room(mut dice) for _ in 0..dice.pick(3)]
+    let except: Vec<str> = [room(mut dice) for _ in 0..dice.pick(2)]
+    match dice.pick(8) {
+        0 | 1 => realm.online.link.wire.message(realm.online.link.wire.Message {
+            r#from: move who, rooms: move rooms, except: move except, event: event(mut dice), values: [content(mut dice)],
+        })
+        2 => realm.online.link.wire.message(realm.online.link.wire.Message {
+            r#from: move who, rooms: ["chat:world"], except: [], event: "chat:presence", values: [numbers(mut dice)],
+        })
+        3 => {
+            let wish: realm.online.link.wire.Wish = match dice.pick(6) {
+                0 => .Connections
+                1 => .Rooms
+                2 => .Join([room(mut dice)])
+                3 => .Leave([room(mut dice)])
+                4 => .End
+                _ => .People
+            }
+            let request = realm.online.link.wire.Request { r#from: move who, id: "q1", rooms: move rooms, except: move except, wish: move wish }
+            (realm.online.link.wire.REQUESTS.clone(), realm.online.link.wire.request(move request))
+        }
+        4 | 5 => {
+            let people: Vec<realm.online.link.wire.Person> = [
+                realm.online.link.wire.Person { id: "s$i", player: "p$i", rooms: ["s$i", room(mut dice)] } for i in 0..dice.pick(6)
+            ]
+            (realm.online.link.wire.answers("me"), realm.online.link.wire.people(question, move people).0)
+        }
+        6 => {
+            let own = realm.online.link.wire.Request { r#from: "me", id: question.clone(), rooms: move rooms, except: [], wish: .People }
+            (realm.online.link.wire.REQUESTS.clone(), realm.online.link.wire.request(move own))
+        }
+        _ => (realm.online.link.wire.CHAT.clone(), std.bytes.of_str(realm.json.write(content(mut dice))))
+    }
+}
+
+fn World.hears(mut me: World, mut dice: realm.random.Dice) {
+    let question = dice.one(me.questions)
+    let (channel, body) = says(mut dice, question)
+    if dice.once_in(6) { body = dice.breaks(body) }
+    if realm.online.live.others.heard("me", channel, body) is .Some(heard) { me.others.heard(me.elapsed, heard.clone()) }
+}
+
+/// The main loop does this with everything that the others ask for, until nothing is left.
+fn World.works(mut me: World, mut dice: realm.random.Dice) {
+    for _ in 0u64..50 {
+        let work = me.others.step(me.elapsed, me.hub)
+        if work.is_empty() { return }
+        for it in move work {
+            match move it {
+                .Give(input) => {
+                    me.given += 1
+                    me.step(move input)
+                }
+                .Read(room, players) => { let _ = me.others.members(me.elapsed, room, members(mut dice, players)) }
+                .Answer(request) => { let _ = realm.online.live.others.answer(me.hub, move request) }
+                .Ask { id, .. } => {
+                    me.others.counted(id, if dice.once_in(4) { .None } else { .Some(1 + dice.pick(3)) })
+                    me.questions.push(move id)
+                    if me.questions.len() > 6 { let _ = me.questions.try_remove(0) }
+                }
+                .Look(_) => {
+                    let all = [realm.online.link.wire.answers("me"), realm.online.link.wire.answers("other1")]
+                    me.others.listening(me.elapsed, if dice.once_in(4) { .None } else { .Some(all[..dice.pick(3)].to_vec()) })
+                }
+                .Full | .Late | .Say(_, _) => ()
+            }
+        }
+    }
+    assert false
+}
+
+@timeout(ms: 60000)
+test "random events keep the live connections in order" (seed: u64) {
+    let dice = realm.random.Dice { state: seed, words: ["world", "z1", "p1"] }
+    let (signed, chats, given) = (0u64, 0u64, 0u64)
+    for _ in 0u64..200 {
+        let world = World.new()
+        for _ in 0u64..250 {
+            if dice.once_in(3) { world.elapsed += [1u64, 5, 200, 900, 5_000, 26_000][dice.pick(6)] }
+            match dice.pick(22) {
+                0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 => world.asks(mut dice)
+                8 | 9 | 10 | 11 | 12 => world.sends(mut dice)
+                13 | 14 => world.breaks(mut dice)
+                15 | 16 => world.finds(mut dice)
+                17 => {
+                    let to = realm.online.live.To.new([room(mut dice)], [])
+                    world.others.own(world.elapsed, .Publish {
+                        to: move to, name: event(mut dice), values: [content(mut dice)], members: realm.carry.TreeMap.new(),
+                    })
+                }
+                18 => {
+                    let socket = dice.one(world.sockets)
+                    world.others.own(world.elapsed, if dice.once_in(2) { .Direct(move socket, "x", content(mut dice)) } else { .Revoke(room(mut dice), "why") })
+                }
+                19 | 20 => world.hears(mut dice)
+                _ => {
+                    let _ = world.hub.take_online()
+                    if dice.once_in(30) { world.others.joined(world.elapsed) }
+                    world.step(.Tick)
+                }
+            }
+            world.works(mut dice)
+        }
+        world.step(.Stop)
+        assert world.open.is_empty() && world.streams.is_empty()
+        signed += world.signed
+        chats += world.chats
+        given += world.given
+    }
+    assert signed > 500 && chats > 10 && given > 5_000
+}

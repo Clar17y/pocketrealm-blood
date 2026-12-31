@@ -1,0 +1,120 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.items.item_templates
+
+const COLUMNS: str = "id,name,season_id,item_type,weight_class,set_id,slot,tier,base_stats::text AS base_stats,required_skill,required_level,max_durability,stackable,consumable_effect::text AS consumable_effect,sell_price,flavor_text"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "item_templates", projection: COLUMNS.clone(), unique: [],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "name", cast: "text", key: 0, fill: .Required, definition: "character varying(64) NOT NULL -",
+        },
+        realm.rows.common.Column { name: "season_id", cast: "text", key: 0, fill: .Required, definition: "text NULL -" },
+        realm.rows.common.Column {
+            name: "item_type", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "weight_class", cast: "text", key: 0, fill: .Required, definition: "character varying(16) NULL -",
+        },
+        realm.rows.common.Column {
+            name: "set_id", cast: "text", key: 0, fill: .Required, definition: "character varying(64) NULL -",
+        },
+        realm.rows.common.Column {
+            name: "slot", cast: "text", key: 0, fill: .Required, definition: "character varying(16) NULL -",
+        },
+        realm.rows.common.Column {
+            name: "tier", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 1",
+        },
+        realm.rows.common.Column {
+            name: "base_stats", cast: "jsonb", key: 0, fill: .Database, definition: "jsonb NOT NULL '{}'::jsonb",
+        },
+        realm.rows.common.Column {
+            name: "required_skill", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(32) NULL -",
+        },
+        realm.rows.common.Column {
+            name: "required_level", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 1",
+        },
+        realm.rows.common.Column {
+            name: "max_durability", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 100",
+        },
+        realm.rows.common.Column {
+            name: "stackable", cast: "boolean", key: 0, fill: .Database, definition: "boolean NOT NULL false",
+        },
+        realm.rows.common.Column {
+            name: "consumable_effect", cast: "jsonb", key: 0, fill: .Required, definition: "jsonb NULL -",
+        },
+        realm.rows.common.Column {
+            name: "sell_price", cast: "integer", key: 0, fill: .Required, definition: "integer NULL -",
+        },
+        realm.rows.common.Column {
+            name: "flavor_text", cast: "text", key: 0, fill: .Required, definition: "text NULL -",
+        },
+    ],
+}
+
+@derive(Default)
+struct ItemTemplate {
+    id: str,
+    name: str,
+    season_id: Option<str>,
+    item_type: str,
+    weight_class: Option<str>,
+    set_id: Option<str>,
+    slot: Option<str>,
+    tier: i32,
+    base_stats: str,
+    required_skill: Option<str>,
+    required_level: i32,
+    max_durability: i32,
+    stackable: bool,
+    consumable_effect: Option<str>,
+    sell_price: Option<i32>,
+    flavor_text: Option<str>,
+}
+
+impl realm.rows.common.Record for ItemTemplate {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> ItemTemplate fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        ItemTemplate {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            name: realm.rows.common.text(row, 1)? ?? fail .BadRow, season_id: realm.rows.common.text(row, 2)?,
+            item_type: realm.rows.common.text(row, 3)? ?? fail .BadRow,
+            weight_class: realm.rows.common.text(row, 4)?, set_id: realm.rows.common.text(row, 5)?,
+            slot: realm.rows.common.text(row, 6)?, tier: realm.rows.common.int(row, 7)? ?? fail .BadRow,
+            base_stats: realm.rows.common.text(row, 8)? ?? fail .BadRow,
+            required_skill: realm.rows.common.text(row, 9)?,
+            required_level: realm.rows.common.int(row, 10)? ?? fail .BadRow,
+            max_durability: realm.rows.common.int(row, 11)? ?? fail .BadRow,
+            stackable: realm.rows.common.flag(row, 12)? ?? fail .BadRow,
+            consumable_effect: realm.rows.common.text(row, 13)?, sell_price: realm.rows.common.int(row, 14)?,
+            flavor_text: realm.rows.common.text(row, 15)?,
+        }
+    }
+    fn values(me: ItemTemplate) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.name.clone()))
+        values.push(me.season_id.clone())
+        values.push(.Some(me.item_type.clone()))
+        values.push(me.weight_class.clone())
+        values.push(me.set_id.clone())
+        values.push(me.slot.clone())
+        values.push(.Some("${me.tier}"))
+        values.push(.Some(me.base_stats.clone()))
+        values.push(me.required_skill.clone())
+        values.push(.Some("${me.required_level}"))
+        values.push(.Some("${me.max_durability}"))
+        values.push(.Some(if me.stackable { "t" } else { "f" }))
+        values.push(me.consumable_effect.clone())
+        values.push(match me.sell_price {
+            .Some(x) => .Some("$x")
+            .None => .None
+        })
+        values.push(me.flavor_text.clone())
+        values
+    }
+}

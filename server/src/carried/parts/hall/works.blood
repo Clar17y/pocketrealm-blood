@@ -1,0 +1,762 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.hall.works
+
+fn append_field(mut value: realm.json.Json, key: str, move field: realm.json.Json) {
+    if value is .Object(_) {
+        let .Object(fields) = std.mem.replace(mut value, .Null) else { assert false }
+        fields.push((key.clone(), move field))
+        value = .Object(move fields)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Upgrades
+// ---------------------------------------------------------------------------
+fn get_upgrades(
+    mut tx: realm.works.Tx, req_id: str, player: str, guild_id: str,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    if realm.parts.hall.core.require_member(mut tx, player, guild_id, "Not a member of this guild")? is .Err(r) {
+        return realm.parts.refused(r, req_id)
+    }
+    let .Some(guild) = realm.parts.hall.core.load_guild(mut tx, guild_id)? else {
+        return realm.parts.hall.core.err(req_id, 404, "NOT_FOUND", "Guild not found")
+    }
+    let now_i64 = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
+    let sql = "${realm.rows.guilds.guild_upgrades.TABLE.select()} WHERE guild_id = $1::text AND expires_at > (timestamp 'epoch' + ($2::bigint / 86400000) * interval '1 day' + ($2::bigint % 86400000) * interval '1 ms') ORDER BY guild_upgrades.activated_at DESC"
+    let rows = tx.ask(sql, [.Some(guild_id.clone()), .Some("$now_i64")])?
+    let active_rows: Vec<realm.rows.guilds.guild_upgrades.GuildUpgrade> = []
+    let active_json: Vec<realm.json.Json> = []
+    for row in rows.list {
+        let u = realm.rows.guilds.guild_upgrades.GuildUpgrade.read(row)?
+        active_json.push(realm.parts.hall.defs.upgrade_json(u)?)
+        active_rows.push(move u)
+    }
+
+    let available: Vec<realm.json.Json> = []
+    for def in realm.parts.hall.defs.UPGRADES {
+        // The original's Map keeps the last row of a kind, and that is the oldest.
+        let found: Option<(realm.rows.guilds.guild_upgrades.GuildUpgrade, realm.json.Json)> = for i in 0..std.num.min(active_rows.len(), active_json.len()) {
+            let u = active_rows[(std.num.min(active_rows.len(), active_json.len())) - 1 - i].clone()
+            if u.upgrade_type == def.key { break .Some((active_rows[(std.num.min(active_rows.len(), active_json.len())) - 1 - i].clone(), active_json[(std.num.min(active_rows.len(), active_json.len())) - 1 - i].clone())) }
+        } else { .None }
+        let active_for_key: Option<realm.json.Json> = match found {
+            .Some((_, j)) => .Some(j.clone())
+            .None => .None
+        }
+        let has_active = active_for_key.is_some()
+
+        let tiers: Vec<realm.json.Json> = []
+        for t in def.tiers {
+            let (avail, reason): (bool, Option<str>) = if guild.level < t.level {
+                (false, .Some("Requires guild level ${t.level}"))
+            } else if guild.treasury_turns < t.cost { (false, .Some("Insufficient treasury")) } else if has_active { (false, .Some("Already active")) } else { (true, .None) }
+            let tier_obj: realm.json.Json = .Object([
+                ("level", .Number(t.level.to_f64())), ("effectValue", .Number(t.effect_value)),
+                ("cost", .Number(t.cost.to_f64())), ("durationMs", .Number(t.duration_ms.to_f64())),
+                ("available", .Flag(avail)),
+            ])
+            if reason is .Some(reason_text) { append_field(mut tier_obj, "reason", .Text(reason_text.clone())) }
+            tiers.push(move tier_obj)
+        }
+
+        available.push(.Object([
+            ("key", .Text(def.key.clone())), ("name", .Text(def.name.clone())),
+            ("effectType", .Text(def.effect_type.clone())), ("tiers", .List(move tiers)),
+            ("activeUpgrade", move active_for_key ?? realm.json.Json.Null),
+        ]))
+    }
+
+    realm.parts.json(200, .Object([("active", .List(move active_json)), ("available", .List(move available))]))
+}
+
+fn activate_upgrade(
+    mut tx: realm.works.Tx, req_id: str, player: str, guild_id: str, upgrade_key: str, tier: i32,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let .Some(def) = realm.parts.hall.defs.find_upgrade(upgrade_key) else {
+        return realm.parts.hall.core.err(req_id, 400, "INVALID_UPGRADE", "Unknown upgrade type")
+    }
+    let found: Option<view realm.parts.hall.defs.UpgradeTierDef> = for t in def.tiers { if t.level == tier { break .Some(t) } } else { .None }
+    let .Some(tier_def) = found else {
+        return realm.parts.hall.core.err(req_id, 400, "INVALID_TIER", "Invalid upgrade tier")
+    }
+    let membership: realm.shared.tax.Membership = match realm.shared.tax.require_role(mut tx, player, .Officer)? {
+        .Ok(m) => m
+        .Err(r) => return realm.parts.refused(r, req_id)
+    }
+    if membership.member.guild_id != guild_id {
+        return realm.parts.hall.core.err(req_id, 403, "NOT_IN_GUILD", "Not in this guild")
+    }
+    if membership.guild.level < tier_def.level {
+        return realm.parts.hall.core.err(
+            req_id, 400, "GUILD_LEVEL_TOO_LOW", "Guild level ${tier_def.level} required for this tier",
+        )
+    }
+    if membership.guild.treasury_turns < tier_def.cost {
+        return realm.parts.hall.core.err(req_id, 400, "INSUFFICIENT_TREASURY", "Insufficient treasury funds")
+    }
+
+    let now_i64 = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
+    let existing = tx.ask(
+        "SELECT id FROM guild_upgrades WHERE guild_id = $1::text AND upgrade_type = $2::text AND expires_at > (timestamp 'epoch' + ($3::bigint / 86400000) * interval '1 day' + ($3::bigint % 86400000) * interval '1 ms') LIMIT 1",
+        [.Some(guild_id.clone()), .Some(upgrade_key.clone()), .Some("$now_i64")],
+    )?
+    if !existing.is_empty() {
+        return realm.parts.hall.core.err(req_id, 400, "UPGRADE_ALREADY_ACTIVE", "An upgrade of this type is already active")
+    }
+
+    // Checked debit guarantees treasury never goes below zero.
+    let debited = tx.ask(
+        "UPDATE guilds SET treasury_turns = treasury_turns - $2::integer WHERE id = $1::text AND treasury_turns >= $2::integer",
+        [.Some(guild_id.clone()), .Some("${tier_def.cost}")],
+    )?
+    if debited.rows_affected() != .Some(1) {
+        return realm.parts.hall.core.err(req_id, 400, "INSUFFICIENT_TREASURY", "Insufficient treasury funds")
+    }
+
+    let expires_at = now_i64.checked_add(tier_def.duration_ms) ?? fail .BadRow
+    let created = realm.rows.common.create(
+        realm.rows.guilds.guild_upgrades.GuildUpgrade {
+            guild_id: guild_id.clone(), upgrade_type: upgrade_key.clone(), tier: tier_def.level, expires_at,
+            activated_by: player.clone(), ..realm.rows.guilds.guild_upgrades.GuildUpgrade.default(),
+        },
+        mut tx, [realm.rows.guilds.guild_upgrades.TIER.clone()],
+    )?
+
+    let hours = tier_def.duration_ms / 3_600_000
+    realm.shared.tax.add_log(
+        mut tx, guild_id, "upgrade_activated", "${def.name} (Tier ${tier_def.level}) activated for ${hours}h",
+        .Some(.Object([
+            ("upgradeKey", .Text(upgrade_key.clone())), ("tier", .Number(tier_def.level.to_f64())),
+            ("cost", .Number(tier_def.cost.to_f64())),
+        ])),
+    )?
+
+    realm.parts.json(200, realm.parts.hall.defs.upgrade_json(created)?)
+}
+
+// ---------------------------------------------------------------------------
+// Contracts
+// ---------------------------------------------------------------------------
+fn get_contracts(
+    mut tx: realm.works.Tx, req_id: str, player: str, guild_id: str,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    if realm.parts.hall.core.require_member(mut tx, player, guild_id, "Not a member of this guild")? is .Err(r) {
+        return realm.parts.refused(r, req_id)
+    }
+    let week_start = realm.carry.u64_to_i64(realm.quests.week(tx.now)) ?? fail .BadRow
+    let sql = "${realm.rows.guilds.guild_contracts.TABLE.select()} WHERE guild_id = $1::text AND week_started_at >= (timestamp 'epoch' + ($2::bigint / 86400000) * interval '1 day' + ($2::bigint % 86400000) * interval '1 ms') ORDER BY contract_key ASC"
+    let existing = tx.ask(sql, [.Some(guild_id.clone()), .Some("$week_start")])?
+    if !existing.is_empty() {
+        let out: Vec<realm.json.Json> = []
+        for row in existing.list {
+            out.push(realm.parts.hall.defs.contract_json(realm.rows.guilds.guild_contracts.GuildContract.read(row)?)?)
+        }
+        return realm.parts.json(200, .Object([("contracts", .List(move out))]))
+    }
+
+    // Expire old active contracts and lazily generate this week's three contracts.
+    let now_i64 = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
+    let _ = tx.ask(
+        "UPDATE guild_contracts SET status = 'expired' WHERE guild_id = $1::text AND status = 'active' AND expires_at < (timestamp 'epoch' + ($2::bigint / 86400000) * interval '1 day' + ($2::bigint % 86400000) * interval '1 ms')",
+        [.Some(guild_id.clone()), .Some("$now_i64")],
+    )?
+
+    let .Some(guild) = realm.parts.hall.core.load_guild(mut tx, guild_id)? else { return realm.parts.json(200, .Object([("contracts", .List([]))])) }
+    let level_u32 = realm.carry.i32_to_u32(std.num.max(guild.level, 0)) ?? fail .BadRow
+    let (a, b, c, next_seed) = realm.guildworks.weekly(tx.rng.x, level_u32)
+    tx.rng.x = next_seed
+    tx.rng.count = tx.rng.count.saturating_add(16)
+    let week_end = week_start.checked_add(realm.parts.hall.defs.WEEK_MS) ?? fail .BadRow
+
+    let created_json: Vec<realm.json.Json> = []
+    for offer in [a, b, c] {
+        let key = realm.carry.at(realm.shared.tax.CONTRACT_KEYS, offer.kind.to_u64()) ?? fail .BadRow
+        let saved = realm.rows.common.create(
+            realm.rows.guilds.guild_contracts.GuildContract {
+                guild_id: guild_id.clone(), contract_key: key.to_owned(),
+                target_value: realm.carry.u32_to_i32(offer.target) ?? fail .BadRow, current_value: 0, status: "active",
+                reward_guild_xp: realm.carry.u32_to_i32(offer.xp) ?? fail .BadRow,
+                reward_treasury_turns: realm.carry.u32_to_i32(offer.treasury) ?? fail .BadRow,
+                reward_renown: realm.carry.u32_to_i32(offer.renown) ?? fail .BadRow, week_started_at: week_start,
+                expires_at: week_end, ..realm.rows.guilds.guild_contracts.GuildContract.default(),
+            },
+            mut tx,
+            [
+                realm.rows.guilds.guild_contracts.CURRENT_VALUE.clone(),
+                realm.rows.guilds.guild_contracts.STATUS.clone(),
+                realm.rows.guilds.guild_contracts.REWARD_GUILD_XP.clone(),
+                realm.rows.guilds.guild_contracts.REWARD_TREASURY_TURNS.clone(),
+                realm.rows.guilds.guild_contracts.REWARD_RENOWN.clone(),
+            ],
+        )?
+        created_json.push(realm.parts.hall.defs.contract_json(saved)?)
+    }
+
+    realm.shared.tax.add_log(mut tx, guild_id, "contracts_generated", "3 weekly contracts generated", .None)?
+    realm.parts.json(200, .Object([("contracts", .List(move created_json))]))
+}
+
+// ---------------------------------------------------------------------------
+// Projects
+// ---------------------------------------------------------------------------
+fn get_projects(
+    mut tx: realm.works.Tx, req_id: str, player: str, guild_id: str,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    if realm.parts.hall.core.require_member(mut tx, player, guild_id, "Not a member of this guild")? is .Err(r) {
+        return realm.parts.refused(r, req_id)
+    }
+    let p_sql = "${realm.rows.guilds.guild_projects.TABLE.select()} WHERE guild_id = $1::text ORDER BY guild_projects.started_at DESC"
+    let p_rows = tx.ask(p_sql, [.Some(guild_id.clone())])?
+    let projects: Vec<realm.rows.guilds.guild_projects.GuildProject> = []
+    let completed_indices: Vec<u32> = []
+    let completed_keys: Vec<str> = []
+    let active_keys: Vec<str> = []
+
+    for row in p_rows.list {
+        let p = realm.rows.guilds.guild_projects.GuildProject.read(row)?
+        if p.status == "completed" {
+            completed_keys.push(p.project_key.clone())
+            if realm.parts.hall.defs.find_project(p.project_key) is .Some(def) {
+                completed_indices.push(def.index)
+            }
+        } else if p.status == "active" { active_keys.push(p.project_key.clone()) }
+        projects.push(move p)
+    }
+
+    let contributions: realm.carry.TreeMap<str, Vec<realm.json.Json>> = realm.carry.TreeMap.new()
+    if !projects.is_empty() {
+        let ids: Vec<str> = [p.id.clone() for p in projects]
+        let rows = tx.ask(
+            "SELECT c.player_id, p.username, c.turns_contributed, c.materials_contributed::text, c.project_id\n             FROM guild_project_contributions c LEFT JOIN players p ON p.id = c.player_id\n             WHERE c.project_id = ANY($1::text[]) ORDER BY c.ctid",
+            [.Some(realm.sql.array_of_text(ids))],
+        )?
+        for crow in rows.list {
+            let project = realm.rows.common.text(crow, 4)? ?? fail .BadRow
+            let pid = realm.rows.common.text(crow, 0)? ?? fail .BadRow
+            let uname = realm.rows.common.text(crow, 1)? ?? "Unknown"
+            let turns = realm.rows.common.int(crow, 2)? ?? fail .BadRow
+            let mats_raw = realm.rows.common.text(crow, 3)? ?? "{}"
+            let at = contributions.slot(move project, [])
+            contributions.vals[at].push(.Object([
+                ("playerId", .Text(move pid)), ("username", .Text(move uname)),
+                ("turnsContributed", .Number(turns.to_f64())),
+                ("materialsContributed", realm.parts.hall.defs.materials_map_json(realm.parts.hall.defs.parse_materials_map(mats_raw))),
+            ]))
+        }
+    }
+    let projects_json: Vec<realm.json.Json> = []
+    for p in projects {
+        let contribs = contributions.remove(p.id) ?? []
+        let dto = realm.parts.hall.defs.project_json(p, realm.parts.hall.defs.find_project(p.project_key))?
+        append_field(mut dto, "contributions", .List(move contribs))
+        projects_json.push(move dto)
+    }
+
+    let has_active = !active_keys.is_empty()
+    let available: Vec<realm.json.Json> = []
+    for def in realm.parts.hall.defs.PROJECTS {
+        if (std.slice.any(completed_keys, { k => k == def.key }) || std.slice.any(active_keys, { k => k == def.key })) {
+            continue
+        }
+        let prereqs_met = realm.guildworks.unlocked(completed_indices, def.index)
+        let (can_start, reason): (bool, Option<str>) = if has_active {
+            (false, .Some("Another project is already active"))
+        } else if !prereqs_met { (false, .Some("Prerequisites not met")) } else { (true, .None) }
+        let costs: Vec<realm.json.Json> = []
+        for (c, q) in def.material_costs {
+            costs.push(.Object([("category", .Text(c.clone())), ("quantity", .Number(q.to_f64()))]))
+        }
+        let perks: Vec<realm.json.Json> = []
+        for (e, v) in def.perks {
+            perks.push(.Object([("effectType", .Text(e.clone())), ("value", .Number(v))]))
+        }
+        let prereqs: Vec<realm.json.Json> = [.Text(p.clone()) for p in def.prerequisites]
+        let entry: realm.json.Json = .Object([
+            ("key", .Text(def.key.clone())), ("name", .Text(def.name.clone())),
+            ("description", .Text(def.description.clone())), ("level", .Number(def.level.to_f64())),
+            ("prerequisites", .List(move prereqs)), ("materialCosts", .List(move costs)),
+            ("memberTurnGoal", .Number(def.member_turn_goal.to_f64())), ("perks", .List(move perks)),
+            ("guildXpReward", .Number(def.guild_xp_reward.to_f64())), ("canStart", .Flag(can_start)),
+        ])
+        if reason is .Some(reason_text) { append_field(mut entry, "reason", .Text(reason_text.clone())) }
+        available.push(move entry)
+    }
+
+    realm.parts.json(200, .Object([("projects", .List(move projects_json)), ("available", .List(move available))]))
+}
+
+fn start_project(
+    mut tx: realm.works.Tx, req_id: str, player: str, guild_id: str, project_key: str,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let .Some(def) = realm.parts.hall.defs.find_project(project_key) else {
+        return realm.parts.hall.core.err(req_id, 400, "INVALID_PROJECT", "Unknown project key")
+    }
+    let membership: realm.shared.tax.Membership = match realm.shared.tax.require_role(mut tx, player, .Officer)? {
+        .Ok(m) => m
+        .Err(r) => return realm.parts.refused(r, req_id)
+    }
+    if membership.member.guild_id != guild_id {
+        return realm.parts.hall.core.err(req_id, 403, "NOT_IN_GUILD", "Not in this guild")
+    }
+
+    let all_rows = tx.ask("SELECT project_key, status FROM guild_projects WHERE guild_id = $1::text", [.Some(guild_id.clone())])?
+    let completed_indices: Vec<u32> = []
+    let already_completed = false
+    for row in all_rows.list {
+        let key = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        let status = realm.rows.common.text(row, 1)? ?? fail .BadRow
+        if status == "active" {
+            return realm.parts.hall.core.err(req_id, 400, "PROJECT_ALREADY_ACTIVE", "Guild already has an active project")
+        }
+        if status == "completed" {
+            if key == project_key { already_completed = true }
+            if realm.parts.hall.defs.find_project(key) is .Some(d) { completed_indices.push(d.index) }
+        }
+    }
+    if already_completed {
+        return realm.parts.hall.core.err(req_id, 400, "PROJECT_ALREADY_COMPLETED", "This project has already been completed")
+    }
+    if !realm.guildworks.unlocked(completed_indices, def.index) {
+        return realm.parts.hall.core.err(req_id, 400, "PREREQUISITES_NOT_MET", "Prerequisites not met")
+    }
+
+    let created = realm.rows.common.create(
+        realm.rows.guilds.guild_projects.GuildProject {
+            guild_id: guild_id.clone(), project_key: project_key.clone(), turns_contributed: 0,
+            materials_progress: "{}", status: "active", ..realm.rows.guilds.guild_projects.GuildProject.default(),
+        },
+        mut tx,
+        [
+            realm.rows.guilds.guild_projects.TURNS_CONTRIBUTED.clone(),
+            realm.rows.guilds.guild_projects.MATERIALS_PROGRESS.clone(),
+            realm.rows.guilds.guild_projects.STATUS.clone(),
+        ],
+    )?
+
+    realm.shared.tax.add_log(
+        mut tx, guild_id, "project_started", "${def.name} project started",
+        .Some(.Object([("projectKey", .Text(project_key.clone()))])),
+    )?
+
+    realm.parts.json(201, realm.parts.hall.defs.project_json(created, .Some(def.clone()))?)
+}
+
+fn check_and_complete_project(
+    mut tx: realm.works.Tx, mut project: realm.rows.guilds.guild_projects.GuildProject,
+    def: realm.parts.hall.defs.ProjectDef, guild_id: str, player: str, mut live: Vec<realm.works.Live>,
+)
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    if project.turns_contributed < def.member_turn_goal { return }
+    let progress = realm.parts.hall.defs.parse_materials_map(project.materials_progress)
+    for (cat, needed) in def.material_costs {
+        let found: Option<(str, i32)> = for (k, other) in progress { if k == cat { break .Some((k.clone(), other)) } } else { .None }
+        let have: i32 = match found {
+            .Some((_, v)) => v
+            .None => 0
+        }
+        if have < needed { return }
+    }
+
+    let now_i64 = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
+    let upd = tx.ask(
+        "UPDATE guild_projects SET status = 'completed', completed_at = (timestamp 'epoch' + ($2::bigint / 86400000) * interval '1 day' + ($2::bigint % 86400000) * interval '1 ms') WHERE id = $1::text",
+        [.Some(project.id.clone()), .Some("$now_i64")],
+    )?
+    if upd.rows_affected() != .Some(1) { fail .BadRow }
+
+    project.status = "completed"
+    project.completed_at = .Some(now_i64)
+
+    // This action has held the guild since its start, so its log may still follow the settlement.
+    let dues = realm.shared.settle.Dues { xp: def.guild_xp_reward, ..realm.shared.settle.Dues.default() }
+    realm.shared.settle.settle(mut tx, player, dues, mut live)?
+    realm.shared.tax.add_log(
+        mut tx, guild_id, "project_completed", "${def.name} project completed!",
+        .Some(
+            .Object([("projectKey", .Text(def.key.clone())), ("guildXpReward", .Number(def.guild_xp_reward.to_f64()))]),
+        ),
+    )?
+}
+
+fn load_active_project(
+    mut tx: realm.works.Tx, project_id: str, guild_id: str,
+) -> Option<realm.rows.guilds.guild_projects.GuildProject>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let sql = "${realm.rows.guilds.guild_projects.TABLE.select()} WHERE id = $1::text AND guild_id = $2::text AND status = 'active' FOR UPDATE"
+    match (tx.ask(sql, [.Some(project_id.clone()), .Some(guild_id.clone())])?).get(0) {
+        .Some(x) => .Some(realm.rows.guilds.guild_projects.GuildProject.read(x)?)
+        .None => .None
+    }
+}
+
+fn contribute_turns(
+    mut tx: realm.works.Tx, req_id: str, player: str, guild_id: str, project_id: str, amount: i32,
+    source: str,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    if amount <= 0 {
+        return realm.parts.hall.core.err(req_id, 400, "INVALID_AMOUNT", "Amount must be a positive integer")
+    }
+    if realm.parts.hall.core.require_member(mut tx, player, guild_id, "Not in this guild")? is .Err(r) {
+        return realm.parts.refused(r, req_id)
+    }
+    let .Some(project) = load_active_project(mut tx, project_id, guild_id)? else {
+        return realm.parts.hall.core.err(req_id, 404, "PROJECT_NOT_ACTIVE", "Project not found or not active")
+    }
+    let project = move project
+    if source == "guild" && project.project_key != "war_room" {
+        return realm.parts.hall.core.err(req_id, 400, "INVALID_TURN_SOURCE", "Guild turn bank can only fund the War Room")
+    }
+    let .Some(def) = realm.parts.hall.defs.find_project(project.project_key) else { fail .BadRow }
+    let remaining = def.member_turn_goal.saturating_sub(project.turns_contributed)
+    if remaining <= 0 {
+        return realm.parts.hall.core.err(req_id, 400, "TURN_GOAL_COMPLETE", "Project turn goal already met")
+    }
+    let effective = std.num.min(amount, remaining)
+
+    let contribution_id: Option<str> = .None
+    if source == "guild" {
+        let debited = tx.ask(
+            "UPDATE guilds SET treasury_turns = treasury_turns - $2::integer WHERE id = $1::text AND treasury_turns >= $2::integer",
+            [.Some(guild_id.clone()), .Some("$effective")],
+        )?
+        if debited.rows_affected() != .Some(1) {
+            return realm.parts.hall.core.err(req_id, 400, "INSUFFICIENT_GUILD_TURNS", "Insufficient guild turn bank turns")
+        }
+    } else {
+        let c_rows = tx.ask(
+            "SELECT id, turns_contributed FROM guild_project_contributions WHERE project_id = $1::text AND player_id = $2::text FOR UPDATE",
+            [.Some(project_id.clone()), .Some(player.clone())],
+        )?
+        let contributed: i32 = if c_rows.get(0) is .Some(row) {
+            contribution_id = .Some(realm.rows.common.text(row, 0)? ?? fail .BadRow)
+            realm.rows.common.int(row, 1)? ?? fail .BadRow
+        } else { 0 }
+        if contributed.saturating_add(effective) > realm.parts.hall.defs.PER_PROJECT_TURN_CAP {
+            return realm.parts.hall.core.err(
+                req_id, 400, "CONTRIBUTION_CAP_EXCEEDED",
+                "Exceeds per-project turn contribution cap (${realm.parts.hall.defs.PER_PROJECT_TURN_CAP})",
+            )
+        }
+        let eff_u32 = realm.carry.i32_to_u32(effective) ?? fail .BadRow
+        if realm.online.turns.checked_change(mut tx, player, eff_u32, false)? is .Err(r) {
+            return realm.parts.refused(r, req_id)
+        }
+    }
+
+    let upd = tx.ask(
+        "UPDATE guild_projects SET turns_contributed = turns_contributed + $2::integer WHERE id = $1::text",
+        [.Some(project_id.clone()), .Some("$effective")],
+    )?
+    if upd.rows_affected() != .Some(1) { fail .BadRow }
+
+    project.turns_contributed = project.turns_contributed.checked_add(effective) ?? fail .BadRow
+
+    if source == "player" {
+        if contribution_id is .Some(cid) {
+            let u = tx.ask(
+                "UPDATE guild_project_contributions SET turns_contributed = turns_contributed + $2::integer WHERE id = $1::text",
+                [.Some(cid.clone()), .Some("$effective")],
+            )?
+            if u.rows_affected() != .Some(1) { fail .BadRow }
+        } else {
+            let _ = realm.rows.common.create(
+                realm.rows.guilds.guild_project_contributions.GuildProjectContribution {
+                    project_id: project_id.clone(), player_id: player.clone(), turns_contributed: effective,
+                    materials_contributed: "{}",
+                    ..realm.rows.guilds.guild_project_contributions.GuildProjectContribution.default(),
+                },
+                mut tx,
+                [
+                    realm.rows.guilds.guild_project_contributions.TURNS_CONTRIBUTED.clone(),
+                    realm.rows.guilds.guild_project_contributions.MATERIALS_CONTRIBUTED.clone(),
+                ],
+            )?
+        }
+    }
+
+    let live: Vec<realm.works.Live> = []
+    check_and_complete_project(mut tx, mut project, def, guild_id, player, mut live)?
+    let body = realm.parts.hall.defs.project_json(project, .Some(def.clone()))?
+
+    if source == "player" {
+        let state_updates = realm.shared.bag.updates(mut tx, player, [.Resources])?
+        append_field(mut body, "stateUpdates", move state_updates)
+    }
+
+    let done = realm.parts.json(200, body)
+    done.live = move live
+    done
+}
+
+fn contribute_materials(
+    mut tx: realm.works.Tx, req_id: str, player: str, guild_id: str, project_id: str, template_id: str,
+    quantity: i32,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    if quantity <= 0 {
+        return realm.parts.hall.core.err(req_id, 400, "INVALID_QUANTITY", "Quantity must be a positive integer")
+    }
+    if realm.parts.hall.core.require_member(mut tx, player, guild_id, "Not in this guild")? is .Err(r) {
+        return realm.parts.refused(r, req_id)
+    }
+    let .Some(project) = load_active_project(mut tx, project_id, guild_id)? else {
+        return realm.parts.hall.core.err(req_id, 404, "PROJECT_NOT_ACTIVE", "Project not found or not active")
+    }
+    let project = move project
+    let .Some(def) = realm.parts.hall.defs.find_project(project.project_key) else {
+        return realm.parts.hall.core.err(req_id, 500, "INTERNAL_ERROR", "Project definition not found")
+    }
+
+    let t_rows = tx.ask("SELECT name FROM item_templates WHERE id = $1::text", [.Some(template_id.clone())])?
+    let .Some(t_row) = t_rows.get(0) else {
+        return realm.parts.hall.core.err(req_id, 404, "NOT_FOUND", "Item template not found")
+    }
+    let template_name = realm.rows.common.text(t_row, 0)? ?? fail .BadRow
+    let .Some(category) = realm.parts.hall.defs.material_category(template_name) else {
+        return realm.parts.hall.core.err(req_id, 400, "INVALID_MATERIAL", "This material is not needed for this project")
+    }
+    let found: Option<(str, i32)> = for (c, other) in def.material_costs { if c == category { break .Some((c.clone(), other)) } } else { .None }
+    let .Some((_, required_qty)) = found else {
+        return realm.parts.hall.core.err(req_id, 400, "INVALID_MATERIAL", "This material is not needed for this project")
+    }
+
+    let progress = realm.parts.hall.defs.parse_materials_map(project.materials_progress)
+    let hit: Option<(str, i32)> = for (k, rest) in progress { if k == category { break .Some((k.clone(), rest)) } } else { .None }
+    let current_progress: i32 = match hit {
+        .Some((_, v)) => v
+        .None => 0
+    }
+    if current_progress >= required_qty {
+        return realm.parts.hall.core.err(req_id, 400, "CATEGORY_COMPLETE", "$category materials already fully contributed")
+    }
+    let remaining = required_qty.saturating_sub(current_progress)
+    let effective = std.num.min(quantity, remaining)
+
+    let c_rows = tx.ask(
+        "SELECT id, materials_contributed::text FROM guild_project_contributions WHERE project_id = $1::text AND player_id = $2::text FOR UPDATE",
+        [.Some(project_id.clone()), .Some(player.clone())],
+    )?
+    let (existing_cid, contrib_map): (Option<str>, Vec<(str, i32)>) = if c_rows.get(0) is .Some(crow) {
+        let cid = realm.rows.common.text(crow, 0)? ?? fail .BadRow
+        let raw = realm.rows.common.text(crow, 1)? ?? "{}"
+        (.Some(move cid), realm.parts.hall.defs.parse_materials_map(raw))
+    } else { (.None, []) }
+    let found2: Option<(str, i32)> = for (k, other2) in contrib_map { if k == category { break .Some((k.clone(), other2)) } } else { .None }
+    let player_cat_total: i32 = match found2 {
+        .Some((_, v)) => v
+        .None => 0
+    }
+    if player_cat_total.saturating_add(effective) > realm.parts.hall.defs.PER_PROJECT_MATERIAL_CAP {
+        return realm.parts.hall.core.err(
+            req_id, 400, "CONTRIBUTION_CAP_EXCEEDED",
+            "Exceeds per-project material contribution cap (${realm.parts.hall.defs.PER_PROJECT_MATERIAL_CAP} per category)",
+        )
+    }
+
+    let consumed: realm.shared.bag.Consumed = match realm.shared.bag.consume(mut tx, player, template_id, effective)? {
+        .Ok(c) => c
+        .Err(r) => return realm.parts.refused(r, req_id)
+    }
+
+    set_map_value(mut progress, category, current_progress.saturating_add(effective))
+    let new_progress_json = realm.parts.encode(realm.parts.hall.defs.materials_map_json(progress))
+    let upd = tx.ask(
+        "UPDATE guild_projects SET materials_progress = $2::jsonb WHERE id = $1::text RETURNING materials_progress::text",
+        [.Some(project_id.clone()), .Some(new_progress_json.clone())],
+    )?
+    if upd.rows_affected() != .Some(1) { fail .BadRow }
+
+    // Keep jsonb's key order in the reply.
+    project.materials_progress = realm.rows.common.text(upd.get(0) ?? fail .BadRow, 0)? ?? fail .BadRow
+
+    set_map_value(mut contrib_map, category, player_cat_total.saturating_add(effective))
+    let new_contrib_json = realm.parts.encode(realm.parts.hall.defs.materials_map_json(contrib_map))
+    if existing_cid is .Some(cid) {
+        let u = tx.ask(
+            "UPDATE guild_project_contributions SET materials_contributed = $2::jsonb WHERE id = $1::text",
+            [.Some(cid.clone()), .Some(new_contrib_json.clone())],
+        )?
+        if u.rows_affected() != .Some(1) { fail .BadRow }
+    } else {
+        let _ = realm.rows.common.create(
+            realm.rows.guilds.guild_project_contributions.GuildProjectContribution {
+                project_id: project_id.clone(), player_id: player.clone(), turns_contributed: 0,
+                materials_contributed: move new_contrib_json,
+                ..realm.rows.guilds.guild_project_contributions.GuildProjectContribution.default(),
+            },
+            mut tx,
+            [
+                realm.rows.guilds.guild_project_contributions.TURNS_CONTRIBUTED.clone(),
+                realm.rows.guilds.guild_project_contributions.MATERIALS_CONTRIBUTED.clone(),
+            ],
+        )?
+    }
+
+    let live: Vec<realm.works.Live> = []
+    check_and_complete_project(mut tx, mut project, def, guild_id, player, mut live)?
+
+    let updated_items = realm.shared.bag.items(mut tx, consumed.partially_consumed_ids, .None)?
+    let used_slots = realm.shared.bag.used_slots(mut tx, player)?
+    let mat_totals = realm.shared.bag.material_totals(mut tx, player)?
+    let state_updates = realm.shared.bag.inventory_updates(
+        consumed.fully_consumed_ids, [], updated_items, used_slots, .Some(mat_totals.clone()),
+    )?
+
+    let body = realm.parts.hall.defs.project_json(project, .Some(def.clone()))?
+    append_field(mut body, "stateUpdates", move state_updates)
+    let done = realm.parts.json(200, body)
+    done.live = move live
+    done
+}
+
+fn set_map_value(mut entries: Vec<(str, i32)>, key: str, value: i32) {
+    if entries.find_index({ it => it.0 == key }) is .Some(at) {
+        entries[at].1 = value
+    } else {
+        entries.push((key.clone(), value))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Specialization
+// ---------------------------------------------------------------------------
+fn get_specialization(
+    mut tx: realm.works.Tx, req_id: str, player: str, guild_id: str,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    if realm.parts.hall.core.require_member(mut tx, player, guild_id, "Not a member of this guild")? is .Err(r) {
+        return realm.parts.refused(r, req_id)
+    }
+    let .Some(guild) = realm.parts.hall.core.load_guild(mut tx, guild_id)? else {
+        return realm.parts.hall.core.err(req_id, 404, "NOT_FOUND", "Guild not found")
+    }
+    let .Some(path) = guild.specialization else { return realm.parts.json(200, .Null) }
+    let .Some(spec_def) = realm.parts.hall.defs.find_spec(path) else { return realm.parts.json(200, .Null) }
+
+    let items: Vec<realm.parts.hall.defs.SpecTierDef> = [t.clone() for t in spec_def.tiers if guild.level >= t.guild_level_gate]
+    let active_tier = realm.carry.max_by_key(items, { t => t.tier })
+    let next_tier_num: i32 = match active_tier {
+        .Some(t) => t.tier + 1
+        .None => 1
+    }
+    let next_tier: Option<view realm.parts.hall.defs.SpecTierDef> = for t in spec_def.tiers { if t.tier == next_tier_num { break .Some(t) } } else { .None }
+
+    let next_json: realm.json.Json = match next_tier {
+        .Some(t) => .Object([
+            ("tier", .Number(t.tier.to_f64())), ("guildLevelGate", .Number(t.guild_level_gate.to_f64())),
+            ("bonuses", realm.parts.hall.defs.bonuses_json(t.bonuses)),
+        ])
+        .None => .Null
+    }
+
+    realm.parts.json(
+        200,
+        .Object([
+            ("path", .Text(spec_def.path.clone())), ("name", .Text(spec_def.name.clone())),
+            ("description", .Text(spec_def.description.clone())),
+            ("activeTier", .Number(realm.carry.i32(match active_tier {
+                .Some(t) => t.tier
+                .None => 0
+            }).to_f64())),
+            ("bonuses", match active_tier {
+                .Some(t) => realm.parts.hall.defs.bonuses_json(t.bonuses)
+                .None => .List([])
+            }),
+            ("nextTier", next_json),
+        ]),
+    )
+}
+
+fn select_specialization(
+    mut tx: realm.works.Tx, req_id: str, player: str, guild_id: str, path: str,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let .Some(spec_def) = realm.parts.hall.defs.find_spec(path) else {
+        return realm.parts.hall.core.err(req_id, 400, "INVALID_SPECIALIZATION", "Invalid specialization path")
+    }
+    let membership: realm.shared.tax.Membership = match realm.shared.tax.require_role(mut tx, player, .Leader)? {
+        .Ok(m) => m
+        .Err(r) => return realm.parts.refused(r, req_id)
+    }
+    if membership.member.guild_id != guild_id {
+        return realm.parts.hall.core.err(req_id, 403, "NOT_IN_GUILD", "Not in this guild")
+    }
+    if membership.guild.level < 10 {
+        return realm.parts.hall.core.err(
+            req_id, 400, "GUILD_LEVEL_TOO_LOW", "Guild must be level 10 to select a specialization",
+        )
+    }
+    if membership.guild.specialization.is_some() {
+        return realm.parts.hall.core.err(
+            req_id, 400, "SPECIALIZATION_EXISTS", "Guild already has a specialization. Use respec to change.",
+        )
+    }
+
+    let upd = tx.ask(
+        "UPDATE guilds SET specialization = $2::text WHERE id = $1::text",
+        [.Some(guild_id.clone()), .Some(path.clone())],
+    )?
+    if upd.rows_affected() != .Some(1) { fail .BadRow }
+    realm.shared.tax.add_log(
+        mut tx, guild_id, "specialization_selected", "${spec_def.name} specialization selected",
+        .Some(.Object([("path", .Text(path.clone()))])),
+    )?
+
+    // Decided repair: return 200 with the updated guild DTO instead of failing on BigInt xp.
+    let updated = move membership.guild
+    updated.specialization = .Some(spec_def.path.clone())
+    let count = realm.parts.hall.core.member_count(mut tx, guild_id)?
+    realm.parts.json(200, realm.parts.hall.defs.guild_json(updated, count, .None)?)
+}
+
+fn respec_specialization(
+    mut tx: realm.works.Tx, req_id: str, player: str, guild_id: str, new_path: str,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let .Some(spec_def) = realm.parts.hall.defs.find_spec(new_path) else {
+        return realm.parts.hall.core.err(req_id, 400, "INVALID_SPECIALIZATION", "Invalid specialization path")
+    }
+    let membership: realm.shared.tax.Membership = match realm.shared.tax.require_role(mut tx, player, .Leader)? {
+        .Ok(m) => m
+        .Err(r) => return realm.parts.refused(r, req_id)
+    }
+    if membership.member.guild_id != guild_id {
+        return realm.parts.hall.core.err(req_id, 403, "NOT_IN_GUILD", "Not in this guild")
+    }
+    let .Some(old_path) = membership.guild.specialization else {
+        return realm.parts.hall.core.err(req_id, 400, "NO_SPECIALIZATION", "Guild has no specialization to respec from")
+    }
+    if old_path == new_path {
+        return realm.parts.hall.core.err(req_id, 400, "SAME_SPECIALIZATION", "Cannot respec to same specialization")
+    }
+    if membership.guild.treasury_turns < realm.parts.hall.defs.RESPEC_COST {
+        return realm.parts.hall.core.err(req_id, 400, "INSUFFICIENT_TREASURY", "Insufficient treasury (need 500,000 turns)")
+    }
+
+    let debited = tx.ask(
+        "UPDATE guilds SET specialization = $2::text, treasury_turns = treasury_turns - $3::integer WHERE id = $1::text AND treasury_turns >= $3::integer",
+        [.Some(guild_id.clone()), .Some(new_path.clone()), .Some("${realm.parts.hall.defs.RESPEC_COST}")],
+    )?
+    if debited.rows_affected() != .Some(1) {
+        return realm.parts.hall.core.err(req_id, 400, "INSUFFICIENT_TREASURY", "Insufficient treasury (need 500,000 turns)")
+    }
+
+    realm.shared.tax.add_log(
+        mut tx, guild_id, "specialization_respec",
+        "Specialization changed from $old_path to ${spec_def.name} (cost: 500,000 turns)",
+        .Some(.Object([
+            ("oldPath", .Text(old_path.clone())), ("newPath", .Text(new_path.clone())),
+            ("cost", .Number(realm.parts.hall.defs.RESPEC_COST.to_f64())),
+        ])),
+    )?
+
+    // Decided repair: return 200 with the updated guild DTO instead of failing on BigInt xp.
+    let updated = move membership.guild
+    updated.specialization = .Some(spec_def.path.clone())
+    updated.treasury_turns = updated.treasury_turns.checked_sub(realm.parts.hall.defs.RESPEC_COST) ?? fail .BadRow
+    let count = realm.parts.hall.core.member_count(mut tx, guild_id)?
+    realm.parts.json(200, realm.parts.hall.defs.guild_json(updated, count, .None)?)
+}

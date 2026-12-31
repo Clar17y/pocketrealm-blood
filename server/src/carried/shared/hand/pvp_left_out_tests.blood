@@ -1,0 +1,104 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.hand.pvp
+
+// The server leaves this out, but tests need it.
+
+/// Fights and unread scouting notices that each member keeps.
+const FIGHTS: u32 = 100
+
+const COOLDOWN: u64 = 21_600_000
+const REVENGE: u64 = 604_800_000
+
+/// Until six hours after the attacker's last fight against this defender.
+fn waiting(last: u64, now: u64) -> bool { last != 0 && now < last + COOLDOWN }
+
+/// The opponent attacked during the last seven days, whoever won.
+fn owed(last: u64, now: u64) -> bool { last != 0 && now <= last + REVENGE }
+
+/// Zero admits. Otherwise the number of the first failed check.
+fn scouting(site: bool, away: bool, down: bool, town: bool, known: bool, turns: u32) -> u32 {
+    if site { return 1 }
+    if away { return 2 }
+    if down { return 3 }
+    if !town { return 4 }
+    if !known { return 5 }
+    if turns < SCOUT { 6 } else { 0 }
+}
+
+fn challenger(site: bool, away: bool, same: bool, down: bool, hp: u32, town: bool, level: u32) -> u32 {
+    if site { return 1 }
+    if away { return 2 }
+    if same { return 3 }
+    if down { return 4 }
+    if hp == 0 { return 5 }
+    if !town { return 6 }
+    if level < LEVEL { 7 } else { 0 }
+}
+
+fn opponent(waits: bool, known: bool, level: u32, own: u32, rating: u32) -> u32 {
+    if waits { return 8 }
+    if !known { return 9 }
+    if level < LEVEL { return 10 }
+    if close(own, 0, rating) { 0 } else { 11 }
+}
+
+fn admission(first: u32, second: u32, turns: u32, cost: u32) -> u32 {
+    if first != 0 { return first }
+    if second != 0 { return second }
+    if turns < cost { 12 } else { 0 }
+}
+
+/// Everything the challenge service checks before it spends turns.
+@derive(Copy, Eq)
+struct Challenge {
+    site: bool,
+    away: bool,
+    same: bool,
+    down: bool,
+    hp: u32,
+    town: bool,
+    level: u32,
+    waits: bool,
+    known: bool,
+    target: u32,
+    own: u32,
+    rating: u32,
+    revenge: bool,
+    turns: u32,
+}
+
+fn challenge(c: Challenge) -> u32 {
+    admission(
+        challenger(c.site, c.away, c.same, c.down, c.hp, c.town, c.level),
+        opponent(c.waits, c.known, c.target, c.own, c.rating), c.turns, price(c.revenge),
+    )
+}
+
+fn sparring(friends: bool, down: bool, blocked: bool, turns: u32) -> u32 {
+    if !friends { return 1 }
+    if down { return 2 }
+    if blocked { return 3 }
+    if turns < SPAR { 4 } else { 0 }
+}
+
+const NEW: Standing = Standing { rating: 1000, wins: 0, losses: 0, draws: 0, streak: 0, best_streak: 0, best_rating: 1000 }
+
+/// Whether the original request survives to give quest and achievement credit.
+fn credited(outcome: u32) -> bool { outcome != WIN }
+
+/// Count this member's newer fights. The other side decides for itself.
+fn kept(newer: u32) -> bool { newer < FIGHTS }
+
+fn pages(total: u32) -> u32 { std.num.max((total.to_u64() + 9) / 10, 1).to_u32() }
+
+/// Gear, attributes and combat levels, added as a scouting report does.
+fn might(gear: realm.outfit.Stats, s: realm.attributes.Stats, melee: u32, form: realm.styles.Form) -> u32 {
+    let parts: [u32; 17] = [
+        gear.attack, gear.ranged_power, gear.magic_power, gear.armour, gear.magic_defence, gear.health,
+        gear.dodge, gear.accuracy, s.vitality, s.strength, s.dexterity, s.intelligence, s.luck, s.evasion,
+        melee, form.ranged, form.magic,
+    ]
+    let sum: u32 = 0
+    for part in parts { sum = sum.saturating_add(part) }
+    sum
+}

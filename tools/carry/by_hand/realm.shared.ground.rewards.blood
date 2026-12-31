@@ -1,0 +1,36 @@
+namespace realm.shared.ground.rewards
+
+const DROPS: str = """
+SELECT t.id,t.name,t.item_type,t.stackable,t.max_durability,d.drop_chance::float8,
+    d.min_quantity,d.max_quantity,d.chest_rarity,f.name,z.name
+FROM chest_drop_tables d JOIN item_templates t ON t.id=d.item_template_id
+JOIN mob_families f ON f.id=d.mob_family_id LEFT JOIN zones z ON z.id=d.zone_id
+WHERE d.mob_family_id=$1::text AND d.zone_id IS NOT DISTINCT FROM $2::text AND d.chest_rarity=ANY($3::text[])
+"""
+
+/// What a chest can hold in its own zone. Without rows for that zone the rows without a zone count.
+fn pool(mut tx: realm.works.Tx, chest: realm.shared.ground.Chest, rarities: [str]) -> Vec<DropRow>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    if chest.zone_id is .Some(zone) && !zone.is_empty() {
+        let found = drops(mut tx, chest.family_id, .Some(zone.clone()), rarities)?
+        if !found.is_empty() { return found }
+    }
+    drops(mut tx, chest.family_id, .None, rarities)?
+}
+
+fn drops(mut tx: realm.works.Tx, family: str, move zone: Option<str>, rarities: [str]) -> Vec<DropRow>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(DROPS, [.Some(family.clone()), move zone, .Some(realm.sql.array_of_text(rarities))])?
+    let found: Vec<DropRow> = []
+    for row in rows.list {
+        let drop = DropRow.template(row)?
+        drop.weight = (realm.rows.common.real(row, 5)? ?? fail .BadRow).max(0.0)
+        drop.low = realm.rows.common.int(row, 6)? ?? fail .BadRow
+        drop.high = realm.rows.common.int(row, 7)? ?? fail .BadRow
+        drop.rarity = string(row, 8)?
+        drop.family = string(row, 9)?
+        drop.zone = realm.rows.common.text(row, 10)? ?? ""
+        found.push(move drop)
+    }
+    found
+}

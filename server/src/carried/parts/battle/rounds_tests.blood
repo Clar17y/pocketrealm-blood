@@ -1,0 +1,218 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.battle.rounds.tests
+
+fn fixture(rank: u32) -> realm.json.Json {
+    let worn: [u32; 12] = [0; 12]
+    worn[1] = 136
+    .Object([
+        ("playerId", .Text("hero")), ("username", .Text("Player")),
+        ("attributes", .List(realm.json.Json.list_of_whole(Vec.filled<u32>(6, 0)))),
+        ("skills", .List(realm.json.Json.list_of_whole([20, 20, 20, 0]))), ("mask", .Number(0.0)),
+        ("worn", .List(realm.json.Json.list_of_whole(realm.carry.list(worn)))),
+        ("stock", .List(realm.json.Json.list_of_whole(Vec.filled<u32>(14, 0)))), ("marks", .List([])),
+        ("room", .Number(1.0)),
+        ("party", .List([.Object([
+            ("mob", .Number(1.0)), ("rank", .Number(rank.to_f64())), ("modifier", .Number(0.0)),
+            ("slot", .Number(0.0)), ("mobId", .Text("encounter-mob-0")), ("role", .Text("trash")),
+            ("name", .Text("Field Mouse")), ("display", .Text("Tough Elite Field Mouse")),
+            ("prefix", .Text("tough")),
+        ])])),
+        ("hp", .Number(100.0)), ("stamina", .Number(100.0)), ("mana", .Number(50.0)),
+    ])
+}
+
+test "initial snapshot includes prefix but omits role label" {
+    let base = fixture(0)
+    let member = realm.carry.sure(realm.carry.first(realm.carry.sure((try realm.parts.battle.session.list(base, "party")).ok())).cloned())
+    realm.shared.foes.put(mut member, "modifier", .Number(3.0))
+    realm.shared.foes.put(mut base, "party", .List([move member]))
+    let room = realm.carry.sure((try realm.parts.battle.session.Room.open(move base, 42, true)).ok())
+    for start in [true, false] {
+        let mobs = realm.carry.sure((try room.initial(start)).ok())
+        assert realm.carry.sure((try realm.shared.foes.text(realm.carry.sure(realm.carry.first(mobs).cloned()), "name")).ok()) == "Tough Field Mouse"
+    }
+}
+
+test "monsters of two zones share a room" {
+    let base = fixture(0)
+    let mouse = realm.carry.sure(realm.carry.first(realm.carry.sure((try realm.parts.battle.session.list(base, "party")).ok())).cloned())
+    let rat = mouse.clone()
+    realm.shared.foes.put(mut rat, "mob", .Number(35.0))
+    realm.shared.foes.put(mut base, "party", .List([mouse.clone(), move rat, move mouse]))
+    let room = realm.carry.sure((try realm.parts.battle.session.Room.open(move base, 42, true)).ok())
+    let out: Vec<(u32, u32)> = [(m.mob, m.cap) for m in room.fight.foes]
+    assert realm.carry.same(out, [(1, 8), (35, 16), (1, 8)])
+    realm.carry.sure((try realm.parts.battle.siteplay.round.round(mut room.fight, realm.rotations.plain(0), 1)).ok())
+    assert realm.carry.sure(realm.carry.first(room.fight.log).cloned()).replies.len() == 3
+}
+
+test "first manual round" {
+    let room = realm.carry.sure((try realm.parts.battle.session.Room.open(fixture(0), 0x327c3244, true)).ok())
+    realm.carry.sure((try realm.parts.battle.siteplay.round.round(mut room.fight, realm.rotations.plain(0), 1)).ok())
+    let log = realm.carry.sure((try realm.parts.battle.rounds.journal(
+        room.base, room.fight, realm.carry.sure(realm.carry.first(room.fight.log).cloned()), 1, "",
+    )).ok())
+    let phases = realm.carry.sure(log.get("phases").cloned())
+    let attack = realm.carry.sure(realm.carry.first(realm.carry.sure((try realm.parts.battle.session.list(phases, "playerAttacks")).ok())).cloned())
+    assert realm.carry.sure((try realm.parts.battle.session.number(attack, "hitRollValue")).ok()) == 0.19300227309577167
+    assert realm.carry.sure((try realm.parts.battle.session.uint(attack, "totalDamage")).ok()) == 3
+    assert (room.fight.hp, realm.parts.battle.session.real(room.fight.stamina), realm.parts.battle.session.real(room.fight.mana)) == (97, 102.6, 58.0)
+    assert realm.carry.sure((try realm.parts.battle.session.uint(
+        realm.carry.sure(realm.carry.first(realm.carry.sure((try room.states()).ok())).cloned()),
+        "hp",
+    )).ok()) == 5
+}
+
+test "a wound names its damage except death mark" {
+    let shown = realm.parts.battle.rounds.active([
+        {
+            let name = "Bleed"
+            let physical = true
+            let skill: u32 = 0
+            realm.parts.battle.siteplay.round.Active {
+                name: name.clone(), stat: "defence", gain: 0, loss: 40, left: 4, damage: 5, physical, skill,
+            }
+        },
+        {
+            let name = "Burn"
+            let physical = false
+            let skill: u32 = 2
+            realm.parts.battle.siteplay.round.Active {
+                name: name.clone(), stat: "defence", gain: 0, loss: 40, left: 4, damage: 5, physical, skill,
+            }
+        },
+        {
+            let name = "Death Mark"
+            let physical = false
+            let skill: u32 = 1
+            realm.parts.battle.siteplay.round.Active {
+                name: name.clone(), stat: "defence", gain: 0, loss: 40, left: 4, damage: 5, physical, skill,
+            }
+        },
+    ])
+    let told: Vec<(Option<str>, str, u32, f64)> = []
+    for e in shown {
+        told.push(((try realm.shared.foes.text(e, "dotDamageType")).ok(), realm.carry.sure((try realm.shared.foes.text(e, "sourceScalingStat")).ok()), realm.carry.sure((try realm.parts.battle.session.uint(e, "damagePerRound")).ok()), realm.carry.sure((try realm.parts.battle.session.number(e, "modifier")).ok())))
+    }
+    assert realm.carry.same(told, [(.Some("physical"), "melee", 5, -40.0), (.Some("magic"), "magic", 5, -40.0), (.None, "ranged", 5, -40.0)])
+}
+
+test "a room remembers the order of equal potions" {
+    let base = fixture(0)
+    realm.shared.foes.put(
+        mut base, "bottles",
+        .List([
+            {
+                let id = "own"
+                let count: u32 = 1
+                .Object([
+                    ("index", .Number(1.0)), ("id", .Text(id.clone())), ("name", .Text(id.clone())),
+                    ("count", .Number(count.to_f64())),
+                ])
+            },
+            {
+                let id = "season"
+                let count: u32 = 2
+                .Object([
+                    ("index", .Number(1.0)), ("id", .Text(id.clone())), ("name", .Text(id.clone())),
+                    ("count", .Number(count.to_f64())),
+                ])
+            },
+        ]),
+    )
+    let fight = realm.carry.sure((try realm.parts.battle.session.Room.open(base.clone(), 42, true)).ok()).fight.clone()
+    assert realm.carry.same(({
+        let each: [u32; 4] = [1, 2, 3, 4]
+        [{
+            let n = each[0]
+            fight.consumed[1] = n
+            match (try realm.parts.battle.rounds.bottle(base, fight, 1)) {
+                .Ok(b) => b.id
+                .Err(_) => ""
+            }
+        }, {
+            let n = each[1]
+            fight.consumed[1] = n
+            match (try realm.parts.battle.rounds.bottle(base, fight, 1)) {
+                .Ok(b) => b.id
+                .Err(_) => ""
+            }
+        }, {
+            let n = each[2]
+            fight.consumed[1] = n
+            match (try realm.parts.battle.rounds.bottle(base, fight, 1)) {
+                .Ok(b) => b.id
+                .Err(_) => ""
+            }
+        }, {
+            let n = each[3]
+            fight.consumed[1] = n
+            match (try realm.parts.battle.rounds.bottle(base, fight, 1)) {
+                .Ok(b) => b.id
+                .Err(_) => ""
+            }
+        }]
+    }), ["own", "season", "season", ""])
+    // The version before this one saved the first potion of each kind and no counts.
+    realm.shared.foes.put(
+        mut base, "bottles",
+        .List([.Object([("index", .Number(1.0)), ("id", .Text("own")), ("name", .Text("own"))])]),
+    )
+    assert realm.carry.same(({
+        let all_of: [u32; 4] = [1, 2, 3, 4]
+        [{
+            let n = all_of[0]
+            fight.consumed[1] = n
+            match (try realm.parts.battle.rounds.bottle(base, fight, 1)) {
+                .Ok(b) => b.id
+                .Err(_) => ""
+            }
+        }, {
+            let n = all_of[1]
+            fight.consumed[1] = n
+            match (try realm.parts.battle.rounds.bottle(base, fight, 1)) {
+                .Ok(b) => b.id
+                .Err(_) => ""
+            }
+        }, {
+            let n = all_of[2]
+            fight.consumed[1] = n
+            match (try realm.parts.battle.rounds.bottle(base, fight, 1)) {
+                .Ok(b) => b.id
+                .Err(_) => ""
+            }
+        }, {
+            let n = all_of[3]
+            fight.consumed[1] = n
+            match (try realm.parts.battle.rounds.bottle(base, fight, 1)) {
+                .Ok(b) => b.id
+                .Err(_) => ""
+            }
+        }]
+    }), ["own", "own", "own", "own"])
+}
+
+test "automatic elite snapshots keep the final duration" {
+    let base = fixture(1)
+    realm.shared.foes.put(mut base, "hp", .Number(104.0))
+    realm.shared.foes.put(mut base, "stamina", .Number(76.0))
+    realm.shared.foes.put(mut base, "mana", .Number(106.0))
+    let room = realm.carry.sure((try realm.parts.battle.session.Room.open(move base, 0xc57a6863, false)).ok())
+    let rounds: Vec<realm.json.Json> = []
+    while room.fight.outcome == 0 {
+        realm.carry.sure((try realm.parts.battle.siteplay.round.round(mut room.fight, realm.rotations.plain(0), 0)).ok())
+        rounds.push(.Object([("mobStates", .List(realm.carry.sure((try room.states()).ok())))]))
+    }
+    assert (room.fight.rounds, room.fight.hp) == (5, 59)
+    realm.carry.sure((try realm.parts.battle.rounds.finish_effects(mut rounds)).ok())
+    for i in 0..rounds.len() {
+        let snapshot = rounds[i]
+        let mob = realm.carry.sure(realm.carry.first(realm.carry.sure((try realm.parts.battle.session.list(snapshot, "mobStates")).ok())).cloned())
+        let effects = realm.carry.sure((try realm.parts.battle.session.list(mob, "activeEffects")).ok())
+        if i < 2 {
+            let effect = realm.carry.sure(realm.carry.first(effects).cloned())
+            assert realm.carry.sure((try realm.shared.foes.text(effect, "name")).ok()) == "Enraged"
+            assert realm.carry.sure((try realm.parts.battle.session.uint(effect, "roundsRemaining")).ok()) == 0
+        } else { assert effects.is_empty() }
+    }
+}

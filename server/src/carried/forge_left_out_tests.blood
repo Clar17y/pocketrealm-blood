@@ -1,0 +1,34 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.forge
+
+// The server leaves this out, but tests need it.
+
+fn digit(table: [(u32, u32); 25], pick: (u32, u32)) -> u32 {
+    for i in 0u32..25 {
+        let pair = table[i.to_u64()]
+        let key = pair.0
+        let amount = pair.1
+        if key == pick.0 && amount == pick.1 { return i }
+    }
+    25
+}
+
+fn payload(rarity: u32, a: u32, b: u32, c: u32, d: u32) -> u32 { a + 25 * b + 625 * c + 15625 * d + 390625 * (rarity - 2) }
+
+fn pack(kind: u32, value: u32) -> u32 { kind + 256 * (208 + value / 65536) + 65536 * (value % 65536) }
+
+fn encode(d: Details) -> Option<u32> {
+    if !eligible(d.kind) || d.rarity < 2 || d.rarity > 5 { return .None }
+    let (table, _): ([(u32, u32); 25], u32) = match options(d.kind) {
+        .Some(t) => t
+        .None => return .None
+    }
+    let a = digit(table, d.picks[0])
+    let b = digit(table, d.picks[1])
+    let c = digit(table, d.picks[2])
+    let e = digit(table, d.picks[3])
+    if a >= 25 || b >= 25 || c >= 25 || e >= 25 { return .None }
+    let n = length(a, b, c, e)
+    if n == 0 || n >= d.rarity { return .None }
+    .Some(pack(d.kind, payload(d.rarity, a, b, c, e)))
+}

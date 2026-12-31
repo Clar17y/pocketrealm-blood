@@ -1,0 +1,16 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.rounds.rules
+
+// Limits at the boundary between player rows and the shared combat rules.
+fn level(value: u32) -> u32 { if value > 100 { 100 } else { value } }
+
+/// Shared fights use the Evasion attribute, which may start at zero.
+fn pools(melee: u32, ranged: u32, magic: u32, evasion: u32) -> (u32, u32) {
+    let dodge: u32 = if evasion > 160 { 160 } else { evasion }
+    let stamina = realm.resources.read_pool(1, level(melee), level(ranged), dodge, 0, 0, 0, 0)
+    let mana = realm.resources.read_pool(2, level(magic), 0, 0, 0, 0, 0, 0)
+    (stamina.maximum, mana.maximum)
+}
+
+/// A full or overfull round may still change an existing signup, but never debit a new one.
+fn vacancies(capacity: u64, count: u64) -> u64 { capacity.saturating_sub(count) }

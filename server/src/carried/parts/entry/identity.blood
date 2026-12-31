@@ -1,0 +1,248 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.entry.identity
+
+fn bad_refresh() -> realm.api.Refusal { realm.api.refusal(401, "INVALID_TOKEN", "Invalid or expired refresh token") }
+
+// login:lockout and password-reset:email, in the same transaction as the decision.
+// Only the first failure starts the window. A retry after rollback counts once.
+fn count(mut tx: realm.works.Tx, subject: str, span: u64) -> i64
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let now = tx.now
+    let rows = tx.ask(
+        "INSERT INTO rattle.attempts AS a(subject, until_ms, tries) VALUES ($1, $2, 1) ON CONFLICT(subject) DO UPDATE SET tries = CASE WHEN a.until_ms <= $3 THEN 1 ELSE least(a.tries, 5) + 1 END, until_ms = CASE WHEN a.until_ms <= $3 THEN excluded.until_ms ELSE a.until_ms END RETURNING tries",
+        [.Some(subject.clone()), .Some("${now.saturating_add(span)}"), .Some("$now")],
+    )?
+    match rows.get(0) {
+        .Some(r) => match (match (try r.get_i64(0)).ok() {
+            .Some(x) => x
+            .None => Option<i64>.None
+        }) {
+            .Some(it) => it
+            .None => fail .BadRow
+        }
+        .None => fail .BadRow
+    }
+}
+
+fn character(
+    mut tx: realm.works.Tx, a: realm.rows.accounts.accounts.Account, id: Option<str>,
+) -> Option<(realm.jwt.Claims, bool)> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT p.id, p.username, p.season_id, coalesce(s.status = 'active', true) FROM players p LEFT JOIN seasons s ON s.id = p.season_id WHERE p.account_id = $1 AND NOT p.is_bot AND ($2::text IS NULL OR p.id = $2) ORDER BY p.created_at LIMIT 1",
+        [.Some(a.id.clone()), id.clone()],
+    )?
+    let .Some(row) = rows.get(0) else { return .None }
+    let season: Option<str> = match row.get_text(2) ?? fail .BadRow {
+        .Some(x) => .Some(x.to_owned())
+        .None => .None
+    }
+    let active = (match (try row.get_bool(3)).ok() {
+        .Some(it) => it
+        .None => Option<bool>.None
+    }) ?? fail .BadRow
+    .Some((realm.jwt.Claims {
+        account: a.id.clone(), role: a.role.clone(), name: .None, player: realm.parts.entry.text(row, 0)?,
+        username: realm.parts.entry.text(row, 1)?, season: move season,
+    }, active))
+}
+
+fn default_lifetime(refresh: bool) -> u64 { if refresh { 2_592_000 } else { 900 } }
+
+@derive(Copy)
+struct Lifetimes { access: u64, refresh: u64 }
+
+// The original reads a positive decimal prefix. Both the signed expiry and the
+// database timestamp must fit in the date range of a JavaScript client.
+fn seconds(value: str, unit: u64, refresh: bool) -> u64 {
+    let text = realm.carry.trim_start(value)
+    let text = text.strip_prefix("+") ?? text.clone()
+    let digits = realm.carry.first(realm.carry.split_where(text, { c => !realm.carry.char_is_ascii_digit(c) })).cloned() ?? ""
+    match (try realm.carry.parse_u64(digits)).ok() {
+        .Some(n) => match (try n.checked_mul(unit)).ok() {
+            .Some(n) => if n > 0 && n < 8_640_000_000_000 { n } else { default_lifetime(refresh) }
+            .None => default_lifetime(refresh)
+        }
+        .None => default_lifetime(refresh)
+    }
+}
+
+fn Lifetimes.new(minutes: str, days: str) -> Lifetimes { Lifetimes { access: seconds(minutes, 60, false), refresh: seconds(days, 86_400, true) } }
+
+@derive(Eq)
+enum Session { Register, Login(str), Refresh(str), Switch, Join }
+
+fn signed(who: realm.jwt.Claims, now: u64, seconds: u64, key: [u8]) -> str fails { realm.works.Fault } {
+    let bytes = realm.jwt.issue(who, now, seconds, key)
+    if bytes.is_empty() { fail .BadRow }
+    std.text.from_utf8_slice(bytes) ?? fail .BadRow
+}
+
+// No session write, including consumption of a previous token, runs until both signatures exist.
+fn with_tokens(
+    move who: realm.jwt.Claims, now: u64, ttl: Lifetimes, key: [u8],
+    save: (move realm.jwt.Claims, move str, move str) -> Result<realm.works.Done, realm.works.Fault>,
+) -> realm.works.Done needs { std.sys.Random } fails { realm.works.Fault } {
+    let access = signed(who, now, ttl.access, key)?
+    who.name = .Some(realm.jwt.names.uuid(realm.crypto.array_16() ?? fail .BadRow))
+    let refresh = signed(who, now, ttl.refresh, key)?
+    save(move who, move access, move refresh)?
+}
+
+fn realm.parts.entry.Request.issue(
+    me: realm.parts.entry.Request, mut tx: realm.works.Tx, a: realm.rows.accounts.accounts.Account,
+    move who: realm.jwt.Claims, kind: Session,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    with_tokens(
+        move who, tx.now / 1000, me.ttl, me.key,
+        { move who, move access, move refresh => try { me.save_session(mut tx, a, move who, kind, move access, move refresh)? } },
+    )?
+}
+
+fn realm.parts.entry.Request.save_session(
+    me: realm.parts.entry.Request, mut tx: realm.works.Tx, a: realm.rows.accounts.accounts.Account,
+    move who: realm.jwt.Claims, kind: Session, move access: str, move refresh: str,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let now = tx.now
+    if kind is .Refresh(token) {
+        let consumed = tx.ask(
+            "DELETE FROM refresh_tokens WHERE account_id = $1 AND token_hash = $2 AND expires_at >= TIMESTAMP 'epoch' + $3::bigint * INTERVAL '1 ms'",
+            [.Some(a.id.clone()), .Some(realm.parts.entry.digest(token)), .Some("$now")],
+        )?
+        if consumed.rows_affected() != .Some(1) { return me.error(bad_refresh()) }
+    }
+    if kind is .Login(key) {
+        let _ = tx.ask("DELETE FROM rattle.attempts WHERE subject = $1", [.Some(key.clone())])?
+        me.forgive(mut tx)?
+    }
+    match kind {
+        .Register | .Join | .Switch => {
+            let _ = tx.ask(
+                "UPDATE accounts SET active_player_id = $2 WHERE id = $1",
+                [.Some(a.id.clone()), .Some(who.player.clone())],
+            )?
+        }
+        .Login(_) | .Refresh(_) => {
+            let _ = tx.ask(
+                "UPDATE accounts SET last_active_at = TIMESTAMP 'epoch' + $2::bigint * INTERVAL '1 ms', active_player_id = CASE WHEN $3::boolean THEN $4 ELSE active_player_id END WHERE id = $1",
+                [
+                    .Some(a.id.clone()), .Some("$now"), .Some(if kind is .Login(_) { "t" } else { "f" }),
+                    .Some(who.player.clone()),
+                ],
+            )?
+        }
+    }
+    let r#all = kind is .Switch | .Join
+    let _ = tx.ask(
+        "DELETE FROM refresh_tokens WHERE account_id = $1 AND ($2::boolean OR expires_at < TIMESTAMP 'epoch' + $3::bigint * INTERVAL '1 ms')",
+        [.Some(a.id.clone()), .Some(if r#all { "t" } else { "f" }), .Some("$now")],
+    )?
+    let _ = realm.rows.common.create(
+        realm.rows.accounts.refresh_tokens.RefreshToken {
+            account_id: a.id.clone(), token_hash: realm.parts.entry.digest(refresh),
+            expires_at: realm.parts.entry.time(now.saturating_add(me.ttl.refresh.saturating_mul(1000)))?,
+            ..realm.rows.accounts.refresh_tokens.RefreshToken.default(),
+        },
+        mut tx, [],
+    )?
+    let summary: realm.json.Json = .Object([("id", .Text(move who.player)), ("username", .Text(move who.username))])
+    let body: realm.json.Json = match kind {
+        .Refresh(_) => .Object([("accessToken", .Text(move access)), ("refreshToken", .Text(move refresh))])
+        .Join => .Object([
+            ("player", summary),
+            ("seasonId", match move who.season {
+                .Some(x) => .Text(move x)
+                .None => .Null
+            }),
+            ("accessToken", .Text(move access)), ("refreshToken", .Text(move refresh)),
+        ])
+        .Switch => {
+            .Object([("player", summary), ("accessToken", .Text(move access)), ("refreshToken", .Text(move refresh))])
+        }
+        .Login(_) | .Register => {
+            let .Object(fields) = move summary else { fail .BadRow }
+            let fields = move fields
+            let expires: Option<str> = match a.premium_expires_at {
+                .Some(ms) => match (try realm.carry.i64_to_u64(ms)).ok() {
+                    .Some(it) => .Some(realm.online.turns.iso(it))
+                    .None => .None
+                }
+                .None => .None
+            }
+            let items: Vec<(str, realm.json.Json)> = [
+                ("email", realm.json.Json.Text(a.email.clone())), ("role", .Text(a.role.clone())),
+                ("emailVerified", .Flag(a.email_verified)),
+                ("seasonId", match move who.season {
+                    .Some(item) => .Text(move item)
+                    .None => .Null
+                }),
+                ("isPremium", .Flag(a.is_premium)),
+                ("premiumExpiresAt", match move expires {
+                    .Some(x2) => .Text(move x2)
+                    .None => .Null
+                }),
+            ]
+            fields.append_move(move items)
+            .Object([("player", .Object(move fields)), ("accessToken", .Text(move access)), ("refreshToken", .Text(move refresh))])
+        }
+    }
+    realm.parts.json(if kind is .Register | .Join { 201 } else { 200 }, body)
+}
+
+fn realm.parts.entry.Request.login(
+    me: realm.parts.entry.Request, mut tx: realm.works.Tx, a: realm.rows.accounts.accounts.Account,
+    email: str,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    if email != a.email { return me.error(realm.parts.entry.invalid()) }
+    let key = "login/${a.id}"
+    if !me.valid {
+        let _ = count(mut tx, key, 900_000)?
+        let done = me.error(realm.parts.entry.invalid())
+        done.save_refusal = true
+        return done
+    }
+    let now = tx.now
+    if !(tx.ask(
+        "SELECT 1 FROM rattle.attempts WHERE subject = $1 AND until_ms > $2 AND tries >= 5",
+        [.Some(key.clone()), .Some("$now")],
+    )?).is_empty() { return me.error(realm.parts.entry.locked()) }
+    let .Some((who, _)) = character(mut tx, a, a.active_player_id)? else { return me.error(realm.parts.entry.invalid()) }
+    me.issue(mut tx, a, move who, .Login(key.clone()))?
+}
+
+fn realm.parts.entry.Request.refresh(
+    me: realm.parts.entry.Request, mut tx: realm.works.Tx, a: realm.rows.accounts.accounts.Account,
+    token: str,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let .Some((who, _)) = character(mut tx, a, .Some(me.player()?))? else { return me.error(bad_refresh()) }
+    me.issue(mut tx, a, move who, .Refresh(token.clone()))?
+}
+
+fn realm.parts.entry.Request.logout(
+    me: realm.parts.entry.Request, mut tx: realm.works.Tx, token: Option<str>,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let done = realm.parts.json(200, .Object([("success", .Flag(true))]))
+    if token is .Some(token) {
+        let removed = tx.ask("DELETE FROM refresh_tokens WHERE token_hash = $1", [.Some(realm.parts.entry.digest(token))])?
+        if removed.rows_affected() == .Some(1) {
+            if realm.carry.first(me.players) is .Some(id) {
+                done.live.push(realm.parts.entry.revoke(id.to_owned(), "logout"))
+            }
+        }
+    }
+    done
+}
+
+fn realm.parts.entry.Request.switch(
+    me: realm.parts.entry.Request, mut tx: realm.works.Tx, a: realm.rows.accounts.accounts.Account, id: str,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let .Some((who, active)) = character(mut tx, a, .Some(id.clone()))? else { return me.error(realm.api.refusal(404, "NOT_FOUND", "Character not found")) }
+    if !active {
+        return me.error(realm.api.refusal(400, "SEASON_CHARACTER_UNPLAYABLE", "This seasonal character is no longer playable"))
+    }
+    me.issue(mut tx, a, move who, .Switch)?
+}

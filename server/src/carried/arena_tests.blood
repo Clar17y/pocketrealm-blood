@@ -1,0 +1,63 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.arena.tests
+
+test "prefixed name precedence and raid role override" {
+    assert realm.arena.rotation(11, 3, 8, 2, 0) == (realm.arena.ROOT, realm.arena.VENOM)
+    assert realm.arena.rotation(37, 0, 0, 1, 0) == (realm.arena.ROOT, realm.arena.VENOM)
+    assert realm.arena.rotation(62, 3, 0, 1, 0) == (realm.arena.ENRAGE, realm.arena.CRUSH)
+    assert realm.arena.rotation(11, 3, 7, 1, 1) == (realm.arena.FRENZY, realm.arena.MAUL)
+    assert realm.arena.rotation(11, 3, 7, 2, 1) == (realm.arena.WEAKEN, realm.arena.MAUL)
+    assert realm.arena.rotation(92, 16, 0, 1, 1) == (realm.arena.WEAKEN, realm.arena.LANCE)
+    assert realm.arena.rotation(105, 18, 7, 2, 1) == (realm.arena.ROOT, realm.arena.CRUSH)
+    assert realm.arena.rotation(71, 13, 0, 2, 0) == (realm.arena.WITHER, realm.arena.DRAIN)
+    assert realm.arena.rotation(73, 13, 0, 2, 1) == (realm.arena.WITHER, realm.arena.LANCE)
+    assert realm.arena.rotation(46, 9, 0, 1, 1) == (realm.arena.SMOKE, realm.arena.CRUSH)
+    assert realm.arena.rotation(14, 3, 0, 0, 0) == (realm.arena.BASIC, realm.arena.BASIC)
+    let items: [(u32, u32); 5] = [
+        (realm.arena.FRENZY, 0u32), (realm.arena.BASIC, 20), (realm.arena.MAUL, 20), (realm.arena.BASIC, 0),
+        (realm.arena.FRENZY, 0),
+    ]
+    for i in 0..items.len() {
+        let expected = items[i]
+        assert realm.arena.action(1, realm.arena.FRENZY, realm.arena.MAUL, i.to_u32() + 1) == expected
+    }
+    let list: [(u32, u32); 6] = [
+        (realm.arena.BASIC, 0u32), (realm.arena.CRUSH, 0), (realm.arena.ENRAGE, 0), (realm.arena.BASIC, 10),
+        (realm.arena.FINISH, 10), (realm.arena.BASIC, 0),
+    ]
+    for i in 0..list.len() {
+        let expected = list[i]
+        assert realm.arena.action(2, realm.arena.ENRAGE, realm.arena.CRUSH, i.to_u32() + 1) == expected
+    }
+}
+
+// 8 raises health by 30 percent, 27 the health of Spirits by 25, 6 damage by 25.
+test "events come between the prefix and the role" {
+    let marks: [(u32, u32); 3] = [(8, 0), (6, 0), (27, 6)]
+    let other: u32 = 0
+    for id in 0..realm.roster.data.MOB_COUNT {
+        let m = realm.carry.sure(realm.roster.data.mob(id))
+        for prefix in 0u32..=10 {
+            for role in 0u32..3 {
+                let usual: (u32, u32, u32) = {
+                    let s = realm.arena.opponent(m, prefix, role)
+                    (s.hp, s.low, s.high)
+                }
+                assert ({
+                    let s = realm.arena.opponent_under([(10, 0), (3, 0)], m, prefix, role)
+                    (s.hp, s.low, s.high)
+                }) == usual
+                let foe: (u32, u32, u32) = {
+                    let s = realm.arena.opponent_under(marks, m, prefix, role)
+                    (s.hp, s.low, s.high)
+                }
+                assert foe.0 > usual.0 && foe.2 >= usual.2
+                other += (if foe != ({
+                    let s = realm.arena.opponent(realm.worldevents.changed(m, marks), prefix, role)
+                    (s.hp, s.low, s.high)
+                }) { 1 } else { 0 })
+            }
+        }
+    }
+    assert other > 0
+}

@@ -1,0 +1,28 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.frontier
+
+/// No creature in the wild has more health. The largest has 140, two events
+/// multiply that by 1.3 and 1.35, a prefix by 2 and an elite by 1.6.
+const TOUGHEST: u32 = 787
+
+/// The ordinary exploration roll chooses trash or elite independently of the
+/// family role. Math.round applies to the already floored prefix numbers.
+fn stats(m: realm.roster.Mob, prefix: u32, elite: u32) -> realm.prefixes.Stats {
+    let magic: u32 = if m.magic { 1 } else { 0 }
+    let base = realm.prefixes.apply(
+        prefix, m.hp, m.accuracy, m.defence, m.magic_defence, m.evasion, m.low, m.high, m.xp, magic,
+    )
+    if elite == 0 { return base }
+    let low = realm.wilds.promoted(base.low, 115, 1)
+    realm.prefixes.Stats {
+        hp: realm.wilds.promoted(base.hp, 160, 1), accuracy: realm.wilds.promoted(base.accuracy, 108, 0),
+        defence: realm.wilds.promoted(base.defence, 108, 0),
+        magic_defence: realm.wilds.promoted(base.magic_defence, 108, 0), evasion: base.evasion, low,
+        high: realm.wilds.promoted(base.high, 115, low), xp: realm.wilds.promoted(base.xp, 140, 1),
+        magic: base.magic, drop_rate: base.drop_rate,
+    }
+}
+
+/// Old reports and new encounters carry zero. On a return, the creature
+/// heals against its earlier health limit even if its prefix changed.
+fn healing_cap(rolled: u32, saved: u32) -> u32 { if saved == 0 { rolled } else { saved } }

@@ -1,0 +1,82 @@
+/// What the other tasks leave for the main loop. Whoever leaves something here also rings the bell of the door.
+namespace realm.app.inbox
+
+/// A request whose guard has asked the database.
+struct Resumed {
+    ticket: realm.door.Ticket,
+    admission: realm.app.entry.Admission,
+    result: Result<u16, realm.works.Failure>,
+}
+
+/// A request that has come one step further.
+struct Following {
+    ticket: realm.door.Ticket,
+    since: realm.carry.Instant,
+    trace: realm.app.log.Trace,
+    dispatch: realm.app.entry.Dispatch,
+}
+
+/// None of these waits, except for `next_question`.
+shareable service Inbox {
+    /// What this server calls itself among those that share its world.
+    fn name() -> str
+    /// The live messages of a finished action.
+    fn publish(move batch: Vec<realm.works.Live>)
+    fn next_batch() -> Option<Vec<realm.works.Live>>
+    fn answer(move answer: realm.app.messages.Answer)
+    fn next_answer() -> Option<realm.app.messages.Answer>
+    fn resume(move request: Resumed)
+    fn next_resumed() -> Option<Resumed>
+    fn follow(move request: Following)
+    fn next_following() -> Option<Following>
+    /// Something that has to wait for Redis. Another task asks it.
+    fn ask(move question: realm.app.messages.Question)
+    fn next_question() -> Option<realm.app.messages.Question>
+    /// How many bytes from other servers wait among the answers.
+    fn hold(size: u64)
+    fn release(size: u64)
+    fn held() -> u64
+}
+
+layer Inbox.Live(name: str): Inbox {
+    let batches: std.sync.Channel<Vec<realm.works.Live>> = line<Vec<realm.works.Live>>()
+    defer end_batches(move batches)
+    let answers: std.sync.Channel<realm.app.messages.Answer> = line<realm.app.messages.Answer>()
+    defer end_answers(move answers)
+    let resumed: std.sync.Channel<Resumed> = line<Resumed>()
+    defer end_resumed(move resumed)
+    let following: std.sync.Channel<Following> = line<Following>()
+    defer end_following(move following)
+    let questions: std.sync.Channel<realm.app.messages.Question> = line<realm.app.messages.Question>()
+    defer end_questions(move questions)
+    let bytes: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn name() -> str { name.clone() }
+    fn publish(move batch: Vec<realm.works.Live>) { let _ = batches.try_send(move batch) }
+    fn next_batch() -> Option<Vec<realm.works.Live>> { batches.try_recv().ok() }
+    fn answer(move answer: realm.app.messages.Answer) { let _ = answers.try_send(move answer) }
+    fn next_answer() -> Option<realm.app.messages.Answer> { answers.try_recv().ok() }
+    fn resume(move request: Resumed) { let _ = resumed.try_send(move request) }
+    fn next_resumed() -> Option<Resumed> { resumed.try_recv().ok() }
+    fn follow(move request: Following) { let _ = following.try_send(move request) }
+    fn next_following() -> Option<Following> { following.try_recv().ok() }
+    fn ask(move question: realm.app.messages.Question) { let _ = questions.try_send(move question) }
+    fn next_question() -> Option<realm.app.messages.Question> { (try questions.recv()).ok() }
+    fn hold(size: u64) { let _ = bytes.fetch_add(size, .Relaxed) }
+    fn release(size: u64) { let _ = bytes.fetch_sub(size, .Relaxed) }
+    fn held() -> u64 { bytes.load(.Relaxed) }
+}
+
+/// A queue without a limit.
+fn line<T: std.Portable>() -> std.sync.Channel<T> { std.sync.Channel.new<T>(0) }
+
+// A layer can only name a function of one type here.
+fn end_batches(move line: std.sync.Channel<Vec<realm.works.Live>>) { std.sync.Channel.release(move line) }
+
+fn end_answers(move line: std.sync.Channel<realm.app.messages.Answer>) { std.sync.Channel.release(move line) }
+
+fn end_resumed(move line: std.sync.Channel<Resumed>) { std.sync.Channel.release(move line) }
+
+fn end_following(move line: std.sync.Channel<Following>) { std.sync.Channel.release(move line) }
+
+fn end_questions(move line: std.sync.Channel<realm.app.messages.Question>) { std.sync.Channel.release(move line) }

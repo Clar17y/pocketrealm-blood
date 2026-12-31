@@ -1,0 +1,21 @@
+/// Reads every row of a table and writes it back. An unchanged row asks the database nothing, unless the write is forced.
+fn rewrite<T: realm.rows.common.Record>(mut db: realm.works.Tx) -> u64
+    needs { realm.trial.rows.Questions, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let table = realm.rows.common.Record.table<T>()
+    let mask = [column.name.clone() for column in table.columns if column.key == 0]
+    let rows = db.ask(table.select(), [])?
+    for row in rows.list {
+        let image = realm.rows.common.Record.read<T>(row)?
+        let before = asked(db)
+        realm.rows.common.patch(image, mut db, image, mask, false)?
+        assert asked(db) == before
+        if mask.is_empty() {
+            realm.rows.common.delete(image, mut db)?
+            let _ = realm.rows.common.insert(image, mut db)?
+        } else { realm.rows.common.patch(image, mut db, image, mask, true)? }
+    }
+    rows.len()
+}
+
+/// How often this program has asked the database.
+fn asked(_db: realm.works.Tx) -> u64 needs { realm.trial.rows.Questions } { realm.trial.rows.Questions.count() }

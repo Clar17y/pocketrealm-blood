@@ -1,0 +1,93 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.api.heads.auth
+
+// Strength is checked only after every schema issue has been reported.
+fn strength(password: str) fails { realm.api.Refusal } {
+    if realm.carry.contains(realm.api.common.WORDS, realm.carry.lower(password)) {
+        let message = "That password is too common — please choose something less guessable"
+        fail realm.api.refusal(400, "WEAK_PASSWORD", message)
+    }
+}
+
+fn credentials(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let email = body.at("email").text(mut body).email(mut body).get()
+    let password = body.at("password").text(mut body).get()
+    body.end()?
+    .Credentials { email: move email, password: move password }
+}
+
+fn change_password(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let current_password = body.at("currentPassword").text(mut body).get()
+    let new_password = body.at("newPassword").text(mut body).least(mut body, 10).most(mut body, 100).get()
+    body.end()?
+    strength(new_password)?
+    .ChangePassword { current_password: move current_password, new_password: move new_password }
+}
+
+fn forgot_password(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let email = body.at("email").text(mut body).email(mut body).get()
+    body.end()?
+    .Email { email: move email }
+}
+
+fn join_season(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let username = body.at("username").text(mut body).least(mut body, 3).most(mut body, 32).like(
+        mut body, realm.api.text.is_name, "Invalid",
+    ).get()
+    body.end()?
+    .Username { username: move username }
+}
+
+fn post_logout(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let refresh_token: Option<str> = match realm.api.heads.string(call.body, "refreshToken") {
+        .Some(s) => if !s.is_empty() { .Some(move s) } else { .None }
+        .None => .None
+    }
+    .Logout { refresh_token: move refresh_token }
+}
+
+fn refresh(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let refresh_token = body.at("refreshToken").text(mut body).least(mut body, 1).get()
+    body.end()?
+    .Refresh { refresh_token: move refresh_token }
+}
+
+fn register(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let username = body.at("username").text(mut body).least(mut body, 3).most(mut body, 32).like(
+        mut body, realm.api.text.is_name, "Invalid",
+    ).get()
+    let email = body.at("email").text(mut body).email(mut body).get()
+    let password = body.at("password").text(mut body).least(mut body, 10).most(mut body, 100).get()
+    body.end()?
+    strength(password)?
+    .Register { username: move username, email: move email, password: move password }
+}
+
+fn reset_password(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let token = body.at("token").text(mut body).least(mut body, 1).get()
+    let password = body.at("password").text(mut body).least(mut body, 10).most(mut body, 100).get()
+    body.end()?
+    strength(password)?
+    .ResetPassword { token: move token, password: move password }
+}
+
+fn post_switch_player(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let player_id = body.at("playerId").player_id(mut body)
+    body.end()?
+    .SwitchPlayer { player_id: move player_id }
+}
+
+fn verify_email(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let token = body.at("token").text(mut body).least(mut body, 1).get()
+    body.end()?
+    .Token { token: move token }
+}

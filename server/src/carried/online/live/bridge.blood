@@ -1,0 +1,155 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.online.live.bridge
+
+struct Bridge {
+    hub: realm.online.live.Hub,
+    start: realm.carry.Instant,
+    // By the number of the ticket, which is its name in the hub.
+    routes: realm.carry.TreeMap<u64, realm.door.Ticket>,
+    jobs: Vec<realm.online.live.Effect>,
+}
+
+fn fresh() -> Option<(str, str)> needs { std.sys.Random } {
+    .Some(
+        (realm.jwt.names.uuid((try realm.crypto.array_16()).ok()?), realm.jwt.names.uuid((try realm.crypto.array_16()).ok()?)),
+    )
+}
+
+fn reply(
+    mut door: realm.door.Door, mut requests: std.VecDeque<(realm.door.Ticket, realm.online.words.Request)>,
+    ticket: realm.door.Ticket, move given: (u16, Vec<u8>),
+) needs { realm.door.System, std.sys.Clock, std.sys.Random } {
+    let status = given.0
+    let body = std.text.from_utf8_slice(given.1) ?? ""
+    for x in move door.reply(ticket, realm.door.Answer { status, body: move body, ..realm.door.Answer.default() }) { requests.push_back(move x) }
+}
+
+fn Bridge.new(limit: u64, move key: Vec<u8>) -> Bridge needs { std.sys.Clock } {
+    Bridge {
+        hub: realm.online.live.Hub.new(limit, move key), start: realm.carry.Instant.now(),
+        routes: realm.carry.TreeMap.new(), jobs: [],
+    }
+}
+
+fn Bridge.take_online(mut me: Bridge) -> Option<(u64, Vec<str>)> { me.hub.take_online() }
+
+fn Bridge.hub(me: Bridge) -> realm.online.live.Hub { me.hub.clone() }
+
+fn Bridge.share(mut me: Bridge) { me.hub.share() }
+
+fn Bridge.time(me: Bridge, unix: u64) -> realm.online.live.Time needs { std.sys.Clock } {
+    realm.online.live.Time { unix, elapsed: realm.carry.u128_to_u64(me.start.elapsed().as_millis()) ?? std.u64.MAX }
+}
+
+fn Bridge.remove(mut me: Bridge, id: u64) -> Option<realm.door.Ticket> { me.routes.remove(id) }
+
+fn Bridge.ticket(me: Bridge, id: u64) -> Option<realm.door.Ticket> { me.routes.get(id).cloned() }
+
+/// Call it when the server stops, after Door::shut. Waiting polls get their last answer.
+fn Bridge.stop(
+    mut me: Bridge, mut door: realm.door.Door,
+    mut requests: std.VecDeque<(realm.door.Ticket, realm.online.words.Request)>, unix: u64,
+) needs { realm.door.System, std.sys.Clock, std.sys.Random } { me.apply(mut door, mut requests, unix, .Stop) }
+
+fn Bridge.apply(
+    mut me: Bridge, mut door: realm.door.Door,
+    mut requests: std.VecDeque<(realm.door.Ticket, realm.online.words.Request)>, unix: u64,
+    move input: realm.online.live.Input,
+) needs { realm.door.System, std.sys.Clock, std.sys.Random } {
+    let time = me.time(unix)
+    let effects = realm.carry.queue(me.hub.step(time, move input))
+    while effects.pop_front() is .Some(effect) {
+        let failed: u64 = match effect {
+            .Reply(id, status, bytes) => {
+                if me.remove(id) is .Some(ticket) { reply(mut door, mut requests, ticket, (status, bytes.clone())) }
+                continue
+            }
+            .Close(id) => {
+                if me.remove(id) is .Some(ticket) { door.close(ticket) }
+                continue
+            }
+            .Accept(id) => {
+                let .Some(ticket) = me.ticket(id) else { continue }
+                if door.accept(ticket) { continue }
+                // A last HTTP request can no longer upgrade. Obsolete tickets ignore the reply.
+                reply(mut door, mut requests, ticket, realm.online.live.error(3))
+                id
+            }
+            .Send(id, bytes) => {
+                if me.ticket(id) is .Some(ticket) && door.send(ticket, bytes) { continue }
+                id
+            }
+            .Held(id, bytes) => {
+                if me.ticket(id) is .Some(ticket) { door.hold(ticket, bytes) }
+                continue
+            }
+            job => {
+                me.jobs.push(job.clone())
+                continue
+            }
+        }
+        if me.remove(failed) is .Some(ticket) {
+            door.close(ticket)
+            for x in move me.hub.step(time, .Gone(failed)) { effects.push_back(move x) }
+        }
+    }
+}
+
+fn Bridge.pump(
+    mut me: Bridge, mut door: realm.door.Door,
+    mut requests: std.VecDeque<(realm.door.Ticket, realm.online.words.Request)>, unix: u64,
+) needs { realm.door.System, std.sys.Clock, std.sys.Random } {
+    me.apply(mut door, mut requests, unix, .Tick)
+    loop {
+        let events = door.events()
+        if events.is_empty() { break }
+        for event in move events {
+            let (ticket, data): (realm.door.Ticket, Option<Vec<u8>>) = match move event {
+                .Closed(ticket) => (ticket, .None)
+                .Bytes(ticket, bytes) => (ticket, .Some(move bytes))
+            }
+            let id = ticket.number()
+            if me.ticket(id).is_some() {
+                let input: realm.online.live.Input = if data is .Some(bytes) { .Bytes(id, bytes.clone()) } else {
+                    let _ = me.remove(id)
+                    .Gone(id)
+                }
+                me.apply(mut door, mut requests, unix, move input)
+            }
+        }
+    }
+}
+
+fn Bridge.request(
+    mut me: Bridge, mut door: realm.door.Door,
+    mut requests: std.VecDeque<(realm.door.Ticket, realm.online.words.Request)>, unix: u64,
+    ticket: realm.door.Ticket, move req: realm.online.words.Request,
+) needs { realm.door.System, std.sys.Clock, std.sys.Random } {
+    let method: realm.online.live.handshake.Method = match req.method {
+        .Get => .Get
+        .Post => .Post
+        _ => .Other
+    }
+    let pair: Option<(str, str)> = if (req.method == .Get && !std.slice.any(std.text.split(req.query, "&"), { f => f.starts_with("sid=") })) {
+        fresh()
+    } else {
+        .None
+    }
+    let id = ticket.number()
+    match try realm.online.live.handshake.handshake(
+        id, ticket.address(), method, req.query, req.upgrade, move req.body, move pair,
+    ) {
+        .Ok(input) => {
+            if (input is .Open { .. }) {
+                if door.opening(ticket, me.time(unix).elapsed) is .Some(answer) {
+                    for x in move door.reply(ticket, answer.clone()) { requests.push_back(move x) }
+                    return
+                }
+            }
+            let _ = me.routes.insert(id, ticket)
+            me.apply(mut door, mut requests, unix, move input)
+            me.pump(mut door, mut requests, unix)
+        }
+        .Err(code) => reply(mut door, mut requests, ticket, realm.online.live.error(code.reason))
+    }
+}

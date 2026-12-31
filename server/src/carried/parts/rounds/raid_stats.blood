@@ -1,0 +1,364 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.rounds.raid_stats
+
+/// Where an original keeps the stats of a fighter for one room. It never looks into our table.
+fn abroad(e: realm.rows.guilds.guild_expeditions.GuildExpedition, player: str) -> str { "expedition:${e.id}:room:${e.current_room}:player:$player:combat" }
+
+/// The fight in this room is over on every website. The locked players are the whole party, also whoever was knocked out.
+fn clear(
+    mut tx: realm.works.Tx, e: realm.rows.guilds.guild_expeditions.GuildExpedition,
+) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let _ = tx.ask("DELETE FROM rattle.expedition_fights WHERE expedition_id=$1::text", [.Some(e.id.clone())])?
+    let keys: Vec<str> = [abroad(e, id) for id in tx.players]
+    for key in move keys { tx.forget(move key) }
+}
+
+fn pack(f: realm.shared.hand.raidfight.Fighter) -> realm.json.Json {
+    let p = f.stats
+    .Object([
+        ("skill", .Number(p.skill.to_f64())), ("cap", .Number(p.cap.to_f64())),
+        ("attack", .Number(p.attack.to_f64())), ("accuracy", .Number(p.accuracy.to_f64())),
+        ("defence", .Number(p.defence.to_f64())), ("magicDefence", .Number(p.magic_defence.to_f64())),
+        ("dodge", .Number(p.dodge.to_f64())), ("evasion", .Number(p.evasion.to_f64())),
+        ("low", .Number(p.low.to_f64())), ("high", .Number(p.high.to_f64())),
+        ("speed", .Number(p.speed.to_f64())), ("magical", .Number(p.magical.to_f64())),
+        ("critChance", .Number(std.f64.from_bits(p.crit_chance.to_bits()))),
+        ("critDamage", .Number(std.f64.from_bits(p.crit_damage.to_bits()))),
+        ("stamina", .Number(f.stamina.to_f64())), ("mana", .Number(f.mana.to_f64())),
+        ("energy", .Number(std.f64.from_bits(f.energy.to_bits()))),
+        ("magic", .Number(std.f64.from_bits(f.magic.to_bits()))), ("taunts", .Flag(f.taunts)),
+        ("double", .Number(f.double.to_f64())), ("splash", .Number(f.splash.to_f64())),
+    ])
+}
+
+fn unpack(raw: str, attempt: Option<realm.json.Json>) -> Option<realm.shared.hand.raidfight.Fighter> {
+    let data = realm.json.read(realm.carry.bytes(raw))?
+    if data.get("attempt").cloned() != attempt { return .None }
+    .Some(realm.shared.hand.raidfight.Fighter {
+        stats: realm.damage.Player {
+            skill: ({
+                let key = "skill"
+                match (match data.get(key) {
+                    .Some(.Number(n)) => Option<f64>.Some(n)
+                    _ => Option<f64>.None
+                }) {
+                    .Some(v) => Option<u32>.Some(v.to_u32())
+                    .None => Option<u32>.None
+                }
+            })?,
+            hp: ({
+                let key = "cap"
+                match (match data.get(key) {
+                    .Some(.Number(n)) => Option<f64>.Some(n)
+                    _ => Option<f64>.None
+                }) {
+                    .Some(v) => Option<u32>.Some(v.to_u32())
+                    .None => Option<u32>.None
+                }
+            })?,
+            cap: ({
+                let key = "cap"
+                match (match data.get(key) {
+                    .Some(.Number(n)) => Option<f64>.Some(n)
+                    _ => Option<f64>.None
+                }) {
+                    .Some(v) => Option<u32>.Some(v.to_u32())
+                    .None => Option<u32>.None
+                }
+            })?,
+            attack: ({
+                let key = "attack"
+                match (match data.get(key) {
+                    .Some(.Number(n)) => Option<f64>.Some(n)
+                    _ => Option<f64>.None
+                }) {
+                    .Some(v) => Option<u32>.Some(v.to_u32())
+                    .None => Option<u32>.None
+                }
+            })?,
+            accuracy: ({
+                let key = "accuracy"
+                match (match data.get(key) {
+                    .Some(.Number(n)) => Option<f64>.Some(n)
+                    _ => Option<f64>.None
+                }) {
+                    .Some(v) => Option<u32>.Some(v.to_u32())
+                    .None => Option<u32>.None
+                }
+            })?,
+            defence: ({
+                let key = "defence"
+                match (match data.get(key) {
+                    .Some(.Number(n)) => Option<f64>.Some(n)
+                    _ => Option<f64>.None
+                }) {
+                    .Some(v) => Option<u32>.Some(v.to_u32())
+                    .None => Option<u32>.None
+                }
+            })?,
+            magic_defence: ({
+                let key = "magicDefence"
+                match (match data.get(key) {
+                    .Some(.Number(n)) => Option<f64>.Some(n)
+                    _ => Option<f64>.None
+                }) {
+                    .Some(v) => Option<u32>.Some(v.to_u32())
+                    .None => Option<u32>.None
+                }
+            })?,
+            dodge: ({
+                let key = "dodge"
+                match (match data.get(key) {
+                    .Some(.Number(n)) => Option<f64>.Some(n)
+                    _ => Option<f64>.None
+                }) {
+                    .Some(v) => Option<u32>.Some(v.to_u32())
+                    .None => Option<u32>.None
+                }
+            })?,
+            evasion: ({
+                let key = "evasion"
+                match (match data.get(key) {
+                    .Some(.Number(n)) => Option<f64>.Some(n)
+                    _ => Option<f64>.None
+                }) {
+                    .Some(v) => Option<u32>.Some(v.to_u32())
+                    .None => Option<u32>.None
+                }
+            })?,
+            low: ({
+                let key = "low"
+                match (match data.get(key) {
+                    .Some(.Number(n)) => Option<f64>.Some(n)
+                    _ => Option<f64>.None
+                }) {
+                    .Some(v) => Option<u32>.Some(v.to_u32())
+                    .None => Option<u32>.None
+                }
+            })?,
+            high: ({
+                let key = "high"
+                match (match data.get(key) {
+                    .Some(.Number(n)) => Option<f64>.Some(n)
+                    _ => Option<f64>.None
+                }) {
+                    .Some(v) => Option<u32>.Some(v.to_u32())
+                    .None => Option<u32>.None
+                }
+            })?,
+            speed: ({
+                let key = "speed"
+                match (match data.get(key) {
+                    .Some(.Number(n)) => Option<f64>.Some(n)
+                    _ => Option<f64>.None
+                }) {
+                    .Some(v) => Option<u32>.Some(v.to_u32())
+                    .None => Option<u32>.None
+                }
+            })?,
+            magical: ({
+                let key = "magical"
+                match (match data.get(key) {
+                    .Some(.Number(n)) => Option<f64>.Some(n)
+                    _ => Option<f64>.None
+                }) {
+                    .Some(v) => Option<u32>.Some(v.to_u32())
+                    .None => Option<u32>.None
+                }
+            })?,
+            crit_chance: ({
+                let key = "critChance"
+                match (match data.get(key) {
+                    .Some(.Number(n)) => Option<f64>.Some(n)
+                    _ => Option<f64>.None
+                }) {
+                    .Some(x) => Option<f64>.Some(x)
+                    .None => Option<f64>.None
+                }
+            })?,
+            crit_damage: ({
+                let key = "critDamage"
+                match (match data.get(key) {
+                    .Some(.Number(n)) => Option<f64>.Some(n)
+                    _ => Option<f64>.None
+                }) {
+                    .Some(it) => Option<f64>.Some(it)
+                    .None => Option<f64>.None
+                }
+            })?,
+        },
+        stamina: ({
+            let key = "stamina"
+            match (match data.get(key) {
+                .Some(.Number(n)) => Option<f64>.Some(n)
+                _ => Option<f64>.None
+            }) {
+                .Some(v) => Option<u32>.Some(v.to_u32())
+                .None => Option<u32>.None
+            }
+        })?,
+        mana: ({
+            let key = "mana"
+            match (match data.get(key) {
+                .Some(.Number(n)) => Option<f64>.Some(n)
+                _ => Option<f64>.None
+            }) {
+                .Some(v) => Option<u32>.Some(v.to_u32())
+                .None => Option<u32>.None
+            }
+        })?,
+        energy: ({
+            let key = "energy"
+            match (match data.get(key) {
+                .Some(.Number(n)) => Option<f64>.Some(n)
+                _ => Option<f64>.None
+            }) {
+                .Some(item) => Option<f64>.Some(item)
+                .None => Option<f64>.None
+            }
+        })?,
+        magic: ({
+            let key = "magic"
+            match (match data.get(key) {
+                .Some(.Number(n)) => Option<f64>.Some(n)
+                _ => Option<f64>.None
+            }) {
+                .Some(x2) => Option<f64>.Some(x2)
+                .None => Option<f64>.None
+            }
+        })?,
+        taunts: data.get("taunts")? == .Flag(true),
+        double: ({
+            let key = "double"
+            match (match data.get(key) {
+                .Some(.Number(n)) => Option<f64>.Some(n)
+                _ => Option<f64>.None
+            }) {
+                .Some(v) => Option<u32>.Some(v.to_u32())
+                .None => Option<u32>.None
+            }
+        })?,
+        splash: ({
+            let key = "splash"
+            match (match data.get(key) {
+                .Some(.Number(n)) => Option<f64>.Some(n)
+                _ => Option<f64>.None
+            }) {
+                .Some(v) => Option<u32>.Some(v.to_u32())
+                .None => Option<u32>.None
+            }
+        })?,
+    })
+}
+
+/// The bonuses of the raid sets that somebody wears, and the most health that this player can have in a raid. `most` is
+/// the maximum outside. Broken pieces give nothing.
+fn worn(
+    mut tx: realm.works.Tx, id: str, numbers: realm.shared.numbers.table.Numbers, most: u32,
+) -> (realm.shared.sets.worn.Bonuses, u32) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let sets: Vec<str> = []
+    for row in (tx.ask(
+        "SELECT t.set_id\n        FROM player_equipment e JOIN items i ON i.id=e.item_id JOIN item_templates t ON t.id=i.template_id\n        WHERE e.player_id=$1::text AND t.set_id IS NOT NULL AND COALESCE(i.current_durability,t.max_durability,1)>0",
+        [.Some(id.clone())],
+    )?).list { if realm.rows.common.text(row, 0)? is .Some(x) { sets.push(move x) } }
+    let bonuses = realm.shared.sets.worn.Bonuses.of(sets, numbers.percents())
+    (bonuses, most.saturating_add(realm.shared.sets.part(most, bonuses.health)))
+}
+
+/// Reuse the plan and supplies loaded with fresh stats. Only the stats survive a round.
+fn fighter(
+    mut tx: realm.works.Tx, id: str, e: realm.rows.guilds.guild_expeditions.GuildExpedition, first: bool,
+    numbers: realm.shared.numbers.table.Numbers,
+) -> (realm.shared.hand.raidfight.Fighter, Vec<realm.rows.quests.combat_template_slots.CombatTemplateSlot>, Vec<realm.json.Json>)
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let now = tx.now
+    let room = e.current_room.to_u32()
+    // An original that ends an attempt leaves our row. So in a shared world a row names its attempt and counts only for that one.
+    let attempt: Option<realm.json.Json> = if tx.shared() { .Some(.Number(e.wipe_count.to_f64())) } else { .None }
+    if !first {
+        let rows = tx.ask(
+            "SELECT state::text FROM rattle.expedition_fights\n            WHERE expedition_id=$1::text AND player_id=$2::text AND room=$3::integer AND expires_ms>$4::bigint",
+            [.Some(e.id.clone()), .Some(id.clone()), .Some("$room"), .Some("$now")],
+        )?
+        if rows.get(0) is .Some(row) {
+            if (match realm.rows.common.text(row, 0)? {
+                .Some(raw) => match unpack(raw, attempt) {
+                    .Some(x) => Option<realm.shared.hand.raidfight.Fighter>.Some(move x)
+                    .None => Option<realm.shared.hand.raidfight.Fighter>.None
+                }
+                .None => Option<realm.shared.hand.raidfight.Fighter>.None
+            }) is .Some(f) {
+                let current = realm.shared.fighters.fresh(mut tx, id, f.stats.cap)?
+                return (f.clone(), move current.template, move current.potions)
+            }
+        }
+    }
+    let whole = realm.shared.pools.hp(mut tx, id)? ?? fail .BadRow
+    let (sets, hp) = worn(mut tx, id, numbers, whole.max)?
+    whole.max = hp
+    let p = realm.shared.fighters.prepare(mut tx, id, .None, whole)?
+    p.equipment.crit_chance += sets.critical.to_f64() / 100.0
+    let stats = realm.parts.rounds.combat.stats(
+        hp, p.attack_skill, std.num.clamp(p.attack_level, 1, 100).to_u32(), p.progression.attributes,
+        p.equipment,
+    )
+    let modifiers: realm.json.Json = .Object([
+        ("damageMin", .Number(stats.low.to_f64())), ("damageMax", .Number(stats.high.to_f64())),
+        ("defence", .Number(stats.defence.to_f64())), ("magicDefence", .Number(stats.magic_defence.to_f64())),
+    ])
+    realm.shared.fighters.wire.apply_guild(mut modifiers, p.guild)?
+    stats.low = {
+        let key = "damageMin"
+        match modifiers.get(key) {
+            .Some(.Number(n)) => n.to_u32()
+            _ => fail .BadRow
+        }
+    }
+    stats.high = {
+        let key = "damageMax"
+        match modifiers.get(key) {
+            .Some(.Number(n)) => n.to_u32()
+            _ => fail .BadRow
+        }
+    }
+    stats.defence = {
+        let key = "defence"
+        match modifiers.get(key) {
+            .Some(.Number(n)) => n.to_u32()
+            _ => fail .BadRow
+        }
+    }
+    stats.magic_defence = {
+        let key = "magicDefence"
+        match modifiers.get(key) {
+            .Some(.Number(n)) => n.to_u32()
+            _ => fail .BadRow
+        }
+    }
+    let mana = p.resources.mana.regen_per_round
+    let f = realm.shared.hand.raidfight.Fighter {
+        stats: move stats, stamina: p.resources.stamina.max, mana: p.resources.mana.max,
+        energy: p.resources.stamina.regen_per_round, magic: mana + mana * sets.mana.to_f64() / 100.0,
+        taunts: sets.taunts, double: sets.double, splash: sets.splash,
+    }
+    if first {
+        // No original has played a round of this attempt, so what one keeps is from an earlier attempt. The key can
+        // outlive that one if a server stopped before it was deleted.
+        tx.forget(abroad(e, id))
+        let state = pack(f)
+        if state is .Object(_) && attempt is .Some(number) {
+            let .Object(fields) = std.mem.replace(mut state, .Null) else { assert false }
+            fields.push(("attempt", number.clone()))
+            state = .Object(move fields)
+        }
+        let state = realm.parts.encode(state)
+        let _ = tx.ask(
+            "INSERT INTO rattle.expedition_fights(expedition_id,player_id,room,expires_ms,state)\n            VALUES($1::text,$2::text,$3::integer,$4::bigint,$5::jsonb)\n            ON CONFLICT(expedition_id,player_id) DO UPDATE SET room=EXCLUDED.room,expires_ms=EXCLUDED.expires_ms,state=EXCLUDED.state",
+            [
+                .Some(e.id.clone()), .Some(id.clone()), .Some("$room"), .Some("${now.saturating_add(7_200_000)}"),
+                .Some(state.clone()),
+            ],
+        )?
+    }
+    (move f, move p.template, move p.potions)
+}

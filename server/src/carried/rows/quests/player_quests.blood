@@ -1,0 +1,114 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.quests.player_quests
+
+const ASSIGNED_AT: str = "assigned_at"
+const COLUMNS: str = "id,player_id,quest_key,cadence,target_value,current_value,reward_amount,status,filter_value,(extract(epoch from assigned_at)*1000)::bigint AS rattle_assigned_at,(extract(epoch from expires_at)*1000)::bigint AS rattle_expires_at,(extract(epoch from completed_at)*1000)::bigint AS rattle_completed_at,(extract(epoch from claimed_at)*1000)::bigint AS rattle_claimed_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "player_quests", projection: COLUMNS.clone(), unique: [],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "player_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "quest_key", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(64) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "cadence", cast: "text", key: 0, fill: .Required, definition: "character varying(8) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "target_value", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "current_value", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "reward_amount", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "status", cast: "text", key: 0, fill: .Database,
+            definition: "character varying(16) NOT NULL 'active'::character varying",
+        },
+        realm.rows.common.Column {
+            name: "filter_value", cast: "text", key: 0, fill: .Required, definition: "character varying(64) NULL -",
+        },
+        realm.rows.common.Column {
+            name: "assigned_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+        realm.rows.common.Column {
+            name: "expires_at", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "completed_at", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NULL -",
+        },
+        realm.rows.common.Column {
+            name: "claimed_at", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NULL -",
+        },
+    ],
+}
+
+@derive(Default)
+struct PlayerQuest {
+    id: str,
+    player_id: str,
+    quest_key: str,
+    cadence: str,
+    target_value: i32,
+    current_value: i32,
+    reward_amount: i32,
+    status: str,
+    filter_value: Option<str>,
+    assigned_at: i64,
+    expires_at: i64,
+    completed_at: Option<i64>,
+    claimed_at: Option<i64>,
+}
+
+impl realm.rows.common.Record for PlayerQuest {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> PlayerQuest fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        PlayerQuest {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            player_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            quest_key: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            cadence: realm.rows.common.text(row, 3)? ?? fail .BadRow,
+            target_value: realm.rows.common.int(row, 4)? ?? fail .BadRow,
+            current_value: realm.rows.common.int(row, 5)? ?? fail .BadRow,
+            reward_amount: realm.rows.common.int(row, 6)? ?? fail .BadRow,
+            status: realm.rows.common.text(row, 7)? ?? fail .BadRow, filter_value: realm.rows.common.text(row, 8)?,
+            assigned_at: realm.rows.common.ms(row, 9)? ?? fail .BadRow,
+            expires_at: realm.rows.common.ms(row, 10)? ?? fail .BadRow,
+            completed_at: realm.rows.common.ms(row, 11)?, claimed_at: realm.rows.common.ms(row, 12)?,
+        }
+    }
+    fn values(me: PlayerQuest) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.player_id.clone()))
+        values.push(.Some(me.quest_key.clone()))
+        values.push(.Some(me.cadence.clone()))
+        values.push(.Some("${me.target_value}"))
+        values.push(.Some("${me.current_value}"))
+        values.push(.Some("${me.reward_amount}"))
+        values.push(.Some(me.status.clone()))
+        values.push(me.filter_value.clone())
+        values.push(.Some("${me.assigned_at}"))
+        values.push(.Some("${me.expires_at}"))
+        values.push(match me.completed_at {
+            .Some(x) => .Some("$x")
+            .None => .None
+        })
+        values.push(match me.claimed_at {
+            .Some(it) => .Some("$it")
+            .None => .None
+        })
+        values
+    }
+}

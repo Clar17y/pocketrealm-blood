@@ -1,0 +1,26 @@
+namespace realm.shared.news
+
+// In place of Rattle's PRESENCE, presence.
+
+/// Who is connected right now, on any server.
+shareable service Presence {
+    fn set(players: [str]);
+    fn has(player: str) -> bool;
+}
+
+layer Presence.Live: Presence {
+    let online: std.sync.Shared<std.sync.Mutex<std.Set<str>>> = std.sync.Shared.new_mutex(std.Set.new())
+
+    fn set(players: [str]) {
+        online.with_mutex({ mut set =>
+            set.clear()
+            for id in players { if !id.is_empty() { let _ = set.insert(id.clone()) } }
+        })
+    }
+    fn has(player: str) -> bool { online.with_mutex({ mut set => set.contains_str(player) }) }
+}
+
+/// Replaces the players that count as online.
+fn set_online_players(players: [str]) needs { Presence } { Presence.set(players) }
+
+fn is_online(player_id: str) -> bool needs { Presence } { Presence.has(player_id) }

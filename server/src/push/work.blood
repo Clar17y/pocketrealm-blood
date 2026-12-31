@@ -1,0 +1,118 @@
+/// The tasks that send notifications. They find the devices of everybody concerned, one page after the other, and write to
+/// the push service of each.
+namespace realm.push.work
+
+const SECOND: u64 = 1_000_000_000
+/// So many players a page has.
+const FULL_PAGE: u64 = 50
+
+/// One of the tasks. It ends with the program.
+fn work(sender: realm.push.browser.Sender, reach: realm.https.Reach)
+    needs { realm.push.Push, realm.sql.Database, realm.works.Log, realm.https.Road, realm.https.Trust, realm.names.Names, std.sys.Stdio, tls.Tls } {
+    while true { next(sender, reach) }
+}
+
+fn next(sender: realm.push.browser.Sender, reach: realm.https.Reach)
+    needs { realm.push.Push, realm.sql.Database, realm.works.Log, realm.https.Road, realm.https.Trust, realm.names.Names, std.sys.Stdio, tls.Tls } {
+    let (turn, job) = realm.push.Push.take()
+    run(move job, sender, reach)
+    realm.push.Push.done(turn)
+}
+
+/// The log says what has not arrived, but never to whom.
+fn report(kind: realm.push.pure.Kind, status: u16) needs { realm.works.Log, std.sys.Stdio } { realm.app.error("Push ${kind.name()} $status") }
+
+fn run(move job: realm.push.Job, sender: realm.push.browser.Sender, reach: realm.https.Reach)
+    needs { realm.push.Push, realm.sql.Database, realm.works.Log, realm.https.Road, realm.https.Trust, realm.names.Names, std.sys.Stdio, tls.Tls } {
+    match move job {
+        .Select { note, audience, cursor } => {
+            let kind = note.kind
+            if !select(move note, move audience, cursor) { report(kind, 0) }
+        }
+        .Post { note, device } => {
+            let since = std.sys.Clock.now()
+            if realm.push.Push.is_resting(device.id, since) { return }
+            let status = post(note, device, since, sender, reach) ?? 0
+            let ended = std.sys.Clock.now()
+            realm.push.Push.record(device.id, ended.saturating_sub(since), ended)
+            if status >= 200 && status < 300 { return }
+            if realm.push.pure.expired(status) && forget(device.id) { return }
+            report(note.kind, status)
+        }
+    }
+}
+
+/// The browser has given up this subscription.
+fn forget(id: str) -> bool needs { realm.sql.Database } {
+    let link = realm.sql.Database.open(.None) catch { _ => return false }
+    let is_gone = (try realm.sql.Database.ask(mut link, "DELETE FROM push_subscriptions WHERE id=$1::text", [.Some(id.clone())])).is_ok()
+    realm.sql.Database.close(move link)
+    is_gone
+}
+
+/// The players of the next page, and a connection for the question about their devices. It has two tries.
+fn page(values: [Option<str>]) -> Option<(realm.sql.Link, Vec<str>)> needs { realm.sql.Database } {
+    for _ in 0u64..2 {
+        let link = realm.sql.Database.open(.None) catch { _ => continue }
+        match try realm.sql.Database.ask(mut link, realm.push.PAGE, values) {
+            .Ok(rows) => {
+                let ids: Vec<str> = [id.to_owned() for row in rows.list if ((try row.get_text(0)).ok() ?? .None) is .Some(id)]
+                return .Some((move link, move ids))
+            }
+            .Err(_) => realm.sql.Database.close(move link)
+        }
+    }
+    .None
+}
+
+fn devices(mut link: realm.sql.Link, ids: [str], kind: realm.push.pure.Kind) -> Option<Vec<realm.push.Device>> needs { realm.sql.Database } {
+    let rows = (try realm.sql.Database.ask(
+        mut link, realm.push.DEVICES, [.Some(realm.sql.array_of_text(ids)), .Some("${kind.preference()}"), .Some("false")],
+    )).ok()?
+    let found: Vec<realm.push.Device> = []
+    for row in rows.list { if realm.push.subscription(row) is .Some(device) { found.push(move device) } }
+    .Some(move found)
+}
+
+/// Puts one job for each device of the next page in the line, and one for the page after that.
+fn select(move note: realm.push.Note, move audience: realm.push.Audience, cursor: str) -> bool
+    needs { realm.push.Push, realm.sql.Database, realm.works.Log, std.sys.Stdio } {
+    let (everybody, players, guild): (bool, Vec<str>, Option<str>) = match audience {
+        .Players(ids) => (false, ids.clone(), .None)
+        .Guild(id) => (false, [], .Some(id.clone()))
+        .All => (true, [], .None)
+    }
+    let values: Vec<Option<str>> = [
+        .Some(if everybody { "true" } else { "false" }), .Some(realm.sql.array_of_text(players)), move guild, .Some(cursor.clone()),
+    ]
+    let .Some((link, ids)) = move page(values) else { return false }
+    let found: Option<Vec<realm.push.Device>> = if ids.is_empty() { .None } else { devices(mut link, ids, note.kind) }
+    realm.sql.Database.close(move link)
+    let .Some(last) = realm.carry.pick(ids, ids.len().saturating_sub(1)) else { return true }
+    match move found {
+        .Some(devices) => for device in move devices {
+            if !realm.push.Push.put(.Post { note: note.clone(), device: move device }) { return false }
+        }
+        // The next page can still be all right.
+        .None => report(note.kind, 0)
+    }
+    ids.len() < FULL_PAGE || realm.push.Push.put(.Select { note: move note, audience: move audience, cursor: move last })
+}
+
+fn post(
+    note: realm.push.Note, device: realm.push.Device, since: u64, sender: realm.push.browser.Sender, reach: realm.https.Reach,
+) -> Option<u16> needs { realm.https.Road, realm.https.Trust, realm.names.Names, tls.Tls } {
+    let url = realm.push.pure.wire.destination(device.endpoint)
+    let (host, path) = realm.https.Host.foreign(url, reach)?
+    let body = realm.push.browser.encrypt(device.p256dh, device.auth, note.payload)?
+    let key = sender.authorization(url, realm.works.clock() / 1000)?
+    let ask = realm.https.Ask {
+        method: "POST", path: move path, headers: [
+            ("TTL", "3600"), ("Urgency", "high"), ("Content-Type", "application/octet-stream"), ("Content-Encoding", "aes128gcm"),
+            ("Authorization", move key),
+        ], body: move body,
+    }
+    let left = (realm.push.pure.wire.SECONDS * SECOND).saturating_sub(std.sys.Clock.now().saturating_sub(since))
+    if left == 0 { return .None }
+    .Some(host.send(ask, realm.carry.Span { ns: left })?.status)
+}

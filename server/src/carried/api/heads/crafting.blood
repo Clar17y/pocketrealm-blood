@@ -1,0 +1,21 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.api.heads.crafting
+
+fn post_craft(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let recipe_id = body.at("recipeId").text(mut body).uuid(mut body).get()
+    let quantity: f64 = match body.at("quantity").given() {
+        .Some(it) => it.whole(mut body).positive(mut body).most(mut body, 99999).get()
+        .None => 1.0
+    }
+    body.end()?
+    .Craft { recipe_id: move recipe_id, quantity }
+}
+
+fn forge(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let item_id = body.at("itemId").text(mut body).uuid(mut body).get()
+    let sacrificial_item_id = body.at("sacrificialItemId").text(mut body).uuid(mut body).get()
+    body.end()?
+    .Forge { item_id: move item_id, sacrificial_item_id: move sacrificial_item_id }
+}

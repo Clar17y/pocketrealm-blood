@@ -1,0 +1,101 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.guilds.guild_contracts
+
+const CURRENT_VALUE: str = "current_value"
+const STATUS: str = "status"
+const REWARD_GUILD_XP: str = "reward_guild_xp"
+const REWARD_TREASURY_TURNS: str = "reward_treasury_turns"
+const REWARD_RENOWN: str = "reward_renown"
+const COLUMNS: str = "id,guild_id,contract_key,target_value,current_value,status,reward_guild_xp,reward_treasury_turns,reward_renown,(extract(epoch from week_started_at)*1000)::bigint AS rattle_week_started_at,(extract(epoch from expires_at)*1000)::bigint AS rattle_expires_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "guild_contracts", projection: COLUMNS.clone(), unique: [],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "guild_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "contract_key", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(64) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "target_value", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "current_value", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "status", cast: "text", key: 0, fill: .Database,
+            definition: "character varying(16) NOT NULL 'active'::character varying",
+        },
+        realm.rows.common.Column {
+            name: "reward_guild_xp", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "reward_treasury_turns", cast: "integer", key: 0, fill: .Database,
+            definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "reward_renown", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "week_started_at", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "expires_at", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NOT NULL -",
+        },
+    ],
+}
+
+@derive(Default)
+struct GuildContract {
+    id: str,
+    guild_id: str,
+    contract_key: str,
+    target_value: i32,
+    current_value: i32,
+    status: str,
+    reward_guild_xp: i32,
+    reward_treasury_turns: i32,
+    reward_renown: i32,
+    week_started_at: i64,
+    expires_at: i64,
+}
+
+impl realm.rows.common.Record for GuildContract {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> GuildContract fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        GuildContract {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            guild_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            contract_key: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            target_value: realm.rows.common.int(row, 3)? ?? fail .BadRow,
+            current_value: realm.rows.common.int(row, 4)? ?? fail .BadRow,
+            status: realm.rows.common.text(row, 5)? ?? fail .BadRow,
+            reward_guild_xp: realm.rows.common.int(row, 6)? ?? fail .BadRow,
+            reward_treasury_turns: realm.rows.common.int(row, 7)? ?? fail .BadRow,
+            reward_renown: realm.rows.common.int(row, 8)? ?? fail .BadRow,
+            week_started_at: realm.rows.common.ms(row, 9)? ?? fail .BadRow,
+            expires_at: realm.rows.common.ms(row, 10)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: GuildContract) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.guild_id.clone()))
+        values.push(.Some(me.contract_key.clone()))
+        values.push(.Some("${me.target_value}"))
+        values.push(.Some("${me.current_value}"))
+        values.push(.Some(me.status.clone()))
+        values.push(.Some("${me.reward_guild_xp}"))
+        values.push(.Some("${me.reward_treasury_turns}"))
+        values.push(.Some("${me.reward_renown}"))
+        values.push(.Some("${me.week_started_at}"))
+        values.push(.Some("${me.expires_at}"))
+        values
+    }
+}

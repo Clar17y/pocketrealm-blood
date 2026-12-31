@@ -1,0 +1,236 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.goods.temper
+
+fn upgrade(
+    previous: realm.json.Json, added: realm.json.Json,
+) -> (realm.json.Json, realm.json.Json) fails { realm.works.Fault } {
+    let .Object(pick) = added else { fail .BadRow }
+    let .Some(pair) = realm.carry.first(pick) else { fail .BadRow }
+    let .Number(value) = pair.1 else { fail .BadRow }
+    let fields: Vec<(str, realm.json.Json)> = []
+    let total = value
+    if previous is .Object(old) {
+        for (name, field) in old {
+            if field is .Number(n) {
+                if !n.is_finite() || n == 0.0 { continue }
+                if name == pair.0 { total += n } else {
+                    fields.push((name.clone(), field.clone()))
+                }
+            }
+        }
+    }
+    fields.push((pair.0.clone(), .Number(total)))
+    (.Object(move fields), .Object([("addedBonusStat", .Text(pair.0.clone())), ("addedBonusValue", .Number(value))]))
+}
+
+fn realm.parts.goods.Goods.sacrifice(
+    me: realm.parts.goods.Goods, mut tx: realm.works.Tx, item: realm.rows.items.items.Item,
+    t: realm.rows.items.item_templates.ItemTemplate, other: str, reroll: bool,
+) -> Result<realm.rows.items.items.Item, realm.works.Done>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    if other == item.id {
+        return .Err({
+            let message = "Sacrificial item must be different from target item"
+            me.error(400, "FORGE_INVALID_SACRIFICE", message)
+        })
+    }
+    let .Some((s, template)) = match realm.parts.goods.load_item_with_template(mut tx, other)? {
+        .Some((i, rest)) => if i.owner_id == me.player { Option<(realm.rows.items.items.Item, realm.rows.items.item_templates.ItemTemplate)>.Some((move i, rest.clone())) } else { Option<(realm.rows.items.items.Item, realm.rows.items.item_templates.ItemTemplate)>.None }
+        .None => Option<(realm.rows.items.items.Item, realm.rows.items.item_templates.ItemTemplate)>.None
+    } else { return .Err(me.error(404, "NOT_FOUND", "Sacrificial item not found")) }
+    if s.quantity != 1 {
+        return .Err(me.error(400, "INVALID_STACK", "Cannot use stacked items as sacrifice"))
+    }
+    if realm.parts.goods.is_equipped(mut tx, me.player, other)? {
+        return .Err(me.error(400, "ITEM_EQUIPPED", "Cannot use an equipped item as sacrifice"))
+    }
+    if realm.parts.goods.roll.rank(s.rarity).is_none() {
+        return .Err(me.error(400, "INVALID_ITEM", "Invalid item rarity value"))
+    }
+    if s.rarity != item.rarity {
+        let action: str = if reroll { "reroll" } else { "upgrade" }
+        return .Err({
+            let message = "Sacrificial item must be ${item.rarity} rarity for $action"
+            me.error(400, "FORGE_INVALID_SACRIFICE", message)
+        })
+    }
+    if reroll && s.template_id != item.template_id {
+        return .Err({
+            let message = "Sacrificial item must be the same item template"
+            me.error(400, "FORGE_INVALID_SACRIFICE", message)
+        })
+    }
+    if !reroll && template.item_type != t.item_type {
+        return .Err({
+            let message = "Sacrificial item must be the same item type (${t.item_type})"
+            me.error(400, "FORGE_INVALID_SACRIFICE", message)
+        })
+    }
+    .Ok(move s)
+}
+
+fn realm.parts.goods.Goods.forge(
+    me: realm.parts.goods.Goods, mut tx: realm.works.Tx, id: str, other: str, reroll: bool,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let p = me.player
+    let (item, t): (realm.rows.items.items.Item, realm.rows.items.item_templates.ItemTemplate) = match realm.parts.goods.make.owned_gear(mut tx, p, id)? {
+        .Ok(pair) => pair
+        .Err(e) => return me.r#fail(e)
+    }
+    let .Some(k) = realm.parts.goods.roll.rank(item.rarity) else { return me.error(400, "INVALID_ITEM", "Invalid item rarity value") }
+    if reroll && k == 0 {
+        return me.error(400, "MIN_RARITY_REQUIRED", "Only Uncommon+ items can be rerolled")
+    }
+    if !reroll && k == 4 { return me.error(400, "MAX_RARITY", "Legendary items cannot be upgraded") }
+    let base = (realm.forge.r#quote(reroll, k.saturating_add(1), 0, 0, 0, false, 0) ?? fail .BadRow).cost
+    let cost = base
+    if !reroll {
+        if (realm.parts.goods.make.quotes(mut tx, p, [t.id.clone()], base)?).get(t.id) is .Some(r#quote) {
+            cost = r#quote.cost
+        }
+    }
+    let s: realm.rows.items.items.Item = match me.sacrifice(mut tx, item, t, other, reroll)? {
+        .Ok(i) => i
+        .Err(done) => return done
+    }
+    let spent: realm.shared.tax.Spend = match realm.shared.tax.spend(mut tx, p, cost)? {
+        .Ok(step) => step
+        .Err(e) => return me.r#fail(e)
+    }
+    let deleted = tx.ask(
+        "DELETE FROM items WHERE id=$1::text AND owner_id=$2::text AND quantity=1",
+        [.Some(other.clone()), .Some(p.clone())],
+    )?
+    if deleted.rows_affected() != .Some(1) { fail .Replan }
+    let old: realm.json.Json = match item.bonus_stats {
+        .Some(raw) => realm.json.read(realm.carry.bytes(raw)) ?? fail .BadRow
+        .None => .Null
+    }
+    let pool = realm.parts.goods.roll.Pool.read(t)?
+    let result: realm.json.Json = .Object([("itemId", .Text(id.clone())), ("templateId", .Text(t.id.clone())), ("sacrificialItem", .Object([
+        ("itemId", .Text(other.clone())), ("templateId", .Text(move s.template_id)),
+        ("rarity", .Text(move s.rarity)),
+    ]))])
+    let answer: realm.json.Json = .Object([("itemId", .Text(id.clone())), ("sacrificialItemId", .Text(other.clone()))])
+    let removed: Vec<str> = [move s.id]
+    let updated: Vec<realm.json.Json> = []
+    let live: Vec<realm.works.Live> = []
+    let consumed: u32 = 0
+    let replacement: Option<realm.json.Json> = .None
+    let kind: str = if reroll { "forge_reroll" } else { "forge_upgrade" }
+    if reroll {
+        let stats = pool.bonus(mut tx, k) ?? realm.json.Json.Null
+        let change: realm.json.Json = .Object([("rarity", .Text(item.rarity.clone())), ("bonusStats", stats.clone())])
+        realm.parts.goods.make.extend(mut result, change.clone())
+        realm.parts.goods.make.extend(mut answer, move change)
+        realm.parts.goods.make.extend(mut answer, .Object([("action", .Text("reroll")), ("success", .Flag(true))]))
+        replacement = .Some(move stats)
+    } else {
+        let attributes = (realm.shared.growth.progression(mut tx, p)? ?? fail .BadRow).attributes
+        let luck = (realm.shared.gear.stats(mut tx, p)?).luck + attributes.luck.to_f64()
+        let bonus: f64 = match realm.shared.growth.buff(mut tx, p, "forge_luck")? {
+            .Some(b) => b.bonus
+            .None => 0.0
+        }
+        let protection = (realm.shared.growth.buff(mut tx, p, "forge_protection")?).is_some()
+        let draw = tx.rng.unit()
+        let q = realm.rarity.forge(
+            std.num.min(k, 4), luck.to_u32(), 0, 0, 0, (bonus * 100.0).round().to_u32(),
+            if protection { 1 } else { 0 }, draw,
+        )
+        let chance = std.f64.from_bits(q.chance.to_bits())
+        let adjusted = std.f64.from_bits(q.adjusted.to_bits())
+        let success = q.status == 1
+        let destroyed = q.status == 3
+        consumed = q.consumed
+        let used: Option<str> = match q.reported {
+            1 => .Some("forge_luck")
+            2 => .Some("forge_protection")
+            _ => .None
+        }
+        let next = realm.parts.goods.roll.rarity(q.next)?
+        let common: realm.json.Json = .Object([
+            ("success", .Flag(success)), ("fromRarity", .Text(item.rarity.clone())),
+            ("toRarity", .Text(next.clone())),
+            ("buffUsed", match used {
+                .Some(x) => .Text(x.clone())
+                .None => .Null
+            }),
+            ("successChance", .Number(chance)), ("adjustedChance", .Number(adjusted)), ("roll", .Number(draw)),
+        ])
+        realm.parts.goods.make.extend(mut result, common.clone())
+        realm.parts.goods.make.extend(mut answer, move common)
+        realm.parts.goods.append(mut result, "luckStat", .Number(luck))
+        realm.parts.goods.make.extend(
+            mut answer,
+            .Object([("action", .Text("upgrade")), ("destroyed", .Flag(destroyed)), ("protected", .Flag(q.status == 2))]),
+        )
+        realm.shared.progress.achieve(mut tx, p, [("totalForgeUpgrades", 1)], .None, [], mut live)?
+        if success {
+            let added = pool.bonus(mut tx, 1) ?? fail .BadRow
+            let (stats, change) = upgrade(old, added)?
+            realm.parts.goods.append(mut change, "bonusStats", stats.clone())
+            realm.parts.goods.make.extend(mut result, change.clone())
+            realm.parts.goods.make.extend(mut answer, move change)
+            item.rarity = next.clone()
+            replacement = .Some(move stats)
+        } else {
+            realm.parts.goods.append(mut result, "outcome", .Text(if destroyed { "destroyed" } else { "protected" }))
+            if destroyed {
+                realm.parts.goods.append(
+                    mut result, "destroyedItem",
+                    .Object([
+                        ("itemId", .Text(id.clone())), ("templateId", .Text(t.id.clone())),
+                        ("rarity", .Text(item.rarity.clone())), ("bonusStats", old.clone()),
+                        ("currentDurability", match item.current_durability {
+                            .Some(it) => .Number(it)
+                            .None => .Null
+                        }),
+                        ("maxDurability", match item.max_durability {
+                            .Some(x2) => .Number(x2.to_f64())
+                            .None => .Null
+                        }),
+                    ]),
+                )
+                if (tx.ask("DELETE FROM items WHERE id=$1::text AND owner_id=$2::text", [.Some(id.clone()), .Some(p.clone())])?).rows_affected() != .Some(1) {
+                    fail .Replan
+                }
+                removed.push(item.id.clone())
+            }
+        }
+    }
+    if replacement is .Some(stats) {
+        realm.parts.goods.append(mut result, "previousBonusStats", move old)
+        // The answer keeps the full number.
+        item.bonus_stats = if stats is .Null { .None } else { .Some(realm.parts.encode(stats)) }
+        let saved: Option<str> = match item.bonus_stats {
+            .Some(x3) => .Some(realm.shared.progress.stored(stats)?)
+            .None => .None
+        }
+        let rows = tx.ask(
+            "UPDATE items SET rarity=$2::text,bonus_stats=$3::jsonb WHERE id=$1::text AND owner_id=$4::text",
+            [.Some(id.clone()), .Some(item.rarity.clone()), saved.clone(), .Some(p.clone())],
+        )?
+        if rows.rows_affected() != .Some(1) { fail .Replan }
+        updated.push(realm.shared.bag.item_dto(item, t, .None)?)
+    }
+    let log = realm.shared.progress.log(mut tx, p, kind, spent.spent, result)?
+    if consumed & 1 != 0 { let _ = realm.shared.growth.consume_buff(mut tx, p, "forge_luck")? }
+    if consumed & 2 != 0 { let _ = realm.shared.growth.consume_buff(mut tx, p, "forge_protection")? }
+    let state = realm.shared.bag.inventory_updates(removed, [], updated, realm.shared.bag.used_slots(mut tx, p)?, .None)?
+    if consumed != 0 {
+        realm.parts.goods.make.extend(mut state, realm.shared.bag.updates(mut tx, p, [.Buffs])?)
+    }
+    let done = realm.parts.json(
+        200,
+        .Object([
+            ("logId", .Text(move log.id)), ("turns", realm.parts.goods.make.turns(spent)), ("forge", answer),
+            ("tax", realm.shared.tax.info(spent.tax)?), ("stateUpdates", state),
+        ]),
+    )
+    done.live = move live
+    let dues = realm.shared.settle.Dues { tax: .Some(move spent.tax), xp: 0, contracts: [], joined: false }
+    realm.shared.settle.settle(mut tx, p, dues, mut done.live)?
+    done
+}

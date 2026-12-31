@@ -1,0 +1,132 @@
+/// What leaves the server for people outside of the game: letters, and notes for the staff's channel. They wait in lines of
+/// their own and never hold up an action.
+namespace realm.post
+
+const PLACES: u64 = 256
+
+shareable service Post {
+    fn letter(move letter: realm.online.mail.pure.Letter);
+    /// A note for the staff, ready to send.
+    fn triage(move note: Vec<u8>);
+    /// The next letter and the next note, for the tasks that send them. Both wait for one.
+    fn next_letter() -> realm.online.mail.pure.Letter;
+    fn next_note() -> Vec<u8>;
+    fn letter_done();
+    fn note_done();
+    /// A break between two tries with a letter. False if the server stops in the meantime.
+    fn rest(seconds: u64) -> bool;
+    /// No further letter goes out. The one on its way gets its time.
+    fn stop();
+    fn is_finished() -> bool;
+    /// How many letters nobody has sent because the server has stopped.
+    fn unfinished() -> u64;
+}
+
+layer Post.Live: Post needs { realm.works.Log, std.sys.Stdio } {
+    let letters: realm.https.queue.Desk<realm.online.mail.pure.Letter> = no_letters()
+    defer end_letters(move letters)
+    let notes: realm.https.queue.Desk<Vec<u8>> = no_notes()
+    defer end_notes(move notes)
+
+    fn letter(move letter: realm.online.mail.pure.Letter) {
+        if letters.put(.Free, move letter) == .Full { realm.app.error("Mail: full") }
+    }
+    fn triage(move note: Vec<u8>) { if notes.put(.Free, move note) != .Done { realm.online.triage.warning() } }
+    fn next_letter() -> realm.online.mail.pure.Letter { letters.take().1 }
+    fn next_note() -> Vec<u8> { notes.take().1 }
+    fn letter_done() { letters.done(.Free) }
+    fn note_done() { notes.done(.Free) }
+    fn rest(seconds: u64) -> bool { letters.rest(seconds) }
+    fn stop() { letters.stop() }
+    fn is_finished() -> bool { letters.is_finished() }
+    fn unfinished() -> u64 { letters.unfinished() }
+}
+
+fn no_letters() -> realm.https.queue.Desk<realm.online.mail.pure.Letter> { realm.https.queue.Desk.new(1, realm.https.queue.Limits { places: PLACES }) }
+
+fn end_letters(move letters: realm.https.queue.Desk<realm.online.mail.pure.Letter>) { letters.end() }
+
+fn no_notes() -> realm.https.queue.Desk<Vec<u8>> { realm.https.queue.Desk.new(1, realm.https.queue.Limits { places: PLACES }) }
+
+fn end_notes(move notes: realm.https.queue.Desk<Vec<u8>>) { notes.end() }
+
+/// Stands in a request if the server sends mail.
+@derive(Copy)
+struct Mailbox {}
+
+/// The mail service, and who writes.
+struct Sender { host: realm.https.Host, path: str, bearer: str, writer: str, app: str }
+
+/// `.None` if one of the settings is wrong. In the comparison letters go to an address where nobody listens.
+fn Sender.load(key: str, fixed: bool) -> Option<Sender> needs { std.sys.Env, std.sys.Stdio } {
+    if !realm.online.https.pure.line(key) { return .None }
+    let url: str = if fixed { "https://127.0.0.1:1/emails" } else { setting("RESEND_URL", "https://api.resend.com/emails")? }
+    let (host, path) = realm.https.Host.own(url)?
+    .Some(Sender {
+        host: move host, path: move path, bearer: "Bearer $key", writer: setting("EMAIL_FROM", realm.online.mail.pure.FROM)?,
+        app: setting("APP_URL", realm.online.mail.pure.APP)?,
+    })
+}
+
+fn setting(key: str, r#default: str) -> Option<str> needs { std.sys.Env, std.sys.Stdio } { (try realm.app.settings.read(key, r#default)).ok() }
+
+/// The answer of the service, or zero without one. All tries of a letter have the same key.
+fn Sender.post(me: Sender, key: [u8; 16], body: [u8]) -> u16
+    needs { realm.https.Road, realm.https.Trust, realm.names.Names, tls.Tls } {
+    let id = ""
+    for byte in key { id.push(std.text.fmt_hex_u64(byte.to_u64(), 2)) }
+    let ask = realm.https.Ask {
+        method: "POST", path: me.path.clone(), headers: [
+            ("Authorization", me.bearer.clone()), ("User-Agent", "Pocketrealm"), ("Content-Type", "application/json"),
+            ("Idempotency-Key", move id),
+        ], body: body.to_vec(),
+    }
+    match me.host.exchange(ask, realm.carry.Span.from_secs(10), .Some(realm.carry.Span.from_secs(20))) {
+        .Some(answer) => answer.status
+        .None => 0
+    }
+}
+
+fn is_good(status: u16) -> bool { status >= 200 && status < 300 }
+
+/// The task that sends the letters, one after the other.
+fn letters(sender: Sender)
+    needs { Post, realm.works.Log, realm.https.Road, realm.https.Trust, realm.names.Names, std.sys.Stdio, tls.Tls } {
+    while true { sender.next() }
+}
+
+fn Sender.next(me: Sender)
+    needs { Post, realm.works.Log, realm.https.Road, realm.https.Trust, realm.names.Names, std.sys.Stdio, tls.Tls } {
+    me.deliver(Post.next_letter())
+    Post.letter_done()
+}
+
+fn Sender.deliver(me: Sender, letter: realm.online.mail.pure.Letter)
+    needs { Post, realm.works.Log, realm.https.Road, realm.https.Trust, realm.names.Names, std.sys.Stdio, tls.Tls } {
+    let body = letter.body(me.writer, me.app)
+    for tries in 0u8..3 {
+        let status = me.post(letter.key, body)
+        if is_good(status) { return }
+        let seconds = realm.online.mail.pure.delay(status, tries)
+        if seconds == 0 || !Post.rest(seconds) {
+            realm.app.error("Mail: $status")
+            return
+        }
+    }
+}
+
+/// The task that sends the notes for the staff. A note is only a hint, because the staff finds the ticket in any case.
+fn notes(host: realm.https.Host, path: str)
+    needs { Post, realm.https.Road, realm.https.Trust, realm.names.Names, std.sys.Stdio, tls.Tls } {
+    while true { note(host, path) }
+}
+
+fn note(host: realm.https.Host, path: str)
+    needs { Post, realm.https.Road, realm.https.Trust, realm.names.Names, std.sys.Stdio, tls.Tls } {
+    let ask = realm.https.Ask {
+        method: "POST", path: path.clone(), headers: [("Content-Type", "application/json")], body: Post.next_note(),
+    }
+    let answer = host.send(ask, realm.carry.Span.from_millis(realm.online.triage.pure.DEADLINE_MS))
+    if !(answer is .Some(answer) && is_good(answer.status)) { realm.online.triage.warning() }
+    Post.note_done()
+}

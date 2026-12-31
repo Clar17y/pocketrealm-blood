@@ -1,0 +1,20 @@
+namespace realm.shared.news.notices
+
+// In place of Rattle's ENABLED.
+
+/// Whether a bot asks for notices.
+shareable service Discord {
+    fn turn_on();
+    fn is_on() -> bool;
+}
+
+layer Discord.Live: Discord {
+    let on: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn turn_on() { on.store(true, .SeqCst) }
+    fn is_on() -> bool { on.load(.SeqCst) }
+}
+
+fn enable_discord() needs { Discord } { Discord.turn_on() }
+
+fn discord_enabled() -> bool needs { Discord } { Discord.is_on() }

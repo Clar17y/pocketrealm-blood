@@ -1,0 +1,45 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.worldevents
+
+// The first template that is everywhere.
+const WIDE: u32 = 15
+
+/// The effect of a template by the number that [`label`] knows, and its
+/// percentage. Odd effects raise, even ones lower.
+fn effect(template: u32) -> (u32, u32) {
+    let (effect, percent, _, _, _) = realm.worldevents.data.numbers(template)
+    (effect, percent)
+}
+
+fn lifetime(template: u32) -> u64 { if template < WIDE { 21_600_000 } else { 14_400_000 } }
+
+/// The template of an event that a journey finds, from its code there.
+fn found(code: u32) -> u32 {
+    if code < 4 { code } else if code < 10 { code + 2 } else { realm.worldevents.data.COUNT }
+}
+
+/// The subject of [`shown`] is an enemy family.
+const ENEMY: u32 = 1
+
+fn concerns(m: (u32, u32), kind: u32, id: u32) -> bool {
+    let aim = realm.worldevents.data.numbers(m.0).3
+    aim == 0 || aim == kind && m.1 == id
+}
+
+fn fp(n: u32) -> f64 { n.to_f64() }
+
+// What one event does to one of the channels of the events kernel.
+fn factor(channel: u32, m: (u32, u32), kind: u32, id: u32) -> f64 {
+    let (effect, percent, _, _, _) = realm.worldevents.data.numbers(m.0)
+    let code: u32 = if concerns(m, kind, id) { effect * 1001 + percent } else { 0 }
+    realm.events.fold(channel, [code])
+}
+
+fn product(channel: u32, marks: [(u32, u32)], kind: u32, id: u32) -> f64 {
+    let state = fp(1)
+    for m in marks { state = state * factor(channel, m, kind, id) }
+    state
+}
+
+/// The factors for the health and the damage of an enemy.
+fn strength(marks: [(u32, u32)], family: u32) -> (f64, f64) { (product(1, marks, ENEMY, family), product(0, marks, ENEMY, family)) }

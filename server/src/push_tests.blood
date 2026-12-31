@@ -1,0 +1,48 @@
+/// The cases of the Rattle server for devices whose service is slow (`realm/online/push/src/lib.rt`).
+namespace realm.push
+
+const HOUR: u64 = 3600 * SECOND
+const QUICK: u64 = 5 * SECOND
+const LATE: u64 = QUICK + 1
+
+fn slow() -> Slow { Slow { devices: Map.new<str, (u8, u64)>() } }
+
+// In place of Rattle's realm.push.tests.consecutive_timeouts.
+test "after three slow answers in a row a device rests for an hour" {
+    let now: u64 = 7 * SECOND
+    let history = slow()
+    for took in [LATE, LATE, QUICK, LATE, LATE] {
+        history.record("a", took, now)
+        assert !history.is_resting("a", now)
+    }
+    history.record("a", LATE, now)
+    assert !history.is_resting("b", now)
+    assert history.is_resting("a", now + HOUR - 1)
+    assert !history.is_resting("a", now + HOUR)
+    // One slow answer is enough for the next hour, and a quick one ends all of this.
+    let probe = now + HOUR
+    history.record("a", LATE, probe)
+    assert history.is_resting("a", probe + HOUR - 1)
+    let next = probe + HOUR
+    assert !history.is_resting("a", next)
+    history.record("a", QUICK, next)
+    history.record("a", LATE, next)
+    assert !history.is_resting("a", next)
+}
+
+// In place of Rattle's realm.push.tests.forget_oldest_timeout.
+test "the device whose slow answer is oldest is forgotten first" {
+    let history = slow()
+    let late = 6 * SECOND
+    for _ in 0..3 { history.record("a", late, 0) }
+    for n in 0..4094 { history.record("$n", late, SECOND) }
+    for _ in 0..3 { history.record("b", late, 2 * SECOND) }
+    let now = 3 * SECOND
+    assert history.is_resting("a", now)
+    assert history.is_resting("b", now)
+    history.record("c", late, now)
+    assert history.devices.len() == 4096
+    assert !history.devices.contains_str("a")
+    assert history.devices.contains_str("c")
+    assert history.is_resting("b", now)
+}

@@ -1,0 +1,254 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.journeys.tests
+
+fn value(x: f64) -> f64 { x }
+
+test "a focus is one number" {
+    for focus in 0u32..300 {
+        assert !(realm.journeys.tracks(focus) && realm.journeys.seeks(focus))
+        assert realm.journeys.family(focus).is_some() == (focus >= 1 && focus <= 19)
+        assert realm.journeys.resource(focus).is_some() == (focus >= 32 && focus <= 56)
+    }
+    assert (realm.journeys.family(1), realm.journeys.family(19), realm.journeys.resource(32), realm.journeys.resource(56)) == (.Some(0), .Some(18), .Some(0), .Some(24))
+    for tier in 0u32..256 {
+        assert realm.journeys.aim(tier, 0) == tier
+        for focus in 0u32..256 {
+            assert realm.journeys.split(realm.journeys.aim(tier, focus)) == (tier, focus)
+        }
+    }
+}
+
+test "a journey goes to the highest tier of the family" {
+    // Vermin of Forest Edge and the cave have nobody at the top.
+    let each: [u32; 4] = [1, 2, 3, 4]
+    assert realm.carry.same([{
+        let tier = each[0]
+        realm.journeys.effective(1, 0, tier)
+    }, {
+        let tier = each[1]
+        realm.journeys.effective(1, 0, tier)
+    }, {
+        let tier = each[2]
+        realm.journeys.effective(1, 0, tier)
+    }, {
+        let tier = each[3]
+        realm.journeys.effective(1, 0, tier)
+    }], [1, 2, 3, 3])
+    let all_of: [u32; 4] = [1, 2, 3, 4]
+    assert realm.carry.same([{
+        let tier = all_of[0]
+        realm.journeys.effective(3, 0, tier)
+    }, {
+        let tier = all_of[1]
+        realm.journeys.effective(3, 0, tier)
+    }, {
+        let tier = all_of[2]
+        realm.journeys.effective(3, 0, tier)
+    }, {
+        let tier = all_of[3]
+        realm.journeys.effective(3, 0, tier)
+    }], [1, 2, 3, 3])
+    // Bandits skip the second tier, boars and elementals the first.
+    let each2: [u32; 4] = [1, 2, 3, 4]
+    assert realm.carry.same([{
+        let tier = each2[0]
+        realm.journeys.effective(2, 4, tier)
+    }, {
+        let tier = each2[1]
+        realm.journeys.effective(2, 4, tier)
+    }, {
+        let tier = each2[2]
+        realm.journeys.effective(2, 4, tier)
+    }, {
+        let tier = each2[3]
+        realm.journeys.effective(2, 4, tier)
+    }], [1, 1, 3, 4])
+    let each3: [u32; 4] = [1, 2, 3, 4]
+    assert realm.carry.same([{
+        let tier = each3[0]
+        realm.journeys.effective(1, 2, tier)
+    }, {
+        let tier = each3[1]
+        realm.journeys.effective(1, 2, tier)
+    }, {
+        let tier = each3[2]
+        realm.journeys.effective(1, 2, tier)
+    }, {
+        let tier = each3[3]
+        realm.journeys.effective(1, 2, tier)
+    }], [0, 2, 3, 4])
+    let each4: [u32; 4] = [1, 2, 3, 4]
+    assert realm.carry.same([{
+        let tier = each4[0]
+        realm.journeys.effective(9, 16, tier)
+    }, {
+        let tier = each4[1]
+        realm.journeys.effective(9, 16, tier)
+    }, {
+        let tier = each4[2]
+        realm.journeys.effective(9, 16, tier)
+    }, {
+        let tier = each4[3]
+        realm.journeys.effective(9, 16, tier)
+    }], [0, 2, 3, 4])
+    assert (realm.journeys.lowest(1, 0), realm.journeys.lowest(1, 2), realm.journeys.lowest(4, 5), realm.journeys.lowest(9, 10)) == (1, 2, 2, 2)
+    // Strangers, towns and unknown numbers.
+    for (zone, family) in [(1u32, 3u32), (2, 0), (0, 0), (7, 3), (11, 0), (1, 19)] {
+        assert (realm.journeys.effective(zone, family, 4), realm.journeys.lowest(zone, family)) == (0, 0)
+    }
+}
+
+test "a focus changes the chances" {
+    let c = realm.journeys.chances(0)
+    assert c.encounters == value(1.0) && c.sites == value(1.0) && c.places == value(1.0)
+    let c = realm.journeys.chances(1)
+    assert c.encounters == value(0.75) && c.sites == value(1.0) && c.places == value(1.0)
+    let c = realm.journeys.chances(32)
+    assert c.encounters == value(1.0) && c.sites == value(1.0 / 3.0) && c.places == value(3.0)
+    assert realm.journeys.pull(true, true, value(100.0)) == value(400.0)
+    assert realm.journeys.pull(true, false, value(100.0)) == value(35.0)
+    assert realm.journeys.pull(false, true, value(100.0)) == value(100.0)
+}
+
+test "a prospected resource has a share" {
+    assert realm.journeys.share(3, 1, 5) == value(0.5) && realm.journeys.share(3, 5, 5) == value(0.5)
+    assert realm.journeys.share(3, 15, 5) == value(0.8) && realm.journeys.share(3, 100, 5) == value(0.8)
+    assert realm.journeys.share(2, 12, 12) == value(0.65) && realm.journeys.share(2, 22, 12) == value(0.65 + (0.85 - 0.65))
+    assert realm.journeys.share(1, 1, 30) == value(1.0) && realm.journeys.other_share(1, value(1.0)) == value(0.0)
+    assert realm.journeys.other_share(3, value(0.5)) == value(0.25) && realm.journeys.other_share(2, value(0.65)) == value(0.35)
+}
+
+test "a rest needs whole turns" {
+    let r = realm.journeys.relief(false, 200, 150, value(4.2), 10)
+    assert r.amount == value(42.0) && r.result == value(192.0) && r.turns == 10
+    let r = realm.journeys.relief(false, 200, 150, value(4.2), 100)
+    assert r.amount == value(50.0) && r.result == value(200.0) && r.turns == 12
+    let r = realm.journeys.relief(true, 200, 150, value(4.25), 1)
+    assert r.amount == value(4.0) && r.result == value(154.0) && r.turns == 1
+    let r = realm.journeys.relief(true, 200, 200, value(4.25), 7)
+    assert r.amount == value(0.0) && r.turns == 0
+    let each: [u32; 4] = [4, 3, 2, 1]
+    assert realm.carry.same([{
+        let q = each[0]
+        realm.journeys.rest_turns(q, 300, value(4.0), 1_000)
+    }, {
+        let q = each[1]
+        realm.journeys.rest_turns(q, 300, value(4.0), 1_000)
+    }, {
+        let q = each[2]
+        realm.journeys.rest_turns(q, 300, value(4.0), 1_000)
+    }, {
+        let q = each[3]
+        realm.journeys.rest_turns(q, 300, value(4.0), 1_000)
+    }], [80, 60, 40, 20])
+    assert (realm.journeys.rest_turns(4, 1, value(4.0), 1_000), realm.journeys.rest_turns(4, 300, value(4.0), 7)) == (10, 7)
+}
+
+test "every zone leads to every other" {
+    assert realm.carry.same(realm.journeys.way(5, 10), [3, 1, 2, 6, 7, 8, 10])
+    assert realm.carry.same(realm.journeys.way(10, 5), [8, 7, 6, 2, 1, 3, 5])
+    assert (realm.journeys.way(1, 1).len(), realm.journeys.way(4, 2), realm.journeys.way(0, 1), realm.journeys.way(9, 8)) == (0, [2], [1], [7, 8])
+    for r#from in 0u32..=10 {
+        for to in 0u32..=10 {
+            let path = realm.journeys.way(r#from, to)
+            assert (realm.carry.last(path).cloned() ?? r#from) == to
+            assert path.len() <= 7
+            for i in 0..path.len() {
+                let zone = path[i]
+                assert zone != r#from && !realm.carry.contains(path[..i], zone)
+            }
+        }
+    }
+    assert realm.journeys.way(11, 0).is_empty() && realm.journeys.way(0, 11).is_empty()
+}
+
+test "a list has one order" {
+    let rows: [(u32, u64, u32); 5] = [(2, 100, 1), (5, 50, 2), (5, 60, 3), (2, 100, 4), (0, 900, 5)]
+    assert realm.carry.same([{
+        let r = rows[0]
+        realm.journeys.before(rows, r, true)
+    }, {
+        let r = rows[1]
+        realm.journeys.before(rows, r, true)
+    }, {
+        let r = rows[2]
+        realm.journeys.before(rows, r, true)
+    }, {
+        let r = rows[3]
+        realm.journeys.before(rows, r, true)
+    }, {
+        let r = rows[4]
+        realm.journeys.before(rows, r, true)
+    }], [3, 1, 0, 2, 4])
+    assert realm.carry.same([{
+        let r = rows[0]
+        realm.journeys.before(rows, r, false)
+    }, {
+        let r = rows[1]
+        realm.journeys.before(rows, r, false)
+    }, {
+        let r = rows[2]
+        realm.journeys.before(rows, r, false)
+    }, {
+        let r = rows[3]
+        realm.journeys.before(rows, r, false)
+    }, {
+        let r = rows[4]
+        realm.journeys.before(rows, r, false)
+    }], [2, 4, 3, 1, 0])
+    let each: [u32; 6] = [0, 1, 8, 9, 16, 17]
+    assert realm.carry.same([realm.journeys.pages(each[0]), realm.journeys.pages(each[1]), realm.journeys.pages(each[2]), realm.journeys.pages(each[3]), realm.journeys.pages(each[4]), realm.journeys.pages(each[5])], [1, 1, 1, 2, 2, 3])
+    assert (realm.journeys.page(0, 17), realm.journeys.page(2, 17), realm.journeys.page(9, 17), realm.journeys.page(3, 0)) == (1, 2, 3, 1)
+    assert realm.journeys.pages(std.u32.MAX) == 536_870_912
+}
+
+test "a place has a size" {
+    let each: [u32; 10] = [1, 20, 21, 40, 41, 60, 61, 72, 73, 80]
+    assert realm.carry.same([{
+        let left = each[0]
+        realm.journeys.size(left, 80)
+    }, {
+        let left = each[1]
+        realm.journeys.size(left, 80)
+    }, {
+        let left = each[2]
+        realm.journeys.size(left, 80)
+    }, {
+        let left = each[3]
+        realm.journeys.size(left, 80)
+    }, {
+        let left = each[4]
+        realm.journeys.size(left, 80)
+    }, {
+        let left = each[5]
+        realm.journeys.size(left, 80)
+    }, {
+        let left = each[6]
+        realm.journeys.size(left, 80)
+    }, {
+        let left = each[7]
+        realm.journeys.size(left, 80)
+    }, {
+        let left = each[8]
+        realm.journeys.size(left, 80)
+    }, {
+        let left = each[9]
+        realm.journeys.size(left, 80)
+    }], [0, 0, 1, 1, 2, 2, 3, 3, 4, 4])
+}
+
+test "a rest starts with all that is missing" {
+    let each: [u32; 3] = [1, 41, 300]
+    assert realm.carry.same([{
+        let missing = each[0]
+        realm.journeys.rest_start(missing, value(4.0), 1_000)
+    }, {
+        let missing = each[1]
+        realm.journeys.rest_start(missing, value(4.0), 1_000)
+    }, {
+        let missing = each[2]
+        realm.journeys.rest_start(missing, value(4.0), 1_000)
+    }], [10, 20, 80])
+    // Ten is also the answer for full health and for too few turns.
+    assert (realm.journeys.rest_start(0, value(4.0), 1_000), realm.journeys.rest_start(300, value(4.0), 7), realm.journeys.rest_start(300, value(4.0), 45)) == (10, 10, 45)
+}

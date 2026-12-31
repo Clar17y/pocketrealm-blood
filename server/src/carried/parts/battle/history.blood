@@ -1,0 +1,357 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.battle.history
+
+struct Query {
+    page: f64,
+    size: f64,
+    outcome: Option<str>,
+    source: Option<str>,
+    zone: Option<str>,
+    mob: Option<str>,
+    xp: bool,
+    search: Option<str>,
+}
+
+const WHERE: str = "FROM activity_logs WHERE player_id=$1::text AND activity_type='combat'\n    AND COALESCE(result->>'source','')<>'encounter_site_fight'\n    AND ($2::text IS NULL OR result->>'outcome'=$2::text\n      OR ($2='victory' AND result->>'outcome' IN ('cleared','site_cleared'))\n      OR ($2='defeat' AND result->>'outcome'='defeated'))\n    AND ($3::text IS NULL OR result->>'source'=$3)\n    AND ($4::text IS NULL OR result->>'zoneId'=$4)\n    AND ($5::text IS NULL OR result->>'mobTemplateId'=$5)\n    AND ($6::text IS NULL OR result->>'zoneName' ILIKE $6 OR result->>'mobName' ILIKE $6 OR result->>'mobDisplayName' ILIKE $6)"
+const LIST: str = "SELECT id,(extract(epoch FROM created_at)*1000)::bigint,result->>'zoneId',result->>'zoneName',\n    result->>'mobTemplateId',result->>'mobName',COALESCE(result->>'mobDisplayName',result->>'mobName'),result->>'outcome',\n    COALESCE(NULLIF(result->>'source',''),CASE WHEN COALESCE(result->>'encounterSiteId','')<>''\n        THEN 'encounter_site' ELSE 'zone_combat' END),\n    COALESCE(NULLIF(result->'rewards'->>'xp','')::integer,0),\n    COALESCE(NULLIF(result->>'roundsResolved','')::integer,\n        (SELECT max(CASE WHEN jsonb_typeof(e->'round')='number' THEN (e->>'round')::integer ELSE 0 END)\n        FROM jsonb_array_elements(COALESCE(result->'log','[]'::jsonb)) e),0),\n    COALESCE((result->>'fightCount')::integer,1),result->>'encounterSiteId',result->>'mobFamilyName',result->>'siteName',\n    (result->>'room')::integer,(result->>'totalRooms')::integer,result->>'mode'"
+
+fn date(row: realm.sql.Row) -> str fails { realm.works.Fault } {
+    let millis = realm.rows.common.ms(row, 1)? ?? fail .BadRow
+    realm.online.turns.iso(realm.carry.i64_to_u64(millis) ?? fail .BadRow)
+}
+
+fn filters(
+    mut tx: realm.works.Tx, player: str, key: str, name: str,
+) -> Vec<realm.json.Json> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let values: Vec<realm.json.Json> = []
+    for row in (tx.ask(
+        "SELECT DISTINCT result->>$2::text,result->>$3::text FROM activity_logs\n        WHERE player_id=$1::text AND activity_type='combat' AND COALESCE(result->>'source','')<>'encounter_site_fight'\n        ORDER BY 2 ASC",
+        [.Some(player.clone()), .Some(key.clone()), .Some(name.clone())],
+    )?).list {
+        let items = realm.rows.common.text(row, 0)?
+        let list = realm.rows.common.text(row, 1)?
+        if items is .Some(id) && list is .Some(name) {
+            if !id.is_empty() && !name.is_empty() {
+                values.push(.Object([("id", .Text(id.clone())), ("name", .Text(name.clone()))]))
+            }
+        }
+    }
+    values
+}
+
+fn pagination(page: f64, size: f64, total: f64) -> realm.json.Json {
+    let pages = (total / size.max(1.0)).ceil().max(1.0)
+    .Object([
+        ("page", .Number(page)), ("pageSize", .Number(size)), ("total", .Number(total)),
+        ("totalPages", .Number(pages)), ("hasNext", .Flag(page < pages)), ("hasPrevious", .Flag(page > 1.0)),
+    ])
+}
+
+fn list(mut tx: realm.works.Tx, player: str, q: Query) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let search: Option<str> = match q.search {
+        .Some(s) => .Some("%$s%")
+        .None => .None
+    }
+    let size = q.size.to_i64()
+    let offset = q.page.to_i64().saturating_sub(1).saturating_mul(size)
+    let args: [Option<str>; 9] = [
+        .Some(player.clone()), q.outcome.clone(), q.source.clone(), q.zone.clone(), q.mob.clone(),
+        search.clone(), .Some(if q.xp { "t" } else { "f" }), .Some("$size"), .Some("$offset"),
+    ]
+    let count = tx.ask("SELECT count(*) ${WHERE}", realm.carry.between(args, 0, 6) ?? fail .BadRow)?
+    let total = realm.rows.common.big(count.get(0) ?? fail .BadRow, 0)? ?? fail .BadRow
+    let sql = "${LIST} ${WHERE} ORDER BY CASE WHEN $7::boolean THEN COALESCE(NULLIF(result->'rewards'->>'xp','')::integer,0)\n        END DESC,created_at DESC LIMIT $8::bigint OFFSET $9::bigint"
+    let logs: Vec<realm.json.Json> = []
+    for row in (tx.ask(sql, args)?).list {
+        logs.push(.Object([
+            ("logId", match ({
+                let i: u64 = 0
+                realm.rows.common.text(row, i)?
+            }) {
+                .Some(x) => .Text(move x)
+                .None => .Null
+            }),
+            ("createdAt", .Text(date(row)?)),
+            ("zoneId", match ({
+                let i: u64 = 2
+                realm.rows.common.text(row, i)?
+            }) {
+                .Some(it) => .Text(move it)
+                .None => .Null
+            }),
+            ("zoneName", match ({
+                let i: u64 = 3
+                realm.rows.common.text(row, i)?
+            }) {
+                .Some(item) => .Text(move item)
+                .None => .Null
+            }),
+            ("mobTemplateId", match ({
+                let i: u64 = 4
+                realm.rows.common.text(row, i)?
+            }) {
+                .Some(x2) => .Text(move x2)
+                .None => .Null
+            }),
+            ("mobName", match ({
+                let i: u64 = 5
+                realm.rows.common.text(row, i)?
+            }) {
+                .Some(x3) => .Text(move x3)
+                .None => .Null
+            }),
+            ("mobDisplayName", match ({
+                let i: u64 = 6
+                realm.rows.common.text(row, i)?
+            }) {
+                .Some(x4) => .Text(move x4)
+                .None => .Null
+            }),
+            ("outcome", match ({
+                let i: u64 = 7
+                realm.rows.common.text(row, i)?
+            }) {
+                .Some(x5) => .Text(move x5)
+                .None => .Null
+            }),
+            ("source", match ({
+                let i: u64 = 8
+                realm.rows.common.text(row, i)?
+            }) {
+                .Some(x6) => .Text(move x6)
+                .None => .Null
+            }),
+            ("roundCount", match ({
+                let i: u64 = 10
+                {
+                    let v = realm.rows.common.int(row, i)?
+                    match v {
+                        .Some(x7) => Option<f64>.Some(x7.to_f64())
+                        .None => Option<f64>.None
+                    }
+                }
+            }) {
+                .Some(x8) => .Number(x8)
+                .None => .Null
+            }),
+            ("xpGained", match ({
+                let i: u64 = 9
+                {
+                    let v = realm.rows.common.int(row, i)?
+                    match v {
+                        .Some(x9) => Option<f64>.Some(x9.to_f64())
+                        .None => Option<f64>.None
+                    }
+                }
+            }) {
+                .Some(x10) => .Number(x10)
+                .None => .Null
+            }),
+            ("fightCount", match ({
+                let i: u64 = 11
+                {
+                    let v = realm.rows.common.int(row, i)?
+                    match v {
+                        .Some(x11) => Option<f64>.Some(x11.to_f64())
+                        .None => Option<f64>.None
+                    }
+                }
+            }) {
+                .Some(x12) => .Number(x12)
+                .None => .Null
+            }),
+            ("encounterSiteId", match ({
+                let i: u64 = 12
+                realm.rows.common.text(row, i)?
+            }) {
+                .Some(x13) => .Text(move x13)
+                .None => .Null
+            }),
+            ("mobFamilyName", match ({
+                let i: u64 = 13
+                realm.rows.common.text(row, i)?
+            }) {
+                .Some(x14) => .Text(move x14)
+                .None => .Null
+            }),
+            ("siteName", match ({
+                let i: u64 = 14
+                realm.rows.common.text(row, i)?
+            }) {
+                .Some(x15) => .Text(move x15)
+                .None => .Null
+            }),
+            ("siteRoom", match ({
+                let i: u64 = 15
+                {
+                    let v = realm.rows.common.int(row, i)?
+                    match v {
+                        .Some(x16) => Option<f64>.Some(x16.to_f64())
+                        .None => Option<f64>.None
+                    }
+                }
+            }) {
+                .Some(x17) => .Number(x17)
+                .None => .Null
+            }),
+            ("siteTotalRooms", match ({
+                let i: u64 = 16
+                {
+                    let v = realm.rows.common.int(row, i)?
+                    match v {
+                        .Some(x18) => Option<f64>.Some(x18.to_f64())
+                        .None => Option<f64>.None
+                    }
+                }
+            }) {
+                .Some(x19) => .Number(x19)
+                .None => .Null
+            }),
+            ("siteMode", match ({
+                let i: u64 = 17
+                realm.rows.common.text(row, i)?
+            }) {
+                .Some(x20) => .Text(move x20)
+                .None => .Null
+            }),
+        ]))
+    }
+    realm.parts.json(
+        200,
+        .Object([("logs", .List(move logs)), ("pagination", pagination(q.page, q.size, total.to_f64())), ("filters", .Object([
+            ("zones", .List(filters(mut tx, player, "zoneId", "zoneName")?)),
+            ("mobs", .List(filters(mut tx, player, "mobTemplateId", "mobName")?)),
+        ]))]),
+    )
+}
+
+fn fights(mut tx: realm.works.Tx, player: str, id: str) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let values: Vec<realm.json.Json> = []
+    for r in (tx.ask(
+        "SELECT id,(extract(epoch FROM created_at)*1000)::bigint,result->>'mobTemplateId',result->>'mobName',\n        COALESCE(result->>'mobDisplayName',result->>'mobName'),result->>'mobPrefix',result->>'outcome',(result->>'room')::integer,\n        COALESCE(NULLIF(result->'rewards'->>'xp','')::integer,0) FROM activity_logs WHERE player_id=$1::text\n        AND activity_type='combat' AND result->>'source'='encounter_site_fight' AND result->>'summaryLogId'=$2::text\n        ORDER BY created_at",
+        [.Some(player.clone()), .Some(id.clone())],
+    )?).list {
+        values.push(.Object([
+            ("logId", match realm.rows.common.text(r, 0)? {
+                .Some(x) => .Text(move x)
+                .None => .Null
+            }),
+            ("createdAt", .Text(date(r)?)),
+            ("mobTemplateId", match realm.rows.common.text(r, 2)? {
+                .Some(it) => .Text(move it)
+                .None => .Null
+            }),
+            ("mobName", match realm.rows.common.text(r, 3)? {
+                .Some(item) => .Text(move item)
+                .None => .Null
+            }),
+            ("mobDisplayName", match realm.rows.common.text(r, 4)? {
+                .Some(x2) => .Text(move x2)
+                .None => .Null
+            }),
+            ("mobPrefix", match realm.rows.common.text(r, 5)? {
+                .Some(x3) => .Text(move x3)
+                .None => .Null
+            }),
+            ("outcome", match realm.rows.common.text(r, 6)? {
+                .Some(x4) => .Text(move x4)
+                .None => .Null
+            }),
+            ("room", match realm.rows.common.int(r, 7)? {
+                .Some(x5) => .Number(x5.to_f64())
+                .None => .Null
+            }),
+            ("xpGained", match realm.rows.common.int(r, 8)? {
+                .Some(x6) => .Number(x6.to_f64())
+                .None => .Null
+            }),
+        ]))
+    }
+    realm.parts.json(200, .Object([("summaryLogId", .Text(id.clone())), ("fights", .List(move values))]))
+}
+
+// By hand, from tools/carry/by_hand.
+
+// In place of Rattle's field.
+
+const LOOT: [str; 4] = ["itemTemplateId", "quantity", "rarity", "itemName"]
+
+const LOGGED: str = """
+SELECT result::text,(extract(epoch FROM created_at)*1000)::bigint FROM activity_logs
+WHERE player_id=$1::text AND id=$2::text AND activity_type='combat'
+"""
+
+fn is_loot(v: realm.json.Json) -> bool {
+    if !(v.get("itemTemplateId") is .Some(.Text(id)) && !id.is_empty()) { return false }
+    if !(v.get("quantity") is .Some(.Number(n)) && n >= 1.0 && n.fract() == 0.0) { return false }
+    if !(v.get("itemName") is .None | .Some(.Text(_) | .Null)) { return false }
+    v.get("rarity") is .None | .Some(.Text("common" | "uncommon" | "rare" | "epic" | "legendary"))
+}
+
+fn place(key: str) -> Option<u64> { std.slice.find_index(LOOT, { name => name == key }) }
+
+/// The loot of a reward with the names that its items have today.
+fn enrich(mut tx: realm.works.Tx, mut reward: realm.json.Json)
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some((at, loot)) = realm.json.take_out(mut reward, "loot") else { return }
+    if loot is .List(_) {
+        let items = realm.json.take_items(mut loot)
+        items.retain({ v => is_loot(v) })
+        for i in 0..items.len() {
+            let fields = realm.json.take_fields(mut items[i])
+            fields.retain({ member => place(member.0).is_some() })
+            fields.sort_by({ a, b => place(a.0).cmp(place(b.0)) })
+            items[i] = .Object(move fields)
+        }
+        realm.shared.bag.names(mut tx, mut items)?
+        loot = .List(move items)
+    }
+    realm.json.put_back(mut reward, at, move loot)
+}
+
+fn realm.parts.battle.Battle.detail(
+    me: realm.parts.battle.Battle, mut tx: realm.works.Tx, id: str, children: bool,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(LOGGED, [.Some(me.player.clone()), .Some(id.clone())])?
+    let .Some(row) = rows.get(0) else { return me.error(404, "NOT_FOUND", "Combat log not found") }
+    let combat = realm.parts.battle.parse(realm.rows.common.text(row, 0)? ?? fail .BadRow)?
+    if children {
+        if !(combat.get("source") is .Some(.Text("encounter_site"))) {
+            return me.error(400, "INVALID_SOURCE", "Not an encounter site summary log")
+        }
+        return fights(mut tx, me.player, id)?
+    }
+    match realm.json.take_out(mut combat, "rewards") {
+        .Some((at, rewards)) => {
+            enrich(mut tx, mut rewards)?
+            match realm.json.take_out(mut rewards, "siteCompletion") {
+                .Some((inner, site)) => {
+                    enrich(mut tx, mut site)?
+                    realm.json.put_back(mut rewards, inner, move site)
+                }
+                .None => ()
+            }
+            realm.json.put_back(mut combat, at, move rewards)
+        }
+        .None => ()
+    }
+    match realm.json.take_out(mut combat, "chestReward") {
+        .Some((at, chest)) => {
+            enrich(mut tx, mut chest)?
+            realm.json.put_back(mut combat, at, move chest)
+        }
+        .None => ()
+    }
+    match realm.json.take_out(mut combat, "log") {
+        .Some((at, log)) => {
+            if log is .List(_) { log = .List(realm.shared.fighters.wire.map_log(realm.json.take_items(mut log))?) }
+            realm.json.put_back(mut combat, at, move log)
+        }
+        .None => ()
+    }
+    realm.parts.json(200, .Object([
+        ("logId", .Text(id.clone())), ("createdAt", .Text(date(row)?)), ("combat", move combat),
+    ]))
+}

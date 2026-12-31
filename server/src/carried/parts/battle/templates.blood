@@ -1,0 +1,191 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.battle.templates
+
+enum Command {
+    List,
+    Active,
+    Save { id: Option<str>, name: Option<str>, slots: Option<Vec<realm.rows.quests.combat_template_slots.CombatTemplateSlot>> },
+    Activate(str),
+    Delete(str),
+}
+
+// A place that the table can't hold. It is refused after everything else, where the original fails to write it.
+const UNFIT: i32 = -1
+
+fn invalid() -> realm.api.Refusal { realm.api.refusal(400, "INVALID_INPUT", "Invalid template slot") }
+
+fn convert(
+    input: [realm.api.input.Slot],
+) -> Vec<realm.rows.quests.combat_template_slots.CombatTemplateSlot> fails { realm.api.Refusal } {
+    let slots: Vec<realm.rows.quests.combat_template_slots.CombatTemplateSlot> = []
+    for source in input {
+        let order = source.sort_order.to_i32()
+        let slot = realm.rows.quests.combat_template_slots.CombatTemplateSlot {
+            action_id: source.action_id.clone(), then_action_id: source.then_action_id.clone(),
+            sort_order: if source.sort_order == order.to_f64() { order } else { UNFIT },
+            ..realm.rows.quests.combat_template_slots.CombatTemplateSlot.default(),
+        }
+        if source.condition is .Some(c) {
+            slot.condition_type = .Some(realm.rows.common.labels.ConditionType.parse(c.kind) ?? fail invalid())
+            slot.resource = try {
+                match c.resource {
+                    .Some(x) => .Some(realm.rows.common.labels.ResourceType.parse(x)?)
+                    .None => .None
+                }
+            } catch { _ => fail invalid() }
+            slot.threshold = match c.threshold {
+                .Some(v) => .Some(v.to_i32())
+                .None => .None
+            }
+            slot.effect_name = c.effect_name.clone()
+        }
+        slots.push(move slot)
+    }
+    slots
+}
+
+fn check(
+    slots: [realm.rows.quests.combat_template_slots.CombatTemplateSlot], unlocked: [str],
+) -> Option<realm.api.Refusal> {
+    if slots.is_empty() {
+        return .Some(realm.api.refusal(400, "EMPTY_TEMPLATE", "Template must have at least one action"))
+    }
+    for slot in slots {
+        if check_action(slot.action_id, unlocked) is .Some(refusal) { return .Some(refusal.clone()) }
+        if slot.then_action_id is .Some(id) {
+            if check_action(id, unlocked) is .Some(refusal) { return .Some(refusal.clone()) }
+        }
+    }
+    if (std.slice.any(slots, { s => s.sort_order == UNFIT })) { .Some(invalid()) } else { .None }
+}
+
+fn check_action(id: str, unlocked: [str]) -> Option<realm.api.Refusal> {
+    if realm.rotations.data.lookup(id) >= realm.rotations.data.COUNT {
+        return .Some(realm.api.refusal(400, "UNKNOWN_ACTION", "Unknown action '$id'"))
+    }
+    if !realm.shared.fighters.wire.available(id) && !realm.carry.contains(unlocked, id) {
+        return .Some(realm.api.refusal(400, "ACTION_UNAVAILABLE", "Action '$id' is not available"))
+    }
+    .None
+}
+
+fn show(
+    mut tx: realm.works.Tx, move row: realm.rows.quests.combat_templates.CombatTemplate,
+) -> realm.json.Json needs { realm.sql.Database } fails { realm.works.Fault } {
+    let slots = realm.shared.fighters.slots(mut tx, row.id)?
+    let out: Vec<realm.json.Json> = [realm.shared.fighters.wire.slot_json(x) for x in slots]
+    .Object([
+        ("id", .Text(move row.id)), ("playerId", .Text(move row.player_id)), ("name", .Text(move row.name)),
+        ("isActive", .Flag(row.is_active)), ("slots", .List(move out)),
+        ("createdAt", .Text(realm.online.turns.iso(std.num.max(row.created_at, 0).to_u64()))),
+        ("updatedAt", .Text(realm.online.turns.iso(std.num.max(row.updated_at, 0).to_u64()))),
+    ])
+}
+
+fn find(
+    mut tx: realm.works.Tx, player: str, id: str,
+) -> Option<realm.rows.quests.combat_templates.CombatTemplate>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let sql = "${realm.rows.quests.combat_templates.TABLE.select()} WHERE player_id=$1::text AND id=$2::text"
+    let rows = tx.ask(sql, [.Some(player.clone()), .Some(id.clone())])?
+    match rows.get(0) {
+        .Some(r) => .Some(realm.rows.quests.combat_templates.CombatTemplate.read(r)?)
+        .None => .None
+    }
+}
+
+fn realm.parts.battle.Battle.template(
+    me: realm.parts.battle.Battle, mut tx: realm.works.Tx, command: Command,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let player = me.player
+    match command {
+        .Active => {
+            let slots = realm.shared.fighters.active_template(mut tx, player)?
+            let out: Vec<realm.json.Json> = [realm.shared.fighters.wire.slot_json(x) for x in slots]
+            realm.parts.json(200, .Object([("slots", .List(move out))]))
+        }
+        .List => {
+            let sql = "${realm.rows.quests.combat_templates.TABLE.select()} WHERE player_id=$1::text ORDER BY combat_templates.created_at"
+            let templates: Vec<realm.json.Json> = []
+            for row in (tx.ask(sql, [.Some(player.clone())])?).list {
+                templates.push(show(mut tx, realm.rows.quests.combat_templates.CombatTemplate.read(row)?)?)
+            }
+            realm.parts.json(200, .Object([("templates", .List(move templates))]))
+        }
+        .Save { id, name, slots } => me.save_template(mut tx, id, name, slots)?
+        .Activate(id) | .Delete(id) => {
+            let .Some(template) = find(mut tx, player, id)? else { return me.error(404, "NOT_FOUND", "Template not found") }
+            if command is .Delete(_) {
+                if template.is_active {
+                    return me.error(400, "ACTIVE_TEMPLATE", "Cannot delete the active template")
+                }
+                realm.rows.common.delete(template, mut tx)?
+            } else {
+                let now = tx.now
+                let _ = tx.ask(
+                    "UPDATE combat_templates SET is_active=false,updated_at=timestamp 'epoch'+$2::bigint*interval '1 ms'\n                        WHERE player_id=$1::text",
+                    [.Some(player.clone()), .Some("$now")],
+                )?
+                let _ = tx.ask("UPDATE combat_templates SET is_active=true WHERE id=$1::text", [.Some(id.clone())])?
+            }
+            realm.parts.json(200, .Object([("success", .Flag(true))]))
+        }
+    }
+}
+
+fn realm.parts.battle.Battle.save_template(
+    me: realm.parts.battle.Battle, mut tx: realm.works.Tx, id: Option<str>, name: Option<str>,
+    slots: Option<Vec<realm.rows.quests.combat_template_slots.CombatTemplateSlot>>,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let player = me.player
+    let points = realm.shared.growth.skill_points(mut tx, player)?
+    let first = false
+    if id is .Some(key) {
+        if (find(mut tx, player, key)?).is_none() {
+            return realm.parts.battle.saved(me.error(404, "NOT_FOUND", "Template not found"))
+        }
+    } else {
+        let rows = tx.ask("SELECT id FROM combat_templates WHERE player_id=$1::text", [.Some(player.clone())])?
+        let limit = realm.rotations.limit(realm.shared.growth.premium(mut tx, player)?)
+        if rows.len() >= limit.to_u64() {
+            return realm.parts.battle.saved(me.error(400, "TEMPLATE_LIMIT", "Maximum $limit templates allowed"))
+        }
+        first = rows.is_empty()
+    }
+    if (match slots {
+        .Some(s) => match check(s, points.unlocked_actions) {
+            .Some(x) => Option<realm.api.Refusal>.Some(move x)
+            .None => Option<realm.api.Refusal>.None
+        }
+        .None => Option<realm.api.Refusal>.None
+    }) is .Some(error) { return realm.parts.battle.saved(realm.parts.refused(error, me.request)) }
+    let row: realm.rows.quests.combat_templates.CombatTemplate = if id is .Some(key) {
+        if name is .Some(name) {
+            let now = tx.now
+            let _ = tx.ask(
+                "UPDATE combat_templates SET name=$2::text,updated_at=timestamp 'epoch'+$3::bigint*interval '1 ms'\n                    WHERE id=$1::text",
+                [.Some(key.clone()), .Some(name.clone()), .Some("$now")],
+            )?
+        }
+        if slots.is_some() {
+            let _ = tx.ask("DELETE FROM combat_template_slots WHERE template_id=$1::text", [.Some(key.clone())])?
+        }
+        find(mut tx, player, key)? ?? fail .BadRow
+    } else {
+        realm.rows.common.create(
+            realm.rows.quests.combat_templates.CombatTemplate {
+                player_id: player.clone(), name: name.clone() ?? fail .BadRow, is_active: first,
+                ..realm.rows.quests.combat_templates.CombatTemplate.default(),
+            },
+            mut tx, [realm.rows.quests.combat_templates.IS_ACTIVE.clone()],
+        )?
+    }
+    for slot in slots.clone() ?? [] {
+        let r#copy = slot.clone()
+        r#copy.template_id = row.id.clone()
+        let _ = realm.rows.common.create(r#copy, mut tx, [])?
+    }
+    realm.parts.json(if id.is_none() { 201 } else { 200 }, show(mut tx, move row)?)
+}

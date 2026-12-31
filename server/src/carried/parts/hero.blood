@@ -1,0 +1,188 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.hero
+
+enum Action {
+    Read,
+    Grant(u32),
+    Spend(u32),
+    Profile,
+    Skills,
+    Buffs,
+    Attributes,
+    Allocate(str, u32),
+    Weapon(str),
+    Tutorial(i32),
+    Settings(realm.parts.hero.profile.Settings),
+    Points,
+    Buy(str),
+    Respec,
+    Hp,
+    Resources,
+    Rest(realm.shared.pools.Kind, u32),
+    Estimate(realm.shared.pools.Kind, f64),
+    Recover,
+    Level(u32),
+    Xp(f64),
+    SetSkills(Vec<str>, u32, bool),
+    SetAttributes(Option<f64>, Option<Vec<(str, f64)>>),
+}
+
+struct Hero { player: str, request: str, seed: u32, action: Action }
+
+/// None of these addresses has a second owner for another method.
+fn handles(route: realm.api.routes.Route) -> bool {
+    route.path is "/api/v1/turns" | "/api/v1/player" | "/api/v1/player/skills" | "/api/v1/player/buffs" | "/api/v1/player/attributes" | "/api/v1/player/starter-weapon" | "/api/v1/player/tutorial" | "/api/v1/player/settings" | "/api/v1/skillpoints" | "/api/v1/skillpoints/allocate" | "/api/v1/skillpoints/respec" | "/api/v1/hp" | "/api/v1/hp/recover" | "/api/v1/hp/rest" | "/api/v1/hp/rest/estimate" | "/api/v1/resources" | "/api/v1/resources/rest" | "/api/v1/resources/estimate" | "/api/v1/admin/turns/grant" | "/api/v1/admin/player/level" | "/api/v1/admin/player/xp" | "/api/v1/admin/player/attributes" | "/api/v1/admin/set-skill-level" | "/api/v1/admin/set-skill-levels"
+}
+
+fn route(
+    route: realm.api.routes.Route, input: realm.api.input.Input, claims: Option<realm.jwt.Claims>, id: str,
+    seed: u32,
+) -> Option<realm.acts.Act> fails { realm.api.Refusal } {
+    let action: Action = match (route.method, route.path.clone(), input.clone()) {
+        (.Get, "/api/v1/turns", .Empty) => .Read
+        (.Post, "/api/v1/admin/turns/grant", .Amount { amount }) => .Grant(amount.to_u32())
+        (.Get, "/api/v1/player", .Empty) => .Profile
+        (.Get, "/api/v1/player/skills", .Empty) => .Skills
+        (.Get, "/api/v1/player/buffs", .Empty) => .Buffs
+        (.Get, "/api/v1/player/attributes", .Empty) => .Attributes
+        (.Post, "/api/v1/player/attributes", .Spend { attribute, points }) => { .Allocate(attribute.clone(), points.to_u32()) }
+        (.Post, "/api/v1/player/starter-weapon", .Weapon { weapon_type }) => .Weapon(weapon_type.clone())
+        (.Patch, "/api/v1/player/tutorial", .Tutorial { step }) => .Tutorial(step.to_i32())
+        (.Patch, "/api/v1/player/settings", .Settings { .. }) => { .Settings(realm.parts.hero.profile.Settings.read(input)) }
+        (.Get, "/api/v1/skillpoints", .Empty) => .Points
+        (.Post, "/api/v1/skillpoints/allocate", .Allocate { node_id }) => .Buy(node_id.clone())
+        (.Post, "/api/v1/skillpoints/respec", .Empty) => .Respec
+        (.Get, "/api/v1/hp", .Empty) => .Hp
+        (.Post, "/api/v1/hp/recover", .Empty) => .Recover
+        (.Post, "/api/v1/hp/rest", .Turns { turns }) => .Rest(.All, turns.to_u32())
+        (.Get, "/api/v1/hp/rest/estimate", .Turns { turns }) => .Estimate(.All, turns)
+        (.Get, "/api/v1/resources", .Empty) => .Resources
+        (.Post, "/api/v1/resources/rest", .Rest { kind, turns }) => { .Rest(realm.parts.hero.rest.kind(kind), turns.to_u32()) }
+        (.Get, "/api/v1/resources/estimate", .Rest { kind, turns }) => { .Estimate(realm.parts.hero.rest.kind(kind), turns) }
+        (.Post, "/api/v1/admin/player/level", .Level { level }) => .Level(level.to_u32())
+        (.Post, "/api/v1/admin/player/xp", .Amount { amount }) => .Xp(amount)
+        (.Post, "/api/v1/admin/player/attributes", .Attributes { attribute_points, attributes }) => { .SetAttributes(attribute_points, attributes.clone()) }
+        (.Post, "/api/v1/admin/set-skill-level", .Skill { skill_type, level }) => { .SetSkills([skill_type.clone()], level.to_u32(), false) }
+        (.Post, "/api/v1/admin/set-skill-levels", .Skills { skill_types, level }) => { .SetSkills(skill_types.clone(), level.to_u32(), true) }
+        _ => return .None
+    }
+    let .Some(sender) = claims else { return .None }
+    .Some(.Hero(Hero { player: sender.player.clone(), request: id.clone(), seed, action: move action }))
+}
+
+/// Only the closed trials call the prototype's spend endpoint.
+fn spend(
+    call: realm.api.Call, sender: realm.jwt.Claims, id: str, seed: u32,
+) -> realm.acts.Act fails { realm.api.Refusal } {
+    let fields = realm.api.check.Fields.new(call.body)
+    let amount = fields.at("amount").whole(mut fields).least(mut fields, 0).most(mut fields, 1_000_000_000).get()
+    fields.end()?
+    let action: Action = .Spend(amount.to_u32())
+    .Hero(Hero { player: sender.player.clone(), request: id.clone(), seed, action: move action })
+}
+
+fn load(
+    mut tx: realm.works.Tx, id: str,
+) -> Option<realm.rows.accounts.players.Player> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let sql = "${realm.rows.accounts.players.TABLE.select()} WHERE id=$1::text"
+    match (tx.ask(sql, [.Some(id.clone())])?).get(0) {
+        .Some(x) => .Some(realm.rows.accounts.players.Player.read(x)?)
+        .None => .None
+    }
+}
+
+fn append(mut value: realm.json.Json, name: str, move field: realm.json.Json) {
+    if value is .Object(_) {
+        let .Object(fields) = std.mem.replace(mut value, .Null) else { assert false }
+        fields.push((name.clone(), move field))
+        value = .Object(move fields)
+    }
+}
+
+fn Hero.error(me: Hero, status: u16, code: str, message: str) -> realm.works.Done { realm.parts.refused(realm.api.refusal(status, code, message), me.request) }
+
+fn Hero.missing(me: Hero) -> realm.works.Done { me.error(404, "NOT_FOUND", "Player not found") }
+
+fn Hero.players(me: Hero) -> Vec<str> { [me.player.clone()] }
+
+fn Hero.mode(me: Hero) -> realm.works.Mode {
+    match me.action {
+        .Read | .Attributes | .Buffs | .Skills => .One
+        .Hp | .Resources | .Estimate(_, _) => .Snapshot
+        .Profile | .Points => .View
+        _ => .Write
+    }
+}
+
+fn Hero.seed(me: Hero) -> u32 { me.seed }
+
+fn Hero.run(me: Hero, mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    match me.action {
+        .Read | .Grant(_) | .Spend(_) => me.turns(mut tx)?
+        .Hp | .Resources | .Estimate(_, _) | .Rest(_, _) | .Recover => me.pools(mut tx)?
+        .Points | .Buy(_) | .Respec => me.points(mut tx)?
+        .Level(_) | .Xp(_) | .SetSkills(_, _, _) | .SetAttributes(_, _) => me.admin(mut tx)?
+        _ => me.profile(mut tx)?
+    }
+}
+
+fn Hero.turns(me: Hero, mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let (amount, refund): (u32, bool) = match me.action {
+        .Read => {
+            let .Some(bank) = realm.online.turns.state(mut tx, me.player)? else {
+                return {
+                    let status: u16 = 404
+                    let code = "NOT_FOUND"
+                    let message = "Turn bank not found"
+                    realm.parts.refused(realm.api.refusal(status, code, message), me.request)
+                }
+            }
+            return realm.parts.json(
+                200,
+                .Object([
+                    ("currentTurns", .Number(bank.turns.to_f64())),
+                    ("timeToCapMs", match bank.wait {
+                        .Some(x) => .Number(x.to_f64())
+                        .None => .Null
+                    }),
+                    ("lastRegenAt", .Text(realm.online.turns.iso(bank.last))),
+                ]),
+            )
+        }
+        .Spend(amount) => (amount, false)
+        .Grant(amount) => (amount, true)
+        _ => fail .BadRow
+    }
+    let step: realm.bank.Step = match realm.online.turns.checked_change(mut tx, me.player, amount, refund)? {
+        .Ok(step) => step
+        .Err(r) => return realm.parts.refused(r, me.request)
+    }
+    let now = tx.now
+    let body: realm.json.Json = if refund {
+        let _ = realm.shared.progress.log(
+            mut tx, me.player, "admin_action", 0,
+            .Object([("action", .Text("grant_turns")), ("amount", .Number(amount.to_f64()))]),
+        )?
+        .Object([
+            ("success", .Flag(true)), ("previousTurns", .Number(step.previous.to_f64())),
+            ("refunded", .Number(amount.to_f64())), ("currentTurns", .Number(step.balance.to_f64())),
+            ("lastRegenAt", .Text(realm.online.turns.iso(now))),
+            ("timeToCapMs", match step.wait {
+                .Some(it) => .Number(it.to_f64())
+                .None => .Null
+            }),
+        ])
+    } else {
+        .Object([
+            ("previousTurns", .Number(step.previous.to_f64())), ("spent", .Number(amount.to_f64())),
+            ("currentTurns", .Number(step.balance.to_f64())), ("lastRegenAt", .Text(realm.online.turns.iso(now))),
+            ("timeToCapMs", match step.wait {
+                .Some(item) => .Number(item.to_f64())
+                .None => .Null
+            }),
+        ])
+    }
+    realm.parts.json(200, body)
+}

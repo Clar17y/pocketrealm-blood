@@ -1,0 +1,129 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.hall.tests
+
+fn claims(player: str, role: str) -> realm.jwt.Claims {
+    realm.jwt.Claims {
+        account: "acc", player: player.clone(), username: "Tester", season: .None, role: role.clone(),
+        name: .None,
+    }
+}
+
+test "all twenty eight routes dispatch" {
+    provide { realm.parts.discord.links.Links.Live } {
+        let user = claims("p1", "player")
+        let admin = claims("p1", "admin")
+        let gid = "11111111-1111-4111-8111-111111111111"
+        let tid = "22222222-2222-4222-8222-222222222222"
+        let cases: Vec<(realm.api.routes.Method, str, realm.api.Call, realm.jwt.Claims)> = [
+            (.Post, "/api/v1/admin/guild/treasury", realm.api.Call {
+                sender: .Admin, address: .Object([]), query: .Object([]), body: .Object([("amount", .Number(500.0))]),
+            }, admin.clone()),
+            (.Get, "/api/v1/guild", realm.api.Call { sender: .Player, address: .Object([]), query: .Object([]), body: .Object([]) }, user.clone()),
+            (.Post, "/api/v1/guild", realm.api.Call {
+                sender: .Player, address: .Object([]), query: .Object([]),
+                body: .Object([("name", .Text("Guild One")), ("tag", .Text("G1"))]),
+            }, user.clone()),
+            (.Get, "/api/v1/guild/search", realm.api.Call { sender: .Player, address: .Object([]), query: .Object([]), body: .Object([]) }, user.clone()),
+            (.Get, "/api/v1/guild/g1", realm.api.Call {
+                sender: .Player, address: .Object([("id", .Text(gid.clone()))]), query: .Object([]), body: .Object([]),
+            }, user.clone()),
+            (.Patch, "/api/v1/guild/g1", realm.api.Call {
+                sender: .Player, address: .Object([("id", .Text(gid.clone()))]), query: .Object([]),
+                body: .Object([("taxRate", .Number(10.0))]),
+            }, user.clone()),
+            (.Delete, "/api/v1/guild/g1", realm.api.Call {
+                sender: .Player, address: .Object([("id", .Text(gid.clone()))]), query: .Object([]), body: .Object([]),
+            }, user.clone()),
+            (.Post, "/api/v1/guild/g1/join", realm.api.Call {
+                sender: .Player, address: .Object([("id", .Text(gid.clone()))]), query: .Object([]), body: .Object([]),
+            }, user.clone()),
+            (.Post, "/api/v1/guild/g1/leave", realm.api.Call {
+                sender: .Player, address: .Object([("id", .Text(gid.clone()))]), query: .Object([]), body: .Object([]),
+            }, user.clone()),
+            (.Post, "/api/v1/guild/g1/request", realm.api.Call {
+                sender: .Player, address: .Object([("id", .Text(gid.clone()))]), query: .Object([]), body: .Object([]),
+            }, user.clone()),
+            (.Get, "/api/v1/guild/g1/requests", realm.api.Call {
+                sender: .Player, address: .Object([("id", .Text(gid.clone()))]), query: .Object([]), body: .Object([]),
+            }, user.clone()),
+            (.Post, "/api/v1/guild/g1/requests/r1/accept", realm.api.Call {
+                sender: .Player, address: .Object([("id", .Text(gid.clone())), ("requestId", .Text(tid.clone()))]),
+                query: .Object([]), body: .Object([]),
+            }, user.clone()),
+            (.Post, "/api/v1/guild/g1/requests/r1/reject", realm.api.Call {
+                sender: .Player, address: .Object([("id", .Text(gid.clone())), ("requestId", .Text(tid.clone()))]),
+                query: .Object([]), body: .Object([]),
+            }, user.clone()),
+            (.Post, "/api/v1/guild/g1/kick", realm.api.Call {
+                sender: .Player, address: .Object([("id", .Text(gid.clone()))]), query: .Object([]),
+                body: .Object([("targetId", .Text(tid.clone()))]),
+            }, user.clone()),
+            (.Post, "/api/v1/guild/g1/promote", realm.api.Call {
+                sender: .Player, address: .Object([("id", .Text(gid.clone()))]), query: .Object([]),
+                body: .Object([("targetId", .Text(tid.clone()))]),
+            }, user.clone()),
+            (.Post, "/api/v1/guild/g1/demote", realm.api.Call {
+                sender: .Player, address: .Object([("id", .Text(gid.clone()))]), query: .Object([]),
+                body: .Object([("targetId", .Text(tid.clone()))]),
+            }, user.clone()),
+            (.Post, "/api/v1/guild/g1/transfer", realm.api.Call {
+                sender: .Player, address: .Object([("id", .Text(gid.clone()))]), query: .Object([]),
+                body: .Object([("targetId", .Text(tid.clone()))]),
+            }, user.clone()),
+            (.Get, "/api/v1/guild/g1/log", realm.api.Call {
+                sender: .Player, address: .Object([("id", .Text(gid.clone()))]), query: .Object([]), body: .Object([]),
+            }, user.clone()),
+            (.Get, "/api/v1/guild/g1/upgrades", realm.api.Call {
+                sender: .Player, address: .Object([("id", .Text(gid.clone()))]), query: .Object([]), body: .Object([]),
+            }, user.clone()),
+            (.Post, "/api/v1/guild/g1/upgrades/activate", realm.api.Call {
+                sender: .Player, address: .Object([("id", .Text(gid.clone()))]), query: .Object([]),
+                body: .Object([("upgradeKey", .Text("xp_boost")), ("tier", .Number(1.0))]),
+            }, user.clone()),
+            (.Get, "/api/v1/guild/g1/contracts", realm.api.Call {
+                sender: .Player, address: .Object([("id", .Text(gid.clone()))]), query: .Object([]), body: .Object([]),
+            }, user.clone()),
+            (.Get, "/api/v1/guild/g1/projects", realm.api.Call {
+                sender: .Player, address: .Object([("id", .Text(gid.clone()))]), query: .Object([]), body: .Object([]),
+            }, user.clone()),
+            (.Post, "/api/v1/guild/g1/projects/start", realm.api.Call {
+                sender: .Player, address: .Object([("id", .Text(gid.clone()))]), query: .Object([]),
+                body: .Object([("projectKey", .Text("war_room"))]),
+            }, user.clone()),
+            (.Post, "/api/v1/guild/g1/projects/p1/contribute/turns", realm.api.Call {
+                sender: .Player, address: .Object([("id", .Text(gid.clone())), ("projectId", .Text(tid.clone()))]),
+                query: .Object([]), body: .Object([("amount", .Number(50.0))]),
+            }, user.clone()),
+            (.Post, "/api/v1/guild/g1/projects/p1/contribute/materials", realm.api.Call {
+                sender: .Player, address: .Object([("id", .Text(gid.clone())), ("projectId", .Text(tid.clone()))]),
+                query: .Object([]), body: .Object([("templateId", .Text(tid.clone())), ("quantity", .Number(5.0))]),
+            }, user.clone()),
+            (.Get, "/api/v1/guild/g1/specialization", realm.api.Call {
+                sender: .Player, address: .Object([("id", .Text(gid.clone()))]), query: .Object([]), body: .Object([]),
+            }, user.clone()),
+            (.Post, "/api/v1/guild/g1/specialization/select", realm.api.Call {
+                sender: .Player, address: .Object([("id", .Text(gid.clone()))]), query: .Object([]),
+                body: .Object([("path", .Text("warfare"))]),
+            }, user.clone()),
+            (.Post, "/api/v1/guild/g1/specialization/respec", realm.api.Call {
+                sender: .Player, address: .Object([("id", .Text(gid.clone()))]), query: .Object([]),
+                body: .Object([("path", .Text("industry"))]),
+            }, user.clone()),
+        ]
+        assert cases.len() == 28
+        let count: u64 = 0
+        for r in realm.api.routes.ROUTES { if realm.parts.hall.handles(r) { count += 1 } }
+        assert count == cases.len()
+        for (m, path, call, who) in cases {
+            let (found, _) = realm.carry.sure(realm.api.routes.find(m, path))
+            assert realm.parts.hall.handles(found)
+            let input = realm.carry.sure((try realm.api.routes.check(found, call)).ok())
+            let act = realm.carry.sure(realm.carry.sure((try realm.parts.hall.route(found, input, .Some(who.clone()), "req-1", 7)).ok()))
+            assert act.mode() == (if m == .Get { .View } else { .Write })
+        }
+        let (other, _) = realm.carry.sure(realm.api.routes.find(.Get, "/api/v1/turns"))
+        let none = realm.carry.sure((try realm.parts.hall.route(other, .Empty, .Some(user.clone()), "req-1", 7)).ok())
+        assert none.is_none()
+        assert !realm.parts.hall.handles(other)
+    }
+}

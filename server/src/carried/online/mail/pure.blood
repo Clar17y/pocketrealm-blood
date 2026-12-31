@@ -1,0 +1,51 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.online.mail.pure
+
+const APP: str = "http://localhost:3002"
+const FROM: str = "noreply@pocketrealm.gg"
+
+fn delay(status: u16, tries: u8) -> u64 {
+    // With 409 the service says that it still works on an earlier attempt with the same key.
+    if status != 409 && status != 429 && (status < 500 || status >= 600) { return 0 }
+    if tries == 0 { 2 } else if tries == 1 { 10 } else { 0 }
+}
+
+@derive(Copy)
+enum Kind { Verify, Reset }
+
+fn Kind.link(me: Kind, app: str, token: str) -> str {
+    let page: str = match me {
+        .Verify => "verify-email"
+        .Reset => "reset-password"
+    }
+    "$app/$page?token=$token"
+}
+
+/// The key is random and stays the same in every attempt, so that the service sends the letter once.
+struct Letter { key: [u8; 16], kind: Kind, email: str, token: str, name: str }
+
+fn Letter.new(key: [u8; 16], kind: Kind, email: str, move token: str, name: str) -> Letter { Letter { key, kind, email: email.clone(), token: move token, name: name.clone() } }
+
+fn Letter.body(me: Letter, r#from: str, app: str) -> Vec<u8> {
+    let url = me.kind.link(app, me.token)
+    let name = me.name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+    let (subject, html): (str, str) = match me.kind {
+        .Verify => ("Verify your email — Pocketrealm", verify(name, url))
+        .Reset => ("Reset your password — Pocketrealm", reset(name, url))
+    }
+    let bytes: Vec<u8> = []
+    let body: realm.json.Json = .Object([
+        ("from", .Text(r#from.clone())), ("to", .Text(me.email.clone())), ("subject", .Text(subject.clone())),
+        ("html", .Text(move html)),
+    ])
+    realm.json.push_value(mut bytes, body)
+    bytes
+}
+
+fn verify(name: str, url: str) -> str {
+    "\n      <div style=\"font-family: 'Georgia', serif; max-width: 560px; margin: 0 auto; background: #1a1a2e; color: #e0d4b8; padding: 32px; border-radius: 8px;\">\n        <h1 style=\"color: #d4a947; font-size: 24px; margin-bottom: 16px;\">Welcome, $name!</h1>\n        <p style=\"line-height: 1.6;\">Verify your email to unlock <strong>account recovery</strong> and claim <strong style=\"color: #d4a947;\">3 days of Champion</strong>.</p>\n        <div style=\"text-align: center; margin: 24px 0;\">\n          <a href=\"$url\" style=\"display: inline-block; background: #d4a947; color: #1a1a2e; padding: 12px 32px; border-radius: 6px; text-decoration: none; font-weight: bold; font-size: 16px;\">Verify Email</a>\n        </div>\n        <p style=\"font-size: 13px; color: #8a8a8a;\">This link expires in 24 hours. If you didn't create a Pocketrealm account, ignore this email.</p>\n      </div>\n    "
+}
+
+fn reset(name: str, url: str) -> str {
+    "\n      <div style=\"font-family: 'Georgia', serif; max-width: 560px; margin: 0 auto; background: #1a1a2e; color: #e0d4b8; padding: 32px; border-radius: 8px;\">\n        <h1 style=\"color: #d4a947; font-size: 24px; margin-bottom: 16px;\">Password Reset</h1>\n        <p style=\"line-height: 1.6;\">Hi $name, we received a request to reset your password.</p>\n        <div style=\"text-align: center; margin: 24px 0;\">\n          <a href=\"$url\" style=\"display: inline-block; background: #d4a947; color: #1a1a2e; padding: 12px 32px; border-radius: 6px; text-decoration: none; font-weight: bold; font-size: 16px;\">Reset Password</a>\n        </div>\n        <p style=\"font-size: 13px; color: #8a8a8a;\">This link expires in 1 hour. If you didn't request this, ignore this email — your password won't change.</p>\n      </div>\n    "
+}

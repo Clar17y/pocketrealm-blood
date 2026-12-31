@@ -1,0 +1,206 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.battle.start
+
+const COST: u32 = 50
+
+fn realm.parts.battle.Battle.start(
+    me: realm.parts.battle.Battle, mut tx: realm.works.Tx, zone_id: str, explicit: Option<str>,
+    skill: Option<str>, mut dues: realm.shared.settle.Dues,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let player = me.player
+    let .Some(hp) = realm.shared.pools.hp(mut tx, player)? else { return me.error(404, "NOT_FOUND", "Player not found") }
+    if hp.recovering { return me.error(400, "IS_RECOVERING", "Cannot perform action while recovering") }
+    if realm.shared.bag.assert_not_over_encumbered(mut tx, player)? is .Err(error) {
+        return realm.parts.refused(error, me.request)
+    }
+    if hp.current == 0 {
+        return me.error(400, "NO_HP", "Cannot fight with 0 HP. Rest to recover health.")
+    }
+    let here = tx.ask(
+        "SELECT id FROM players WHERE id=$1::text AND current_zone_id=$2::text",
+        [.Some(player.clone()), .Some(zone_id.clone())],
+    )?
+    if here.is_empty() {
+        return me.error(403, "WRONG_ZONE", "You must be in this zone to perform this action")
+    }
+    let .Some(zone) = realm.shared.ground.zone(mut tx, .Id(zone_id.clone()))? else { return me.error(404, "NOT_FOUND", "Zone not found") }
+    let progress = realm.shared.ground.exploration(mut tx, player, zone_id)?
+    let mob: realm.rows.world.mob_templates.MobTemplate = if explicit is .Some(id) {
+        let .Some(m) = match realm.parts.battle.wild.find(mut tx, id)? {
+            .Some(m) => if m.zone_id == zone_id { Option<realm.rows.world.mob_templates.MobTemplate>.Some(move m) } else { Option<realm.rows.world.mob_templates.MobTemplate>.None }
+            .None => Option<realm.rows.world.mob_templates.MobTemplate>.None
+        } else { return me.error(400, "INVALID_MOB", "Invalid mobTemplateId for this zone") }
+        m
+    } else {
+        let .Some(m) = realm.parts.battle.wild.choose(mut tx, zone, progress.percent)? else { return me.error(400, "NO_MOBS", "No mobs available for this zone") }
+        m
+    }
+    let _ = tx.rng.unit()
+    let prefix = realm.prefixes.roll(realm.wilds.draw(tx.rng.x))
+    let key: Option<str> = match realm.carry.at(realm.shared.foes.PREFIXES, prefix.to_u64()) {
+        .Some(s) => if !s.is_empty() { .Some(s.to_owned()) } else { .None }
+        .None => .None
+    }
+    let name = realm.shared.foes.display(mob.name, key)
+    let prep = realm.shared.fighters.prepare(mut tx, player, skill, hp)?
+    let families = tx.ask(
+        "SELECT mob_family_id FROM mob_family_members WHERE mob_template_id=$1::text LIMIT 1",
+        [.Some(mob.id.clone())],
+    )?
+    let family: Option<str> = match families.get(0) {
+        .Some(r) => realm.rows.common.text(r, 0)?
+        .None => .None
+    }
+    let (events, active) = realm.parts.battle.wild.modifiers(mut tx, zone_id, family)?
+    let opponent = realm.parts.battle.load.mob(mob, zone.name, events.multipliers.mob_hp, events.multipliers.mob_damage)?
+    let stats = realm.frontier.stats(opponent, prefix, 0)
+    let buffs = realm.shared.growth.combat_buffs(mut tx, player)?
+    active.append_move(realm.shared.growth.badges(buffs)?)
+    let previous = realm.parts.battle.wild.encounter(mut tx, player, mob)?
+    // The kernel takes no wounded enemy with more than TOUGHEST. The row keeps its number for the guarded delete.
+    let (remaining, limit): (u32, u32) = match previous {
+        .Some((m, hp)) => {
+            (std.num.min(hp, realm.frontier.TOUGHEST), std.num.min(std.num.max(m.max_hp, 0).to_u32(), realm.frontier.TOUGHEST))
+        }
+        .None => (0, 0)
+    }
+    let result = realm.parts.battle.load.play(mut tx, me.username, hp, prep, opponent, name, prefix, remaining, limit, buffs)?
+    let battle = move result.battle
+    let fight = battle.fight
+    // A returning enemy heals up to its old cap and shows it in this log,
+    // even if its new prefix changes the cap used to persist a subsequent injury.
+    let maximum = battle.enemy_cap
+    let outcome = realm.parts.battle.outcome(fight.outcome)
+    let win = fight.outcome == 1
+    let turns: realm.json.Json = match realm.online.turns.checked_change(mut tx, player, COST, false)? {
+        .Err(r) => return realm.parts.battle.saved(realm.parts.refused(r, me.request))
+        .Ok(step) => .Object([
+            ("previousTurns", .Number(step.previous.to_f64())), ("spent", .Number(COST.to_f64())),
+            ("currentTurns", .Number(step.balance.to_f64())),
+            ("lastRegenAt", .Text(realm.online.turns.iso(tx.now))),
+            ("timeToCapMs", match step.wait {
+                .Some(x) => .Number(x.to_f64())
+                .None => .Null
+            }),
+        ])
+    }
+    let potions = realm.shared.bag.deduct_potions(mut tx, player, result.ids)?
+    let wear: Vec<realm.shared.gear.Loss> = if buffs.durability.bonus > 0.0 { [] } else {
+        realm.shared.gear.degrade(
+            mut tx, player, fight.player_hits, fight.mob_hits, if prefix == 0 { 1.0 } else { 1.5 },
+        )?
+    }
+    let live: Vec<realm.works.Live> = []
+    let loot: Vec<realm.json.Json> = []
+    let pending: Option<str> = .None
+    let grants: Vec<realm.shared.growth.Grant> = []
+    let progress_updates: Vec<realm.json.Json> = []
+    let flee: realm.json.Json = .Null
+    let town: Option<realm.json.Json> = .None
+    let amount: u32 = if win { stats.xp } else { 0 }
+    if win || fight.outcome == 2 {
+        realm.shared.pools.set_all(mut tx, player, fight.hp.to_f64(), fight.stamina.to_f64(), fight.mana.to_f64())?
+    }
+    if win {
+        let rewards = realm.shared.fighters.victory(
+            mut tx, player,
+            realm.shared.fighters.Victory {
+                mob_id: mob.id.clone(), level: mob.level, drop_multiplier: std.f64.from_bits(stats.drop_rate.to_bits()),
+                xp_reward: realm.carry.u32_to_i32(amount) ?? fail .BadRow,
+                prefix: match key {
+                    .Some(it) => .Some(it.clone())
+                    .None => .None
+                },
+                attack_skill: prep.attack_skill.clone(),
+                damage: .Some(realm.parts.battle.settle.by_skill(battle.damage)),
+                cost: .Some(realm.parts.battle.settle.by_skill(battle.cost)),
+                guild_xp_boost: .Some(prep.guild.xp_boost), include_bestiary: false,
+            },
+            mut live,
+        )?
+        loot = move rewards.loot
+        pending = move rewards.pending_session
+        grants = move rewards.xp
+        progress_updates = move rewards.quest_progress
+        dues = move rewards.dues
+        if previous is .Some((old, _)) { realm.rows.common.delete(old, mut tx)? }
+    } else if fight.outcome == 2 {
+        let next: (realm.json.Json, Option<realm.json.Json>) = me.defeat(mut tx, prep.progression.attributes.evasion, opponent.level, hp.max, mut live)?
+        flee = next.0
+        town = next.1
+        if fight.enemy > 0 { realm.parts.battle.wild.save(mut tx, player, mob, fight.enemy, stats.hp)? }
+    }
+    realm.shared.growth.consume_combat(mut tx, player, mut buffs, false)?
+    realm.shared.bag.names(mut tx, mut loot)?
+    if win { realm.shared.news.rare_loot(mut tx, me.player, me.username, zone_id, loot, mut live)? }
+    me.sight(mut tx, mob.id, key, win)?
+    let keys: Vec<str> = ["totalTurnsSpent"]
+    if win {
+        keys = ["totalKills", "totalUniqueMonsterKills", "totalTurnsSpent", "totalBestiaryCompleted"]
+        if (std.slice.any(grants, { g => g.new_level.to_i64() > g.character_level_before.to_i64() })) {
+            keys.push("highestSkillLevel")
+        }
+        if (std.slice.any(grants, { g => g.character_leveled_up })) { keys.push("highestCharacterLevel") }
+    }
+    let families: Vec<str> = []
+    if move family is .Some(item) { if win { families.push(move item) } else {} }
+    realm.shared.progress.achieve(
+        mut tx, player, [("totalTurnsSpent", COST)], .Some(keys.clone()), families, mut live,
+    )?
+    let out: Vec<realm.json.Json> = [realm.shared.gear.loss(x2) for x2 in wear]
+    let list: Vec<realm.json.Json> = [realm.shared.growth.grant_json(x3) for x3 in grants]
+    let rewards: realm.json.Json = .Object([
+        ("xp", .Number(amount.to_f64())), ("loot", .List(move loot)), ("siteCompletion", .Null),
+        ("durabilityLost", .List(move out)), ("skillXpGrants", .List(move list)),
+    ])
+    let combat: realm.json.Json = .Object([
+        ("zoneId", .Text(zone_id.clone())), ("mobTemplateId", .Text(move mob.id)),
+        ("mobPrefix", match key {
+            .Some(x4) => .Text(x4.clone())
+            .None => .Null
+        }),
+        ("mobName", .Text(move mob.name)), ("mobDisplayName", .Text(move name)), ("encounterSiteId", .Null),
+        ("encounterSiteCleared", .Flag(false)), ("attackSkill", .Text(move prep.attack_skill)),
+        ("outcome", .Text(outcome.clone())), ("playerMaxHp", .Number(hp.max.to_f64())),
+        ("mobMaxHp", .Number(maximum.to_f64())), ("log", .List(move result.log)),
+        ("potionsConsumed", .List(move result.used)),
+    ])
+    let history = combat.clone()
+    let recorded = rewards.clone()
+    // Without a prefix the original keeps the signed template value alongside the award.
+    let base_xp: f64 = if win && prefix == 0 { mob.xp_reward.to_f64() } else { amount.to_f64() }
+    realm.shared.foes.put(mut recorded, "baseXp", .Number(base_xp))
+    realm.shared.foes.put(mut history, "zoneName", .Text(move zone.name))
+    realm.shared.foes.put(mut history, "source", .Text("zone_combat"))
+    realm.shared.foes.put(mut history, "rewards", move recorded)
+    realm.shared.foes.put(mut history, "eventModifiers", .List(move events.badges))
+    let log = realm.parts.battle.settle.log(mut tx, player, COST, move history)?
+    realm.shared.foes.put(mut combat, "playerStartStamina", .Number(prep.resources.stamina.current.to_f64()))
+    realm.shared.foes.put(mut combat, "playerStartMana", .Number(prep.resources.mana.current.to_f64()))
+    realm.shared.foes.put(mut combat, "playerHpRemaining", .Number(fight.hp.to_f64()))
+    realm.shared.foes.put(mut combat, "fleeResult", move flee)
+    if town is .Some(respawn) { realm.shared.foes.put(mut combat, "respawnedTo", respawn.clone()) }
+    let reply: realm.json.Json = .Object([
+        ("logId", .Text(move log.id)), ("turns", turns), ("combat", combat), ("rewards", rewards),
+        ("pendingLootSessionId", match move pending {
+            .Some(x5) => .Text(move x5)
+            .None => .Null
+        }),
+        ("explorationProgress", .Object([
+            ("turnsExplored", .Number(progress.turns_explored.to_f64())), ("percent", .Number(progress.percent)),
+            ("turnsToExplore", match progress.turns_to_explore {
+                .Some(x6) => .Number(x6.to_f64())
+                .None => .Null
+            }),
+        ])),
+        ("stateUpdates", me.updates(mut tx, wear, move potions)?),
+    ])
+    if !active.is_empty() { realm.shared.foes.put(mut reply, "activeEvents", .List(move active)) }
+    if !progress_updates.is_empty() {
+        realm.shared.foes.put(mut reply, "questProgress", .List(move progress_updates))
+    }
+    let done = realm.parts.json(200, reply)
+    done.live = move live
+    done
+}

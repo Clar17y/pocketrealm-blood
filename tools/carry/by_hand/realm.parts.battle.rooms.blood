@@ -1,0 +1,30 @@
+namespace realm.parts.battle.rooms
+
+// In place of Rattle's PENDING, Order.Drop.
+
+/// How many orders of a player for one site are waiting or running.
+///
+/// The request names the site, never the room. Remember overlap at admission, before the board serializes a second auto
+/// order behind a room settlement. Keep the claim across transaction retries, also of a job that is refused.
+shareable service Pending {
+    /// Whether another order was there before.
+    fn add(key: str) -> bool;
+    fn end(key: str);
+}
+
+layer Pending.Live: Pending {
+    let orders: std.sync.Shared<std.sync.Mutex<realm.carry.Tally>> = std.sync.Shared.new_mutex(realm.carry.Tally.new())
+
+    fn add(key: str) -> bool { orders.with_mutex({ mut t => t.add(key) > 0 }) }
+    fn end(key: str) { orders.with_mutex({ mut t => t.end(key) }) }
+}
+
+struct Order { key: str, overlap: bool }
+
+fn Order.admit(player: str, site: str) -> Order needs { Pending } {
+    let key = "$player/$site"
+    let overlap = Pending.add(key)
+    Order { key: move key, overlap }
+}
+
+fn Order.over(me: Order) needs { Pending } { Pending.end(me.key) }

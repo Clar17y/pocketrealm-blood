@@ -1,0 +1,185 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.connections.tests
+
+fn seat(since: u64, turn: u64) -> realm.connections.Seat { realm.connections.Seat { since, turn, held: 0 } }
+
+// Every list of up to four seats whose clients came at 0, 1 or 2 and whose
+// requests are missing or have one of three places in the order.
+fn lists() -> Vec<Vec<realm.connections.Seat>> {
+    let r#all: Vec<Vec<realm.connections.Seat>> = [[]]
+    let r#from: u64 = 0
+    for x in 0i32..4 {
+        let to = r#all.len()
+        for i in r#from..to {
+            for kind in 0u64..12 {
+                let longer = r#all[i].clone()
+                longer.push(seat(kind % 3, kind / 3))
+                r#all.push(move longer)
+            }
+        }
+        r#from = to
+    }
+    r#all
+}
+
+test "exactly three seconds are too long" {
+    for since in [0u64, 1, 1_000, std.u64.MAX - realm.connections.PATIENCE] {
+        assert !realm.connections.over(seat(since, 0), since)
+        assert !realm.connections.over(seat(since, 0), since + realm.connections.PATIENCE - 1)
+        assert realm.connections.over(seat(since, 0), since + realm.connections.PATIENCE)
+        assert !realm.connections.over(seat(since, 1), since + realm.connections.PATIENCE)
+    }
+    // A clock that steps back only gives more time.
+    assert !realm.connections.over(seat(5_000, 0), 1_000)
+    assert !realm.connections.over(seat(std.u64.MAX, 0), std.u64.MAX)
+}
+
+test "a complete request waits for the game without a limit" {
+    for turn in [1u64, 2, std.u64.MAX] { assert !realm.connections.over(seat(0, turn), std.u64.MAX) }
+}
+
+test "choices match a plain search in every small list" {
+    let r#all = lists()
+    assert r#all.len() == 1 + 12 + 144 + 1_728 + 20_736
+    for seats in r#all {
+        let oldest: Option<u64> = .None
+        let first: Option<u64> = .None
+        for i in 0..seats.len() {
+            let s = seats[i]
+            if (s.turn == 0 && (match oldest {
+                .Some(o) => s.since < seats[o].since
+                .None => true
+            })) { oldest = .Some(i) }
+            if (s.turn != 0 && (match first {
+                .Some(f) => s.turn < seats[f].turn
+                .None => true
+            })) { first = .Some(i) }
+        }
+        // Of equals the first one is taken, which the contract leaves open.
+        assert realm.connections.longest(seats) == oldest
+        assert realm.connections.next(seats) == first
+    }
+}
+
+test "sleep ends with the first thing to do" {
+    for seats in lists() {
+        for now in [0u64, 1, 2_999, 3_000, 3_001, 3_002] {
+            for until in [0u64, 1, 3_001, 10_000] {
+                let most = until.saturating_sub(now)
+                for s in seats {
+                    let left: u64 = if s.turn == 0 {
+                        std.num.min((s.since + 3_000).saturating_sub(now), 3_000)
+                    } else { 0 }
+                    most = std.num.min(most, left)
+                }
+                assert realm.connections.pause(seats, now, until).to_u64() == most
+            }
+        }
+    }
+}
+
+test "sleep stays within what linux takes" {
+    assert realm.connections.pause([], 0, std.u64.MAX) == 2_147_483_647
+    assert realm.connections.pause([], 7, 7) == 0
+    assert realm.connections.pause([], 8, 7) == 0
+    assert realm.connections.pause([], 0, 2_147_483_648) == 2_147_483_647
+    assert realm.connections.pause([], 0, 2_147_483_646) == 2_147_483_646
+    assert realm.connections.pause([seat(std.u64.MAX, 0)], 0, std.u64.MAX) == 3_000
+    assert realm.connections.pause([seat(0, std.u64.MAX)], 0, std.u64.MAX) == 0
+}
+
+test "the list is full above its limits" {
+    let seats: Vec<realm.connections.Seat> = Vec.filled(realm.connections.PLACES, seat(0, 0))
+    assert !realm.connections.crowded(seats)
+    seats[5].held = realm.connections.HELD
+    assert !realm.connections.crowded(seats)
+    seats[127].held = 1
+    assert realm.connections.crowded(seats)
+    seats[5].held = realm.connections.HELD - 1
+    assert !realm.connections.crowded(seats)
+    seats.push(seat(0, 9))
+    assert realm.connections.crowded(seats)
+    // The sum stops at the largest number and never starts again at zero.
+    assert realm.connections.crowded([
+        realm.connections.Seat { since: 0, turn: 0, held: std.u64.MAX },
+        realm.connections.Seat { since: 0, turn: 0, held: 1 },
+    ])
+    assert !realm.connections.crowded([])
+}
+
+test "only complete requests keep others outside" {
+    let seats: Vec<realm.connections.Seat> = Vec.filled(realm.connections.PLACES, seat(0, 0))
+    assert !realm.connections.shut([]) && !realm.connections.shut(seats)
+    for i in 0..realm.connections.QUEUE {
+        assert !realm.connections.shut(seats)
+        seats[2 * i].turn = i + 1
+    }
+    assert realm.connections.shut(seats)
+    seats.push(seat(0, std.u64.MAX))
+    assert realm.connections.shut(seats)
+    seats[0].turn = 0
+    seats[2].turn = 0
+    assert !realm.connections.shut(seats)
+}
+
+test "linux gets eight bytes for every socket" {
+    let reads = realm.connections.Watched { socket: 258, writes: false }
+    let writes = realm.connections.Watched { socket: 3, writes: true }
+    assert realm.connections.poll_set(reads, []) == ([2, 1, 0, 0, 1, 0, 0, 0], 1)
+    assert realm.connections.poll_set(reads, [writes]) == ([2, 1, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0], 2)
+    // The list has room for the door, all places and more.
+    for (more, count) in [(realm.connections.PLACES, realm.connections.PLACES + 1), (255, 256), (256, 256), (400, 256)] {
+        let (set, length) = realm.connections.poll_set(reads, Vec.filled<realm.connections.Watched>(more, writes))
+        assert (set.len(), length.to_u64()) == (count * 8, count)
+        assert realm.carry.same(set[count * 8 - 8..], [3, 0, 0, 0, 4, 0, 0, 0])
+    }
+}
+
+test "reads never pass the end" {
+    for (have, end, want) in [
+        (0u64, 0u64, 0u64), (0, 1, 1), (0, 1_024, 1_024), (0, 1_025, 1_024), (16_383, 16_384, 1),
+        (16_384, 16_384, 0), (5, 4, 0), (std.u64.MAX, std.u64.MAX, 0),
+        (0, std.u64.MAX, realm.connections.CHUNK),
+    ] { assert realm.connections.missing(have, end) == want }
+}
+
+test "a head ends at its first blank line in any pieces" {
+    let text = b"\x0d\x0a\x0d\x0d\x0aG / H\x0d\x0aA: b\x0d\x0a\x0d\x0a\x0d\x0a\x0d\x0arest\x0d\x0a\x0d\x0a"
+    let end = realm.carry.sure((try realm.connections.head_end(text, 0)).ok())
+    assert end == 20
+    assert realm.carry.same(text[end - 4..end], b"\x0d\x0a\x0d\x0a")
+    // The search goes on where it stopped, for every way to cut the text in three.
+    for a in 0..=text.len() {
+        for b in a..=text.len() {
+            let r#from: u64 = 0
+            let found: Option<u64> = .None
+            for piece in [realm.carry.list(text[..a]), realm.carry.list(text[..b]), realm.carry.list(text[..])] {
+                match try realm.connections.head_end(piece, r#from) {
+                    .Ok(e) => {
+                        found = .Some(e)
+                        break
+                    }
+                    .Err(n) => {
+                        assert n.place >= r#from && n.place <= piece.len()
+                        r#from = n.place
+                    }
+                }
+            }
+            assert found == .Some(end)
+        }
+    }
+}
+
+test "a head without a blank line has no end" {
+    for text in [
+        realm.carry.list<u8>(b""), realm.carry.list<u8>(b"\x0d"), realm.carry.list<u8>(b"\x0d\x0a\x0d"),
+        realm.carry.list<u8>(b"\x0a\x0d\x0a\x0d"), realm.carry.list<u8>(b"\x0d\x0a \x0d\x0a"),
+        realm.carry.list<u8>(b"\x0d\x0d\x0a\x0a"), realm.carry.list<u8>(b"\x0a\x0a\x0a\x0a"),
+    ] {
+        for r#from in 0..=text.len() { assert (try realm.connections.head_end(text, r#from)).is_err() }
+    }
+    assert (try realm.connections.head_end(b"\x0d\x0a\x0d\x0a", 0)) == .Ok(4)
+    // A start behind the end is no error and stays where it is.
+    assert (try realm.connections.head_end(b"\x0d\x0a\x0d\x0a", 9)) == .Err(realm.carry.Place { place: 9 })
+    assert (try realm.connections.head_end(b"", std.u64.MAX)) == .Err(realm.carry.Place { place: std.u64.MAX })
+}

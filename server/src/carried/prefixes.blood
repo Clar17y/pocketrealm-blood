@@ -1,0 +1,170 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.prefixes
+
+struct Stats {
+    hp: u32,
+    accuracy: u32,
+    defence: u32,
+    magic_defence: u32,
+    evasion: u32,
+    low: u32,
+    high: u32,
+    xp: u32,
+    magic: u32,
+    drop_rate: f64,
+}
+
+struct Schedule { first: u32, gap: u32, kind: u32, factor: f64 }
+
+struct Choice { generated: u32, index: u64 }
+
+fn fp(n: u32) -> f64 { n.to_f64() }
+
+fn rate(n: u32) -> f64 { fp(n) / fp(100) }
+
+fn at_key(k: u32, a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, h: u32, i: u32, j: u32) -> u32 {
+    if k == 1 {
+        a
+    } else if k == 2 {
+        b
+    } else if k == 3 {
+        c
+    } else if k == 4 {
+        d
+    } else if k == 5 {
+        e
+    } else if k == 6 {
+        f
+    } else if k == 7 {
+        g
+    } else if k == 8 {
+        h
+    } else if k == 9 {
+        i
+    } else if k == 10 {
+        j
+    } else {
+        100
+    }
+}
+
+fn scaled(raw: u32, factor: f64, floor: u32) -> u32 {
+    let product: f64 = fp(raw) * factor
+    let truncated: u32 = product.to_u32()
+    std.num.max(floor, truncated)
+}
+
+fn compute_stat(k: u32, raw: u32, percent: u32, floor: u32) -> u32 { if k == 0 { raw } else { scaled(raw, rate(percent), floor) } }
+
+fn compute_upper(k: u32, low: u32, high: u32) -> u32 { if k == 0 { high } else { std.num.max(low, high) } }
+
+fn compute_magic(k: u32, raw: u32) -> u32 { if k == 7 { 1 } else if k == 10 { 1 } else { raw } }
+
+fn compute_start(k: u32) -> u32 { if k == 7 { 3 } else if k == 8 { 2 } else if k == 10 { 2 } else { 0 } }
+
+fn compute_interval(k: u32) -> u32 { if k == 7 { 3 } else if k == 8 { 4 } else if k == 10 { 2 } else { 0 } }
+
+fn compute_formula(k: u32) -> u32 { if k == 8 { 1 } else { 2 } }
+
+fn compute_spell_rate(k: u32) -> u32 { if k == 7 { 120 } else if k == 8 { 90 } else if k == 10 { 80 } else { 0 } }
+
+fn compute_due(first: u32, gap: u32, q: u32) -> u32 {
+    if first == 0 {
+        0
+    } else if gap == 0 {
+        0
+    } else if 100 < q {
+        0
+    } else if q < first {
+        0
+    } else if (q - first) % gap == 0 {
+        1
+    } else {
+        0
+    }
+}
+
+fn find_round(q: u32, rounds: [u32]) -> u64 {
+    let seen: u64 = 0
+    for r in rounds {
+        if q == r { return seen + 1 }
+        seen += 1
+    }
+    0
+}
+
+fn roll(draw: f64) -> u32 {
+    let zero: f64 = fp(0)
+    let r0: f64 = draw * fp(156) - fp(100)
+    let r1: f64 = r0 - fp(15)
+    let r2: f64 = r1 - fp(8)
+    let r3: f64 = r2 - fp(8)
+    let r4: f64 = r3 - fp(4)
+    let r5: f64 = r4 - fp(6)
+    let r6: f64 = r5 - fp(5)
+    let r7: f64 = r6 - fp(3)
+    let r8: f64 = r7 - fp(4)
+    let r9: f64 = r8 - fp(1)
+    if r0 < zero {
+        0
+    } else if r1 < zero {
+        1
+    } else if r2 < zero {
+        2
+    } else if r3 < zero {
+        3
+    } else if r4 < zero {
+        4
+    } else if r5 < zero {
+        5
+    } else if r6 < zero {
+        6
+    } else if r7 < zero {
+        7
+    } else if r8 < zero {
+        8
+    } else if r9 < zero {
+        9
+    } else {
+        10
+    }
+}
+
+fn apply(
+    k: u32, hp: u32, accuracy: u32, defence: u32, magic_defence: u32, evasion: u32, low: u32, high: u32,
+    xp: u32, magic: u32,
+) -> Stats {
+    let hp_out = compute_stat(k, hp, at_key(k, 60, 80, 150, 200, 80, 120, 100, 110, 150, 70), 1)
+    let accuracy_out = compute_stat(k, accuracy, at_key(k, 80, 100, 100, 100, 100, 140, 80, 100, 130, 100), 0)
+    let defence_out = compute_stat(k, defence, at_key(k, 70, 50, 130, 120, 80, 90, 80, 100, 130, 50), 0)
+    let magic_defence_out = compute_stat(k, magic_defence, at_key(k, 70, 50, 130, 120, 80, 90, 130, 100, 130, 150), 0)
+    let evasion_out = compute_stat(k, evasion, at_key(k, 100, 50, 100, 50, 200, 100, 100, 100, 130, 300), 0)
+    let dmg_pct = at_key(k, 70, 100, 110, 130, 95, 140, 80, 100, 130, 60)
+    let low_out = compute_stat(k, low, dmg_pct, 1)
+    let raw_high = compute_stat(k, high, dmg_pct, 1)
+    let high_out = compute_upper(k, low_out, raw_high)
+    let xp_out = compute_stat(k, xp, at_key(k, 60, 90, 130, 160, 120, 140, 150, 130, 200, 170), 1)
+    let magic_out = compute_magic(k, magic)
+    let drop_rate = rate(at_key(k, 80, 100, 120, 130, 100, 120, 130, 120, 200, 150))
+
+    Stats {
+        hp: hp_out, accuracy: accuracy_out, defence: defence_out, magic_defence: magic_defence_out,
+        evasion: evasion_out, low: low_out, high: high_out, xp: xp_out, magic: magic_out, drop_rate,
+    }
+}
+
+fn schedule(k: u32) -> Schedule {
+    let first = compute_start(k)
+    let gap = compute_interval(k)
+    let kind = compute_formula(k)
+    let factor = rate(compute_spell_rate(k))
+
+    Schedule { first, gap, kind, factor }
+}
+
+fn choose(first: u32, gap: u32, q: u32, rounds: [u32]) -> Choice {
+    let generated = compute_due(first, gap, q)
+    let index: u64 = if generated == 0 { find_round(q, rounds) } else { 0 }
+
+    Choice { generated, index }
+}

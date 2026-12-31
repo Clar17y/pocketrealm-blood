@@ -1,0 +1,366 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.hall.core
+
+struct SettingsPatch {
+    recruitment_mode: Option<str>,
+    min_level_requirement: Option<i32>,
+    tax_rate: Option<i32>,
+    description: Option<Option<str>>,
+}
+
+fn err(req_id: str, status: u16, code: str, msg: str) -> realm.works.Done { realm.parts.refused(realm.api.refusal(status, code, msg), req_id) }
+
+fn load_guild(
+    mut tx: realm.works.Tx, id: str,
+) -> Option<realm.rows.guilds.guilds.Guild> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let sql = "${realm.rows.guilds.guilds.TABLE.select()} WHERE id = $1::text"
+    match (tx.ask(sql, [.Some(id.clone())])?).get(0) {
+        .Some(x) => .Some(realm.rows.guilds.guilds.Guild.read(x)?)
+        .None => .None
+    }
+}
+
+fn member_count(mut tx: realm.works.Tx, guild_id: str) -> i64
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask("SELECT count(*)::bigint FROM guild_members WHERE guild_id = $1::text", [.Some(guild_id.clone())])?
+    (match (match rows.get(0) {
+        .Some(r) => Option<Option<i64>>.Some(realm.rows.common.big(r, 0)?)
+        .None => Option<Option<i64>>.None
+    }) {
+        .Some(x) => x
+        .None => Option<i64>.None
+    }) ?? 0
+}
+
+fn require_member(
+    mut tx: realm.works.Tx, player: str, guild_id: str, msg: str,
+) -> Result<(), realm.api.Refusal> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let found = realm.shared.tax.guild_id(mut tx, player)?
+    if found != .Some(guild_id.clone()) { return .Err(realm.api.refusal(403, "NOT_IN_GUILD", msg)) }
+    .Ok(())
+}
+
+fn get_my_guild(mut tx: realm.works.Tx, player: str) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let m_sql = "${realm.rows.guilds.guild_members.TABLE.select()} WHERE player_id = $1::text"
+    let m_rows = tx.ask(m_sql, [.Some(player.clone())])?
+    let .Some(m_row) = m_rows.get(0) else { return realm.parts.json(200, .Null) }
+    let my_member = realm.rows.guilds.guild_members.GuildMember.read(m_row)?
+    let guild = load_guild(mut tx, my_member.guild_id)? ?? fail .BadRow
+
+    let list_rows = tx.ask(
+        "SELECT m.player_id, p.username, p.character_level, m.role, (extract(epoch from m.joined_at)*1000)::bigint, m.total_turns_contributed, m.weekly_turns_contributed, (extract(epoch from m.last_active_at)*1000)::bigint FROM guild_members m JOIN players p ON p.id = m.player_id WHERE m.guild_id = $1::text ORDER BY m.role ASC, m.joined_at ASC",
+        [.Some(guild.id.clone())],
+    )?
+
+    let leader_username: Option<str> = .None
+    let members: Vec<realm.json.Json> = []
+    for row in list_rows.list {
+        let player_id = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        let username = realm.rows.common.text(row, 1)? ?? fail .BadRow
+        let character_level = realm.rows.common.int(row, 2)? ?? fail .BadRow
+        let role = realm.rows.common.text(row, 3)? ?? fail .BadRow
+        let joined_at = realm.rows.common.ms(row, 4)? ?? fail .BadRow
+        let total = realm.rows.common.int(row, 5)? ?? fail .BadRow
+        let weekly = realm.rows.common.int(row, 6)? ?? fail .BadRow
+        let last_active = realm.rows.common.ms(row, 7)? ?? fail .BadRow
+        if leader_username.is_none() && role == "leader" { leader_username = .Some(username.clone()) }
+        members.push(.Object([
+            ("playerId", .Text(move player_id)), ("username", .Text(move username)),
+            ("characterLevel", .Number(character_level.to_f64())), ("role", .Text(move role)),
+            ("joinedAt", .Text(realm.online.turns.iso_ms(joined_at)?)),
+            ("totalTurnsContributed", .Number(total.to_f64())),
+            ("weeklyTurnsContributed", .Number(weekly.to_f64())),
+            ("lastActiveAt", .Text(realm.online.turns.iso_ms(last_active)?)),
+            ("isActive", .Flag(realm.shared.tax.is_active(last_active, tx.now))),
+        ]))
+    }
+
+    let count = realm.carry.u64_to_i64(members.len()) ?? fail .BadRow
+    let guild_dto = realm.parts.hall.defs.guild_json(guild, count, leader_username)?
+    realm.parts.json(
+        200,
+        .Object([("guild", guild_dto), ("role", .Text(move my_member.role)), ("members", .List(move members))]),
+    )
+}
+
+fn create_guild(
+    mut tx: realm.works.Tx, req_id: str, player: str, name: str, tag: str, description: Option<str>,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let p_rows = tx.ask("SELECT character_level, username FROM players WHERE id = $1::text", [.Some(player.clone())])?
+    let .Some(p_row) = p_rows.get(0) else { return err(req_id, 404, "NOT_FOUND", "Player not found") }
+    let level = realm.rows.common.int(p_row, 0)? ?? fail .BadRow
+    let username = realm.rows.common.text(p_row, 1)? ?? fail .BadRow
+    if level < 20 {
+        return err(req_id, 400, "LEVEL_TOO_LOW", "Character level 20 required to create a guild")
+    }
+
+    // Serialize guild creation so case-insensitive name/tag checks cannot race.
+    let _ = tx.ask("SELECT pg_advisory_xact_lock(71001, 1)", [])?
+
+    if (realm.shared.tax.guild_id(mut tx, player)?).is_some() {
+        return err(req_id, 400, "ALREADY_IN_GUILD", "Already in a guild")
+    }
+
+    let taken = tx.ask(
+        "SELECT 1 FROM guilds WHERE lower(name) = lower($1::text) OR lower(tag) = lower($2::text) LIMIT 1",
+        [.Some(name.clone()), .Some(tag.clone())],
+    )?
+    if !taken.is_empty() { return err(req_id, 400, "NAME_TAKEN", "Guild name or tag already taken") }
+
+    if realm.online.turns.checked_change(mut tx, player, realm.parts.hall.defs.CREATION_COST, false)? is .Err(r) {
+        return realm.parts.refused(r, req_id)
+    }
+
+    let created = realm.rows.common.create(
+        realm.rows.guilds.guilds.Guild {
+            name: name.clone(), tag: realm.carry.upper(tag),
+            description: match description {
+                .Some(x) => .Some(x.clone())
+                .None => .None
+            },
+            leader_id: player.clone(), ..realm.rows.guilds.guilds.Guild.default(),
+        },
+        mut tx, [],
+    )?
+
+    let _ = realm.rows.common.create(
+        realm.rows.guilds.guild_members.GuildMember {
+            guild_id: created.id.clone(), player_id: player.clone(), role: "leader",
+            ..realm.rows.guilds.guild_members.GuildMember.default(),
+        },
+        mut tx, [realm.rows.guilds.guild_members.ROLE.clone()],
+    )?
+
+    realm.shared.tax.add_log(mut tx, created.id, "guild_created", "$username created the guild", .None)?
+
+    realm.parts.json(201, realm.parts.hall.defs.guild_json(created, 1, .None)?)
+}
+
+// The answer shows the page that was asked for. Behind the end it is empty, however large the number is.
+fn offset(page: f64) -> i64 { ((page - 1.0) * realm.parts.hall.defs.PAGE_SIZE.to_f64()).to_i64() }
+
+fn search_guilds(
+    mut tx: realm.works.Tx, query: Option<str>, page: f64,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let filter: Option<str> = match query {
+        .Some(s) => if !s.is_empty() { .Some(s.clone()) } else { .None }
+        .None => .None
+    }
+    let offset = realm.parts.hall.core.offset(page)
+    let (rows, total_rows): (realm.sql.Rows, realm.sql.Rows) = if filter is .Some(q) {
+        let pattern = realm.shared.news.pure.escape_like(q)
+        let rows = tx.ask(
+            "SELECT g.id, g.name, g.tag, g.description, g.level, (SELECT count(*)::bigint FROM guild_members m WHERE m.guild_id = g.id), g.recruitment_mode, g.min_level_requirement, g.tax_rate, g.specialization FROM guilds g WHERE g.name ILIKE $1::text ESCAPE '\\' OR g.tag ILIKE $1::text ESCAPE '\\' ORDER BY g.level DESC LIMIT $2::bigint OFFSET $3::bigint",
+            [.Some(pattern.clone()), .Some("${realm.parts.hall.defs.PAGE_SIZE}"), .Some("$offset")],
+        )?
+        let count = tx.ask(
+            "SELECT count(*)::bigint FROM guilds WHERE name ILIKE $1::text ESCAPE '\\' OR tag ILIKE $1::text ESCAPE '\\'",
+            [.Some(pattern.clone())],
+        )?
+        (move rows, move count)
+    } else {
+        let rows = tx.ask(
+            "SELECT g.id, g.name, g.tag, g.description, g.level, (SELECT count(*)::bigint FROM guild_members m WHERE m.guild_id = g.id), g.recruitment_mode, g.min_level_requirement, g.tax_rate, g.specialization FROM guilds g ORDER BY g.level DESC LIMIT $1::bigint OFFSET $2::bigint",
+            [.Some("${realm.parts.hall.defs.PAGE_SIZE}"), .Some("$offset")],
+        )?
+        let count = tx.ask("SELECT count(*)::bigint FROM guilds", [])?
+        (move rows, move count)
+    }
+
+    let total = (match (match total_rows.get(0) {
+        .Some(r) => Option<Option<i64>>.Some(realm.rows.common.big(r, 0)?)
+        .None => Option<Option<i64>>.None
+    }) {
+        .Some(x) => x
+        .None => Option<i64>.None
+    }) ?? 0
+    let list: Vec<realm.json.Json> = []
+    for row in rows.list {
+        let id = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        let name = realm.rows.common.text(row, 1)? ?? fail .BadRow
+        let tag = realm.rows.common.text(row, 2)? ?? fail .BadRow
+        let description = realm.rows.common.text(row, 3)?
+        let level = realm.rows.common.int(row, 4)? ?? fail .BadRow
+        let members = realm.rows.common.big(row, 5)? ?? fail .BadRow
+        let mode = realm.rows.common.text(row, 6)? ?? fail .BadRow
+        let min_level = realm.rows.common.int(row, 7)? ?? fail .BadRow
+        let tax_rate = realm.rows.common.int(row, 8)? ?? fail .BadRow
+        let spec = realm.rows.common.text(row, 9)?
+        let max_members = realm.guilds.room(realm.carry.i32_to_u32(std.num.max(level, 0)) ?? fail .BadRow)
+        list.push(.Object([
+            ("id", .Text(move id)), ("name", .Text(move name)), ("tag", .Text(move tag)),
+            ("description", match move description {
+                .Some(it) => .Text(move it)
+                .None => .Null
+            }),
+            ("level", .Number(level.to_f64())), ("memberCount", .Number(members.to_f64())),
+            ("maxMembers", .Number(max_members.to_f64())), ("recruitmentMode", .Text(move mode)),
+            ("minLevelRequirement", .Number(min_level.to_f64())), ("taxRate", .Number(tax_rate.to_f64())),
+            ("specialization", match move spec {
+                .Some(item) => .Text(move item)
+                .None => .Null
+            }),
+        ]))
+    }
+
+    realm.parts.json(
+        200,
+        .Object([("guilds", .List(move list)), ("total", .Number(total.to_f64())), ("page", .Number(page))]),
+    )
+}
+
+fn get_guild(
+    mut tx: realm.works.Tx, req_id: str, guild_id: str,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some(guild) = load_guild(mut tx, guild_id)? else { return err(req_id, 404, "NOT_FOUND", "Guild not found") }
+    let count = member_count(mut tx, guild_id)?
+    realm.parts.json(200, realm.parts.hall.defs.guild_json(guild, count, .None)?)
+}
+
+fn update_settings(
+    mut tx: realm.works.Tx, req_id: str, player: str, guild_id: str, patch: SettingsPatch,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let membership: realm.shared.tax.Membership = match realm.shared.tax.require_role(mut tx, player, .Officer)? {
+        .Ok(m) => m
+        .Err(r) => return realm.parts.refused(r, req_id)
+    }
+    if membership.member.guild_id != guild_id {
+        return err(req_id, 403, "WRONG_GUILD", "Not your guild")
+    }
+
+    let next = membership.guild.clone()
+    let mask: Vec<str> = []
+    let changes: Vec<str> = []
+    if patch.recruitment_mode is .Some(mode) {
+        next.recruitment_mode = mode.clone()
+        mask.push(realm.rows.guilds.guilds.RECRUITMENT_MODE.clone())
+        changes.push("recruitment → $mode")
+    }
+    if patch.min_level_requirement is .Some(min_lvl) {
+        next.min_level_requirement = min_lvl
+        mask.push(realm.rows.guilds.guilds.MIN_LEVEL_REQUIREMENT.clone())
+        changes.push("min level → $min_lvl")
+    }
+    if patch.tax_rate is .Some(rate) {
+        if !(rate >= 0 && rate <= 20) {
+            return err(req_id, 400, "INVALID_TAX_RATE", "Tax rate must be 0-20%")
+        }
+        next.tax_rate = rate
+        mask.push(realm.rows.guilds.guilds.TAX_RATE.clone())
+        changes.push("tax rate → $rate%")
+    }
+    if patch.description is .Some(desc) {
+        next.description = desc.clone()
+        mask.push(realm.rows.guilds.guilds.DESCRIPTION.clone())
+        changes.push("description updated")
+    }
+
+    let count = member_count(mut tx, guild_id)?
+    if mask.is_empty() {
+        return realm.parts.json(200, realm.parts.hall.defs.guild_json(membership.guild, count, .None)?)
+    }
+
+    realm.rows.common.patch(membership.guild, mut tx, next, mask, true)?
+    let part: str = std.text.join(changes, ", ")
+    realm.shared.tax.add_log(mut tx, guild_id, "settings_changed", "Settings updated: $part", .None)?
+
+    realm.parts.json(200, realm.parts.hall.defs.guild_json(next, count, .None)?)
+}
+
+const OPEN_RUNS: str = "SELECT e.id FROM guild_expeditions e\n    JOIN guild_members m ON m.guild_id=e.guild_id\n    WHERE e.guild_id=$1::text AND m.player_id=$2::text AND m.role='leader'\n    AND e.status IN ('recruiting','in_progress')"
+
+fn disband_guild(
+    mut tx: realm.works.Tx, req_id: str, player: str, guild_id: str,
+) -> realm.works.Done needs { realm.sql.Database, realm.works.Log } fails { realm.works.Fault } {
+    let membership: realm.shared.tax.Membership = match realm.shared.tax.require_role(mut tx, player, .Leader)? {
+        .Ok(m) => m
+        .Err(r) => return realm.parts.refused(r, req_id)
+    }
+    if membership.member.guild_id != guild_id {
+        return err(req_id, 403, "WRONG_GUILD", "Not your guild")
+    }
+    // A launch or leadership transfer may have committed while the worker waited for the guild.
+    for row in (tx.ask(OPEN_RUNS, [.Some(guild_id.clone()), .Some(player.clone())])?).list {
+        let run = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        if !tx.roots.contains(.Run(move run)) { fail .Replan }
+    }
+    let deleted = tx.ask("DELETE FROM public.guilds WHERE id = $1::text", [.Some(guild_id.clone())])?
+    if deleted.rows_affected() != .Some(1) { fail .BadRow }
+    if realm.works.enabled(realm.works.INFO) {
+        let guild = move membership.member.guild_id
+        let leader = move membership.member.player_id
+        tx.after_commit(.Say("Guild disbanded guild=${realm.works.public_id(guild)} leader=${realm.works.public_id(leader)}"))
+    }
+    realm.parts.json(200, .Object([("success", .Flag(true))]))
+}
+
+fn get_guild_log(
+    mut tx: realm.works.Tx, req_id: str, player: str, guild_id: str, page: Result<f64, realm.api.Refusal>,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    if realm.shared.tax.guild_id(mut tx, player)? != .Some(guild_id.clone()) {
+        return err(req_id, 403, "NOT_IN_GUILD", "Not a member of this guild")
+    }
+    let page: f64 = match page {
+        .Err(r) => return realm.parts.refused(r, req_id)
+        .Ok(page) => page
+    }
+    let offset = realm.parts.hall.core.offset(page)
+    let sql = "${realm.rows.guilds.guild_logs.TABLE.select()} WHERE guild_id = $1::text ORDER BY guild_logs.created_at DESC, ctid DESC LIMIT $2::bigint OFFSET $3::bigint"
+    let rows = tx.ask(sql, [.Some(guild_id.clone()), .Some("${realm.parts.hall.defs.PAGE_SIZE}"), .Some("$offset")])?
+    let count_rows = tx.ask("SELECT count(*)::bigint FROM guild_logs WHERE guild_id = $1::text", [.Some(guild_id.clone())])?
+    let total = (match (match count_rows.get(0) {
+        .Some(r) => Option<Option<i64>>.Some(realm.rows.common.big(r, 0)?)
+        .None => Option<Option<i64>>.None
+    }) {
+        .Some(x) => x
+        .None => Option<i64>.None
+    }) ?? 0
+
+    let entries: Vec<realm.json.Json> = []
+    for row in rows.list {
+        let log = realm.rows.guilds.guild_logs.GuildLog.read(row)?
+        let metadata: realm.json.Json = match move log.metadata {
+            .Some(raw) => realm.json.read(realm.carry.bytes(raw)) ?? fail .BadRow
+            .None => .Null
+        }
+        entries.push(.Object([
+            ("id", .Text(move log.id)), ("eventType", .Text(move log.event_type)),
+            ("message", .Text(move log.message)), ("metadata", metadata),
+            ("createdAt", .Text(realm.online.turns.iso_ms(log.created_at)?)),
+        ]))
+    }
+
+    realm.parts.json(
+        200,
+        .Object([("entries", .List(move entries)), ("total", .Number(total.to_f64())), ("page", .Number(page))]),
+    )
+}
+
+fn admin_grant_treasury(
+    mut tx: realm.works.Tx, req_id: str, player: str, amount: i32,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let .Some(guild_id) = realm.shared.tax.guild_id(mut tx, player)? else { return err(req_id, 400, "NOT_IN_GUILD", "You must be in a guild") }
+    let rows = tx.ask(
+        "UPDATE guilds SET treasury_turns = treasury_turns + $2::integer WHERE id = $1::text RETURNING treasury_turns",
+        [.Some(guild_id.clone()), .Some("$amount")],
+    )?
+    let treasury = (match (match rows.get(0) {
+        .Some(r) => Option<Option<i32>>.Some(realm.rows.common.int(r, 0)?)
+        .None => Option<Option<i32>>.None
+    }) {
+        .Some(x) => x
+        .None => Option<i32>.None
+    }) ?? fail .BadRow
+
+    let details: realm.json.Json = .Object([
+        ("guildId", .Text(move guild_id)), ("amount", .Number(amount.to_f64())),
+        ("treasuryTurns", .Number(treasury.to_f64())),
+    ])
+    realm.shared.progress.admin_audit(mut tx, player, "grant_treasury", details)?
+
+    realm.parts.json(200, .Object([("success", .Flag(true)), ("treasuryTurns", .Number(treasury.to_f64()))]))
+}

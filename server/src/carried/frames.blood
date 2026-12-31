@@ -1,0 +1,181 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.frames
+
+const TEXT: u8 = 1
+const BINARY: u8 = 2
+const CLOSE: u8 = 8
+const PING: u8 = 9
+const PONG: u8 = 10
+const PROTOCOL: u16 = 1002
+const UTF8: u16 = 1007
+const LARGE: u16 = 1009
+
+struct Message { kind: u8, bytes: Vec<u8> }
+
+fn permitted(code: u16) -> bool {
+    if code < 1000 {
+        false
+    } else if code < 1004 {
+        true
+    } else if code < 1007 {
+        false
+    } else if code < 1015 {
+        true
+    } else if code < 3000 {
+        false
+    } else {
+        code < 5000
+    }
+}
+
+fn unmask(key: u8, byte: u8) -> u8 { byte ^ key }
+
+fn extra(tag: u8) -> u64 { if tag < 126 { 0 } else if tag < 127 { 2 } else { 8 } }
+
+fn check(kind: u8, bytes: [u8]) fails { realm.carry.Code } {
+    if kind >= CLOSE && bytes.len() > 125 { fail realm.carry.Code { code: PROTOCOL } }
+    let text: Vec<u8> = if kind == TEXT { realm.carry.list(bytes) } else if ((kind == BINARY || kind == PING || kind == PONG) || (kind == CLOSE && bytes.len() == 0)) { return } else if kind == CLOSE && bytes.len() >= 2 && permitted(realm.carry.from_be_bytes_u16([bytes[0], bytes[1]])) { realm.carry.list(bytes[2..]) } else { fail realm.carry.Code { code: PROTOCOL } }
+    try {
+        let _ = std.text.from_utf8_slice(text)?
+        ()
+    } catch { _ => fail realm.carry.Code { code: UTF8 } }
+}
+
+/// One final, unmasked server frame.
+fn encode(kind: u8, bytes: [u8]) -> Option<Vec<u8>> {
+    (try check(kind, bytes)).ok()?
+    let out: Vec<u8> = [128 | kind]
+    let n = bytes.len()
+    if n < 126 { out.push(n.to_u8()) } else if n <= 65535 {
+        out.push(126)
+        realm.carry.extend(mut out, realm.carry.to_be_bytes_u16(n.to_u16()))
+    } else {
+        out.push(127)
+        realm.carry.extend(mut out, realm.carry.to_be_bytes_u64(n))
+    }
+    realm.carry.extend(mut out, bytes)
+    .Some(move out)
+}
+
+struct Body { kind: u8, last: bool, mask: [u8; 4], at: u64, size: u64 }
+
+struct Reader {
+    limit: u64,
+    head: Vec<u8>,
+    body: Option<Body>,
+    // The opening opcode survives interleaved controls and empty continuations.
+    kind: u8,
+    data: Vec<u8>,
+    control: Vec<u8>,
+    closed: bool,
+}
+
+fn Reader.new(limit: u64) -> Reader { Reader { limit, head: [], body: .None, kind: 0, data: [], control: [], closed: false } }
+
+fn Reader.header(mut me: Reader) -> Option<Body> fails { realm.carry.Code } {
+    if !(me.head.len() >= 2) { return .None }
+    let last = me.head[0] >= 128
+    let kind = me.head[0] & 15
+    let tag = me.head[1] & 127
+    if me.head[0] & 112 != 0 || me.head[1] < 128 || !(kind is 0 | TEXT | BINARY | CLOSE | PING | PONG) {
+        fail realm.carry.Code { code: PROTOCOL }
+    }
+    if kind >= CLOSE {
+        if !last || tag > 125 || kind == CLOSE && tag == 1 { fail realm.carry.Code { code: PROTOCOL } }
+    } else if (kind == 0) == (me.kind == 0) { fail realm.carry.Code { code: PROTOCOL } }
+    let n = extra(tag)
+    let .Some(length) = realm.carry.between(me.head[2..], 0, n) else { return .None }
+    let size: u64 = if length.len() == 0 { tag.to_u64() } else if length.len() == 2 {
+        let a = length[0]
+        let b = length[1]
+        realm.carry.from_be_bytes_u16([a, b]).to_u64()
+    } else if length.len() == 8 {
+        let a = length[0]
+        let b = length[1]
+        let c = length[2]
+        let d = length[3]
+        let e = length[4]
+        let f = length[5]
+        let g = length[6]
+        let h = length[7]
+        realm.carry.from_be_bytes_u64([a, b, c, d, e, f, g, h])
+    } else { fail realm.carry.Code { code: PROTOCOL } }
+    if n == 2 && size < 126 || n == 8 && size < 65536 || size >> 63 != 0 {
+        fail realm.carry.Code { code: PROTOCOL }
+    }
+    if kind < CLOSE && size > me.limit.saturating_sub(me.data.len()) {
+        fail realm.carry.Code { code: LARGE }
+    }
+    let .Some(items) = realm.carry.between(me.head[2..], n, me.head[2..].len()) else { return .None }
+    if !(items.len() == 4) { return .None }
+    let a = items[0]
+    let b = items[1]
+    let c = items[2]
+    let d = items[3]
+    let mask: [u8; 4] = [a, b, c, d]
+    me.head.clear()
+    if kind == TEXT || kind == BINARY { me.kind = kind }
+    .Some(Body { kind, last, mask, at: 0, size })
+}
+
+fn Reader.consume(
+    mut me: Reader, input: [u8], mut used: u64,
+) -> Option<Message> fails { realm.carry.Code } {
+    loop {
+        let body: Body = match me.body.take() {
+            .Some(it) => it
+            .None => {
+                let .Some(byte) = realm.carry.at(input, used) else { return .None }
+                me.head.push(byte)
+                used = used.saturating_add(1)
+                let .Some(it) = me.header()? else { continue }
+                it
+            }
+        }
+        let (which, out): (u64, Vec<u8>) = if body.kind >= CLOSE { (0, std.mem.take(mut me.control)) } else { (1, std.mem.take(mut me.data)) }
+        while body.at < body.size {
+            let .Some(byte) = realm.carry.at(input, used) else {
+                me.body = .Some(move body)
+                match which {
+                    0 => { me.control = move out }
+                    _ => { me.data = move out }
+                }
+                return .None
+            }
+            let key = realm.carry.at(body.mask, body.at % 4) ?? fail realm.carry.Code { code: PROTOCOL }
+            out.push(unmask(key, byte))
+            used = used.saturating_add(1)
+            body.at = body.at.saturating_add(1)
+        }
+        if !body.last {
+            match which {
+                0 => { me.control = move out }
+                _ => { me.data = move out }
+            }
+            continue
+        }
+        let kind: u8 = if body.kind >= CLOSE { body.kind } else { std.mem.replace(mut me.kind, 0) }
+        let bytes = std.mem.take(mut out)
+        check(kind, bytes)?
+        me.closed = kind == CLOSE
+        let result: Option<Message> = .Some(Message { kind, bytes: move bytes })
+        match which {
+            0 => { me.control = move out }
+            _ => { me.data = move out }
+        }
+        return result
+    }
+}
+
+/// Consume a prefix. Feed the remainder back unless closed. Errors are close codes and terminal.
+fn Reader.read(mut me: Reader, input: [u8]) -> (u64, Option<Message>) fails { realm.carry.Code } {
+    if me.closed { fail realm.carry.Code { code: PROTOCOL } }
+    let used: u64 = 0
+    match try me.consume(input, mut used) {
+        .Ok(message) => (used, move message)
+        .Err(code) => {
+            me.closed = true
+            fail realm.carry.Code { code: code.code }
+        }
+    }
+}

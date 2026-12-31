@@ -1,0 +1,135 @@
+/// What the main loop hears from the other servers. The cases are those of the Rattle server (`realm/online/app/src/messages.rt`).
+namespace realm.app.messages
+
+/// Answers with what is given, or is away. The diary has the words and the time.
+layer Fixed(answer: Option<realm.link.Answer>): realm.link.Redis needs { realm.pretend.Diary } {
+    fn ask(words: [Vec<u8>], within: u64) -> realm.link.Answer fails { realm.link.Away } {
+        realm.pretend.Diary.note("${realm.pretend.said(words)} $within")
+        answer.clone() ?? fail realm.link.Away {}
+    }
+    fn send(move words: Vec<Vec<u8>>) {}
+    fn publish_now(channel: str, body: [u8]) {}
+    fn token() -> str { "" }
+    fn deliver(own: str) {}
+    fn listens(yes: bool) {}
+    fn hears() {}
+    fn is_over() -> bool { false }
+    fn part() {}
+    fn stop() {}
+}
+
+/// How many servers have heard a question that has so many milliseconds left.
+fn heard_by(answer: Option<realm.link.Answer>, left: u64) -> Option<u64> needs { realm.pretend.Diary, std.sys.Clock } {
+    let until = realm.carry.Instant { ns: std.sys.Clock.now() + left * 1_000_000 }
+    provide { Fixed(answer.clone()) } {
+        let .Counted(id, count) = ask(.Ask { id: "q", channel: "c", body: std.bytes.of_str("b"), until }) else { assert false }
+        assert id == "q"
+        count
+    }
+}
+
+fn channels(answer: Option<realm.link.Answer>) -> Option<Vec<str>> needs { realm.pretend.Diary, std.sys.Clock } {
+    provide { Fixed(answer.clone()) } {
+        let .Listening(found) = ask(.Look("p*")) else { assert false }
+        found.clone()
+    }
+}
+
+// In place of Rattle's realm.app.messages.redis_says_how_many_have_heard_a_question.
+test "redis says how many have heard a question" {
+    provide { realm.pretend.Diary.Live, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        for (answer, count) in [
+            (Option<realm.link.Answer>.Some(.Number(2)), Option<u64>.Some(2)), (.Some(.Number(-1)), .None), (.Some(.Nothing), .None),
+            (.None, .None),
+        ] {
+            assert heard_by(answer, 800) == count
+            assert heard_by(answer, 0) == count
+            // At most half a second for Redis, and nothing if others have used up the time.
+            assert realm.pretend.told() == "PUBLISH c b 500000000, PUBLISH c b 0"
+        }
+        let a = std.bytes.of_str("a")
+        let b = std.bytes.of_str("b")
+        let names: realm.link.Answer = .List([.Text(move a), .Number(1), .Text([255]), .Text(move b)])
+        assert channels(.Some(move names)) == .Some(["a", "b"])
+        assert realm.pretend.told() == "PUBSUB CHANNELS p* 500000000"
+        assert channels(.None) == .None
+    }
+}
+
+layer Around = {
+    realm.memory.Memory,
+    realm.pretend.NoBell,
+    std.sys.Clock.Test,
+    std.sys.Stdio.Null,
+}
+
+/// Takes everything out, and says how much each round has found.
+fn rounds(messages: Messages) -> Vec<u64> needs { realm.app.inbox.Inbox } {
+    let found: Vec<u64> = []
+    loop {
+        let (heard, count): (u64, u64) = (0, 0)
+        while messages.next(mut heard).is_some() { count += 1 }
+        if count == 0 { break }
+        found.push(count)
+    }
+    found
+}
+
+/// What somebody says in the chat, so many letters long.
+fn spoken(size: u64) -> Vec<u8> {
+    std.bytes.of_str("{\"channelId\":\"world\",\"message\":\"${std.text.repeat("x", size)}\"}")
+}
+
+/// So many messages of this length come. Gives how many of them had a place.
+fn fill(messages: Messages, count: u64, size: u64) -> u64 needs { realm.link.live.Listener, realm.app.inbox.Inbox } {
+    let body = spoken(size)
+    for _ in 0..count { realm.link.live.Listener.heard(realm.online.link.wire.CHAT, body) }
+    let sum: u64 = 0
+    for round in rounds(messages) { sum += round }
+    sum
+}
+
+// In place of Rattle's realm.app.messages.the_ear_never_waits_and_holds_only_so_much.
+test "the ear never waits and holds only so much" {
+    provide { Around, realm.app.inbox.Inbox.Live("one"), Ear("one") } {
+        let messages = Messages.new()
+        let heard: u64 = 0
+        realm.link.live.Listener.joined()
+        assert messages.next(mut heard) is .Some(.Joined)
+        // Its own question comes back too. Everything else that it says itself is dropped before it waits, and so is nonsense.
+        let requests = "socket.io-request#/#"
+        for id in ["", "\"requestId\":\"one-1\","] { realm.link.live.Listener.heard(requests, "{\"uid\":\"one\",$id\"type\":5,\"opts\":{\"rooms\":[\"r\"]}}") }
+        realm.link.live.Listener.heard(realm.online.link.wire.CHAT, "nonsense")
+        let .Some(.Heard(size, .Echo(id))) = messages.next(mut heard) else { assert false }
+        assert size == LEAST && id == "one-1"
+        assert messages.next(mut heard).is_none()
+        // Whatever is taken out makes room again.
+        assert fill(messages, 20_000, 1) == MOST / LEAST
+        assert fill(messages, 20, 1_000_000) == 16
+        assert fill(messages, 20_000, 1) == MOST / LEAST
+        // The longest answer has a place beside a thousand messages.
+        let body = spoken(1)
+        for _ in 0..1_000 { realm.link.live.Listener.heard(realm.online.link.wire.CHAT, body) }
+        let start = "{\"requestId\":\"one-1\",\"sockets\":[],\"rest\":\""
+        let long = "$start${std.text.repeat("x", (8 << 20) - start.len() - 2)}\"}"
+        assert long.len() == 8 << 20
+        realm.link.live.Listener.heard("socket.io-response#/#one#", long)
+        let sum: u64 = 0
+        for round in rounds(messages) { sum += round }
+        assert sum == 1_001
+    }
+}
+
+// In place of Rattle's realm.app.messages.others_never_keep_the_thread_for_themselves.
+test "others never keep the task for themselves" {
+    provide { Around, realm.app.inbox.Inbox.Live("one"), Ear("one") } {
+        let messages = Messages.new()
+        let body = spoken(1)
+        for _ in 0..ROUND + 10 { realm.link.live.Listener.heard(realm.online.link.wire.CHAT, body) }
+        assert rounds(messages) == [ROUND, 10]
+        // What this server itself has asked for doesn't count.
+        for _ in 0..ROUND + 10 { realm.app.inbox.Inbox.answer(.Joined) }
+        assert rounds(messages) == [ROUND + 10]
+    }
+}

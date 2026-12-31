@@ -1,0 +1,47 @@
+/// How the due rounds of one look at the database get their places on the board.
+namespace realm.parts.rounds.clock
+
+layer World = { Queue.Live, realm.works.Log.Live, std.sys.Clock.Test, std.sys.Stdio.Null }
+
+/// The rounds that somebody plays now, if these are due. After each one so much time passes.
+fn plays(ids: [str], millis: i64) -> str needs { Queue, realm.works.Log, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Stdio } {
+    let due: realm.carry.TreeSet<str> = realm.carry.TreeSet.new()
+    for id in ids { due.insert(id.clone()) }
+    let played: Vec<str> = []
+    assert scan(true).is_some()
+    scanned(true, .Some(due), 7, { id, move act =>
+        // The next look has to wait for all of them.
+        assert scan(true).is_none() && act is .Rounds(_)
+        played.push(id.clone())
+        std.sys.Clock.Test.advance(std.time.millis(millis))
+    })
+    std.text.join(played, " ")
+}
+
+test "the next look waits until every due round has its place" {
+    provide { World } {
+        assert plays(["a", "b", "c"], 0) == "a b c"
+        // They are still open.
+        assert plays(["a", "b", "c", "d"], 0) == "d"
+        // Raids have a look of their own.
+        assert scan(true).is_some() && scan(false).is_some() && scan(false).is_none()
+        scanned(false, .None, 7, { _, move _act => assert false })
+        assert scan(false).is_some()
+    }
+}
+
+test "a break that ends on the way counts" {
+    provide { World } {
+        assert plays(["a", "b", "c"], 0) == "a b c"
+        for id in ["a", "b", "c"] { played(true, id, 500) }
+        std.sys.Clock.Test.advance(std.time.millis(4_900))
+        // Nobody may try again before five seconds have passed.
+        assert plays(["a", "b", "c", "0"], 0) == "0"
+        played(true, "0", 200)
+        assert plays(["a", "0", "b", "c"], 60) == "0"
+        assert plays(["a"], 60) == ""
+        played(true, "0", 200)
+        assert plays(["0", "a"], 60) == "0 a"
+        assert plays(["b"], 0) == "b"
+    }
+}

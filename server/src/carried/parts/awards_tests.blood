@@ -1,0 +1,64 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.awards.tests
+
+test "reward and page boundaries" {
+    assert realm.parts.awards.rules.bonus(1) == 5
+    assert realm.parts.awards.rules.bonus(20) == 15
+    assert realm.parts.awards.rules.bonus(21) == 15
+    assert realm.parts.awards.rules.centered(2, 1, 25) == 0
+    assert realm.parts.awards.rules.centered(90, 35, 25) == 23
+    assert realm.parts.awards.rules.centered(90, 89, 25) == 65
+    assert realm.parts.awards.weekly.weekly(1_781_481_599_999).is_some()
+    assert realm.parts.awards.weekly.weekly(1_781_481_600_000).is_some()
+    assert realm.parts.awards.weekly.weekly(1_781_481_719_999).is_some()
+    assert realm.parts.awards.weekly.weekly(1_781_481_720_000).is_some()
+}
+
+test "routes dispatch all sixteen endpoints" {
+    provide { realm.parts.awards.kept.Pages.Live, realm.parts.awards.leaderboard.Seats.Live, std.sys.Clock.Live } {
+        let claims = realm.jwt.Claims {
+            account: "acc", player: "00000000-0000-4000-8000-000000000001", username: "Hero", role: "admin",
+            season: .None, name: .None,
+        }
+        let cases: [(realm.api.routes.Method, str, realm.api.input.Input, bool); 16] = [
+            (.Get, "/api/v1/quests", .Empty, false), (.Post, "/api/v1/quests/bonus", .Empty, false),
+            (.Post, "/api/v1/quests/:id/claim", .Id { id: "a" }, false),
+            (.Post, "/api/v1/quests/:id/reroll", .Id { id: "a" }, false),
+            (.Post, "/api/v1/admin/tokens/grant", .Amount { amount: 10.0 }, false),
+            (.Get, "/api/v1/achievements", .Empty, false),
+            (.Get, "/api/v1/achievements/unclaimed-count", .Empty, false),
+            (.Post, "/api/v1/achievements/:id/claim", .Id { id: "x" }, false),
+            (.Get, "/api/v1/achievements/title", .Empty, false),
+            (.Put, "/api/v1/achievements/title", .Title { achievement_id: .None }, false),
+            (.Get, "/api/v1/shop", .Empty, false),
+            (.Post, "/api/v1/shop/purchase/:itemId", .Purchase { item_id: "x", target_zone_id: .None, target_mob_template_id: .None, target_contract_id: .None }, false),
+            (.Get, "/api/v1/leaderboard/categories", .Empty, true),
+            (.Get, "/api/v1/leaderboard/public-summary", .Empty, true),
+            (.Get, "/api/v1/leaderboard/crowns", .Crowns { around_me: false, limit: .None }, true),
+            (.Get, "/api/v1/leaderboard/:category", .Ranking { category: "character_level", around_me: false, period: "alltime", season_id: .None }, true),
+        ]
+        for (method, path, input, anon) in move cases {
+            let (r, _) = realm.carry.sure(realm.api.routes.find(method, path))
+            assert realm.parts.awards.handles(r)
+            let got: Option<realm.acts.Act> = match (try realm.parts.awards.route(r, input, if anon { .None } else { .Some(claims.clone()) }, "req", 1)).ok() {
+                .Some(x) => x
+                .None => .None
+            }
+            let action = realm.carry.sure(move got)
+            if anon && !path.ends_with("/categories") {
+                assert realm.carry.same(action.shared_keys(), [realm.parts.awards.leaderboard.KEY.clone()])
+            } else { assert action.shared_keys().is_empty() }
+        }
+        let (other, _) = realm.carry.sure(realm.api.routes.find(.Get, "/api/v1/turns"))
+        assert !realm.parts.awards.handles(other)
+        assert (match (try realm.parts.awards.route(other, .Empty, .Some(claims.clone()), "req", 1)).ok() {
+            .Some(it) => it
+            .None => Option<realm.acts.Act>.None
+        }).is_none()
+        let call = realm.api.Call {
+            sender: .Nobody, address: .Object([("category", .Text("missing"))]), query: .Null, body: .Null,
+        }
+        let (lb, _) = realm.carry.sure(realm.api.routes.find(.Get, "/api/v1/leaderboard/missing"))
+        assert (try realm.api.routes.check(lb, call)).is_err()
+    }
+}

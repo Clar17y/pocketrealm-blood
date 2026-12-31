@@ -1,0 +1,64 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.finds
+
+// The server leaves this out, but tests need it.
+
+// Inclusive zero-based selection on an already consumed word.
+fn index(top: u32, word: u32) -> u32 {
+    let span: f64 = (top.to_u64() + 1).to_f64()
+    let offset: u32 = (realm.wilds.draw(word) * span).to_u32()
+    std.num.min(top, offset)
+}
+
+fn soulbound(word: u32) -> u32 {
+    let chance: f64 = 15.0
+    let scale: f64 = 100.0
+    realm.rolls.hit(chance / scale, realm.wilds.draw(word))
+}
+
+// Rat Hide Gloves, Spider Silk Belt, Boar Hide Boots, Boar Tusk Mace.
+// The family query includes the level-eight mace even at Forest Edge.
+fn recipe(family: u32, word: u32) -> u32 { if family == 2 { 3 + index(1, word) } else { family + 1 } }
+
+// At zero luck the weights sum to 101. Flooring draw * 101 preserves
+// all four strict comparisons against the integral cumulative weights.
+fn rarity(word: u32) -> u32 {
+    let roll = index(100, word)
+    if roll < 50 {
+        1
+    } else if roll < 80 {
+        2
+    } else if roll < 95 {
+        3
+    } else if roll < 100 {
+        4
+    } else {
+        5
+    }
+}
+
+const EVENT_COUNT: u32 = 10
+
+/// The 5% boss check consumes a draw even though neither seeded isBoss
+/// template belongs to these families. Pick uniformly among templates with
+/// both scope and targeting set to zone. No shared event is spawned.
+fn event(seed: u32) -> (u32, u32) {
+    let word = realm.wilds.next(realm.wilds.next(seed))
+    (1 + index(EVENT_COUNT - 1, word), word)
+}
+
+fn event_name(index: u32) -> str {
+    match index {
+        1 => "Bountiful Harvest"
+        2 => "Barren Lands"
+        3 => "Lucky Finds"
+        4 => "Picked Clean"
+        5 => "Frenzy"
+        6 => "Scorched Earth"
+        7 => "Fortified Beasts"
+        8 => "Weakened Foes"
+        9 => "Swarming"
+        10 => "Thinning Herd"
+        _ => "None"
+    }
+}

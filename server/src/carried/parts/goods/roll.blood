@@ -1,0 +1,151 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.goods.roll
+
+const SLOTS: [str; 13] = [
+    "", "main_hand", "off_hand", "head", "chest", "legs", "boots", "gloves", "neck", "belt", "ring",
+    "charm", "backpack",
+]
+
+const RANKS: [str; 5] = ["common", "uncommon", "rare", "epic", "legendary"]
+
+fn rank(name: str) -> Option<u32> {
+    match (std.slice.find_index(RANKS, { r => r == name })) {
+        .Some(n) => .Some(n.to_u32())
+        .None => .None
+    }
+}
+
+fn rarity(tier: u32) -> str fails { realm.works.Fault } { realm.carry.at(RANKS, tier.to_u64()).cloned() ?? fail .BadRow }
+
+// Preview the stream. Only the draws reported by the kernel advance the transaction.
+fn tape(seed: u32) -> (f64, f64, f64, f64, f64, f64, f64, f64) {
+    let seed = seed
+    ({
+        seed = realm.wilds.next(seed)
+        realm.wilds.draw(seed)
+    }, {
+        seed = realm.wilds.next(seed)
+        realm.wilds.draw(seed)
+    }, {
+        seed = realm.wilds.next(seed)
+        realm.wilds.draw(seed)
+    }, {
+        seed = realm.wilds.next(seed)
+        realm.wilds.draw(seed)
+    }, {
+        seed = realm.wilds.next(seed)
+        realm.wilds.draw(seed)
+    }, {
+        seed = realm.wilds.next(seed)
+        realm.wilds.draw(seed)
+    }, {
+        seed = realm.wilds.next(seed)
+        realm.wilds.draw(seed)
+    }, {
+        seed = realm.wilds.next(seed)
+        realm.wilds.draw(seed)
+    })
+}
+
+struct Pool { kind: u32, slot: u32, bases: (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32) }
+
+fn Pool.read(t: realm.rows.items.item_templates.ItemTemplate) -> Pool fails { realm.works.Fault } {
+    let stats = realm.json.read(realm.carry.bytes(t.base_stats)) ?? fail .BadRow
+    let bases: (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32) = ({
+        let key = "attack"
+        match stats.get(key) {
+            .Some(.Number(value)) => value.to_u32()
+            _ => 0
+        }
+    }, {
+        let key = "magicPower"
+        match stats.get(key) {
+            .Some(.Number(value)) => value.to_u32()
+            _ => 0
+        }
+    }, {
+        let key = "rangedPower"
+        match stats.get(key) {
+            .Some(.Number(value)) => value.to_u32()
+            _ => 0
+        }
+    }, {
+        let key = "armor"
+        match stats.get(key) {
+            .Some(.Number(value)) => value.to_u32()
+            _ => 0
+        }
+    }, {
+        let key = "health"
+        match stats.get(key) {
+            .Some(.Number(value)) => value.to_u32()
+            _ => 0
+        }
+    }, {
+        let key = "dodge"
+        match stats.get(key) {
+            .Some(.Number(value)) => value.to_u32()
+            _ => 0
+        }
+    }, {
+        let key = "accuracy"
+        match stats.get(key) {
+            .Some(.Number(value)) => value.to_u32()
+            _ => 0
+        }
+    }, {
+        let key = "luck"
+        match stats.get(key) {
+            .Some(.Number(value)) => value.to_u32()
+            _ => 0
+        }
+    }, {
+        let key = "magicDefence"
+        match stats.get(key) {
+            .Some(.Number(value)) => value.to_u32()
+            _ => 0
+        }
+    }, {
+        let key = "inventorySlots"
+        match stats.get(key) {
+            .Some(.Number(value)) => value.to_u32()
+            _ => 0
+        }
+    })
+    let kind: u32 = match t.item_type {
+        "weapon" => 1
+        "armor" => 2
+        _ => 0
+    }
+    let slot = (std.slice.find_index(SLOTS, { s => Option<str>.Some(s.clone()) == t.slot }) ?? 0).to_u32()
+    Pool { kind, slot, bases }
+}
+
+fn Pool.critical(
+    me: Pool, mut tx: realm.works.Tx, level: u32, need: u32, luck: u32, champion: bool,
+) -> u32 {
+    let t = tape(tx.rng.x)
+    let result = realm.craft.crit(
+        me.kind, me.slot, realm.parts.goods.rules.bounded(me.bases), level, need, std.num.min(luck, 1_000_000),
+        1, realm.smith.factor(champion), 0, 0, 0, t, t,
+    )
+    for x in 0..result.used { let _ = tx.rng.unit() }
+    result.tier
+}
+
+fn Pool.bonus(me: Pool, mut tx: realm.works.Tx, tier: u32) -> Option<realm.json.Json> {
+    let t = tape(tx.rng.x)
+    let b = realm.craft.bonus(me.kind, me.slot, realm.parts.goods.rules.bounded(me.bases), std.num.min(tier, 4), 0, t, t)
+    for x in 0..b.used { let _ = tx.rng.unit() }
+    let fields: Vec<(str, realm.json.Json)> = []
+    for (key, value) in [
+        ("attack", b.attack), ("magicPower", b.magic_power), ("rangedPower", b.ranged_power),
+        ("armor", b.armor), ("health", b.health), ("dodge", b.dodge), ("accuracy", b.accuracy),
+        ("luck", b.luck), ("magicDefence", b.magic_defence), ("critChance", b.crit_chance),
+        ("critDamage", b.crit_damage), ("inventorySlots", b.inventory_slots),
+    ] {
+        let amount = std.f64.from_bits(value.to_bits())
+        if amount != 0.0 { fields.push((key.clone(), .Number(amount))) }
+    }
+    if fields.is_empty() { .None } else { .Some(.Object(move fields)) }
+}

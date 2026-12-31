@@ -1,0 +1,102 @@
+/// Which server gives the crowns of a week. The cases are those of `realm/online/parts/awards/src/weekly.rt`.
+namespace realm.parts.awards.weekly
+
+layer Here = { realm.pretend.Diary.Live, realm.pretend.Keys.Live, realm.pretend.Store }
+
+const MONDAY: i64 = 1_781_481_600_000
+const LATE: i64 = MONDAY + PATIENT_MS
+const RAN: str = "leaderboard:weekly_job_ran:2026-06-15"
+const LOCK: str = "leaderboard:weekly_job_lock:2026-06-15"
+const MARK: str = "leaderboard:weekly_snapshot:permanent"
+
+fn week(admitted: bool, scores: bool) -> Known { Known { admitted, scores, realms: ["permanent", "s1"] } }
+
+fn has(key: str) -> bool needs { realm.pretend.Keys } { realm.pretend.Keys.get(key).is_some() }
+
+// In place of Rattle's realm.parts.awards.weekly.tests.redis_is_asked_only_when_there_is_something_to_decide.
+test "Redis is asked only when there is something to decide" {
+    let redis = realm.link.Store {}
+    provide { Here } {
+        realm.pretend.Keys.put(RAN, "1")
+        assert turn(redis, MONDAY, MONDAY, week(true, true))? == .Some(.Continue)
+        // Without own start scores nobody waits, and the crowns are for others.
+        assert turn(redis, MONDAY, MONDAY, week(false, false))? == .Some(.Scores)
+        assert turn(redis, MONDAY, LATE - 1, week(false, true))? == .None
+        assert realm.pretend.told() == ""
+    }
+}
+
+// In place of Rattle's realm.parts.awards.weekly.tests.after_the_original_only_scores_are_left.
+test "after the original only scores are left" {
+    let redis = realm.link.Store {}
+    provide { Here } {
+        realm.pretend.Keys.put(RAN, "1")
+        assert turn(redis, MONDAY, LATE, week(false, true))? == .Some(.Ran)
+        assert realm.pretend.told() == "GET $RAN"
+        assert after(redis, MONDAY, true)? == .Some(.Scores)
+        assert realm.pretend.told() == ""
+        // It works right now.
+        realm.pretend.Keys.remove(RAN)
+        realm.pretend.Keys.put(LOCK, "1")
+        assert turn(redis, MONDAY, LATE, week(false, true))? == .None
+        assert realm.pretend.told() == "GET $RAN, SET $LOCK 1 EX 600 NX"
+        assert has(LOCK)
+    }
+}
+
+// In place of Rattle's realm.parts.awards.weekly.tests.an_original_that_had_no_marks_leaves_the_crowns_and_keeps_its_new_ones.
+test "an original that had no marks leaves the crowns and keeps its new ones" {
+    let redis = realm.link.Store {}
+    provide { Here } {
+        for key in [RAN, MARK] { realm.pretend.Keys.put(key, "1") }
+        assert after(redis, MONDAY, false)? == .Some(.Recover)
+        assert realm.pretend.told() == "SET $LOCK 1 EX 600 NX"
+        assert has(MARK)
+        // A second server waits for the lock, and without Redis everybody waits.
+        assert after(redis, MONDAY, false)? == .None
+        realm.pretend.Keys.answers(0)
+        assert (try after(redis, MONDAY, false)).is_err()
+    }
+}
+
+// In place of Rattle's realm.parts.awards.weekly.tests.an_original_that_finishes_in_between_is_noticed.
+test "an original that finishes in between is noticed" {
+    let redis = realm.link.Store {}
+    provide { Here } {
+        realm.pretend.Keys.put(MARK, "1")
+        realm.pretend.Keys.before(LOCK, RAN, "1")
+        assert turn(redis, MONDAY, LATE, week(false, true))? == .Some(.Ran)
+        assert !has(LOCK) && has(MARK)
+    }
+}
+
+// In place of Rattle's realm.parts.awards.weekly.tests.whoever_gives_the_crowns_takes_the_marks_first.
+test "whoever gives the crowns takes the marks first" {
+    let redis = realm.link.Store {}
+    let season = "leaderboard:weekly_snapshot:s1"
+    provide { Here } {
+        for key in [MARK, season.clone()] { realm.pretend.Keys.put(key, "1") }
+        assert turn(redis, MONDAY, LATE, week(false, true))? == .Some(.Crowns)
+        assert realm.pretend.told() == "GET $RAN, SET $LOCK 1 EX 600 NX, GET $RAN, DEL $MARK $season"
+        // The lock stays until the pieces are saved, and a second server waits.
+        assert turn(redis, MONDAY, LATE, week(false, true))? == .None
+        let _ = realm.pretend.told()
+        release(redis, MONDAY)
+        assert realm.pretend.told() == "DEL $LOCK"
+        for key in [RAN, LOCK, MARK, season] { assert !has(key) }
+    }
+}
+
+// In place of Rattle's realm.parts.awards.weekly.tests.without_redis_the_week_waits.
+test "without Redis the week waits" {
+    let redis = realm.link.Store {}
+    for answers in 0u64..4 {
+        provide { Here } {
+            realm.pretend.Keys.put(MARK, "1")
+            realm.pretend.Keys.answers(answers)
+            assert (try turn(redis, MONDAY, LATE, week(false, true))).is_err()
+            // Nobody gives crowns while the mark is still there.
+            assert has(MARK)
+        }
+    }
+}

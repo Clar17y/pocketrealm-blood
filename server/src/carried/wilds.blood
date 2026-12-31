@@ -1,0 +1,65 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.wilds
+
+@derive(Copy, Eq)
+struct Round {
+    player: u32,
+    mob: u32,
+    hp: u32,
+    enemy: u32,
+    stamina: u32,
+    mana: u32,
+    defend: u32,
+    spell: u32,
+}
+
+@derive(Eq)
+struct Fight {
+    outcome: u32,
+    rounds: u32,
+    used: u32,
+    seed: u32,
+    hp: u32,
+    stamina: u32,
+    mana: u32,
+    enemy: u32,
+    maximum: u32,
+    xp: u32,
+    first: u32,
+    player_hits: u32,
+    mob_hits: u32,
+    log: Vec<Round>,
+}
+
+fn next(seed: u32) -> u32 {
+    let wide = seed.to_u64() * 1_664_525 + 1_013_904_223
+    (wide % 4_294_967_296).to_u32()
+}
+
+fn fp(n: u32) -> f64 { n.to_f64() }
+
+/// Convert an already advanced word. This consumes no additional draw.
+fn draw(word: u32) -> f64 {
+    let scale: f64 = 4_294_967_296.0
+    fp(word) / scale
+}
+
+fn roll(low: u32, high: u32, word: u32) -> u32 {
+    let delta = high.saturating_sub(low)
+    let span: f64 = (delta.to_u64() + 1).to_f64()
+    let offset: u32 = (draw(word) * span).to_u32()
+    low + std.num.min(delta, offset)
+}
+
+// Role scaling rounds the already floored prefix stats. For nonnegative
+// products the checked ties-away rounding agrees with Math.round.
+fn promoted(raw: u32, percent: u32, minimum: u32) -> u32 { std.num.max(minimum, realm.progression.compute_gain(raw, fp(percent) / fp(100))) }
+
+fn chance(accuracy: u32, avoid: u32) -> f64 {
+    realm.curves.chance(1, realm.power.key_bits(fp(accuracy)), realm.power.key_bits(fp(avoid))).value
+}
+
+fn guarded(damage: u32) -> u32 {
+    let reduced: u32 = (fp(damage) * (fp(1) - fp(35) / fp(100))).to_u32()
+    std.num.max(reduced, 1)
+}

@@ -1,0 +1,47 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.items.turn_banks
+
+const COLUMNS: str = "player_id,current_turns,regen_progress,(extract(epoch from last_regen_at)*1000)::bigint AS rattle_last_regen_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "turn_banks", projection: COLUMNS.clone(), unique: [],
+    columns: [
+        realm.rows.common.Column {
+            name: "player_id", cast: "text", key: 1, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "current_turns", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 86400",
+        },
+        realm.rows.common.Column {
+            name: "regen_progress", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "last_regen_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+    ],
+}
+
+@derive(Default)
+struct TurnBank { player_id: str, current_turns: i32, regen_progress: i32, last_regen_at: i64 }
+
+impl realm.rows.common.Record for TurnBank {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> TurnBank fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        TurnBank {
+            player_id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            current_turns: realm.rows.common.int(row, 1)? ?? fail .BadRow,
+            regen_progress: realm.rows.common.int(row, 2)? ?? fail .BadRow,
+            last_regen_at: realm.rows.common.ms(row, 3)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: TurnBank) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.player_id.clone()))
+        values.push(.Some("${me.current_turns}"))
+        values.push(.Some("${me.regen_progress}"))
+        values.push(.Some("${me.last_regen_at}"))
+        values
+    }
+}

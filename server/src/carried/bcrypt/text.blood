@@ -1,0 +1,33 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.bcrypt.text
+
+/// The digest's last byte is left out, as in every bcrypt since the first.
+fn written(version: u8, password: [u8], salt: [u8; 16], cost: u32) -> Vec<u8> {
+    let out: Vec<u8> = ['$', '2', version, '$', '0' + (cost / 10).to_u8(), '0' + (cost % 10).to_u8(), '$']
+    realm.base64.push_base64(mut out, salt, realm.base64.BCRYPT)
+    realm.base64.push_base64(mut out, realm.bcrypt.digest(password, salt, cost)[..23], realm.base64.BCRYPT)
+    out
+}
+
+/// What the original stores for a new password. The salt has to be random. The original's cost is 10.
+fn hash(password: [u8], salt: [u8; 16], cost: u32) -> Vec<u8> { written('b', password, salt, cost) }
+
+fn digit(letter: u8) -> Option<u32> { if std.text.is_ascii_digit(letter) { .Some((letter - '0').to_u32()) } else { .None } }
+
+fn parts(stored: [u8]) -> Option<(u8, u32, [u8; 16])> {
+    if !(stored.len() >= 7) { return .None }
+    let version = stored[2]
+    let tens = stored[4]
+    let ones = stored[5]
+    let rest = stored[7..]
+    let salt = realm.base64.read_base64(realm.carry.between(rest, 0, 22)?, realm.base64.BCRYPT)?
+    .Some((version, digit(tens)? * 10 + digit(ones)?, (try realm.carry.bytes_16(salt)).ok()?))
+}
+
+/// Whether this is the password whose hash was stored. Costs outside of 4 to 31 are refused.
+fn matches(password: [u8], stored: [u8]) -> bool {
+    match parts(stored) {
+        .Some((version, cost, salt)) if (version == 'a' || version == 'b') && cost >= 4 && cost <= 31 => { realm.carry.same(written(version, password, salt, cost), stored) }
+        _ => false
+    }
+}

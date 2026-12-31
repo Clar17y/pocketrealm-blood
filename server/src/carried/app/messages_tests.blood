@@ -1,0 +1,60 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.app.messages
+
+fn chat(size: u64) -> Vec<u8> {
+    let part: str = std.text.repeat("x", size)
+    std.bytes.of_str("{\"channelId\":\"world\",\"message\":\"$part\"}")
+}
+
+test "a trouble that lasts has one line in the log" {
+    let state = false
+    let each: [bool; 5] = [false, true, true, false, true]
+    assert realm.carry.same([{
+        let now = each[0]
+        begins(mut state, now)
+    }, {
+        let now = each[1]
+        begins(mut state, now)
+    }, {
+        let now = each[2]
+        begins(mut state, now)
+    }, {
+        let now = each[3]
+        begins(mut state, now)
+    }, {
+        let now = each[4]
+        begins(mut state, now)
+    }], [false, true, false, false, true])
+}
+
+test "whoever is not in the answer has left" {
+    let known = realm.carry.sure(members(["p", "q"], .List([.Text("q")])))
+    assert known.keys.len() == 2 && known.get("p").cloned() == .Some(false) && known.get("q").cloned() == .Some(true)
+    // Without an answer nobody has left.
+    assert members(["p"], .Null).is_none()
+}
+
+test "every target has its input" {
+    let .Some(.Publish { to, name, values, .. }) = {
+        let to: realm.works.Target = .Room("chat:zone:z")
+        let json = "1"
+        delivery(realm.works.Live { to: move to, event: "a", json: json.clone() })
+    } else { assert false }
+    assert to.rooms.items.len() == 1 && to.rooms.has("chat:zone:z") && to.except.items.is_empty()
+    assert name == "a" && realm.carry.same(values, [.Number(1.0)])
+    assert ({
+        let to: realm.works.Target = .Socket("s")
+        let json = "1"
+        delivery(realm.works.Live { to: move to, event: "a", json: json.clone() })
+    }) is .Some(.Direct(_, _, _))
+    assert match {
+        let to: realm.works.Target = .Revoke("p")
+        let json = "{}"
+        delivery(realm.works.Live { to: move to, event: "a", json: json.clone() })
+    } { .Some(.Revoke(_, reason)) if reason == "session_revoked" => true, _ => false }
+    assert ({
+        let to: realm.works.Target = .Room("chat:world")
+        let json = "broken"
+        delivery(realm.works.Live { to: move to, event: "a", json: json.clone() })
+    }).is_none()
+}

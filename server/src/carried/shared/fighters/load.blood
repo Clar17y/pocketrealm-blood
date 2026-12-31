@@ -1,0 +1,92 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.fighters.load
+
+fn positive(value: i32) -> u32 fails { realm.works.Fault } { realm.carry.i32_to_u32(value) ?? fail .BadRow }
+
+fn slot(
+    row: realm.rows.quests.combat_template_slots.CombatTemplateSlot,
+) -> realm.rotations.Slot fails { realm.works.Fault } {
+    let slot = realm.rotations.plain(realm.rotations.data.lookup(row.action_id))
+    if row.condition_type is .Some(kind) {
+        slot.condition = match kind {
+            .ResourceBelow => 1
+            .ResourceAbove => 2
+            .HasBuff => 3
+            .HasDebuff => 4
+            .NoBuff => 5
+            .NoDebuff => 6
+            .AnyDebuff => 7
+            .AnyMagicDot => 8
+        }
+        if slot.condition <= 2 {
+            slot.resource = match row.resource ?? fail .BadRow {
+                .Hp => 0
+                .Stamina => 1
+                .Mana => 2
+            }
+            slot.threshold = positive(row.threshold ?? fail .BadRow)?
+        } else if slot.condition <= 6 {
+            slot.effect = row.effect_name.clone() ?? fail .BadRow
+        }
+        slot.then = realm.rotations.data.lookup(row.then_action_id.clone() ?? fail .BadRow)
+    }
+    if !realm.rotations.valid(slot) { fail .BadRow }
+    slot
+}
+
+fn book(unlocked: [str]) -> [u32; 4] fails { realm.works.Fault } {
+    let result = realm.talents.EMPTY
+    for id in unlocked {
+        let index = (realm.rotations.data.action(realm.rotations.data.lookup(id)) ?? fail .BadRow).unlock
+        if index < realm.talents.data.COUNT {
+            let at: u64 = (index / 18).to_u64()
+            if !(at < result.len()) { fail .BadRow }
+            result[at] = result[at] | 1u32 << (index % 18)
+        }
+    }
+    result
+}
+
+/// The sums of the start, in the form that the fights take (`../hand`). The original keeps them for a whole trip, so a piece
+/// that breaks on the way still counts until its end.
+fn gear(p: realm.shared.fighters.Prepared) -> (u32, [u32; 12]) { equipped(p.scaling.required_skill, p.equipment) }
+
+/// A friendly duel needs no live pools or allocation writes to use the same gear.
+fn equipped(skill: Option<str>, e: realm.shared.gear.Stats) -> (u32, [u32; 12]) {
+    let weapon: u32 = match skill {
+        .Some("melee") => 0
+        .Some("ranged") => 1
+        .Some("magic") => 2
+        _ => 3
+    }
+    let sums: [f64; 8] = [e.attack, e.ranged_power, e.magic_power, e.accuracy, e.armor, e.magic_defence, e.health, e.dodge]
+    realm.shared.hand.packed(
+        weapon,
+        [{
+            let n = sums[0]
+            n.to_u32()
+        }, {
+            let n = sums[1]
+            n.to_u32()
+        }, {
+            let n = sums[2]
+            n.to_u32()
+        }, {
+            let n = sums[3]
+            n.to_u32()
+        }, {
+            let n = sums[4]
+            n.to_u32()
+        }, {
+            let n = sums[5]
+            n.to_u32()
+        }, {
+            let n = sums[6]
+            n.to_u32()
+        }, {
+            let n = sums[7]
+            n.to_u32()
+        }],
+        [e.crit_chance, e.crit_damage],
+    )
+}

@@ -1,0 +1,71 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.raids
+
+// The server leaves this out, but tests need it.
+
+const PIECES: u32 = 15
+
+/// Neither the size of the party nor the caller's own lockout matters.
+fn signup(
+    found: bool, status: u32, same: bool, level: u32, tier: u32, signed: bool, recovering: bool, turns: u64,
+) -> u32 {
+    if !found { return 9 }
+    if status != RECRUITING { return 10 }
+    if !same { return 11 }
+    if level < least_level(tier) { return 12 }
+    if signed { return 13 }
+    if recovering { return 14 }
+    if turns < TURNS.to_u64() { 15 } else { 0 }
+}
+
+/// An officer ends the sign-up early. An unknown expedition has no status.
+fn start(status: u32, member: bool, officer: bool, count: u32) -> u32 {
+    if status != RECRUITING { return 10 }
+    if !member { return 2 }
+    if !officer { return 3 }
+    if count == 0 { 16 } else { 0 }
+}
+
+/// 0 asks for the next round now, 1 for the whole room, 2 to give up.
+fn command(what: u32, found: bool, member: bool, officer: bool, status: u32, round: u32) -> u32 {
+    if !found { return 9 }
+    if !member { return 2 }
+    if !officer { return 3 }
+    if status == RUNNING { return if what == 1 && round != 0 { 18 } else { 0 } }
+    if what == 2 && status == RECRUITING { 0 } else { 17 }
+}
+
+/// What both choices of a target require first.
+fn fighting(found: bool, status: u32, signed: bool, standing: bool) -> u32 {
+    if !found { return 9 }
+    if status != RUNNING { return 19 }
+    if !signed { return 21 }
+    if standing { 0 } else { 23 }
+}
+
+/// `none` clears the choice. Only a living enemy of this room can be chosen.
+fn target(code: u32, none: bool, living: bool) -> u32 {
+    if code != 0 { return code }
+    if none || living { 0 } else { 24 }
+}
+
+fn patient(code: u32, none: bool, known: bool, standing: bool) -> u32 {
+    if code != 0 { return code }
+    if none { return 0 }
+    if !known { return 25 }
+    if standing { 0 } else { 26 }
+}
+
+/// Only a running expedition keeps its members from everything else.
+fn engaged(status: u32, signed: bool) -> bool { status == RUNNING && signed }
+
+fn due(status: u32, at: u64, now: u64) -> bool { (status == RECRUITING || status == RUNNING) && at <= now }
+
+/// Three sets of head, chest, gloves, legs and boots.
+fn purchase(item: u32, balance: u32, town: bool, used: u32, capacity: u32, template: bool) -> u32 {
+    if item >= PIECES { return 27 }
+    if balance < price(item % 5) { return 28 }
+    if !town { return 29 }
+    if used >= capacity { return 30 }
+    if template { 0 } else { 31 }
+}

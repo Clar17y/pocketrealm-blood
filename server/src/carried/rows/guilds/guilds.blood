@@ -1,0 +1,126 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.guilds.guilds
+
+const DESCRIPTION: str = "description"
+const RECRUITMENT_MODE: str = "recruitment_mode"
+const MIN_LEVEL_REQUIREMENT: str = "min_level_requirement"
+const TAX_RATE: str = "tax_rate"
+const COLUMNS: str = "id,name,tag,season_id,description,leader_id,level,xp,recruitment_mode,min_level_requirement,tax_rate,specialization,renown,seasonal_renown,treasury_turns,(extract(epoch from created_at)*1000)::bigint AS rattle_created_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "guilds", projection: COLUMNS.clone(), unique: ["name", "tag"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "name", cast: "text", key: 0, fill: .Required, definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "tag", cast: "text", key: 0, fill: .Required, definition: "character varying(4) NOT NULL -",
+        },
+        realm.rows.common.Column { name: "season_id", cast: "text", key: 0, fill: .Required, definition: "text NULL -" },
+        realm.rows.common.Column {
+            name: "description", cast: "text", key: 0, fill: .Required, definition: "character varying(200) NULL -",
+        },
+        realm.rows.common.Column {
+            name: "leader_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "level", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 1",
+        },
+        realm.rows.common.Column {
+            name: "xp", cast: "bigint", key: 0, fill: .Database, definition: "bigint NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "recruitment_mode", cast: "text", key: 0, fill: .Database,
+            definition: "character varying(16) NOT NULL 'request_to_join'::character varying",
+        },
+        realm.rows.common.Column {
+            name: "min_level_requirement", cast: "integer", key: 0, fill: .Database,
+            definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "tax_rate", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 5",
+        },
+        realm.rows.common.Column {
+            name: "specialization", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(16) NULL -",
+        },
+        realm.rows.common.Column {
+            name: "renown", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "seasonal_renown", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "treasury_turns", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "created_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+    ],
+}
+
+@derive(Default)
+struct Guild {
+    id: str,
+    name: str,
+    tag: str,
+    season_id: Option<str>,
+    description: Option<str>,
+    leader_id: str,
+    level: i32,
+    xp: i64,
+    recruitment_mode: str,
+    min_level_requirement: i32,
+    tax_rate: i32,
+    specialization: Option<str>,
+    renown: i32,
+    seasonal_renown: i32,
+    treasury_turns: i32,
+    created_at: i64,
+}
+
+impl realm.rows.common.Record for Guild {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> Guild fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        Guild {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            name: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            tag: realm.rows.common.text(row, 2)? ?? fail .BadRow, season_id: realm.rows.common.text(row, 3)?,
+            description: realm.rows.common.text(row, 4)?,
+            leader_id: realm.rows.common.text(row, 5)? ?? fail .BadRow,
+            level: realm.rows.common.int(row, 6)? ?? fail .BadRow,
+            xp: realm.rows.common.big(row, 7)? ?? fail .BadRow,
+            recruitment_mode: realm.rows.common.text(row, 8)? ?? fail .BadRow,
+            min_level_requirement: realm.rows.common.int(row, 9)? ?? fail .BadRow,
+            tax_rate: realm.rows.common.int(row, 10)? ?? fail .BadRow,
+            specialization: realm.rows.common.text(row, 11)?,
+            renown: realm.rows.common.int(row, 12)? ?? fail .BadRow,
+            seasonal_renown: realm.rows.common.int(row, 13)? ?? fail .BadRow,
+            treasury_turns: realm.rows.common.int(row, 14)? ?? fail .BadRow,
+            created_at: realm.rows.common.ms(row, 15)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: Guild) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.name.clone()))
+        values.push(.Some(me.tag.clone()))
+        values.push(me.season_id.clone())
+        values.push(me.description.clone())
+        values.push(.Some(me.leader_id.clone()))
+        values.push(.Some("${me.level}"))
+        values.push(.Some("${me.xp}"))
+        values.push(.Some(me.recruitment_mode.clone()))
+        values.push(.Some("${me.min_level_requirement}"))
+        values.push(.Some("${me.tax_rate}"))
+        values.push(me.specialization.clone())
+        values.push(.Some("${me.renown}"))
+        values.push(.Some("${me.seasonal_renown}"))
+        values.push(.Some("${me.treasury_turns}"))
+        values.push(.Some("${me.created_at}"))
+        values
+    }
+}

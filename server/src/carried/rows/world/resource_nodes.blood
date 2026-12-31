@@ -1,0 +1,88 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.world.resource_nodes
+
+const COLUMNS: str = "id,zone_id,resource_type,skill_required,level_required,base_yield,discovery_chance::text AS rattle_discovery_chance,min_capacity,max_capacity,discovery_weight"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "resource_nodes", projection: COLUMNS.clone(), unique: [],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "zone_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "resource_type", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "skill_required", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "level_required", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 1",
+        },
+        realm.rows.common.Column {
+            name: "base_yield", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "discovery_chance", cast: "numeric", key: 0, fill: .Required,
+            definition: "numeric(5,4) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "min_capacity", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 20",
+        },
+        realm.rows.common.Column {
+            name: "max_capacity", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 100",
+        },
+        realm.rows.common.Column {
+            name: "discovery_weight", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 100",
+        },
+    ],
+}
+
+@derive(Default)
+struct ResourceNode {
+    id: str,
+    zone_id: str,
+    resource_type: str,
+    skill_required: str,
+    level_required: i32,
+    base_yield: i32,
+    discovery_chance: str,
+    min_capacity: i32,
+    max_capacity: i32,
+    discovery_weight: i32,
+}
+
+impl realm.rows.common.Record for ResourceNode {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> ResourceNode fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        ResourceNode {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            zone_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            resource_type: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            skill_required: realm.rows.common.text(row, 3)? ?? fail .BadRow,
+            level_required: realm.rows.common.int(row, 4)? ?? fail .BadRow,
+            base_yield: realm.rows.common.int(row, 5)? ?? fail .BadRow,
+            discovery_chance: realm.rows.common.decimal(row, 6)? ?? fail .BadRow,
+            min_capacity: realm.rows.common.int(row, 7)? ?? fail .BadRow,
+            max_capacity: realm.rows.common.int(row, 8)? ?? fail .BadRow,
+            discovery_weight: realm.rows.common.int(row, 9)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: ResourceNode) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.zone_id.clone()))
+        values.push(.Some(me.resource_type.clone()))
+        values.push(.Some(me.skill_required.clone()))
+        values.push(.Some("${me.level_required}"))
+        values.push(.Some("${me.base_yield}"))
+        values.push(.Some(me.discovery_chance.clone()))
+        values.push(.Some("${me.min_capacity}"))
+        values.push(.Some("${me.max_capacity}"))
+        values.push(.Some("${me.discovery_weight}"))
+        values
+    }
+}

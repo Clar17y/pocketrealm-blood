@@ -1,0 +1,146 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.office.rewards
+
+const CATEGORIES: Vec<str> = [
+    "character_level", "character_xp", "total_skill_level", "skill_melee", "skill_ranged", "skill_magic",
+    "skill_mining", "skill_foraging", "skill_woodcutting", "skill_refining", "skill_tanning",
+    "skill_weaving", "skill_weaponsmithing", "skill_armorsmithing", "skill_leatherworking",
+    "skill_tailoring", "skill_alchemy", "total_kills", "boss_damage", "pvp_rating", "pvp_wins",
+    "pvp_best_rating", "pvp_win_streak", "casino_profit", "casino_wagered",
+]
+
+fn freeze(mut tx: realm.works.Tx, id: str, category: str)
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let (score, source): (str, str) = match category {
+        "character_level" => ("p.character_level", "")
+        "character_xp" => ("p.character_xp", "")
+        "total_skill_level" => {
+            ("m.n", "JOIN (SELECT player_id,sum(level) n FROM player_skills GROUP BY player_id) m ON m.player_id=p.id")
+        }
+        name if name.starts_with("skill_") => {
+            ("m.level", "JOIN player_skills m ON m.player_id=p.id\n            AND m.skill_type=substring($2::text FROM 7)")
+        }
+        "total_kills" => {
+            ("m.n", "JOIN (SELECT player_id,sum(kills) n FROM player_bestiary GROUP BY player_id) m ON m.player_id=p.id")
+        }
+        "boss_damage" => {
+            ("m.n", "JOIN (SELECT player_id,sum(total_damage) n FROM boss_participants GROUP BY player_id) m ON m.player_id=p.id")
+        }
+        "pvp_rating" => ("m.rating", "JOIN pvp_ratings m ON m.player_id=p.id")
+        "pvp_wins" => ("m.wins", "JOIN pvp_ratings m ON m.player_id=p.id")
+        "pvp_best_rating" => ("m.best_rating", "JOIN pvp_ratings m ON m.player_id=p.id")
+        "pvp_win_streak" => ("m.win_streak", "JOIN pvp_ratings m ON m.player_id=p.id")
+        "casino_profit" => {
+            ("m.n", "JOIN (SELECT player_id,sum(payout)-sum(amount) n FROM roulette_bets\n            WHERE payout IS NOT NULL GROUP BY player_id) m ON m.player_id=p.id")
+        }
+        "casino_wagered" => {
+            ("m.n", "JOIN (SELECT player_id,sum(amount) n FROM roulette_bets\n            WHERE payout IS NOT NULL GROUP BY player_id) m ON m.player_id=p.id")
+        }
+        _ => fail .BadRow
+    }
+    let bots: str = if category.starts_with("pvp_") { "" } else { "AND NOT p.is_bot" }
+    let sql = "INSERT INTO rattle.season_board (season_id,category,place,player_id,account_id,username,score)\n        SELECT $1::text,$2::text,row_number() OVER (ORDER BY $score DESC,p.id COLLATE \"C\" DESC),\n               p.id,p.account_id,p.username,$score\n        FROM players p $source WHERE p.season_id=$1::text $bots"
+    let _ = tx.ask(sql, [.Some(id.clone()), .Some(category.clone())])?
+}
+
+// Place zero never qualifies for a prize. Its score records the next category, including
+// empty categories. Older complete boards have either real places or a zero-score marker.
+fn ensure_board(
+    mut tx: realm.works.Tx, id: str, since: realm.carry.Instant,
+) -> Option<realm.works.Done> needs { realm.sql.Database, std.sys.Clock } fails { realm.works.Fault } {
+    let state = tx.ask(
+        "SELECT score FROM rattle.season_board WHERE season_id=$1::text AND category='' AND place=0",
+        [.Some(id.clone())],
+    )?
+    let next: u64 = match state.get(0) {
+        .Some(row) => {
+            let saved = realm.rows.common.big(row, 0)? ?? fail .BadRow
+            if saved == 0 { return .None }
+            (realm.carry.i64_to_u64(saved) ?? fail .BadRow).saturating_sub(1)
+        }
+        .None => {
+            if !(tx.ask("SELECT 1 FROM rattle.season_board WHERE season_id=$1::text LIMIT 1", [.Some(id.clone())])?).is_empty() {
+                return .None
+            }
+            0
+        }
+    }
+    for category in realm.carry.rest(CATEGORIES, next) {
+        if since.elapsed().as_secs() >= 6 { break }
+        freeze(mut tx, id, category)?
+        next = next.saturating_add(1)
+    }
+    let left = CATEGORIES.len().checked_sub(next) ?? fail .BadRow
+    // Store a one-based cursor so even a request that arrived late can suspend play.
+    let cursor: i64 = if left == 0 { 0 } else {
+        realm.carry.u64_to_i64(next.saturating_add(1)) ?? fail .BadRow
+    }
+    let _ = tx.ask(
+        "INSERT INTO rattle.season_board(season_id,category,place,player_id,account_id,username,score)\n            VALUES ($1::text,'',0,'','','',$2::bigint)\n            ON CONFLICT(season_id,player_id,category) DO UPDATE SET score=excluded.score",
+        [.Some(id.clone()), .Some("$cursor")],
+    )?
+    if left == 0 { return .None }
+    .Some(realm.parts.json(
+        200,
+        .Object([("message", .Text("Season standings in progress")), ("categoriesRemaining", .Number(left.to_f64()))]),
+    ))
+}
+
+fn reward_ids(reward: realm.json.Json, single: str, many: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    if reward.get(single) is .Some(.Text(id)) { if !id.is_empty() { ids.push(id.clone()) } }
+    if reward.get(many) is .Some(.List(items)) {
+        for item in items[..] { if item is .Text(id) { if !ids.contains(id) { ids.push(id.clone()) } } }
+    }
+    ids
+}
+
+fn grant(mut tx: realm.works.Tx, player: str, reward: realm.json.Json)
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    if (!std.slice.any(tx.players, { p => p == player })) { fail .Replan }
+    let now = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
+    for achievement in move reward_ids(reward, "achievementId", "achievementIds") {
+        let _ = tx.ask(
+            "INSERT INTO player_achievements (player_id,achievement_id,unlocked_at,reward_claimed)\n                VALUES ($1::text,$2::text,TIMESTAMP 'epoch'+$3::bigint*INTERVAL '1 ms',false)\n                ON CONFLICT (player_id,achievement_id) DO NOTHING",
+            [.Some(player.clone()), .Some(achievement.clone()), .Some("$now")],
+        )?
+    }
+    for template in move reward_ids(reward, "exclusiveItemTemplateId", "exclusiveItemTemplateIds") {
+        let _ = tx.ask(
+            "INSERT INTO items (id,owner_id,template_id,rarity,quantity,in_stash,is_soulbound,max_durability,current_durability,created_at)\n                SELECT gen_random_uuid()::text,$1::text,t.id,'common',1,true,true,t.max_durability,t.max_durability,\n                    TIMESTAMP 'epoch'+$3::bigint*INTERVAL '1 ms'\n                FROM item_templates t WHERE t.id=$2::text AND NOT EXISTS (\n                    SELECT 1 FROM items i WHERE i.owner_id=$1::text AND i.template_id=t.id AND i.is_soulbound)",
+            [.Some(player.clone()), .Some(template.clone()), .Some("$now")],
+        )?
+    }
+}
+
+fn evaluate(mut tx: realm.works.Tx, id: str) -> f64 needs { realm.sql.Database } fails { realm.works.Fault } {
+    let query = "SELECT r.account_id,r.username,r.category,r.place::integer,r.score,t.rewards::text,\n               (SELECT id FROM players a WHERE a.account_id=r.account_id AND a.season_id IS NULL AND NOT a.is_bot LIMIT 1)\n        FROM season_reward_tiers t JOIN rattle.season_board r ON r.season_id=t.season_id AND r.category=t.category\n            AND r.place>0 AND r.place BETWEEN t.min_rank AND t.max_rank\n        JOIN players p ON p.id=r.player_id AND p.season_id=r.season_id AND p.account_id=r.account_id\n        WHERE t.season_id=$1::text ORDER BY t.category,t.min_rank,r.place"
+    let awards = tx.ask(query, [.Some(id.clone())])?
+    let now = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
+    for row in awards.list {
+        let account = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        let username = realm.rows.common.text(row, 1)? ?? fail .BadRow
+        let category = realm.rows.common.text(row, 2)? ?? fail .BadRow
+        let rank = realm.rows.common.int(row, 3)? ?? fail .BadRow
+        let score = realm.rows.common.big(row, 4)? ?? fail .BadRow
+        let raw = realm.rows.common.text(row, 5)? ?? fail .BadRow
+        let _ = tx.ask(
+            "INSERT INTO hall_of_fame_entries (id,season_id,category,rank,account_id,username,value,created_at)\n                VALUES (gen_random_uuid()::text,$1::text,$2::text,$3::integer,$4::text,$5::text,$6::bigint,\n                        TIMESTAMP 'epoch'+$7::bigint*INTERVAL '1 ms')\n                ON CONFLICT (season_id,category,rank) DO UPDATE SET account_id=excluded.account_id,\n                    username=excluded.username,value=excluded.value",
+            [
+                .Some(id.clone()), .Some(category.clone()), .Some("$rank"), .Some(account.clone()),
+                .Some(username.clone()), .Some("$score"), .Some("$now"),
+            ],
+        )?
+        let _ = tx.ask(
+            "UPDATE season_archives SET rewards_earned=coalesce(nullif(rewards_earned,'null'::jsonb),'{}'::jsonb)\n                || jsonb_build_object($3::text,\n                jsonb_build_object('rank',$4::integer,'value',$5::bigint,'rewards',$6::text::jsonb))\n                WHERE season_id=$1::text AND account_id=$2::text",
+            [
+                .Some(id.clone()), .Some(account.clone()), .Some(category.clone()), .Some("$rank"), .Some("$score"),
+                .Some(raw.clone()),
+            ],
+        )?
+        if realm.rows.common.text(row, 6)? is .Some(player) {
+            grant(mut tx, player, realm.json.read(realm.carry.bytes(raw)) ?? fail .BadRow)?
+        }
+    }
+    awards.len().to_f64()
+}

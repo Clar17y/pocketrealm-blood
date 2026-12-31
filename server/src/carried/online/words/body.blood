@@ -1,0 +1,86 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.online.words.body
+
+fn fits(used: u64, more: u64, bound: u64) -> bool { if bound < used { false } else { !(bound.saturating_sub(used) < more) } }
+
+@derive(Copy, Eq)
+enum Step { Size, Data, Cr, Lf, Trailer, Done }
+
+struct Body { step: Step, left: u64, chunked: bool, line: Vec<u8>, trailers: u64, bound: u64 }
+
+fn size(line: str) -> u64 fails { realm.carry.Code } {
+    let items: Vec<str> = [x.clone() for x in std.text.split(line, ";")]
+    let parts = realm.carry.walk(move items)
+    let digits = parts.next() ?? fail realm.carry.Code { code: 400 }
+    if (digits.is_empty() || !std.slice.all(realm.carry.bytes(digits), { c => std.text.is_ascii_hexdigit(c) })) {
+        fail realm.carry.Code { code: 400 }
+    }
+    while parts.next() is .Some(part) {
+        let (key, value) = realm.carry.split_once(part, "=") ?? (part.clone(), "yes")
+        if !realm.online.words.name(realm.carry.trim(key)) || !realm.online.words.name(realm.carry.trim(value)) {
+            fail realm.carry.Code { code: 400 }
+        }
+    }
+    realm.carry.parse_u64_radix(digits, 16) ?? fail realm.carry.Code { code: 413 }
+}
+
+fn Body.new(head: realm.online.words.Head, bound: u64) -> Body fails { realm.carry.Code } {
+    if head.length > bound { fail realm.carry.Code { code: 413 } }
+    let step: Step = if head.chunked { .Size } else if head.length > 0 { .Data } else { .Done }
+    Body { step, left: head.length, chunked: head.chunked, line: [], trailers: 0, bound }
+}
+
+fn Body.finish_line(mut me: Body, used: u64) fails { realm.carry.Code } {
+    let line = realm.carry.list_strip_suffix(me.line, b"\x0d") ?? fail realm.carry.Code { code: 400 }
+    let line = std.text.from_utf8_slice(line) ?? fail realm.carry.Code { code: 400 }
+    if me.step == .Size {
+        me.left = size(line)?
+        if !fits(used, me.left, me.bound) { fail realm.carry.Code { code: 413 } }
+        me.step = if me.left == 0 { .Trailer } else { .Data }
+    } else if line.is_empty() { me.step = .Done } else {
+        let (key, _) = realm.online.words.field(line)?
+        match std.text.ascii_lower_str(key) {
+            "content-length" | "transfer-encoding" | "host" | "connection" | "upgrade" | "authorization" => { fail realm.carry.Code { code: 400 } }
+            _ => ()
+        }
+    }
+    me.line.clear()
+}
+
+/// Append only payload. The caller keeps the suffix starting at the returned offset.
+fn Body.feed(mut me: Body, bytes: [u8], mut out: Vec<u8>) -> (u64, bool) fails { realm.carry.Code } {
+    let rest = bytes[..]
+    while rest.len() >= 1 {
+        let byte = rest[0]
+        let more = rest[1..]
+        match me.step {
+            .Done => break
+            .Data => {
+                let take = std.num.min(me.left, rest.len())
+                if !fits(out.len(), take, me.bound) { fail realm.carry.Code { code: 413 } }
+                realm.carry.extend(mut out, rest[..take])
+                rest = rest[take..]
+                me.left = me.left.saturating_sub(take)
+                if me.left == 0 { me.step = if me.chunked { .Cr } else { .Done } }
+                continue
+            }
+            .Cr if byte == '\r' => { me.step = .Lf }
+            .Lf if byte == '\n' => { me.step = .Size }
+            .Cr | .Lf => fail realm.carry.Code { code: 400 }
+            .Size | .Trailer => {
+                if me.step == .Trailer {
+                    me.trailers = me.trailers.saturating_add(1)
+                    if me.trailers > realm.online.words.HEAD_BYTES { fail realm.carry.Code { code: 431 } }
+                }
+                if byte == '\n' { me.finish_line(out.len())? } else {
+                    if me.line.len() >= 1024 || realm.carry.last(me.line).cloned() == .Some('\r') {
+                        fail realm.carry.Code { code: 400 }
+                    }
+                    me.line.push(byte)
+                }
+            }
+        }
+        rest = more
+    }
+    (bytes.len().saturating_sub(rest.len()), me.step == .Done)
+}

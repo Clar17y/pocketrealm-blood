@@ -1,0 +1,703 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.office.casino
+
+/// Advisory lock key for the global roulette table (`"ROULETTE"` in ASCII).
+const ROULETTE_SLOT_KEY: i64 = 0x524F_554C_4554_5445
+
+const ROUND_DURATION_MS: i64 = 60_000
+const MAX_BETS_PER_ROUND: i64 = 12
+const HISTORY_LIMIT: i32 = 20
+const STATS_DEPTH: i32 = 200
+
+struct PlaceBet { bet_type: str, bet_value: str, amount: u32 }
+
+fn emit_phase(
+    mut tx: realm.works.Tx, round_id: str, phase: str, time_remaining_ms: i64, result: Option<i32>,
+    bets: [realm.json.Json], mut live: Vec<realm.works.Live>,
+) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let saved = tx.ask(
+        "INSERT INTO rattle.roulette_phase AS last (round_id,phase) VALUES ($1::text,$2::text)\n        ON CONFLICT (singleton) DO UPDATE SET round_id=excluded.round_id, phase=excluded.phase\n        WHERE (last.round_id,last.phase) IS DISTINCT FROM (excluded.round_id,excluded.phase)",
+        [.Some(round_id.clone()), .Some(phase.clone())],
+    )?
+    if saved.rows_affected() == .Some(0) { return }
+    live.push(phase_message(round_id, phase, time_remaining_ms, result, bets))
+}
+
+fn phase_name(phase: u32) -> str {
+    match phase {
+        1 => "betting"
+        2 => "spinning"
+        _ => "result"
+    }
+}
+
+fn phase_message(
+    round_id: str, phase: str, time_remaining_ms: i64, result: Option<i32>, bets: [realm.json.Json],
+) -> realm.works.Live {
+    let payload: realm.json.Json = .Object([
+        ("phase", .Text(phase.clone())), ("roundId", .Text(round_id.clone())),
+        ("timeRemainingMs", .Number(time_remaining_ms.to_f64())),
+    ])
+    if phase == "result" {
+        if result is .Some(n) { realm.parts.office.append(mut payload, "result", .Number(n.to_f64())) }
+    }
+    if phase == "betting" {
+        realm.parts.office.append(mut payload, "bets", .List(realm.carry.list(bets)))
+    }
+    realm.works.Live { to: .Room("chat:casino"), event: "casino:phase", json: realm.parts.encode(payload) }
+}
+
+fn round_page(
+    round_id: str, phase: str, result: Option<i32>, started_at: i64, remaining: i64,
+    move bets: Vec<realm.json.Json>, move live: Vec<realm.works.Live>,
+) -> realm.works.Done fails { realm.works.Fault } {
+    let done = realm.parts.json(
+        200,
+        .Object([
+            ("roundId", .Text(round_id.clone())), ("phase", .Text(phase.clone())),
+            ("result", match result {
+                .Some(x) => .Number(x.to_f64())
+                .None => .Null
+            }),
+            ("startedAt", .Text(realm.online.turns.iso_ms(started_at)?)),
+            ("timeRemainingMs", .Number(remaining.to_f64())), ("bets", .List(move bets)),
+        ]),
+    )
+    done.live = move live
+    done
+}
+
+fn update_peak_gold(
+    mut tx: realm.works.Tx, player_id: str, gold: i32, mut live: Vec<realm.works.Live>,
+)
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let now_ms = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
+    let _ = tx.ask(
+        "INSERT INTO player_stats (player_id, peak_gold_held, updated_at) VALUES ($1::text, $2::integer, (TIMESTAMP 'epoch' + ($3::bigint / 86400000) * INTERVAL '1 day' + ($3::bigint % 86400000) * INTERVAL '1 ms')) ON CONFLICT (player_id) DO UPDATE SET peak_gold_held = GREATEST(player_stats.peak_gold_held, $2::integer)",
+        [.Some(player_id.clone()), .Some("$gold"), .Some("$now_ms")],
+    )?
+    let unlocked = realm.shared.progress.check(mut tx, player_id, ["peakGoldHeld"], .None)?
+    realm.shared.progress.emit(mut tx, player_id, unlocked, mut live)?
+}
+
+// Only the stored rows get the fallback. New bets still pass the ordinary field checks.
+fn stored_kind(kind: str) -> str {
+    match kind {
+        "split" | "red" | "black" | "odd" | "even" | "dozen" | "column" | "corner" => kind.clone()
+        _ => "straight"
+    }
+}
+
+fn public_bets(mut tx: realm.works.Tx, round_id: str) -> Vec<realm.json.Json>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT p.username, b.bet_type, b.bet_value, b.amount FROM roulette_bets b JOIN players p ON p.id = b.player_id WHERE b.round_id = $1::text ORDER BY b.ctid",
+        [.Some(round_id.clone())],
+    )?
+    let out: Vec<realm.json.Json> = []
+    for row in rows.list {
+        let username = (row.get_text(0) ?? fail .BadRow) ?? fail .BadRow
+        let bet_type = stored_kind(((row.get_text(1) ?? fail .BadRow) ?? fail .BadRow).to_owned())
+        let bet_value = (row.get_text(2) ?? fail .BadRow) ?? fail .BadRow
+        let amount = (row.get_i32(3) ?? fail .BadRow) ?? 0
+        out.push(.Object([
+            ("playerName", .Text(username.to_owned())), ("betType", .Text(bet_type.clone())),
+            ("betValue", .Text(bet_value.to_owned())), ("amount", .Number(amount.to_f64())),
+        ]))
+    }
+    out
+}
+
+fn phase(round: realm.rows.quests.roulette_rounds.RouletteRound, now: i64) -> u32 {
+    let elapsed = std.num.max(now.saturating_sub(round.started_at), 0).to_u64()
+    let since = std.num.max(now.saturating_sub(round.resolved_at ?? round.started_at), 0).to_u64()
+    realm.parts.office.pure.wheel_phase(elapsed, round.result.is_some(), since)
+}
+
+// The round on the table. The original forgets a round that nobody visits in time, and its row stays below the newer
+// ones without a result. So every choice of a round uses these words: nobody may draw an older one or lock its bettors.
+const CURRENT: str = "WHERE result IS NULL OR resolved_at >= started_at + INTERVAL '60 seconds' ORDER BY spin_number DESC LIMIT 1"
+
+fn latest_round(
+    mut tx: realm.works.Tx,
+) -> Option<realm.rows.quests.roulette_rounds.RouletteRound>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let query = "${realm.rows.quests.roulette_rounds.TABLE.select()} ${CURRENT}"
+    match (tx.ask(query, [])?).get(0) {
+        .Some(x) => .Some(realm.rows.quests.roulette_rounds.RouletteRound.read(x)?)
+        .None => .None
+    }
+}
+
+/// The same round for the locks before an action, if it has no result yet and this condition holds.
+fn open_round(
+    mut db: realm.works.Tx, condition: str, values: [Option<str>],
+) -> Option<str> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let query = "SELECT id FROM roulette_rounds WHERE id=(SELECT id FROM roulette_rounds ${CURRENT})\n        AND result IS NULL $condition"
+    match (db.ask(query, values)?).get(0) {
+        .Some(row) => .Some(realm.rows.common.text(row, 0)? ?? fail .BadRow)
+        .None => .None
+    }
+}
+
+fn bet_locks(mut db: realm.works.Tx, as_of: u64) -> realm.works.Locks
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    // Take the round before the player. SHARE conflicts with the draw's NO KEY UPDATE.
+    let now = realm.carry.u64_to_i64(as_of) ?? fail .BadRow
+    let running = open_round(
+        mut db,
+        "AND started_at + interval '60 seconds' > timestamp 'epoch' + $1::bigint * interval '1 ms'\n        FOR SHARE",
+        [.Some("$now")],
+    )?
+    if running.is_some() { return realm.works.Locks.default() }
+    wheel_locks(mut db, false, as_of)?
+}
+
+fn wheel_locks(
+    mut db: realm.works.Tx, due: bool, as_of: u64,
+) -> realm.works.Locks needs { realm.sql.Database } fails { realm.works.Fault } {
+    let roots: Vec<realm.works.Root> = [.Slot(ROULETTE_SLOT_KEY)]
+    // The slot serializes creation and turnover. Only a draw needs the other bettors.
+    let now = realm.carry.u64_to_i64(as_of) ?? fail .BadRow
+    let unpaid = open_round(
+        mut db,
+        "AND started_at + interval '60 seconds' <= timestamp 'epoch' + $1::bigint * interval '1 ms'",
+        [.Some("$now")],
+    )?
+    if move unpaid is .Some(x) { roots.push(.Wheel(move x)) }
+    realm.works.Locks { roots: move roots, due }
+}
+
+fn wheel_roster(
+    mut db: realm.works.Tx, roots: [realm.works.Root], base_players: [str],
+) -> Vec<str> needs { realm.sql.Database } fails { realm.works.Fault } {
+    // A second opener must release the slot and share the new round before waiting on its player.
+    if (!base_players.is_empty() && (match roots { items if items.len() == 1 && items[0] is .Slot(_) => true, _ => false }) && (open_round(mut db, "", [])?).is_some()) {
+        fail .Replan
+    }
+    let out = realm.carry.list(base_players)
+    for root in roots {
+        if root is .Wheel(round_id) {
+            // A competing draw may have finished while this action waited for the round.
+            let rows = db.ask(
+                "SELECT DISTINCT b.player_id FROM roulette_bets b JOIN roulette_rounds r ON r.id=b.round_id\n                WHERE r.id=$1::text AND r.result IS NULL",
+                [.Some(round_id.clone())],
+            )?
+            for row in rows.list {
+                if (row.get_text(0) ?? fail .BadRow) is .Some(pid) { out.push(pid.to_owned()) }
+            }
+        }
+    }
+    out
+}
+
+// Players and banks are already locked. A returned peak is the only reason to check a badge.
+// Preserve first winning wager order and the catalogue order within a player's messages.
+const CREDIT: str = "\nWITH winners AS MATERIALIZED (\n    SELECT id,amount,seq FROM jsonb_to_recordset($1::text::jsonb) AS w(id text,amount bigint,seq integer)\n), paid AS (\n    UPDATE players p SET gold=least(2147483647,p.gold::bigint+w.amount)::integer\n    FROM winners w WHERE p.id=w.id RETURNING p.id,p.gold\n), peaks AS (\n    INSERT INTO player_stats AS s(player_id,peak_gold_held,updated_at)\n    SELECT id,gold,TIMESTAMP 'epoch'+$2::bigint*INTERVAL '1 ms' FROM paid\n    ON CONFLICT(player_id) DO UPDATE SET peak_gold_held=excluded.peak_gold_held\n    WHERE s.peak_gold_held<excluded.peak_gold_held RETURNING player_id,peak_gold_held\n), definitions AS (\n    SELECT id,threshold,seq FROM jsonb_to_recordset($3::text::jsonb) AS d(id text,threshold integer,seq integer)\n), unlocked AS (\n    INSERT INTO player_achievements(player_id,achievement_id,unlocked_at)\n    SELECT p.player_id,d.id,TIMESTAMP 'epoch'+$2::bigint*INTERVAL '1 ms'\n    FROM peaks p JOIN definitions d ON p.peak_gold_held>=d.threshold\n    ON CONFLICT(player_id,achievement_id) DO NOTHING RETURNING player_id,achievement_id\n)\nSELECT u.player_id,d.seq FROM unlocked u JOIN definitions d ON d.id=u.achievement_id\nJOIN winners w ON w.id=u.player_id ORDER BY w.seq,d.seq"
+
+fn credit(
+    mut tx: realm.works.Tx, order: [str], amounts: realm.carry.TreeMap<str, i64>, now: i64,
+    mut live: Vec<realm.works.Live>,
+)
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let winners: Vec<realm.json.Json> = []
+    for i in 0..order.len() {
+        let id = order[i]
+        let amount = amounts.get(id) ?? fail .BadRow
+        winners.push(.Object([("id", .Text(id.clone())), ("amount", .Text("$amount")), ("seq", .Number(i.to_f64()))]))
+    }
+    let metric = realm.shared.progress.stats.stat_metric("peakGoldHeld") ?? fail .BadRow
+    let defs: Vec<realm.json.Json> = []
+    for i in 0..realm.badges.data.COUNT {
+        let .Some(d) = realm.badges.data.definition(i) else { continue }
+        if d.metric == metric {
+            defs.push(.Object([("id", .Text(d.id.clone())), ("threshold", .Number(d.threshold.to_f64())), ("seq", .Number(i.to_f64()))]))
+        }
+    }
+    let rows = tx.ask(
+        CREDIT,
+        [.Some(realm.parts.encode(.List(move winners))), .Some("$now"), .Some(realm.parts.encode(.List(move defs)))],
+    )?
+    let grants: Vec<(str, Vec<realm.shared.progress.Achievement>)> = []
+    for row in rows.list {
+        let player = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        let index = realm.rows.common.int(row, 1)? ?? fail .BadRow
+        let d = realm.badges.data.definition(realm.carry.i32_to_u32(index) ?? fail .BadRow) ?? fail .BadRow
+        if (match realm.carry.last(grants) {
+            .Some(pair) => Option<str>.Some(pair.0.clone())
+            .None => Option<str>.None
+        }) != .Some(player.clone()) { grants.push((move player, [])) }
+        if !(grants.len() > 0) { fail .BadRow }
+        grants[grants.len() - 1].1.push(realm.shared.progress.Achievement { id: d.id.clone(), title: d.title.clone(), category: d.category.clone() })
+    }
+    realm.shared.progress.announce(mut tx, grants, mut live)?
+}
+
+/// Settle an expired unresolved roulette round once under lock.
+/// Called by both HTTP handlers and the periodic clock thread.
+fn settle_round(
+    mut tx: realm.works.Tx, round: realm.rows.quests.roulette_rounds.RouletteRound,
+    mut live: Vec<realm.works.Live>,
+) -> i32
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    // If the deadline passed while waiting, restart instead of upgrading a shared lock.
+    if !tx.roots.contains(.Wheel(round.id.clone())) { fail .Replan }
+    let bet_rows = tx.ask(
+        "SELECT b.id, b.player_id, p.username, b.bet_type, b.bet_value, b.amount FROM roulette_bets b JOIN players p ON p.id = b.player_id WHERE b.round_id = $1::text ORDER BY b.ctid",
+        [.Some(round.id.clone())],
+    )?
+
+    // Ensure every bettor was locked before crediting gold.
+    for row in bet_rows.list {
+        let pid = (row.get_text(1) ?? fail .BadRow) ?? fail .BadRow
+        if (try realm.carry.binary_search_by(tx.players, { p => p.cmp(pid) })).is_err() { fail .Replan }
+    }
+
+    // Advance the request cursor once for the spin result.
+    let _ = tx.rng.unit()
+    let spin_u32 = realm.casino.reveal(60_000, tx.rng.x) ?? fail .BadRow
+    let spin_i32 = realm.carry.u32_to_i32(spin_u32) ?? fail .BadRow
+    let now_ms = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
+
+    let updated_round = tx.ask(
+        "UPDATE roulette_rounds SET result = $2::integer, resolved_at = (TIMESTAMP 'epoch' + ($3::bigint / 86400000) * INTERVAL '1 day' + ($3::bigint % 86400000) * INTERVAL '1 ms') WHERE id = $1::text AND result IS NULL",
+        [.Some(round.id.clone()), .Some("$spin_i32"), .Some("$now_ms")],
+    )?
+    if updated_round.rows_affected() != .Some(1) { fail .Replan }
+
+    let payouts: Vec<realm.json.Json> = []
+    let winner_totals: realm.carry.TreeMap<str, i64> = realm.carry.TreeMap.new()
+    let winner_order: Vec<str> = []
+    let winning_bets_json: Vec<realm.json.Json> = []
+
+    for row in bet_rows.list {
+        let bet_id = (row.get_text(0) ?? fail .BadRow) ?? fail .BadRow
+        let pid = (row.get_text(1) ?? fail .BadRow) ?? fail .BadRow
+        let username = (row.get_text(2) ?? fail .BadRow) ?? fail .BadRow
+        let bet_type = stored_kind(((row.get_text(3) ?? fail .BadRow) ?? fail .BadRow).to_owned())
+        let bet_value = (row.get_text(4) ?? fail .BadRow) ?? fail .BadRow
+        let amount = (row.get_i32(5) ?? fail .BadRow) ?? 0
+        let amount_u32 = realm.carry.i32_to_u32(std.num.max(amount, 0)) ?? fail .BadRow
+
+        let (won, payout_u32) = realm.parts.office.pure.settle_roulette_bet(bet_type, bet_value.to_owned(), amount_u32, spin_u32)
+        let payout_i32 = realm.carry.u32_to_i32(payout_u32) ?? fail .BadRow
+        payouts.push(.Object([("id", .Text(bet_id.to_owned())), ("payout", .Number(payout_i32.to_f64()))]))
+
+        if won && payout_u32 > 0 {
+            let key = pid.to_owned()
+            if !winner_totals.has(key) {
+                winner_order.push(pid.to_owned())
+                winner_totals.put(key.clone(), 0)
+            }
+            let .Some(at) = winner_totals.spot(key) else { assert false }
+            winner_totals.vals[at] = winner_totals.vals[at].checked_add(payout_i32.to_i64()) ?? fail .BadRow
+            winning_bets_json.push(.Object([
+                ("playerName", .Text(username.to_owned())), ("betType", .Text(bet_type.clone())),
+                ("betValue", .Text(bet_value.to_owned())), ("amount", .Number(amount.to_f64())),
+                ("payout", .Number(payout_i32.to_f64())),
+            ]))
+        }
+    }
+
+    let saved = tx.ask(
+        "UPDATE roulette_bets b SET payout=paid.payout\n        FROM jsonb_to_recordset($2::text::jsonb) AS paid(id text,payout integer)\n        WHERE b.round_id=$1::text AND b.id=paid.id",
+        [.Some(round.id.clone()), .Some(realm.parts.encode(.List(move payouts)))],
+    )?
+    if saved.rows_affected() != (try realm.carry.u64_to_u64(bet_rows.len())).ok() { fail .Replan }
+
+    live.push(realm.works.Live {
+        to: .Room("chat:casino"), event: "casino:result",
+        json: realm.parts.encode(.Object([
+            ("result", .Number(spin_i32.to_f64())),
+            ("color", .Text(realm.parts.office.pure.roulette_color_name(spin_u32))),
+            ("winningBets", .List(move winning_bets_json)),
+        ])),
+    })
+
+    if !winner_order.is_empty() { credit(mut tx, winner_order, winner_totals, now_ms, mut live)? }
+
+    spin_i32
+}
+
+fn realm.parts.office.Office.casino_exchange(
+    me: realm.parts.office.Office, mut tx: realm.works.Tx, turns: u32,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let .Some(sender) = me.claims else { fail .BadRow }
+    let current_gold: i32 = match assert_in_town(mut tx, sender.player)? {
+        .Ok(g) => g
+        .Err((status, code, msg)) => return me.error(status, code, msg)
+    }
+    if turns == 0 { return me.error(400, "INVALID_AMOUNT", "Turns must be a positive integer") }
+    let step: realm.bank.Step = match realm.online.turns.checked_change(mut tx, sender.player, turns, false)? {
+        .Ok(step) => step
+        .Err(r) => return realm.parts.refused(r, me.request)
+    }
+    let gold_u32 = realm.carry.i32_to_u32(std.num.max(current_gold, 0)) ?? fail .BadRow
+    let check = realm.casino.exchange(step.previous, gold_u32, 0, turns)
+    if check.reason != 0 { fail .BadRow }
+    let gold_gained = realm.carry.u32_to_i32(turns) ?? fail .BadRow
+    let updated = tx.ask(
+        "UPDATE players SET gold = gold + $2::integer WHERE id = $1::text RETURNING gold",
+        [.Some(sender.player.clone()), .Some("$gold_gained")],
+    )?
+    let new_gold: i32 = match updated.get(0) {
+        .Some(r) => match (match (try r.get_i32(0)).ok() {
+            .Some(x) => x
+            .None => Option<i32>.None
+        }) {
+            .Some(it) => it
+            .None => fail .BadRow
+        }
+        .None => fail .BadRow
+    }
+
+    let live: Vec<realm.works.Live> = []
+    realm.shared.progress.achieve(mut tx, sender.player, [("totalTurnsExchanged", turns)], .None, [], mut live)?
+    update_peak_gold(mut tx, sender.player, new_gold, mut live)?
+
+    let done = realm.parts.json(
+        200,
+        .Object([
+            ("turnsSpent", .Number(turns.to_f64())), ("goldGained", .Number(gold_gained.to_f64())),
+            ("goldBalance", .Number(new_gold.to_f64())), ("turnsRemaining", .Number(step.balance.to_f64())),
+        ]),
+    )
+    done.live = move live
+    done
+}
+
+fn realm.parts.office.Office.roulette_round(
+    me: realm.parts.office.Office, mut tx: realm.works.Tx,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    if me.wheel is .Some(.Draw(draw)) { return me.draw(mut tx, draw)? }
+    let now_ms = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
+    let live: Vec<realm.works.Live> = []
+    let current: Option<realm.rows.quests.roulette_rounds.RouletteRound> = match latest_round(mut tx)? {
+        .Some(round) => if phase(round, now_ms) != 0 { .Some(move round) } else { .None }
+        .None => .None
+    }
+    let round: realm.rows.quests.roulette_rounds.RouletteRound = match move current {
+        .Some(round) => round
+        .None => realm.rows.common.create(realm.rows.quests.roulette_rounds.RouletteRound.default(), mut tx, [])?
+    }
+    let state = phase(round, now_ms)
+    let name = phase_name(state)
+    // Snapshot reads discard live events. Promote transitions before drawing or queuing an event.
+    if tx.roots.is_empty() {
+        if state == 3 || (tx.ask(
+            "SELECT 1 FROM rattle.roulette_phase WHERE round_id=$1::text AND phase=$2::text",
+            [.Some(round.id.clone()), .Some(name.clone())],
+        )?).is_empty() {
+            let _ = tx.ask("SELECT id FROM roulette_rounds WHERE id=$1::text FOR NO KEY UPDATE", [.Some(round.id.clone())])?
+        }
+    }
+    let result: Option<i32> = if state == 3 {
+        .Some(settle_round(mut tx, round, mut live)?)
+    } else { round.result }
+    let remaining: i64 = if result.is_some() { 0 } else {
+        ROUND_DURATION_MS.saturating_sub(now_ms.saturating_sub(round.started_at))
+    }
+    let bets = public_bets(mut tx, round.id)?
+    if !tx.roots.is_empty() { emit_phase(mut tx, round.id, name, remaining, result, bets, mut live)? }
+    round_page(round.id, name, result, round.started_at, remaining, move bets, move live)?
+}
+
+/// The draw that `enter` has taken the lock for. Another server may have finished it before that.
+fn realm.parts.office.Office.draw(
+    me: realm.parts.office.Office, mut tx: realm.works.Tx, draw: realm.parts.office.wheel.Draw,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let (result, live) = draw_round(mut tx, draw)?
+    if me.action is .RouletteBet(_) {
+        return realm.works.Done { live: move live, save_refusal: true, ..me.closed() }
+    }
+    let bets = public_bets(mut tx, draw.round.id)?
+    round_page(draw.round.id, "result", .Some(result), draw.round.started, 0, move bets, move live)?
+}
+
+fn realm.parts.office.Office.closed(me: realm.parts.office.Office) -> realm.works.Done { me.error(400, "BETTING_CLOSED", "Betting window closed") }
+
+/// The gold of a player who may bet this, or the answer.
+fn realm.parts.office.Office.check_bet(
+    me: realm.parts.office.Office, mut tx: realm.works.Tx, input: PlaceBet,
+) -> Result<i32, realm.works.Done> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some(sender) = me.claims else { fail .BadRow }
+    let gold: i32 = match assert_in_town(mut tx, sender.player)? {
+        .Ok(gold) => gold
+        .Err((status, code, msg)) => return .Err(me.error(status, code, msg))
+    }
+    match try realm.parts.office.pure.validate_roulette_bet(input.bet_type, input.bet_value, input.amount) {
+        .Ok(_) => .Ok(gold)
+        .Err(msg) => .Err(me.error(400, "INVALID_BET", msg.text))
+    }
+}
+
+fn realm.parts.office.Office.roulette_bet(
+    me: realm.parts.office.Office, mut tx: realm.works.Tx, input: PlaceBet,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    if me.wheel is .Some(.Draw(draw)) { return me.draw(mut tx, draw)? }
+    let current_gold: i32 = match me.check_bet(mut tx, input)? {
+        .Ok(gold) => gold
+        .Err(refusal) => return refusal
+    }
+    if me.wheel is .Some(.Bet(round)) { return me.shared_bet(mut tx, input, round, current_gold)? }
+
+    let now_ms = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
+    let current: Option<realm.rows.quests.roulette_rounds.RouletteRound> = match latest_round(mut tx)? {
+        .Some(round) => if phase(round, now_ms) != 0 { .Some(move round) } else { .None }
+        .None => .None
+    }
+    let opening = current.is_none()
+    let round: realm.rows.quests.roulette_rounds.RouletteRound = match move current {
+        .Some(r) => {
+            let state = phase(r, now_ms)
+            if state != 1 {
+                let done = me.closed()
+                if state == 3 {
+                    let _ = settle_round(mut tx, r, mut done.live)?
+                    done.save_refusal = true
+                }
+                return done
+            }
+            r
+        }
+        .None => realm.rows.common.create(realm.rows.quests.roulette_rounds.RouletteRound.default(), mut tx, [])?
+    }
+    me.wager(mut tx, input, round.id, current_gold, opening)?
+}
+
+/// A bet for the round that Redis names.
+fn realm.parts.office.Office.shared_bet(
+    me: realm.parts.office.Office, mut tx: realm.works.Tx, input: PlaceBet,
+    round: realm.parts.office.wheel.Round, gold: i32,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let rows = tx.ask("SELECT result FROM roulette_rounds WHERE id=$1::text", [.Some(round.id.clone())])?
+    // Somebody has drawn it since, or its row is gone.
+    if (match rows.get(0) {
+        .Some(row) => Option<Option<i32>>.Some(realm.rows.common.int(row, 0)?)
+        .None => Option<Option<i32>>.None
+    }) != .Some(.None) { return me.closed() }
+    let done = me.wager(mut tx, input, round.id, gold, false)?
+    // The original reads the bets before it locks the round, so nobody would pay a bet that is saved too late.
+    let now = realm.carry.u64_to_i64(tx.fresh_time()) ?? fail .BadRow
+    if done.status == 200 && round.too_late(now) { me.closed() } else { done }
+}
+
+fn realm.parts.office.Office.wager(
+    me: realm.parts.office.Office, mut tx: realm.works.Tx, input: PlaceBet, round_id: str,
+    current_gold: i32, opening: bool,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let .Some(sender) = me.claims else { fail .BadRow }
+    let live: Vec<realm.works.Live> = []
+    let amount_i32 = realm.carry.u32_to_i32(input.amount) ?? fail .BadRow
+    if current_gold < amount_i32 {
+        let done = me.error(400, "INSUFFICIENT_GOLD", "Insufficient gold")
+        done.save_refusal = opening
+        return done
+    }
+
+    let count_rows = tx.ask(
+        "SELECT COUNT(*)::bigint FROM roulette_bets WHERE round_id = $1::text AND player_id = $2::text",
+        [.Some(round_id.clone()), .Some(sender.player.clone())],
+    )?
+    let existing_bets: i64 = match count_rows.get(0) {
+        .Some(r) => match (match (try r.get_i64(0)).ok() {
+            .Some(x) => x
+            .None => Option<i64>.None
+        }) {
+            .Some(it) => it
+            .None => 0
+        }
+        .None => 0
+    }
+    if existing_bets >= MAX_BETS_PER_ROUND {
+        return me.error(400, "BET_LIMIT", "Maximum bets per round reached")
+    }
+
+    let updated = tx.ask(
+        "UPDATE players SET gold = gold - $2::integer WHERE id = $1::text AND gold >= $2::integer RETURNING gold, username",
+        [.Some(sender.player.clone()), .Some("$amount_i32")],
+    )?
+    let .Some(prow) = updated.get(0) else {
+        let done = me.error(400, "INSUFFICIENT_GOLD", "Insufficient gold")
+        done.save_refusal = opening
+        return done
+    }
+    let gold_remaining = (prow.get_i32(0) ?? fail .BadRow) ?? fail .BadRow
+    let username = ((prow.get_text(1) ?? fail .BadRow) ?? fail .BadRow).to_owned()
+
+    let bet_row = realm.rows.quests.roulette_bets.RouletteBet {
+        round_id: round_id.clone(), player_id: sender.player.clone(), bet_type: input.bet_type.clone(),
+        bet_value: input.bet_value.clone(), amount: amount_i32, payout: .None,
+        ..realm.rows.quests.roulette_bets.RouletteBet.default(),
+    }
+    let _ = realm.rows.common.create(bet_row, mut tx, [])?
+
+    live.push(realm.works.Live {
+        to: .Room("chat:casino"), event: "casino:bet",
+        json: realm.parts.encode(.Object([
+            ("playerName", .Text(username.clone())), ("betType", .Text(input.bet_type.clone())),
+            ("betValue", .Text(input.bet_value.clone())), ("amount", .Number(amount_i32.to_f64())),
+        ])),
+    })
+
+    let _ = realm.shared.progress.track(mut tx, sender.player, "casino_bets", 1, realm.shared.progress.Metadata.default())?
+    let _ = realm.shared.progress.track(
+        mut tx, sender.player, "casino_wagers", input.amount, realm.shared.progress.Metadata.default(),
+    )?
+
+    realm.shared.progress.achieve(
+        mut tx, sender.player, [("totalBetsPlaced", 1), ("totalGoldWagered", input.amount)], .None, [],
+        mut live,
+    )?
+
+    let done = realm.parts.json(
+        200,
+        .Object([
+            ("roundId", .Text(round_id.clone())), ("goldRemaining", .Number(gold_remaining.to_f64())),
+            ("username", .Text(move username)),
+        ]),
+    )
+    done.live = move live
+    done
+}
+
+fn realm.parts.office.Office.roulette_history(
+    me: realm.parts.office.Office, mut tx: realm.works.Tx,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT spin_number, result, (extract(epoch from resolved_at)*1000)::bigint FROM roulette_rounds WHERE result IS NOT NULL ORDER BY resolved_at DESC, spin_number DESC LIMIT $1::integer",
+        [.Some("${HISTORY_LIMIT}")],
+    )?
+    let history: Vec<realm.json.Json> = []
+    for row in rows.list {
+        let spin_number = (row.get_i32(0) ?? fail .BadRow) ?? fail .BadRow
+        let result = (row.get_i32(1) ?? fail .BadRow) ?? fail .BadRow
+        let resolved_at = (row.get_i64(2) ?? fail .BadRow) ?? fail .BadRow
+        history.push(.Object([
+            ("spinNumber", .Number(spin_number.to_f64())), ("result", .Number(result.to_f64())),
+            ("resolvedAt", .Text(realm.online.turns.iso_ms(resolved_at)?)),
+        ]))
+    }
+    realm.parts.json(200, .Object([("history", .List(move history))]))
+}
+
+fn realm.parts.office.Office.roulette_stats(
+    me: realm.parts.office.Office, mut tx: realm.works.Tx,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT result FROM roulette_rounds WHERE result IS NOT NULL ORDER BY resolved_at DESC, spin_number DESC LIMIT $1::integer",
+        [.Some("${STATS_DEPTH}")],
+    )?
+    let counts: [u32; 37] = [0; 37]
+    for row in rows.list {
+        let n = (row.get_i32(0) ?? fail .BadRow) ?? -1
+        if (try realm.carry.i32_to_u64(n)) is .Ok(idx) {
+            if idx < counts.len() { counts[idx] = counts[idx].saturating_add(1) }
+        }
+    }
+    let stats: Vec<realm.json.Json> = []
+    for number in 0..counts.len() {
+        let count = counts[number]
+        stats.push(.Object([("number", .Number(number.to_f64())), ("count", .Number(count.to_f64()))]))
+    }
+    realm.parts.json(200, .Object([("stats", .List(move stats))]))
+}
+
+// Draws the round that `enter` has taken the lock for, unless somebody has saved a result before that.
+fn draw_round(
+    mut tx: realm.works.Tx, draw: realm.parts.office.wheel.Draw,
+) -> (i32, Vec<realm.works.Live>)
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let query = "${realm.rows.quests.roulette_rounds.TABLE.select()} WHERE id=$1::text"
+    let round = (match (tx.ask(query, [.Some(draw.round.id.clone())])?).get(0) {
+        .Some(x) => Option<realm.rows.quests.roulette_rounds.RouletteRound>.Some(realm.rows.quests.roulette_rounds.RouletteRound.read(x)?)
+        .None => Option<realm.rows.quests.roulette_rounds.RouletteRound>.None
+    }) ?? fail .BadRow
+    let live: Vec<realm.works.Live> = []
+    let result: i32 = match round.result {
+        .Some(result) => result
+        .None => settle_round(mut tx, round, mut live)?
+    }
+    draw.note(mut tx, result)?
+    realm.parts.office.wheel.news(draw, result, mut live)
+    (result, move live)
+}
+
+/// Periodic clock-thread action that settles an expired roulette round once under lock.
+fn due_roulette(seed: u32) -> realm.acts.Act { .DueRoulette(DueRoulette { seed, wheel: .None }) }
+
+struct DueRoulette {
+    seed: u32,
+    /// Only in a world that other servers share.
+    wheel: Option<realm.parts.office.wheel.Plan>,
+}
+
+fn DueRoulette.players(me: DueRoulette) -> Vec<str> { [] }
+
+fn DueRoulette.mode(me: DueRoulette) -> realm.works.Mode { .Write }
+
+fn DueRoulette.seed(me: DueRoulette) -> u32 { me.seed }
+
+fn DueRoulette.enter(
+    mut me: DueRoulette, mut base: realm.works.Tx,
+) -> Option<realm.works.Done>
+    needs { realm.link.Redis, realm.parts.office.wheel.Drawn, realm.sql.Database } fails { realm.works.Failure } {
+    let .Some(store) = realm.link.shared() else { return .None }
+    realm.parts.office.wheel.find_due(store, mut base, mut me.wheel)?
+}
+
+fn DueRoulette.leave(me: DueRoulette, known: bool)
+    needs { realm.link.Redis, realm.parts.office.wheel.Drawn } { realm.parts.office.wheel.finish(me.wheel, known) }
+
+fn DueRoulette.locks(
+    me: DueRoulette, mut db: realm.works.Tx, as_of: u64,
+) -> realm.works.Locks needs { realm.sql.Database } fails { realm.works.Fault } {
+    match me.wheel {
+        .Some(plan) => realm.parts.office.wheel.locks(mut db, plan)?
+        .None => wheel_locks(mut db, true, as_of)?
+    }
+}
+
+fn DueRoulette.roster(
+    me: DueRoulette, mut db: realm.works.Tx, roots: [realm.works.Root],
+) -> Vec<str> needs { realm.sql.Database } fails { realm.works.Fault } { wheel_roster(mut db, roots, [])? }
+
+fn DueRoulette.run(
+    me: DueRoulette, mut tx: realm.works.Tx,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    if me.wheel is .Some(.Draw(draw)) {
+        return realm.parts.office.no_content((draw_round(mut tx, draw)?).1.clone())
+    }
+    let .Some(round) = latest_round(mut tx)? else { return realm.parts.office.no_content([]) }
+    if round.result.is_some() { return realm.parts.office.no_content([]) }
+    let now_ms = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
+    if phase(round, now_ms) != 3 { return realm.parts.office.no_content([]) }
+    let live: Vec<realm.works.Live> = []
+    let res = settle_round(mut tx, round, mut live)?
+    emit_phase(mut tx, round.id, "result", 0, .Some(res), [], mut live)?
+    realm.parts.office.no_content(move live)
+}
+
+// By hand, from tools/carry/by_hand.
+
+/// The gold of a player who is in a town.
+fn assert_in_town(mut tx: realm.works.Tx, player_id: str) -> Result<i32, (u16, str, str)>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let nowhere = (400u16, "NO_ZONE", "Not in a zone")
+    let rows = tx.ask("SELECT current_zone_id, gold FROM players WHERE id = $1::text", [.Some(player_id.clone())])?
+    let .Some(row) = rows.get(0) else { return .Err(move nowhere) }
+    let zone = realm.rows.common.text(row, 0)?
+    let gold = realm.rows.common.int(row, 1)? ?? 0
+    let .Some(zone) = zone else { return .Err(move nowhere) }
+    let kinds = tx.ask("SELECT zone_type FROM zones WHERE id = $1::text", [.Some(zone.clone())])?
+    let town = kinds.get(0) is .Some(kind) && (try realm.rows.common.text(kind, 0)).ok() is .Some(.Some("town"))
+    if !town { return .Err((403, "NOT_IN_TOWN", "Must be in a town for this action")) }
+    .Ok(gold)
+}

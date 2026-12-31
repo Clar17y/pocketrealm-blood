@@ -1,0 +1,88 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.discord.sweep
+
+fn interval() -> u64 { realm.parts.discord.rules.INTERVAL_MS }
+
+fn enabled() -> bool
+    needs { realm.shared.news.notices.Discord } { realm.shared.news.notices.discord_enabled() }
+
+fn scan(at: u64) -> realm.acts.Act { realm.parts.discord.desk.job("", 0, .Write, .SweepScan { at }) }
+
+fn errand_scan(mut tx: realm.works.Tx, req: str, at: u64) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let cutoff = (realm.carry.u64_to_i64(at) ?? fail .BadRow).saturating_sub(realm.parts.discord.rules.RETENTION_MS)
+    let _ = tx.ask(
+        "DELETE FROM discord_notification_events WHERE id IN\n            (SELECT id FROM discord_notification_events\n             WHERE delivered_at<TIMESTAMP 'epoch'+$1::bigint*INTERVAL '1 ms' ORDER BY id COLLATE \"C\" LIMIT 10000 FOR UPDATE SKIP LOCKED)",
+        [.Some("$cutoff")],
+    )?
+    let rows = tx.ask(
+        "SELECT n.id FROM discord_notification_preferences n\n            WHERE n.type='turns_capped' AND n.enabled AND EXISTS (\n                SELECT 1 FROM discord_account_links l WHERE l.discord_guild_id=n.discord_guild_id\n                AND l.discord_user_id=n.discord_user_id AND l.unlinked_at IS NULL)\n            ORDER BY n.id COLLATE \"C\" LIMIT 100000",
+        [],
+    )?
+    let ids: Vec<realm.json.Json> = []
+    for row in rows.list { ids.push(.Text(realm.parts.discord.member.required(row, 0)?)) }
+    realm.works.Done { status: 200, body: realm.parts.encode(.List(move ids)), ..realm.works.Done.default() }
+}
+
+fn pieces(plan: realm.works.Done, at: u64) -> Vec<realm.acts.Act> {
+    let jobs: Vec<realm.acts.Act> = []
+    if realm.json.read(realm.carry.bytes(plan.body)) is .Some(.List(ids)) {
+        for id in ids {
+            if id is .Text(id) {
+                jobs.push(realm.parts.discord.desk.job("", 0, .Write, .SweepPieces { at, id: id.clone() }))
+            }
+        }
+    }
+    jobs
+}
+
+fn errand_pieces(
+    mut tx: realm.works.Tx, req: str, at: u64, id: str,
+) -> realm.works.Done needs { realm.sql.Database, std.sys.Clock } fails { realm.works.Fault } {
+    realm.works.Done { status: 200, body: check(mut tx, id, at)?, ..realm.works.Done.default() }
+}
+
+fn check(mut tx: realm.works.Tx, id: str, at: u64) -> str
+    needs { realm.sql.Database, std.sys.Clock } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT n.discord_guild_id,n.discord_user_id,n.armed,\n        (extract(epoch FROM n.last_fired_at)*1000)::bigint,p.id,p.username\n        FROM discord_notification_preferences n JOIN discord_account_links l USING(discord_guild_id,discord_user_id)\n        JOIN accounts a ON a.id=l.account_id JOIN players p ON p.id=a.active_player_id\n        WHERE n.id=$1::text AND n.type='turns_capped' AND n.enabled AND l.unlinked_at IS NULL FOR UPDATE OF n",
+        [.Some(id.clone())],
+    )?
+    let .Some(r) = rows.get(0) else { return "skipped" }
+    let player = realm.parts.discord.member.required(r, 4)?
+    // The row lock itself may have waited since tx.now. Never project back to an earlier scan.
+    let locked = std.num.max(std.num.max(tx.fresh_time(), tx.now), at)
+    let .Some(state) = realm.online.turns.state_at(mut tx, player, locked)? else { return "skipped" }
+    let armed = realm.rows.common.flag(r, 2)? ?? fail .BadRow
+    let now = tx.now
+    // The turn projection has no wait precisely at cap. Its returned balance is then the cap.
+    match realm.operations.sweep(state.wait.is_none(), armed) {
+        1 => {
+            let payload: realm.json.Json = .Object([
+                ("currentTurns", .Number(state.turns.to_f64())), ("bankCap", .Number(state.turns.to_f64())),
+                ("username", .Text(realm.parts.discord.member.required(r, 5)?)),
+            ])
+            let key = realm.parts.discord.rules.episode(player, state.last, realm.rows.common.ms(r, 3)?)
+            let _ = tx.ask(
+                "INSERT INTO discord_notification_events(id,discord_guild_id,discord_user_id,type,payload,dedup_key,created_at)\n                VALUES(gen_random_uuid()::text,$1::text,$2::text,'turns_capped',$3::jsonb,$4::text,\n                    TIMESTAMP 'epoch'+$5::bigint*INTERVAL '1 ms') ON CONFLICT(dedup_key) DO NOTHING",
+                [
+                    .Some(realm.parts.discord.member.required(r, 0)?), .Some(realm.parts.discord.member.required(r, 1)?),
+                    .Some(realm.parts.encode(payload)), .Some(key.clone()), .Some("$now"),
+                ],
+            )?
+            let _ = tx.ask(
+                "UPDATE discord_notification_preferences SET armed=false,last_fired_at=TIMESTAMP 'epoch'+$2::bigint*INTERVAL '1 ms',\n                updated_at=TIMESTAMP 'epoch'+$3::bigint*INTERVAL '1 ms' WHERE id=$1::text",
+                [.Some(id.clone()), .Some("$at"), .Some("$now")],
+            )?
+            "fired"
+        }
+        2 => {
+            let _ = tx.ask(
+                "UPDATE discord_notification_preferences SET armed=true,updated_at=TIMESTAMP 'epoch'+$2::bigint*INTERVAL '1 ms'\n                WHERE id=$1::text",
+                [.Some(id.clone()), .Some("$now")],
+            )?
+            "rearmed"
+        }
+        _ => "unchanged"
+    }
+}

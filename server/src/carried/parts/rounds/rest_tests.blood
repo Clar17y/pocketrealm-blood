@@ -1,0 +1,18 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.rounds.rest
+
+test "the next room keeps to the rule for rounds" {
+    for (statement, rules) in [
+        (SHUT.clone(), ["round_number=0", "next_round_at IS NOT NULL"]),
+        (OPEN.clone(), ["round_number=$2", "next_round_at IS NULL"]),
+    ] {
+        let known = realm.carry.sure(realm.carry.split_once(statement, "WHERE")).1
+        assert known.contains("status='in_progress'") && std.slice.all(rules, { rule => known.contains(rule) })
+    }
+    assert OPEN.contains("current_room=$3::integer")
+    // The old room was seen with all numbers up to the last one, and a fresh one with 0.
+    for last in 0i32..50 {
+        let found: bool = for seen in 0..=last { if !(seen != unseen(last)) { break false } } else { true }
+        assert found
+    }
+}

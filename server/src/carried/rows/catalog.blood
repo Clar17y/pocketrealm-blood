@@ -1,0 +1,83 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.catalog
+
+const COLUMNS: str = "SELECT c.relname,a.attname,format_type(a.atttypid,a.atttypmod) ||\n    CASE WHEN a.attnotnull THEN ' NOT NULL ' ELSE ' NULL ' END, COALESCE(pg_get_expr(d.adbin,d.adrelid),'-')\n    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_attribute a ON c.oid=a.attrelid\n    LEFT JOIN pg_catalog.pg_attrdef d ON c.oid=d.adrelid AND a.attnum=d.adnum\n    WHERE c.relnamespace='public'::regnamespace AND c.relkind='r' AND a.attnum>0 AND NOT a.attisdropped\n    AND c.relname=ANY($1::text[]) ORDER BY c.relname,a.attnum"
+const KEYS: str = "SELECT c.relname,i.indisprimary,string_agg(a.attname,'+' ORDER BY k.pos)\n    FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid=i.indrelid\n    CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY k(num,pos)\n    JOIN pg_catalog.pg_attribute a ON c.oid=a.attrelid AND a.attnum=k.num\n    WHERE c.relnamespace='public'::regnamespace AND i.indisunique AND i.indisvalid AND i.indpred IS NULL\n    AND i.indexprs IS NULL AND k.pos<=i.indnkeyatts AND c.relname=ANY($1::text[])\n    GROUP BY c.relname,i.indexrelid,i.indisprimary ORDER BY c.relname,3"
+const LABELS: str = "SELECT t.typname,string_agg(e.enumlabel,',' ORDER BY e.enumsortorder)\n    FROM pg_catalog.pg_type t JOIN pg_catalog.pg_enum e ON e.enumtypid=t.oid\n    WHERE t.typnamespace='public'::regnamespace GROUP BY t.typname"
+
+/// An empty list means every generated table, column, key and enum matches.
+/// Never print a database expression, which could contain private data.
+fn check(mut base: realm.works.Tx) -> Vec<str> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let names: Vec<str> = [t.name.clone() for t in realm.rows.generated.TABLES]
+    let columns = base.ask(COLUMNS, [.Some(realm.sql.array_of_text(names))])?
+    let keys = base.ask(KEYS, [.Some(realm.sql.array_of_text(names))])?
+    let labels = base.ask(LABELS, [])?
+    let errors: Vec<str> = []
+    for table in realm.rows.generated.TABLES {
+        let name = table.name
+        let seen: Vec<str> = []
+        for r in columns.list {
+            if ((try r.get_text(0)).ok() ?? .None).cloned() != .Some(name.clone()) { continue }
+            let field = realm.rows.common.text(r, 1)? ?? fail .BadRow
+            let hit: Option<view realm.rows.common.Column> = for c in table.columns { if c.name == field { break .Some(c) } } else { .None }
+            if hit is .Some(c) {
+                let ty = realm.rows.common.text(r, 2)? ?? fail .BadRow
+                let r#default = realm.rows.common.text(r, 3)? ?? fail .BadRow
+                if !c.definition.starts_with(ty) {
+                    errors.push("${name}.$field has ${ty}expected ${c.definition}")
+                } else if c.definition != "$ty${r#default}" {
+                    errors.push("${name}.$field default differs, expected ${c.definition}")
+                }
+            } else {
+                errors.push("unexpected column ${name}.$field")
+            }
+            seen.push(move field)
+        }
+        if seen.is_empty() {
+            errors.push("missing table $name")
+            continue
+        }
+        let primary: Vec<(u64, str)> = []
+        for col in table.columns {
+            if (!std.slice.any(seen, { s => s == col.name })) {
+                errors.push("missing column ${name}.${col.name}")
+            }
+            if col.key != 0 { primary.push((col.key, col.name.clone())) }
+        }
+        primary.sort()
+        let out: Vec<str> = [pair.1.clone() for pair in primary]
+        let expected = std.text.join(out, "+")
+        let actual: str = ""
+        let unique: Vec<str> = []
+        for r in keys.list {
+            if ((try r.get_text(0)).ok() ?? .None).cloned() != .Some(name.clone()) { continue }
+            let fields = realm.rows.common.text(r, 2)? ?? fail .BadRow
+            if realm.rows.common.flag(r, 1)? == .Some(true) {
+                actual = move fields
+            } else {
+                unique.push(move fields)
+            }
+        }
+        if actual != expected { errors.push("$name primary key ($actual), expected ($expected)") }
+        for key in table.unique {
+            if (!std.slice.any(unique, { s => s == key })) { errors.push("missing unique key $name($key)") }
+        }
+        for key in move unique {
+            if !realm.carry.contains(table.unique, key) { errors.push("unexpected unique key $name($key)") }
+        }
+    }
+    for (name, expected) in realm.rows.generated.ENUMS {
+        let found: Option<realm.sql.Row> = for r in labels.list {
+            if ((try r.get_text(0)).ok() ?? .None).cloned() == .Some(name.clone()) { break .Some(r.clone()) }
+        } else { .None }
+        let actual: str = match found {
+            .Some(r) => match (try r.get_text(1)).ok() ?? .None {
+                .Some(x) => x.to_owned()
+                .None => ""
+            }
+            .None => ""
+        }
+        if actual != expected { errors.push("enum $name ($actual), expected ($expected)") }
+    }
+    errors
+}

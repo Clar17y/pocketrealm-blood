@@ -1,0 +1,75 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shop
+
+// The server leaves this out, but tests need it.
+
+const XP: u32 = 5
+const SHIELD: u32 = 10
+
+/// The purchase order names every active effect once and nothing else.
+/// Bit i of `active` stands for product i.
+fn ordered(order: [u32], active: u32) -> bool {
+    let rest = active
+    for id in order {
+        if id >= 32 || rest & (1u32 << id) == 0 { return false }
+        rest = rest ^ 1u32 << id
+    }
+    rest == 0
+}
+
+/// One grant under the XP Boost.
+fn raised(xp: u32) -> u32 { realm.progression.compute_boosted(xp, 0, 10) }
+
+/// The unraised grant. Every grant that gains exactly a tenth, rounded down, is
+/// found again. The comparison with the original shows that the binary64 product
+/// gives each grant up to ten million just that. The game does not ask here. It
+/// also has the bonus of a guild and searches for both together.
+fn unraised(paid: u32) -> Option<u32> {
+    let xp = paid - paid / 11
+    if raised(xp) == paid { .Some(xp) } else { .None }
+}
+
+/// What a Bestiary Tome adds to one count. It never lowers a count.
+fn missing(kills: u32, least: u32) -> u32 { least.saturating_sub(kills) }
+
+fn emptied(s: realm.attributes.Stats, free: u32) -> (realm.attributes.Stats, u32) {
+    let none = realm.attributes.Stats { vitality: 0, strength: 0, dexterity: 0, intelligence: 0, luck: 0, evasion: 0 }
+    (none, s.vitality + s.strength + s.dexterity + s.intelligence + s.luck + s.evasion + free)
+}
+
+/// Attribute Reset. All allocated points become free ones.
+fn refund(s: realm.attributes.Stats, free: u32) -> (realm.attributes.Stats, u32) fails { realm.carry.Why } {
+    if realm.attributes.allocated(s) + free.to_u64() > 160 {
+        fail realm.carry.Why { text: "INVALID_STATE" }
+    }
+    emptied(s, free)
+}
+
+fn learnable(advanced: bool, known: bool, level: u32, required: u32) -> bool { advanced && !known && required <= level }
+
+// `learned` holds the advanced recipes by their equipment number from one.
+fn open(id: u32, levels: [u32; 9], learned: u64) -> bool {
+    match realm.artisan.data.recipe(id) {
+        .Some(r) if r.skill < 9 && r.equipment >= 1 && r.equipment <= 64 => {
+            let known = learned & (1u64 << (r.equipment - 1)) != 0
+            learnable(r.advanced, known, levels[r.skill.to_u64()], r.required)
+        }
+        _ => false
+    }
+}
+
+/// Recipe Scroll. One word decides evenly among all recipes that the player
+/// lacks and can already make, in the order of the original table.
+fn lesson(levels: [u32; 9], learned: u64, word: u32) -> u32 fails { realm.carry.Why } {
+    let count: u32 = 0
+    for id in 0..realm.artisan.data.COUNT { if open(id, levels, learned) { count += 1 } }
+    if count == 0 { fail realm.carry.Why { text: "NO_ELIGIBLE_RECIPES" } }
+    let skip = realm.wilds.roll(0, count - 1, word)
+    for id in 0..realm.artisan.data.COUNT {
+        if open(id, levels, learned) {
+            if skip == 0 { return id }
+            skip -= 1
+        }
+    }
+    fail realm.carry.Why { text: "INVALID_STATE" }
+}

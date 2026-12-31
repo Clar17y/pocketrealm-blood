@@ -1,0 +1,146 @@
+/// Letters and notes for the staff, also with services that refuse them.
+namespace realm.post
+
+// In place of Rattle's realm.mail.sender.tests.stopped_mailbox_counts_and_discards_a_letter.
+test "after the stop a letter is only counted" {
+    provide { realm.pretend.Diary.Live, realm.pretend.Voice, realm.works.Log.Live, std.sys.Stdio.Null, Post.Live } {
+        let letter = realm.online.mail.pure.Letter.new([0; 16], .Verify, "fixture", "", "")
+        assert Post.unfinished() == 0
+        Post.stop()
+        Post.letter(letter.clone())
+        assert Post.unfinished() == 1
+        assert !Post.rest(10)
+        // The log has one line for all of them at the end, so there is none here.
+        assert realm.pretend.told() == ""
+    }
+}
+
+test "a full mailbox has a line in the log" {
+    provide { realm.pretend.Diary.Live, realm.pretend.Voice, realm.works.Log.Live, std.sys.Stdio.Null, Post.Live } {
+        let letter = realm.online.mail.pure.Letter.new([0; 16], .Verify, "fixture", "", "")
+        for _ in 0..PLACES { Post.letter(letter.clone()) }
+        assert realm.pretend.told() == ""
+        Post.letter(letter.clone())
+        assert realm.pretend.told() == "Mail: full"
+    }
+}
+
+// Real connections to a pretended service
+
+/// The breaks between two tries only stand in the diary.
+layer Breaks: Post needs { Post, realm.pretend.Diary } {
+    fn rest(seconds: u64) -> bool {
+        realm.pretend.Diary.note("rest $seconds")
+        true
+    }
+    ..
+}
+
+layer Wide = {
+    realm.pretend.Diary.Live, realm.pretend.Voice, realm.works.Log.Live, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.Net.Live,
+    std.sys.Poll.Live, std.sys.Random.Live, realm.pretend.web.Here, crypto.Unaudited, tls.Unaudited, realm.https.Calendar.Live,
+}
+
+fn answers(status: u16) -> realm.pretend.web.Reply { .Say("HTTP/1.1 $status Word\r\nContent-Length: 0\r\n\r\n") }
+
+fn letter() -> realm.online.mail.pure.Letter {
+    realm.online.mail.pure.Letter.new([171; 16], .Reset, "someone@example.com", "a token", "A & <b> \"é\" \\ 😀")
+}
+
+fn sender(port: u16) -> Sender {
+    let (host, path) = realm.https.Host.own("https://service.example:$port/emails") ?? { assert false }
+    Sender { host: move host, path: move path, bearer: "Bearer key", writer: "Game <a@b.example>", app: "https://game.example" }
+}
+
+/// One letter for a service with these replies, or else a note for the staff, and everything that happens.
+fn delivery(replies: [realm.pretend.web.Reply], is_letter: bool) -> Vec<str>
+    needs { Post, realm.pretend.Diary, realm.works.Log, realm.https.Road, realm.https.Trust, realm.names.Names, std.sys.Stdio,
+        std.tasks.Tasks, tls.Tls } {
+    let listener = realm.pretend.port() ?? { assert false }
+    let sender = sender(std.sys.Net.local_port(listener) ?? { assert false })
+    scope {
+        let task: std.tasks.Task<(), std.tasks.NoError> = fork { realm.pretend.web.serve(listener, replies) }
+        if is_letter {
+            Post.letter(letter())
+            sender.next()
+        } else {
+            Post.triage(std.bytes.of_str("{\"content\":\"A new ticket\"}"))
+            note(sender.host, sender.path)
+        }
+        task.cancel()
+    }
+    std.sys.Net.close_quiet(move listener)
+    realm.pretend.Diary.read()
+}
+
+@timeout(ms: 60000)
+test "all tries with a letter are the same letter" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, Wide, Post.Live, Breaks,
+        realm.https.Trust.Live(realm.pretend.web.trusts(realm.pretend.web.AUTHORITY)),
+    } {
+        let lines = delivery([answers(500), answers(429), answers(200)], true)
+        assert lines.len() == 5 && lines[1] == "rest 2" && lines[3] == "rest 10"
+        assert lines[0] == lines[2] && lines[0] == lines[4]
+        assert lines[0].starts_with("POST /emails HTTP/1.1|Host: service.example:")
+        assert lines[0].contains("|Authorization: Bearer key|User-Agent: Pocketrealm|Content-Type: application/json|")
+        assert lines[0].contains("|Idempotency-Key: ${std.text.repeat("ab", 16)}|")
+        let body = std.text.from_utf8_lossy(letter().body("Game <a@b.example>", "https://game.example"))
+        assert lines[0].ends_with("||$body")
+        // The third try is the last one. Whatever the service says about the letter itself counts at once.
+        for (words, last, count) in [([500u16, 503, 409], "Mail: 409", 6u64), ([403, 200, 200], "Mail: 403", 2)] {
+            let lines = delivery([answers(words[0]), answers(words[1]), answers(words[2])], true)
+            assert lines.len() == count && lines[count - 1] == last
+        }
+        // Without any answer nobody knows whether the letter has left.
+        let lines = delivery([.Cut("")], true)
+        assert lines.len() == 2 && lines[1] == "Mail: 0"
+    }
+}
+
+@timeout(ms: 60000)
+test "a note for the staff has one try" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, Wide, Post.Live,
+        realm.https.Trust.Live(realm.pretend.web.trusts(realm.pretend.web.AUTHORITY)),
+    } {
+        for (status, count) in [(204u16, 1u64), (500, 2), (404, 2)] {
+            let lines = delivery([answers(status), answers(204)], false)
+            assert lines.len() == count
+            assert lines[0].contains("|Content-Type: application/json|") && lines[0].ends_with("||{\"content\":\"A new ticket\"}")
+            assert count == 1 || lines[1] == "warning support triage delivery failed"
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "a stop ends the break of a letter" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, Wide, Post.Live,
+        realm.https.Trust.Live(realm.pretend.web.trusts(realm.pretend.web.AUTHORITY)),
+    } {
+        let listener = realm.pretend.port()?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        Post.letter(letter())
+        Post.letter(letter())
+        scope {
+            let service: std.tasks.Task<(), std.tasks.NoError> = fork {
+                realm.pretend.web.serve(listener, [answers(500), answers(200)])
+            }
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { sender(port).next() }
+            // Its first try is over soon, and then it waits for two seconds.
+            realm.pretend.rest(500)
+            let since = std.sys.Clock.now()
+            assert !Post.is_finished()
+            Post.stop()
+            let _ = task.join_ok()
+            assert std.sys.Clock.now() - since < 1_000_000_000
+            service.cancel()
+        }
+        std.sys.Net.close_quiet(move listener)
+        let lines = realm.pretend.Diary.read()
+        assert lines.len() == 2 && lines[1] == "Mail: 500"
+        // Nobody has begun with the other one.
+        assert Post.is_finished() && Post.unfinished() == 1
+    }
+}

@@ -1,0 +1,47 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.progress.tests
+
+test "nested fractions round only in the stored copy" {
+    let answer: realm.json.Json = .Object([("rolls", .List([.Number(0.15031233290210366), .Number(3.0)]))])
+    assert realm.carry.sure((try realm.shared.progress.stored(answer)).ok()) == "{\"rolls\":[0.1503123329021037,3]}"
+    assert realm.parts.encode(answer) == "{\"rolls\":[0.15031233290210366,3]}"
+}
+
+test "metric mappings cover all badge definitions" {
+    for index in 0..realm.badges.data.COUNT {
+        let def = realm.carry.sure(realm.badges.data.definition(index))
+        if def.metric < 36 {
+            let key = realm.carry.sure(realm.shared.progress.stats.metric_stat_key(def.metric))
+            assert realm.shared.progress.stats.stat_metric(key) == .Some(def.metric)
+        } else if def.metric < 55 {
+            let key = realm.carry.sure(realm.shared.progress.stats.metric_family_key(def.metric))
+            let expected = "family_${key}_"
+            assert def.id.starts_with(expected)
+        } else { assert def.metric == 55 }
+    }
+}
+
+test "quest templates match kernel keys" {
+    for kind in 0u32..15 {
+        let key = realm.quests.data.key(kind)
+        let (_, name, _) = realm.carry.sure(realm.shared.progress.quest_template(key))
+        assert name == realm.quests.data.title(kind)
+    }
+}
+
+test "counters add up under their own names" {
+    for place in 0..realm.shared.progress.COUNTERS.len() {
+        let name = realm.shared.progress.COUNTERS[place]
+        let sums = realm.carry.sure((try realm.shared.progress.amounts([(name.clone(), 2), (name.clone(), 3)])).ok())
+        let found: bool = for i in 0..sums.len() {
+            let sum = sums[i]
+            if !((sum == (if i == place { 5 } else { 0 }))) { break false }
+        } else { true }
+        assert found
+        assert realm.shared.progress.stats.stat_metric(name).is_some()
+    }
+    assert realm.carry.same(realm.carry.sure((try realm.shared.progress.amounts([])).ok()), [0; 13])
+    assert (try realm.shared.progress.amounts([("peakGoldHeld", 1)])).is_err()
+    assert (try realm.shared.progress.amounts([("totalTurnsSpent", std.u32.MAX)])).is_err()
+    assert (try realm.shared.progress.amounts([("totalTurnsSpent", std.i32.MAX.to_u32()), ("totalTurnsSpent", 1)])).is_err()
+}

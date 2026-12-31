@@ -1,0 +1,63 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.bank
+
+/// Outcome of a single projected spend or refund attempt.
+struct Step {
+    code: u32,
+    previous: u64,
+    balance: u64,
+    progress: u64,
+    reported: u32,
+    wait: Option<u64>,
+}
+
+fn empty_step(code: u32) -> Step { Step { code, previous: 0, balance: 0, progress: 0, reported: 0, wait: .None } }
+
+fn display(tier: u32, stored: u64, carry: u64, elapsed: u64) -> u64 {
+    if tier == 0 {
+        let (whole, _, _) = realm.regen.read_free(stored, carry, elapsed)
+        whole
+    } else {
+        let (whole, _, _) = realm.regen.read_champion(stored, carry, elapsed)
+        whole
+    }
+}
+
+fn raw_fraction(tier: u32, carry: u64, elapsed: u64) -> u64 { if tier == 0 { carry } else { (carry + elapsed / 1000 * 110) % 100 } }
+
+fn post_write_wait(tier: u32, after: u64, saved: u64) -> Option<u64> {
+    // The stored row is already current. Use the checked minimum-wait
+    // guarantee on this row without crediting another tick.
+    if tier == 0 {
+        let (whole, frac, wait) = realm.regen.read_free(after, saved, 0)
+        wait
+    } else {
+        let (whole, frac, wait) = realm.regen.read_champion(after, saved, 0)
+        wait
+    }
+}
+
+/// Project a single spend or refund conditional-write attempt from a fresh snapshot.
+fn project(
+    tier: u32, refund: u32, amount: u32, present: u32, stored: u64, carry: u64, elapsed: u64, matched: u32,
+) -> Step {
+    if amount == 0 { return empty_step(1) }
+    if present == 0 { return empty_step(2) }
+    let previous = display(tier, stored, carry, elapsed)
+    let cap: u64 = if tier == 0 { 64_800 } else { 95_040 }
+    let balance: u64 = if refund == 0 {
+        match realm.turns.spend_turns(previous.to_u32(), amount) {
+            .None => return empty_step(3)
+            .Some(remaining) => remaining.to_u64()
+        }
+    } else {
+        std.num.min(previous + amount.to_u64(), cap)
+    }
+    if matched == 0 { return empty_step(4) }
+
+    // Only a refund can finish at capacity. Spending can carry progress
+    // from the uncapped calculation even when the earlier read was full.
+    let progress: u64 = if balance == cap { 0 } else { raw_fraction(tier, carry, elapsed) }
+    let wait = post_write_wait(tier, balance, progress)
+    Step { code: 0, previous, balance, progress, reported: amount, wait }
+}

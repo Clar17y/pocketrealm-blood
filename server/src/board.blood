@@ -1,0 +1,323 @@
+/// The waiting actions and the tasks that do them.
+namespace realm.board
+
+/// Times are nanoseconds on the clock that only goes forward.
+@derive(Copy)
+struct Settings {
+    workers: u64 = 8,
+    /// Actions that may wait.
+    places: u64 = 2_048,
+    /// Requests of one player or one account that may wait.
+    each: u64 = 32,
+    /// How long one waits at most before the first statement.
+    patience: u64 = 8_000_000_000,
+}
+
+/// What a worker is asked, and what becomes of the answer.
+struct Job {
+    act: realm.acts.Act,
+    keys: Vec<u64>,
+    since: u64,
+    ready: u64,
+    tell: realm.app.tell.Tell,
+}
+
+fn Job.expired(me: Job, now: u64, patience: u64) -> bool {
+    now.saturating_sub(me.ready) >= patience || now.saturating_sub(me.since) >= realm.works.BUDGET
+}
+
+/// Whether it leaves the board without a worker. `lost` says that the server stops and no worker has a connection. Then only
+/// what somebody would miss still waits for one.
+fn Job.is_late(me: Job, now: u64, patience: u64, lost: bool) -> bool { me.expired(now, patience) || lost && !me.tell.is_missed() }
+
+struct Waiting {
+    jobs: Vec<Box<Job>>,
+    // The numbers of the players in `jobs`, in the same order, and of those who have a worker now.
+    keys: Vec<Vec<u64>>,
+    busy: Vec<u64>,
+    open: bool,
+}
+
+fn Waiting.is_over(me: Waiting) -> bool { !me.open && me.jobs.is_empty() }
+
+/// How many of these waiting jobs have this key, counted up to `most`.
+fn Waiting.count(me: Waiting, key: u64, most: u64) -> u64 {
+    let found: u64 = 0
+    for keys in me.keys {
+        if found >= most { break }
+        if keys.contains(key) { found += 1 }
+    }
+    found
+}
+
+/// Where actions wait for a worker.
+shareable service Board {
+    fn settings() -> Settings
+    /// Gives the job back if there is no place for it. Nobody has begun it then. No key of `own` may already stand in
+    /// `most` waiting jobs.
+    fn place(move job: Box<Job>, own: [u64], most: u64) -> Option<Box<Job>>
+    /// The oldest action that nobody is in the way of. Waits for one. `.None` after `close`, once nothing is left.
+    fn take() -> Option<Box<Job>>
+    fn done(keys: [u64])
+    /// Takes everything out that has waited too long, and what isn't worth the wait for a connection when the server stops.
+    fn late() -> Vec<Box<Job>>
+    /// Takes nothing new. What waits is still done.
+    fn close()
+    fn is_open() -> bool
+    /// Closed, and nobody waits any more.
+    fn is_over() -> bool
+    /// A worker has got a connection, or has lost it.
+    fn joined()
+    fn left()
+    /// Workers with a connection.
+    fn connected() -> u64
+    /// The database has answered.
+    fn alive()
+    /// How long ago that was, or `.None` if it never did.
+    fn beat() -> Option<u64>
+    /// A worker goes home.
+    fn gone()
+    /// Whether all of them have.
+    fn finished() -> bool
+}
+
+layer Board.Live(settings: Settings): Board needs { std.sys.Clock } {
+    let kept: std.sync.Shared<std.sync.Mutex<Waiting>> = nothing()
+    // One signal wakes one worker. A signal too many only makes somebody look once more.
+    let news: std.sync.Channel<bool> = signals(settings)
+    defer end_signals(move news)
+    let connections: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    // When the database last answered, plus one.
+    let pulse: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let homes: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn settings() -> Settings { settings }
+
+    fn place(move job: Box<Job>, own: [u64], most: u64) -> Option<Box<Job>> {
+        let hand: Option<Box<Job>> = .Some(move job)
+        let placed = kept.with_mutex({ mut waiting =>
+            if !waiting.open || waiting.jobs.len() >= settings.places { return false }
+            if most < settings.places {
+                for key in own { if waiting.count(key, most) >= most { return false } }
+            }
+            if hand.take() is .Some(job) {
+                waiting.keys.push(std.Box.view(job).keys.clone())
+                waiting.jobs.push(move job)
+            }
+            true
+        })
+        if placed { wake(news) }
+        hand
+    }
+
+    fn take() -> Option<Box<Job>> {
+        loop {
+            let (found, more, over) = kept.with_mutex({ mut waiting =>
+                let i = realm.online.desk.pick(waiting.keys, waiting.busy)
+                let found: Option<Box<Job>> = .None
+                if i < waiting.jobs.len() {
+                    let keys = realm.carry.remove(mut waiting.keys, i)
+                    waiting.busy.append_move(move keys)
+                    found = (try waiting.jobs.remove(i)).ok()
+                }
+                (move found, !waiting.jobs.is_empty(), waiting.is_over())
+            })
+            if found.is_some() {
+                // There may be work for somebody else, who has slept through the last call.
+                if more { wake(news) }
+                return found
+            }
+            if over {
+                // The others may be asleep, and after this nobody else calls them.
+                wake_all(news, settings.workers)
+                return .None
+            }
+            let _ = try news.recv()
+        }
+    }
+
+    fn done(keys: [u64]) {
+        let more = kept.with_mutex({ mut waiting =>
+            for key in keys {
+                if waiting.busy.find_index({ busy => busy == key }) is .Some(i) { let _ = realm.carry.swap_remove(mut waiting.busy, i) }
+            }
+            !waiting.jobs.is_empty() || !waiting.open
+        })
+        if more { wake(news) }
+    }
+
+    fn late() -> Vec<Box<Job>> {
+        let now = std.sys.Clock.now()
+        let nobody = connections.load(.SeqCst) == 0
+        let late: Vec<Box<Job>> = kept.with_mutex({ mut waiting =>
+            let late: Vec<Box<Job>> = []
+            let lost = nobody && !waiting.open
+            if !waiting.jobs.any({ job => std.Box.view(job).is_late(now, settings.patience, lost) }) { return late }
+            // Resumed requests can be older than jobs ahead of them.
+            let jobs: Vec<Box<Job>> = []
+            let keys: Vec<Vec<u64>> = []
+            for job in move std.mem.take(mut waiting.jobs) {
+                if std.Box.view(job).is_late(now, settings.patience, lost) { late.push(move job) } else {
+                    keys.push(std.Box.view(job).keys.clone())
+                    jobs.push(move job)
+                }
+            }
+            waiting.jobs = move jobs
+            waiting.keys = move keys
+            late
+        })
+        // Somebody may have waited only for one of these.
+        if !late.is_empty() { wake(news) }
+        late
+    }
+
+    fn close() {
+        kept.with_mutex({ mut waiting => waiting.open = false })
+        wake_all(news, settings.workers)
+    }
+
+    fn is_open() -> bool { kept.with_mutex({ mut waiting => waiting.open }) }
+    fn is_over() -> bool { kept.with_mutex({ mut waiting => waiting.is_over() }) }
+
+    fn joined() { let _ = connections.fetch_add(1, .SeqCst) }
+    fn left() { let _ = connections.fetch_sub(1, .SeqCst) }
+    fn connected() -> u64 { connections.load(.SeqCst) }
+
+    fn alive() { pulse.store(std.sys.Clock.now().saturating_add(1), .SeqCst) }
+    fn beat() -> Option<u64> {
+        let last = pulse.load(.SeqCst)
+        if last == 0 { .None } else { .Some(std.sys.Clock.now().saturating_add(1).saturating_sub(last)) }
+    }
+
+    fn gone() { let _ = homes.fetch_add(1, .SeqCst) }
+    fn finished() -> bool { homes.load(.SeqCst) >= settings.workers }
+}
+
+fn nothing() -> std.sync.Shared<std.sync.Mutex<Waiting>> {
+    std.sync.Shared.new_mutex(Waiting { jobs: [], keys: [], busy: [], open: true })
+}
+
+fn signals(settings: Settings) -> std.sync.Channel<bool> { std.sync.Channel.new<bool>(std.num.max(settings.workers, 1)) }
+
+fn end_signals(move news: std.sync.Channel<bool>) { std.sync.Channel.release(move news) }
+
+fn wake(news: std.sync.Channel<bool>) { let _ = news.try_send(true) }
+
+fn wake_all(news: std.sync.Channel<bool>, workers: u64) { for _ in 0..workers { wake(news) } }
+
+// Equal texts have equal numbers. If two different ones have the same, those players wait for each other.
+fn number(key: str) -> u64 {
+    let n: u64 = 0xcbf2_9ce4_8422_2325
+    for c in realm.carry.bytes(key) { n = (n ^ c.to_u64()).wrapping_mul(0x100_0000_01b3) }
+    n
+}
+
+/// Puts an action of the server itself on the board. A worker tells its result exactly once. False if there is no
+/// place, then nobody has begun it and nobody is told.
+fn put(move act: realm.acts.Act, move tell: realm.app.tell.Tell) -> bool
+    needs { Board, realm.memory.Memory, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    place(now, now, Board.settings().places, move act, move tell)
+}
+
+/// The same for a request. It keeps the time of its admission, also after a database guard, and nobody can fill the
+/// board with requests of one player.
+fn put_since(since: u64, move act: realm.acts.Act, move tell: realm.app.tell.Tell) -> bool
+    needs { Board, realm.memory.Memory } { put_after(since, since, move act, move tell) }
+
+/// External preparation delays the start of the patience, never the end of the transaction.
+fn put_after(since: u64, ready: u64, move act: realm.acts.Act, move tell: realm.app.tell.Tell) -> bool
+    needs { Board, realm.memory.Memory } { place(since, ready, Board.settings().each, move act, move tell) }
+
+fn place(since: u64, ready: u64, most: u64, move act: realm.acts.Act, move tell: realm.app.tell.Tell) -> bool
+    needs { Board, realm.memory.Memory } {
+    // Many players may wait for one boss, but only one person sends for a player or an account.
+    let keys: Vec<u64> = [number("p/$player") for player in act.players()]
+    let own = keys.clone()
+    for key in act.shared_keys() {
+        let hash = number(key)
+        keys.push(hash)
+        if key.starts_with("account/") { own.push(hash) }
+    }
+    keys.sort()
+    keys.dedup()
+    match Board.place(std.Box.new(Job { act: move act, keys: move keys, since, ready, tell: move tell }), own, most) {
+        .Some(job) => {
+            std.Box.view(job).act.over()
+            std.Box.view(job).tell.over()
+            false
+        }
+        .None => true
+    }
+}
+
+/// Refuses everything that has waited too long. The main loop calls this from time to time, because without a
+/// connection no worker takes anything.
+fn sweep()
+    needs { Board, realm.memory.Memory, realm.app.inbox.Inbox, realm.door.Bell, realm.link.Redis, realm.push.Push, realm.app.schedule.Notes,
+        realm.app.entry.Visits, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    for job in move Board.late() {
+        let Job { act, tell, .. } = std.Box.into_inner(move job)
+        act.over()
+        realm.app.tell.told(move tell, move act, .Err(realm.app.late()))
+    }
+}
+
+/// One worker. It connects by itself, as often as it takes.
+fn work()
+    needs { Board, realm.memory.Memory, realm.app.inbox.Inbox, realm.door.Bell, realm.link.Redis, realm.push.Push, realm.post.Post,
+        realm.sql.Database, realm.app.schedule.Notes, realm.app.entry.Visits, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let tx = realm.works.Tx.new()
+    let pause: u64 = 50_000_000
+    loop {
+        // Without a connection it takes nothing, so that the others can.
+        if tx.link is .None {
+            if !connected(mut tx) {
+                // Whoever still waits when the server stops gets an answer: from the database if it comes back, and otherwise
+                // from the sweep. The next try can take long, so it looks again before.
+                if Board.is_over() { break }
+                std.sys.Clock.sleep(std.time.nanos(pause))
+                if Board.is_over() { break }
+                pause = std.num.min(pause * 2, 2_000_000_000)
+                continue
+            }
+            pause = 50_000_000
+            Board.joined()
+            Board.alive()
+        }
+        let .Some(job) = Board.take() else { break }
+        let late = std.Box.view(job).expired(std.sys.Clock.now(), Board.settings().patience)
+        let Job { act, keys, since, tell, .. } = std.Box.into_inner(move job)
+        tx.heard = false
+        let result: Result<realm.works.Done, realm.works.Failure> =
+            if late { .Err(realm.app.late()) } else { try realm.works.perform(mut act, mut tx, since) }
+        if tx.link is .None { Board.left() } else if tx.heard { Board.alive() }
+        // First the action gives back what it holds, then somebody hears of it. Until then its keys stay busy.
+        act.over()
+        realm.app.tell.told(move tell, move act, move result)
+        Board.done(keys)
+    }
+    tx.close()
+    Board.gone()
+}
+
+fn connected(mut tx: realm.works.Tx) -> bool needs { realm.sql.Database } {
+    try {
+        tx.put_link(.Some(realm.sql.Database.open(.None)?))
+        true
+    } catch { _ => false }
+}
+
+/// A connection of its own shows whether the database answers, also when all workers wait.
+fn watch() needs { Board, realm.sql.Database, std.sys.Clock } {
+    let tx = realm.works.Tx.new()
+    loop {
+        if !(tx.link is .None) || connected(mut tx) {
+            tx.end = std.sys.Clock.now().saturating_add(6_000_000_000)
+            if (try tx.say("SELECT 1", [])).is_ok() { Board.alive() } else { tx.drop_link() }
+        }
+        if !Board.is_open() { break }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+    tx.close()
+}

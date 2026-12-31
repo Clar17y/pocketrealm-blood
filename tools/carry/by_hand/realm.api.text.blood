@@ -1,0 +1,24 @@
+namespace realm.api.text
+
+/// Groups of up to four hexadecimal digits. The last two may be an address of four numbers, and `::` stands once for
+/// the groups that are missing.
+fn ipv6(host: str) -> bool {
+    let count: u64 = 0
+    for part in std.text.split(host, ":") {
+        if part.is_empty() { continue }
+        if part.contains(".") {
+            let octets = std.text.split(part, ".")
+            if (!host.ends_with(part) || octets.len() != 4 || !octets.all({ o => octet(o) })) { return false }
+            count += 2
+        } else if (part.len() <= 4 && std.slice.all(realm.carry.bytes(part), { b => std.text.is_ascii_hexdigit(b) })) {
+            count += 1
+        } else { return false }
+    }
+    if host.starts_with(":") && !host.starts_with("::") || host.ends_with(":") && !host.ends_with("::") { return false }
+    match realm.carry.split_once(host, "::") {
+        .Some((_, tail)) => count < 8 && !tail.contains("::") && !tail.starts_with(":")
+        .None => count == 8
+    }
+}
+
+fn octet(text: str) -> bool { number(text) is .Some(n) && n <= 255 && (text == "0" || !text.starts_with("0")) }

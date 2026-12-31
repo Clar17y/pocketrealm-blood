@@ -1,0 +1,379 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.hero.profile
+
+@derive(Default)
+struct Settings {
+    home_town_id: Option<str>,
+    combat_log_speed_ms: Option<i32>,
+    exploration_speed_ms: Option<i32>,
+    auto_skip_known_combat: Option<bool>,
+    default_explore_turns: Option<i32>,
+    quick_rest_heal_percent: Option<i32>,
+    default_refining_max: Option<bool>,
+    low_hp_warning: Option<bool>,
+    confirm_rarity: Option<str>,
+    loot_reveal_rarity: Option<str>,
+    forge_confirm_rarity: Option<str>,
+    show_npc_dialogue: Option<bool>,
+    show_item_flavour_text: Option<bool>,
+    show_bestiary_lore: Option<bool>,
+    notify_pvp_attack: Option<bool>,
+    notify_pvp_scout: Option<bool>,
+    notify_boss_appeared: Option<bool>,
+    notify_boss_killed: Option<bool>,
+    notify_turn_bank_full: Option<bool>,
+    notify_expedition_started: Option<bool>,
+    notify_expedition_finished: Option<bool>,
+}
+
+fn Settings.read(input: realm.api.input.Input) -> Settings {
+    if input is .Settings { home_town_id, combat_log_speed_ms, exploration_speed_ms, auto_skip_known_combat, default_explore_turns, quick_rest_heal_percent, default_refining_max, low_hp_warning, confirm_rarity, loot_reveal_rarity, forge_confirm_rarity, show_npc_dialogue, show_item_flavour_text, show_bestiary_lore, notify_pvp_attack, notify_pvp_scout, notify_boss_appeared, notify_boss_killed, notify_turn_bank_full, notify_expedition_started, notify_expedition_finished } {
+        Settings {
+            home_town_id: home_town_id.clone(),
+            combat_log_speed_ms: match combat_log_speed_ms {
+                .Some(v) => .Some(v.to_i32())
+                .None => .None
+            },
+            exploration_speed_ms: match exploration_speed_ms {
+                .Some(v) => .Some(v.to_i32())
+                .None => .None
+            },
+            auto_skip_known_combat,
+            default_explore_turns: match default_explore_turns {
+                .Some(v) => .Some(v.to_i32())
+                .None => .None
+            },
+            quick_rest_heal_percent: match quick_rest_heal_percent {
+                .Some(v) => .Some(v.to_i32())
+                .None => .None
+            },
+            default_refining_max, low_hp_warning, confirm_rarity: confirm_rarity.clone(),
+            loot_reveal_rarity: loot_reveal_rarity.clone(), forge_confirm_rarity: forge_confirm_rarity.clone(),
+            show_npc_dialogue, show_item_flavour_text, show_bestiary_lore, notify_pvp_attack, notify_pvp_scout,
+            notify_boss_appeared, notify_boss_killed, notify_turn_bank_full, notify_expedition_started,
+            notify_expedition_finished,
+        }
+    } else { Settings.default() }
+}
+
+fn Settings.apply(me: Settings, mut p: realm.rows.accounts.players.Player) {
+    if me.home_town_id.is_some() { p.home_town_id = me.home_town_id.clone() }
+    if me.combat_log_speed_ms is .Some(v) { p.combat_log_speed_ms = v }
+    if me.exploration_speed_ms is .Some(v) { p.exploration_speed_ms = v }
+    if me.auto_skip_known_combat is .Some(v) { p.auto_skip_known_combat = v }
+    if me.default_explore_turns is .Some(v) { p.default_explore_turns = v }
+    if me.quick_rest_heal_percent is .Some(v) { p.quick_rest_heal_percent = v }
+    if me.default_refining_max is .Some(v) { p.default_refining_max = v }
+    if me.low_hp_warning is .Some(v) { p.low_hp_warning = v }
+    if me.confirm_rarity is .Some(v) { p.confirm_rarity = v.clone() }
+    if me.loot_reveal_rarity is .Some(v) { p.loot_reveal_rarity = v.clone() }
+    if me.forge_confirm_rarity is .Some(v) { p.forge_confirm_rarity = v.clone() }
+    if me.show_npc_dialogue is .Some(v) { p.show_npc_dialogue = v }
+    if me.show_item_flavour_text is .Some(v) { p.show_item_flavour_text = v }
+    if me.show_bestiary_lore is .Some(v) { p.show_bestiary_lore = v }
+    if me.notify_pvp_attack is .Some(v) { p.notify_pvp_attack = v }
+    if me.notify_pvp_scout is .Some(v) { p.notify_pvp_scout = v }
+    if me.notify_boss_appeared is .Some(v) { p.notify_boss_appeared = v }
+    if me.notify_boss_killed is .Some(v) { p.notify_boss_killed = v }
+    if me.notify_turn_bank_full is .Some(v) { p.notify_turn_bank_full = v }
+    if me.notify_expedition_started is .Some(v) { p.notify_expedition_started = v }
+    if me.notify_expedition_finished is .Some(v) { p.notify_expedition_finished = v }
+}
+
+const PREFERENCES: Vec<str> = [
+    realm.rows.accounts.players.HOME_TOWN_ID.clone(), "combat_log_speed_ms", "exploration_speed_ms",
+    "auto_skip_known_combat", "default_explore_turns", "quick_rest_heal_percent", "default_refining_max",
+    "low_hp_warning", "confirm_rarity", "loot_reveal_rarity", "forge_confirm_rarity", "show_npc_dialogue",
+    "show_item_flavour_text", "show_bestiary_lore", "notify_pvp_attack", "notify_pvp_scout",
+    "notify_boss_appeared", "notify_boss_killed", "notify_turn_bank_full", "notify_expedition_started",
+    "notify_expedition_finished",
+]
+
+fn settings(p: realm.rows.accounts.players.Player) -> realm.json.Json {
+    .Object([
+        ("homeTownId", match p.home_town_id.clone() {
+            .Some(x) => .Text(move x)
+            .None => .Null
+        }),
+        ("combatLogSpeedMs", .Number(p.combat_log_speed_ms.to_f64())),
+        ("explorationSpeedMs", .Number(p.exploration_speed_ms.to_f64())),
+        ("autoSkipKnownCombat", .Flag(p.auto_skip_known_combat)),
+        ("defaultExploreTurns", .Number(p.default_explore_turns.to_f64())),
+        ("quickRestHealPercent", .Number(p.quick_rest_heal_percent.to_f64())),
+        ("defaultRefiningMax", .Flag(p.default_refining_max)), ("lowHpWarning", .Flag(p.low_hp_warning)),
+        ("confirmRarity", .Text(p.confirm_rarity.clone())),
+        ("lootRevealRarity", .Text(p.loot_reveal_rarity.clone())),
+        ("forgeConfirmRarity", .Text(p.forge_confirm_rarity.clone())),
+        ("showNpcDialogue", .Flag(p.show_npc_dialogue)),
+        ("showItemFlavourText", .Flag(p.show_item_flavour_text)),
+        ("showBestiaryLore", .Flag(p.show_bestiary_lore)), ("notifyPvpAttack", .Flag(p.notify_pvp_attack)),
+        ("notifyPvpScout", .Flag(p.notify_pvp_scout)), ("notifyBossAppeared", .Flag(p.notify_boss_appeared)),
+        ("notifyBossKilled", .Flag(p.notify_boss_killed)),
+        ("notifyTurnBankFull", .Flag(p.notify_turn_bank_full)),
+        ("notifyExpeditionStarted", .Flag(p.notify_expedition_started)),
+        ("notifyExpeditionFinished", .Flag(p.notify_expedition_finished)),
+    ])
+}
+
+fn attributes(s: realm.attributes.Stats) -> realm.json.Json {
+    .Object([
+        ("vitality", .Number(s.vitality.to_f64())), ("strength", .Number(s.strength.to_f64())),
+        ("dexterity", .Number(s.dexterity.to_f64())), ("intelligence", .Number(s.intelligence.to_f64())),
+        ("luck", .Number(s.luck.to_f64())), ("evasion", .Number(s.evasion.to_f64())),
+    ])
+}
+
+fn progression(p: realm.shared.growth.Progression, with_stats: bool) -> realm.json.Json {
+    let value: realm.json.Json = .Object([
+        ("characterXp", .Number(p.character_xp.to_f64())),
+        ("characterLevel", .Number(p.character_level.to_f64())),
+        ("attributePoints", .Number(p.attribute_points.to_f64())),
+    ])
+    if with_stats { realm.parts.hero.append(mut value, "attributes", attributes(p.attributes)) }
+    value
+}
+
+fn realm.parts.hero.Hero.profile(
+    me: realm.parts.hero.Hero, mut tx: realm.works.Tx,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    match me.action {
+        .Skills => realm.parts.json(200, .Object([("skills", realm.parts.hero.skill.skills(mut tx, me.player)?)]))
+        .Buffs => realm.parts.json(200, realm.shared.bag.updates(mut tx, me.player, [.Buffs])?)
+        .Attributes => {
+            let .Some(p) = realm.shared.growth.progression(mut tx, me.player)? else { return me.missing() }
+            realm.parts.json(200, progression(p, true))
+        }
+        .Allocate(name, points) => me.allocate(mut tx, name, points)?
+        .Weapon(kind) => me.weapon(mut tx, kind)?
+        .Tutorial(step) => me.tutorial(mut tx, step)?
+        .Settings(options) => me.settings(mut tx, options)?
+        .Profile => me.page(mut tx)?
+        _ => fail .BadRow
+    }
+}
+
+fn realm.parts.hero.Hero.page(
+    me: realm.parts.hero.Hero, mut tx: realm.works.Tx,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some(p) = realm.parts.hero.load(mut tx, me.player)? else { return me.missing() }
+    let p = move p
+    let accounts = tx.ask(
+        "SELECT email,role,email_verified,is_premium,(extract(epoch FROM premium_expires_at)*1000)::bigint\n            FROM accounts WHERE id=$1::text",
+        [.Some(p.account_id.clone())],
+    )?
+    let a = accounts.get(0) ?? fail .BadRow
+    let account: realm.json.Json = .Object([
+        ("email", match realm.rows.common.text(a, 0)? {
+            .Some(x) => .Text(move x)
+            .None => .Null
+        }),
+        ("role", match realm.rows.common.text(a, 1)? {
+            .Some(it) => .Text(move it)
+            .None => .Null
+        }),
+        ("emailVerified", match realm.rows.common.flag(a, 2)? {
+            .Some(item) => .Flag(item)
+            .None => .Null
+        }),
+        ("isPremium", match realm.rows.common.flag(a, 3)? {
+            .Some(x2) => .Flag(x2)
+            .None => .Null
+        }),
+        ("premiumExpiresAt", match (match realm.rows.common.ms(a, 4)? {
+            .Some(x3) => Option<str>.Some(realm.online.turns.iso_ms(x3)?)
+            .None => Option<str>.None
+        }) {
+            .Some(x4) => .Text(move x4)
+            .None => .Null
+        }),
+    ])
+    if p.active_encounter_site_id.is_some() && realm.shared.events.manage.clear_stale_site(mut tx, p.id)? {
+        p.active_encounter_site_id = .None
+    }
+    let preferences = settings(p)
+    let title: Option<realm.shared.news.pure.TitleDisplay> = match p.active_title {
+        .Some(x5) => match realm.shared.news.pure.resolve_title_display(x5) {
+            .Some(x6) => .Some(x6.clone())
+            .None => .None
+        }
+        .None => .None
+    }
+    let honor: Option<str> = match title {
+        .Some(t) => .Some(t.title.clone())
+        .None => .None
+    }
+    let style: Option<str> = match title {
+        .Some(t) => match t.title_style {
+            .Some(x7) => .Some(x7.clone())
+            .None => .None
+        }
+        .None => .None
+    }
+    let stats = realm.shared.growth.normalize(realm.json.read(realm.carry.bytes(p.attributes)) ?? fail .BadRow)?
+    let r#view: realm.json.Json = .Object([
+        ("id", .Text(move p.id)), ("username", .Text(move p.username)), ("accountId", .Text(move p.account_id)),
+        ("seasonId", match move p.season_id {
+            .Some(x8) => .Text(move x8)
+            .None => .Null
+        }),
+        ("createdAt", .Text(realm.online.turns.iso_ms(p.created_at)?)),
+        ("lastActiveAt", match (match p.last_active_at {
+            .Some(x9) => Option<str>.Some(realm.online.turns.iso_ms(x9)?)
+            .None => Option<str>.None
+        }) {
+            .Some(x10) => .Text(move x10)
+            .None => .Null
+        }),
+        ("characterXp", .Number(p.character_xp.to_f64())),
+        ("characterLevel", .Number(p.character_level.to_f64())),
+        ("attributePoints", .Number(p.attribute_points.to_f64())), ("attributes", attributes(stats)),
+        ("tutorialStep", .Number(p.tutorial_step.to_f64())),
+    ])
+    if r#view is .Object(_) && preferences is .Object(options) {
+        let .Object(fields) = std.mem.replace(mut r#view, .Null) else { assert false }
+        let yes: Vec<(str, realm.json.Json)> = []
+        let no: Vec<(str, realm.json.Json)> = []
+        for (key, other) in options {
+            if key.starts_with("notify") { yes.push((key.clone(), other.clone())) } else { no.push((key.clone(), other.clone())) }
+        }
+        for x11 in move no { if x11.0 != "homeTownId" { fields.push(move x11) } }
+        fields.push(("activeTitle", match honor {
+            .Some(x12) => .Text(x12.clone())
+            .None => .Null
+        }))
+        fields.push(("gold", .Number(p.gold.to_f64())))
+        fields.push(("homeTownId", match move p.home_town_id {
+            .Some(x13) => .Text(move x13)
+            .None => .Null
+        }))
+        fields.push(("activeEncounterSiteId", match move p.active_encounter_site_id {
+            .Some(x14) => .Text(move x14)
+            .None => .Null
+        }))
+        fields.append_move(move yes)
+        fields.push(("account", account.clone()))
+        if account is .Object(items) { realm.carry.extend(mut fields, items) }
+        fields.push(("activeTitleStyle", match style {
+            .Some(x15) => .Text(x15.clone())
+            .None => .Null
+        }))
+        r#view = .Object(move fields)
+    }
+    realm.parts.json(200, .Object([("player", r#view)]))
+}
+
+fn realm.parts.hero.Hero.settings(
+    me: realm.parts.hero.Hero, mut tx: realm.works.Tx, options: Settings,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let before = realm.parts.hero.load(mut tx, me.player)? ?? fail .BadRow
+    if options.home_town_id is .Some(town) {
+        if before.current_zone_id != .Some(town.clone()) {
+            return me.error(400, "NOT_IN_ZONE", "Must be in the town to set it as home")
+        }
+        let zones = tx.ask("SELECT zone_type FROM zones WHERE id=$1::text", [.Some(town.clone())])?
+        if realm.rows.common.text(zones.get(0) ?? fail .BadRow, 0)? != .Some("town") {
+            return me.error(400, "NOT_A_TOWN", "Can only set a town as home")
+        }
+    }
+    let after = before.clone()
+    options.apply(mut after)
+    realm.rows.common.patch(before, mut tx, after, PREFERENCES, false)?
+    realm.parts.json(200, settings(after))
+}
+
+fn realm.parts.hero.Hero.allocate(
+    me: realm.parts.hero.Hero, mut tx: realm.works.Tx, name: str, points: u32,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some(p) = realm.shared.growth.progression(mut tx, me.player)? else { return me.missing() }
+    let p = move p
+    if p.attribute_points.to_i64() < points.to_i64() {
+        return me.error(400, "INSUFFICIENT_ATTRIBUTE_POINTS", "Not enough unspent attribute points")
+    }
+    let index: u32 = match name {
+        "vitality" => 0
+        "strength" => 1
+        "dexterity" => 2
+        "intelligence" => 3
+        "luck" => 4
+        "evasion" => 5
+        _ => fail .BadRow
+    }
+    let (stats, balance) = realm.attributes.rewarded(p.attributes, p.attribute_points.to_u32(), index, points, true, 56) ?? fail .BadRow
+    p.attributes = stats
+    p.attribute_points = balance.to_i32()
+    let _ = tx.ask(
+        "UPDATE players SET attributes=$2::jsonb,attribute_points=$3::integer WHERE id=$1::text",
+        [.Some(me.player.clone()), .Some(realm.parts.encode(attributes(stats))), .Some("$balance")],
+    )?
+    realm.parts.json(200, progression(p, true))
+}
+
+fn realm.parts.hero.Hero.weapon(
+    me: realm.parts.hero.Hero, mut tx: realm.works.Tx, kind: str,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let id: str = match kind {
+        "melee" => "starter_training_sword"
+        "ranged" => "starter_training_bow"
+        "magic" => "starter_training_staff"
+        _ => fail .BadRow
+    }
+    let prior = tx.ask(
+        "SELECT id FROM items WHERE owner_id=$1::text\n            AND template_id IN ('starter_training_sword','starter_training_bow','starter_training_staff') LIMIT 1",
+        [.Some(me.player.clone())],
+    )?
+    if prior.get(0).is_some() {
+        return me.error(400, "ALREADY_CLAIMED", "Starter weapon already claimed")
+    }
+    let found = tx.ask("SELECT max_durability FROM item_templates WHERE id=$1::text", [.Some(id.clone())])?
+    let .Some(row) = found.get(0) else { return me.error(500, "MISSING_TEMPLATE", "Starter weapon template missing") }
+    let max = realm.rows.common.int(row, 0)?
+    let item = realm.rows.common.create(
+        realm.rows.items.items.Item {
+            owner_id: me.player.clone(), template_id: id.clone(),
+            current_durability: match max {
+                .Some(x) => .Some(x.to_f64())
+                .None => .None
+            },
+            max_durability: max, ..realm.rows.items.items.Item.default(),
+        },
+        mut tx, [],
+    )?
+    realm.parts.json(
+        200,
+        .Object([("success", .Flag(true)), ("itemId", .Text(move item.id)), ("weaponType", .Text(kind.clone()))]),
+    )
+}
+
+fn realm.parts.hero.Hero.tutorial(
+    me: realm.parts.hero.Hero, mut tx: realm.works.Tx, step: i32,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let .Some(p) = realm.parts.hero.load(mut tx, me.player)? else { return me.missing() }
+    let current: u32 = {
+        let n = p.tutorial_step
+        match n {
+            -1 => realm.arrival.SKIPPED
+            at if at >= 0 && at <= 13 => n.to_u32()
+            _ => fail .BadRow
+        }
+    }
+    let requested: u32 = match step {
+        -1 => realm.arrival.SKIPPED
+        it if it >= 0 && it <= 13 => step.to_u32()
+        _ => fail .BadRow
+    }
+    if current > 14 || requested > 14 { fail .BadRow }
+    match realm.arrival.tutorial(current, requested) {
+        1 => return me.error(400, "INVALID_STEP", "Invalid tutorial step")
+        2 => return me.error(400, "TUTORIAL_COMPLETE", "Tutorial already completed")
+        _ => ()
+    }
+    let _ = tx.ask("UPDATE players SET tutorial_step=$2::integer WHERE id=$1::text", [.Some(p.id.clone()), .Some("$step")])?
+    let done = realm.parts.json(200, .Object([("tutorialStep", .Number(step.to_f64()))]))
+    if step == 13 {
+        realm.shared.progress.achieve(mut tx, p.id, [("tutorialCompleted", 1)], .None, [], mut done.live)?
+    }
+    done
+}

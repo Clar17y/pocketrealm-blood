@@ -1,0 +1,241 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.app.check
+
+fn text(row: realm.sql.Row, i: u64) -> str fails { realm.works.Fault } { (((try row.get_text(i)).ok() ?? .None) ?? fail .BadRow).to_owned() }
+
+fn inspect(mut base: realm.works.Tx) -> bool
+    needs { realm.sql.Database, std.sys.Stdio } fails { realm.works.Fault } {
+    let _ = base.ask(realm.sql.SNAPSHOT, [])?
+    let _ = base.ask("SET LOCAL row_security=off", [])?
+    let _ = base.ask("SET LOCAL search_path=pg_catalog,public", [])?
+    let schema = realm.rows.catalog.check(mut base)?
+    for problem in schema { realm.app.log.say(problem) }
+    if !schema.is_empty() {
+        let _ = base.ask(realm.sql.ROLLBACK, [])?
+        return false
+    }
+
+    let clean = scan(mut base, realm.app.statements.CHECK, { row => try { .Some(text(row, 1)?) } })?
+    if !((scan(mut base, realm.app.statements.WORN, { row => try { .Some(text(row, 1)?) } })?)) { clean = false }
+    if !((scan(mut base, "SELECT id,name FROM zones", { row =>
+        try {
+            let name = text(row, 1)?
+            let found: bool = for i in 0..realm.atlas.ZONE_COUNT { if realm.atlas.name(i) == name { break true } } else { false }
+            if !found { .Some("zones.name") } else { .None }
+        }
+    })?)) { clean = false }
+    if !((scan(mut base, "SELECT id,name FROM mob_families", { row =>
+        try {
+            let name = text(row, 1)?
+            let fits: bool = for x in 0..realm.roster.data.FAMILY_COUNT {
+                if realm.roster.data.family(x) is .Some(f) { if f.name == name { break true } }
+            } else { false }
+            if !fits { .Some("mob_families.name") } else { .None }
+        }
+    })?)) { clean = false }
+    if !((scan(
+        mut base,
+        "SELECT m.id,m.name,m.is_expedition_mob,m.is_boss,coalesce(z.name,'') FROM mob_templates m\n        LEFT JOIN zones z ON z.id=m.zone_id",
+        { x1 => try monster(x1) },
+    )?)) { clean = false }
+    if !((scan(
+        mut base,
+        "SELECT n.id,n.resource_type,n.skill_required,z.name FROM resource_nodes n JOIN zones z ON z.id=n.zone_id",
+        { x1 => try resource(x1) },
+    )?)) { clean = false }
+    if !((scan(mut base, "SELECT id,key FROM shop_items", { row =>
+        try {
+            let key = text(row, 1)?
+            let found2: bool = for it in 0..realm.tokens.data.COUNT {
+                if realm.tokens.data.product(it) is .Some(p) { if p.key == key { break true } }
+            } else { false }
+            if !found2 { .Some("shop_items.key") } else { .None }
+        }
+    })?)) { clean = false }
+    if !((scan(mut base, "SELECT id,name,required_level,slot,stackable FROM item_templates", { x1 => try item(x1) })?)) { clean = false }
+    if !((scan(
+        mut base,
+        "SELECT id,consumable_effect::text FROM item_templates\n        WHERE item_type='consumable' AND consumable_effect IS NOT NULL",
+        { x1 => try bottle(x1) },
+    )?)) { clean = false }
+    if !((scan(
+        mut base,
+        "SELECT r.id,r.skill_type,t.name FROM crafting_recipes r JOIN item_templates t ON t.id=r.result_template_id",
+        { x1 => try recipe(x1) },
+    )?)) { clean = false }
+    if !((scan(mut base, realm.rows.quests.combat_template_slots.TABLE.select(), { row =>
+        try {
+            let slot = realm.rows.quests.combat_template_slots.CombatTemplateSlot.read(row)?
+            if (try realm.shared.fighters.load.slot(slot)).is_err() { .Some("combat_template_slots.action") } else { .None }
+        }
+    })?)) { clean = false }
+    if !(base.ask(realm.shared.numbers.table.THERE, [])?).is_empty() {
+        for key in (realm.shared.numbers.table.numbers(base.ask(realm.shared.numbers.table.ROWS, [])?)?).1 {
+            realm.carry.print("game_numbers.value \"$key\"")
+            clean = false
+        }
+    }
+    let _ = base.ask(realm.sql.ROLLBACK, [])?
+    clean
+}
+
+fn monster(row: realm.sql.Row) -> Option<str> fails { realm.works.Fault } {
+    let name = text(row, 1)?
+    let zone = text(row, 4)?
+    let boss = realm.rows.common.flag(row, 3)? == .Some(true)
+    let known: bool = if realm.rows.common.flag(row, 2)? == .Some(true) {
+        let found: bool = for theme in 0u32..4 {
+            let fits: bool = for i in 0u32..8 {
+                if realm.shared.hand.raidfight.enemy(theme, i) is .Some(m) && m.name == name { break true }
+            } else { false }
+            if fits { break true }
+        } else { false }
+        found
+    } else {
+        let found2: bool = for x in 0..realm.roster.data.MOB_COUNT {
+            if realm.roster.data.mob(x) is .Some(m) {
+                if m.name == name && realm.atlas.name(m.zone) == zone && m.boss == boss { break true }
+            }
+        } else { false }
+        found2
+    }
+    if !known { .Some("mob_templates.name/zone") } else { .None }
+}
+
+fn resource(row: realm.sql.Row) -> Option<str> fails { realm.works.Fault } {
+    let name = text(row, 1)?
+    let skill = text(row, 2)?
+    let zone = text(row, 3)?
+    let known: bool = for x in 0..realm.roster.data.RESOURCE_COUNT {
+        if realm.roster.data.resource(x) is .Some(r) {
+            if realm.atlas.name(r.zone) == zone && realm.roster.skill_name(r.skill) == skill && (realm.roster.data.item(r.item) is .Some(i) && i.name == name) { break true }
+        }
+    } else { false }
+    if !known { .Some("resource_nodes.resource_type/zone") } else { .None }
+}
+
+fn item(row: realm.sql.Row) -> Option<str> fails { realm.works.Fault } {
+    let name = text(row, 1)?
+    let known: bool = if realm.rows.common.flag(row, 4)? == .Some(true) {
+        let found: bool = for i in 0..realm.artisan.data.PARTS {
+            if realm.artisan.data.part(realm.artisan.data.part_key(i)) is .Some(part) { if part.name == name { break true } }
+        } else { false }
+        found
+    } else {
+        let required: Option<u32> = match realm.rows.common.int(row, 2)? {
+            .Some(level) => match (try realm.carry.i32_to_u32(level)).ok() {
+                .Some(x) => .Some(x)
+                .None => .None
+            }
+            .None => .None
+        }
+        let slot = realm.rows.common.text(row, 3)?
+        let fits: bool = for it in 1..=realm.wardrobe.data.COUNT {
+            if realm.wardrobe.data.piece(it) is .Some(p) {
+                if p.name == name && Option<u32>.Some(p.required) == required && slot == .Some(p.slot.clone()) { break true }
+            }
+        } else { false }
+        fits || slot is .Some(slot) && realm.parts.rounds.shop.sold(name, slot)
+    }
+    if !known { .Some("item_templates.name/level/slot") } else { .None }
+}
+
+// Nobody can drink an unknown kind of effect. A potion with an unknown amount would stop the fights of every plan that
+// drinks potions, as long as it is in the bag. A buff or a cleansing potion with other values would work like today's.
+// A share of HP differs from hero to hero. Here it is a share of 0 HP, which no known potion heals.
+fn bottle(row: realm.sql.Row) -> Option<str> fails { realm.works.Fault } {
+    let .Some(potion) = match realm.json.read(realm.carry.bytes(text(row, 1)?)) {
+        .Some(effect) => match realm.shared.fighters.wire.potion("", "", effect, 0) {
+            .Some(x) => Option<realm.json.Json>.Some(move x)
+            .None => Option<realm.json.Json>.None
+        }
+        .None => Option<realm.json.Json>.None
+    } else { return .None }
+    if !realm.shared.foes.known(potion)? { .Some("item_templates.consumable_effect") } else { .None }
+}
+
+fn recipe(row: realm.sql.Row) -> Option<str> fails { realm.works.Fault } {
+    let skill = text(row, 1)?
+    let name = text(row, 2)?
+    let known: bool = for x in 0..realm.artisan.data.COUNT {
+        if realm.artisan.data.recipe(x) is .Some(r) {
+            if (realm.artisan.skill(r.skill) == skill && (if r.equipment == 0 {
+                realm.artisan.data.part(r.output) is .Some(part) && part.name == name
+            } else {
+                realm.wardrobe.data.piece(r.equipment) is .Some(p) && p.name == name
+            })) { break true }
+        }
+    } else { false }
+    if !known { .Some("crafting_recipes.skill/output") } else { .None }
+}
+
+// By hand, from tools/carry/by_hand.
+
+/// Looks at Redis and at the database without changing anything. The exit code is 0 if a server could begin here, 1 if
+/// the content of the database is wrong, and 2 if something can't be reached or read.
+fn run() -> u8
+    needs { realm.https.Calendar, std.sys.Host, std.tasks.Tasks, crypto.Crypto, tls.Tls } fails { realm.carry.Why } {
+    let address = realm.app.settings.database(.None, false)?
+    let shared = realm.app.settings.shared(false)?
+    provide { realm.names.Names.Live } {
+        realm.app.with_lookups(realm.app.lookups([address.host.clone(), shared.host.clone()]), { => try { both(address, shared)? } })?
+    }
+}
+
+/// A Redis that does not answer must not hide what is wrong in the database.
+fn both(address: realm.storage.client.address.Address, shared: realm.link.address.Address) -> u8
+    needs { realm.https.Calendar, realm.names.Names, std.sys.Host, crypto.Crypto, tls.Tls } fails { realm.carry.Why } {
+    let is_well = match try redis(shared) {
+        .Ok((major, minor)) => {
+            realm.app.command.print("Redis ${major}.$minor answers.\n")?
+            true
+        }
+        .Err(why) => {
+            realm.app.log.say(why.text)
+            false
+        }
+    }
+    let source = realm.app.source(address, 0)?
+    source.limits.statement = 60_000
+    provide { realm.sql.Database.Live(source) } {
+        let base = realm.works.Tx.new()
+        base.end = std.u64.MAX
+        let result = try looked(mut base)
+        base.close()
+        if !result? { return 1 }
+    }
+    realm.app.command.print("Database check passed.\n")?
+    if is_well { 0 } else { 2 }
+}
+
+/// The version of the Redis.
+fn redis(shared: realm.link.address.Address) -> (u32, u32)
+    needs { realm.https.Calendar, realm.names.Names, std.sys.Host, tls.Tls } fails { realm.carry.Why } {
+    let trusted = realm.app.trusted(shared)? ?? tls.TrustStore.new()
+    provide { realm.https.Trust.Live(trusted) } { realm.link.live.look(realm.link.live.config(shared))? }
+}
+
+fn looked(mut base: realm.works.Tx) -> bool needs { realm.sql.Database, std.sys.Stdio } fails { realm.carry.Why } {
+    base.first() catch { why => fail realm.carry.Why { text: "Cannot connect to DATABASE_URL for the check. ${why.text}" } }
+    inspect(mut base) ?? fail realm.carry.Why { text: "Database check incomplete. Check the schema and read permissions." }
+}
+
+// Bound each result even for a world with more than 100,000 players.
+// The only query fragments are constants and generated column lists.
+fn scan(mut base: realm.works.Tx, query: str, check: (realm.sql.Row) -> Result<Option<str>, realm.works.Fault>) -> bool
+    needs { realm.sql.Database, std.sys.Stdio } fails { realm.works.Fault } {
+    let _ = base.ask("DECLARE inspection NO SCROLL CURSOR FOR $query", [])?
+    let is_clean = true
+    loop {
+        let batch = base.ask("FETCH FORWARD 256 FROM inspection", [])?
+        if batch.is_empty() { break }
+        for row in batch.list {
+            if check(row)? is .Some(issue) {
+                let _ = try realm.app.command.print("$issue ${realm.json.write(.Text(text(row, 0)?))}\n")
+                is_clean = false
+            }
+        }
+    }
+    let _ = base.ask("CLOSE inspection", [])?
+    is_clean
+}

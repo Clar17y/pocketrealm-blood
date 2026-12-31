@@ -1,0 +1,695 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.roster.data
+
+const MOB_COUNT: u32 = 107
+const RESOURCE_COUNT: u32 = 25
+const FAMILY_COUNT: u32 = 19
+
+fn site_range(zone: u32) -> (u32, u32) {
+    match zone {
+        1 => (0, 3)
+        // Forest Edge
+        2 => (3, 6)
+        // Deep Forest
+        3 => (9, 12)
+        // Cave Entrance
+        4 => (6, 9)
+        // Ancient Grove
+        5 => (12, 15)
+        // Deep Mines
+        6 => (15, 18)
+        // Whispering Plains
+        8 => (18, 21)
+        // Haunted Marsh
+        9 => (21, 24)
+        // Crystal Caverns
+        10 => (24, 27)
+        // Sunken Ruins
+        _ => (0, 0)
+    }
+}
+
+fn mob(id: u32) -> Option<realm.roster.Mob> {
+    if id >= 107 { return .None }
+    let (key, name, icon, zone, family, role, tier, weight, level, hp, accuracy, defence, magic_defence, evasion, low, high, xp, magic, boss, boss_aoe, boss_hp, spells, drops): (str, str, str, u32, u32, str, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, bool, bool, u32, u32, u32, u32) = match id {
+        0 => {
+            ("mobs.forestRat", "Forest Rat", "rat", 1, 0, "trash", 1, 100, 1, 12, 8, 2, 1, 3, 1, 4, 6, false, false, 0, 0, 0, 3)
+        }
+        1 => {
+            ("mobs.fieldMouse", "Field Mouse", "field_mouse", 1, 0, "trash", 1, 100, 1, 8, 8, 1, 0, 2, 1, 3, 4, false, false, 0, 0, 0, 2)
+        }
+        2 => {
+            ("mobs.giantRat", "Giant Rat", "giant_rat", 1, 0, "elite", 2, 100, 2, 22, 9, 5, 2, 3, 2, 6, 14, false, false, 0, 0, 0, 3)
+        }
+        3 => {
+            ("mobs.ratKing", "Rat King", "rat_king", 1, 0, "mini_boss", 3, 100, 3, 40, 10, 7, 3, 2, 3, 7, 30, false, false, 0, 0, 1, 5)
+        }
+        4 => {
+            ("mobs.forestSpider", "Forest Spider", "spider", 1, 1, "trash", 1, 100, 1, 10, 8, 2, 1, 3, 1, 4, 7, false, false, 0, 0, 0, 2)
+        }
+        5 => {
+            ("mobs.webSpinner", "Web Spinner", "web_spinner", 1, 1, "trash", 1, 100, 1, 14, 8, 3, 1, 3, 1, 5, 8, false, false, 0, 0, 0, 2)
+        }
+        6 => {
+            ("mobs.venomousSpider", "Venomous Spider", "venomous_spider", 1, 1, "elite", 2, 100, 2, 20, 10, 4, 2, 5, 2, 7, 16, false, false, 0, 0, 1, 2)
+        }
+        7 => {
+            ("mobs.broodMother", "Brood Mother", "brood_mother", 1, 1, "mini_boss", 3, 100, 3, 45, 10, 8, 3, 3, 3, 8, 35, false, false, 0, 0, 2, 4)
+        }
+        8 => {
+            ("mobs.wildBoar", "Wild Boar", "wild_boar", 1, 2, "trash", 2, 100, 2, 20, 9, 6, 2, 1, 2, 6, 10, false, false, 0, 0, 0, 3)
+        }
+        9 => {
+            ("mobs.tuskedBoar", "Tusked Boar", "tusked_boar", 1, 2, "elite", 3, 100, 3, 30, 10, 9, 3, 1, 3, 7, 20, false, false, 0, 0, 0, 3)
+        }
+        10 => {
+            ("mobs.greatBoar", "Great Boar", "great_boar", 1, 2, "mini_boss", 4, 100, 4, 50, 12, 12, 4, 1, 4, 9, 40, false, false, 0, 0, 1, 5)
+        }
+        11 => {
+            ("mobs.youngWolf", "Young Wolf", "young_wolf", 2, 3, "trash", 1, 100, 4, 22, 11, 8, 3, 5, 3, 6, 18, false, false, 0, 0, 0, 2)
+        }
+        12 => {
+            ("mobs.forestWolf", "Forest Wolf", "wolf", 2, 3, "trash", 2, 100, 5, 30, 12, 10, 4, 5, 3, 7, 22, false, false, 0, 0, 0, 2)
+        }
+        13 => {
+            ("mobs.direWolf", "Dire Wolf", "dire_wolf", 2, 3, "elite", 3, 100, 6, 45, 14, 14, 5, 4, 5, 10, 38, false, false, 0, 0, 0, 3)
+        }
+        14 => {
+            ("mobs.alphaWolf", "Alpha Wolf", "alpha_wolf", 2, 3, "mini_boss", 4, 100, 8, 65, 16, 16, 6, 6, 6, 12, 55, false, true, 25, 650, 2, 4)
+        }
+        15 => {
+            ("mobs.woodlandBandit", "Woodland Bandit", "woodland_bandit", 2, 4, "trash", 1, 100, 4, 25, 10, 7, 5, 4, 2, 6, 16, false, false, 0, 0, 0, 3)
+        }
+        16 => {
+            ("mobs.banditScout", "Bandit Scout", "bandit_scout", 2, 4, "trash", 1, 100, 4, 18, 11, 5, 4, 7, 2, 5, 14, false, false, 0, 0, 0, 2)
+        }
+        17 => {
+            ("mobs.banditEnforcer", "Bandit Enforcer", "bandit_enforcer", 2, 4, "elite", 3, 100, 6, 40, 13, 12, 8, 3, 4, 9, 34, false, false, 0, 0, 0, 3)
+        }
+        18 => {
+            ("mobs.banditCaptain", "Bandit Captain", "bandit_captain", 2, 4, "mini_boss", 4, 100, 8, 60, 15, 15, 10, 5, 5, 11, 50, false, false, 0, 0, 2, 5)
+        }
+        19 => {
+            ("mobs.twigBlight", "Twig Blight", "twig_blight", 2, 5, "trash", 1, 100, 4, 28, 9, 12, 8, 1, 2, 5, 15, false, false, 0, 0, 0, 2)
+        }
+        20 => {
+            ("mobs.barkGolem", "Bark Golem", "bark_golem", 2, 5, "trash", 2, 100, 5, 35, 10, 16, 6, 0, 3, 6, 20, false, false, 0, 0, 0, 2)
+        }
+        21 => {
+            ("mobs.darkTreant", "Dark Treant", "dark_treant", 2, 5, "elite", 3, 100, 7, 55, 11, 20, 10, 0, 4, 8, 40, false, false, 0, 0, 1, 2)
+        }
+        22 => {
+            ("mobs.elderTreant", "Elder Treant", "elder_treant", 2, 5, "mini_boss", 4, 100, 9, 80, 12, 24, 12, 0, 5, 10, 60, false, false, 0, 0, 2, 5)
+        }
+        23 => {
+            ("mobs.forestSprite", "Forest Sprite", "forest_sprite", 4, 6, "trash", 1, 100, 10, 25, 13, 8, 12, 10, 3, 6, 24, true, false, 0, 0, 1, 2)
+        }
+        24 => {
+            ("mobs.wisp", "Wisp", "wisp", 4, 6, "trash", 1, 100, 10, 18, 12, 6, 10, 12, 2, 5, 20, true, false, 0, 0, 0, 2)
+        }
+        25 => {
+            ("mobs.dryad", "Dryad", "dryad", 4, 6, "elite", 3, 100, 13, 45, 15, 14, 18, 8, 5, 9, 42, true, false, 0, 0, 2, 3)
+        }
+        26 => {
+            ("mobs.ancientSpirit", "Ancient Spirit", "ancient_spirit", 4, 6, "mini_boss", 4, 100, 16, 70, 17, 18, 24, 10, 6, 12, 65, true, true, 35, 1400, 3, 6)
+        }
+        27 => {
+            ("mobs.darkTreantGrove", "Dark Treant", "dark_treant", 4, 5, "trash", 2, 100, 11, 50, 12, 18, 9, 0, 4, 8, 30, false, false, 0, 0, 0, 2)
+        }
+        28 => {
+            ("mobs.mossGolem", "Moss Golem", "moss_golem", 4, 5, "trash", 2, 100, 11, 55, 11, 22, 8, 0, 3, 7, 28, false, false, 0, 0, 0, 2)
+        }
+        29 => {
+            ("mobs.ancientTreant", "Ancient Treant", "ancient_treant", 4, 5, "elite", 3, 100, 14, 75, 14, 26, 13, 0, 5, 10, 50, false, false, 0, 0, 2, 2)
+        }
+        30 => {
+            ("mobs.treantPatriarch", "Treant Patriarch", "treant_patriarch", 4, 5, "mini_boss", 4, 100, 17, 110, 16, 30, 15, 0, 7, 14, 80, false, false, 0, 0, 3, 5)
+        }
+        31 => {
+            ("mobs.pixieSwarm", "Pixie Swarm", "pixie_swarm", 4, 7, "trash", 1, 100, 10, 20, 14, 6, 10, 14, 2, 5, 22, true, false, 0, 0, 1, 2)
+        }
+        32 => {
+            ("mobs.thornFairy", "Thorn Fairy", "thorn_fairy", 4, 7, "trash", 2, 100, 11, 28, 13, 10, 14, 10, 3, 6, 26, true, false, 0, 0, 1, 2)
+        }
+        33 => {
+            ("mobs.faeKnight", "Fae Knight", "fae_knight", 4, 7, "elite", 3, 100, 14, 50, 16, 16, 14, 8, 5, 10, 46, false, false, 0, 0, 2, 3)
+        }
+        34 => {
+            ("mobs.faeQueen", "Fae Queen", "fae_queen", 4, 7, "mini_boss", 4, 100, 17, 75, 18, 20, 26, 12, 6, 13, 75, true, false, 0, 0, 3, 6)
+        }
+        35 => {
+            ("mobs.caveRat", "Cave Rat", "cave_rat", 3, 0, "trash", 1, 100, 3, 16, 8, 4, 2, 4, 1, 4, 10, false, false, 0, 0, 0, 3)
+        }
+        36 => {
+            ("mobs.cavernBeetle", "Cavern Beetle", "cavern_beetle", 3, 0, "trash", 1, 100, 3, 20, 7, 8, 3, 2, 2, 4, 12, false, false, 0, 0, 0, 2)
+        }
+        37 => {
+            ("mobs.giantCaveSpider", "Giant Cave Spider", "giant_cave_spider", 3, 0, "elite", 2, 100, 5, 30, 11, 8, 3, 5, 3, 7, 26, false, false, 0, 0, 1, 2)
+        }
+        38 => {
+            ("mobs.ratMatriarch", "Rat Matriarch", "rat_matriarch", 3, 0, "mini_boss", 3, 100, 7, 50, 12, 10, 4, 3, 4, 8, 42, false, false, 0, 0, 2, 4)
+        }
+        39 => {
+            ("mobs.caveBat", "Cave Bat", "cave_bat", 3, 8, "trash", 1, 100, 3, 14, 10, 4, 2, 8, 2, 4, 12, false, false, 0, 0, 0, 2)
+        }
+        40 => {
+            ("mobs.direBat", "Dire Bat", "dire_bat", 3, 8, "trash", 2, 100, 4, 22, 11, 6, 2, 7, 2, 5, 16, false, false, 0, 0, 0, 2)
+        }
+        41 => {
+            ("mobs.vampireBat", "Vampire Bat", "vampire_bat", 3, 8, "elite", 3, 100, 6, 35, 13, 8, 6, 9, 3, 7, 30, false, false, 0, 0, 1, 3)
+        }
+        42 => {
+            ("mobs.batSwarmLord", "Bat Swarm Lord", "bat_swarm_lord", 3, 8, "mini_boss", 4, 100, 8, 55, 15, 10, 4, 6, 4, 9, 48, false, false, 0, 0, 2, 4)
+        }
+        43 => {
+            ("mobs.goblin", "Goblin", "goblin", 3, 9, "trash", 1, 100, 3, 18, 9, 6, 4, 4, 2, 5, 12, false, false, 0, 0, 0, 2)
+        }
+        44 => {
+            ("mobs.goblinArcher", "Goblin Archer", "goblin_archer", 3, 9, "trash", 2, 100, 4, 15, 11, 4, 3, 5, 2, 6, 14, false, false, 0, 0, 0, 3)
+        }
+        45 => {
+            ("mobs.goblinWarrior", "Goblin Warrior", "goblin_warrior", 3, 9, "elite", 3, 100, 6, 32, 12, 10, 5, 3, 3, 7, 28, false, false, 0, 0, 0, 3)
+        }
+        46 => {
+            ("mobs.goblinShaman", "Goblin Shaman", "goblin_shaman", 3, 9, "mini_boss", 4, 100, 8, 45, 11, 8, 12, 5, 3, 6, 44, true, false, 0, 0, 3, 6)
+        }
+        47 => {
+            ("mobs.goblinMiner", "Goblin Miner", "goblin_miner", 5, 9, "trash", 1, 100, 10, 28, 13, 10, 6, 4, 3, 7, 24, false, false, 0, 0, 0, 3)
+        }
+        48 => {
+            ("mobs.goblinSapper", "Goblin Sapper", "goblin_sapper", 5, 9, "trash", 1, 100, 10, 22, 14, 8, 5, 5, 4, 8, 26, false, false, 0, 0, 1, 3)
+        }
+        49 => {
+            ("mobs.goblinForeman", "Goblin Foreman", "goblin_foreman", 5, 9, "elite", 3, 100, 13, 45, 15, 14, 7, 3, 5, 10, 42, false, false, 0, 0, 1, 3)
+        }
+        50 => {
+            ("mobs.goblinChieftain", "Goblin Chieftain", "goblin_chieftan", 5, 9, "mini_boss", 4, 100, 16, 70, 17, 18, 10, 4, 6, 12, 60, false, false, 0, 0, 3, 5)
+        }
+        51 => {
+            ("mobs.clayGolem", "Clay Golem", "clay_golem", 5, 10, "trash", 1, 100, 10, 40, 11, 18, 6, 0, 3, 7, 22, false, false, 0, 0, 0, 2)
+        }
+        52 => {
+            ("mobs.stoneGolem", "Stone Golem", "stone_golem", 5, 10, "trash", 2, 100, 11, 50, 12, 22, 8, 0, 4, 8, 28, false, false, 0, 0, 0, 2)
+        }
+        53 => {
+            ("mobs.ironGolem", "Iron Golem", "iron_golem", 5, 10, "elite", 3, 100, 14, 70, 14, 28, 10, 0, 5, 10, 48, false, false, 0, 0, 1, 2)
+        }
+        54 => {
+            ("mobs.crystalGolemMob", "Crystal Golem", "crystal_golem", 5, 10, "mini_boss", 4, 100, 17, 100, 16, 32, 12, 0, 7, 14, 70, false, false, 0, 0, 3, 3)
+        }
+        55 => {
+            ("mobs.rockCrawler", "Rock Crawler", "rock_crawler", 5, 11, "trash", 1, 100, 10, 30, 13, 14, 5, 3, 3, 7, 24, false, false, 0, 0, 0, 2)
+        }
+        56 => {
+            ("mobs.caveLurker", "Cave Lurker", "cave_lurker", 5, 11, "trash", 1, 100, 10, 25, 14, 10, 4, 6, 4, 7, 22, false, false, 0, 0, 0, 2)
+        }
+        57 => {
+            ("mobs.burrower", "Burrower", "burrower", 5, 11, "elite", 3, 100, 13, 50, 16, 16, 6, 4, 5, 10, 44, false, false, 0, 0, 2, 2)
+        }
+        58 => {
+            ("mobs.tunnelWyrm", "Tunnel Wyrm", "tunnel_wyrm", 5, 11, "mini_boss", 4, 100, 17, 80, 18, 20, 8, 2, 7, 14, 68, false, false, 0, 0, 3, 4)
+        }
+        59 => {
+            ("mobs.plainsWolf", "Plains Wolf", "plains_wolf", 6, 3, "trash", 1, 100, 10, 35, 14, 12, 5, 6, 4, 8, 26, false, false, 0, 0, 0, 2)
+        }
+        60 => {
+            ("mobs.coyote", "Coyote", "coyote", 6, 3, "trash", 2, 100, 10, 28, 15, 8, 3, 8, 3, 7, 24, false, false, 0, 0, 0, 2)
+        }
+        61 => {
+            ("mobs.warg", "Warg", "warg", 6, 3, "elite", 3, 100, 13, 55, 17, 16, 6, 5, 6, 11, 46, false, false, 0, 0, 1, 2)
+        }
+        62 => {
+            ("mobs.packAlpha", "Pack Alpha", "pack_alpha", 6, 3, "mini_boss", 4, 100, 16, 80, 19, 20, 8, 6, 7, 13, 65, false, false, 0, 0, 3, 3)
+        }
+        63 => {
+            ("mobs.highwayBandit", "Highway Bandit", "highway_bandit", 6, 4, "trash", 1, 100, 10, 32, 14, 10, 6, 5, 3, 7, 24, false, false, 0, 0, 0, 2)
+        }
+        64 => {
+            ("mobs.banditArcherPlains", "Bandit Archer", "bandit_archer", 6, 4, "trash", 2, 100, 10, 26, 15, 8, 5, 6, 4, 8, 26, false, false, 0, 0, 0, 3)
+        }
+        65 => {
+            ("mobs.banditLieutenant", "Bandit Lieutenant", "bandit_lieutenant", 6, 4, "elite", 3, 100, 13, 50, 16, 14, 8, 5, 5, 10, 44, false, false, 0, 0, 1, 3)
+        }
+        66 => {
+            ("mobs.banditWarlord", "Bandit Warlord", "bandit_warlord", 6, 4, "mini_boss", 4, 100, 16, 75, 18, 18, 10, 5, 6, 12, 62, false, false, 0, 0, 3, 5)
+        }
+        67 => {
+            ("mobs.harpy", "Harpy", "harpy", 6, 12, "trash", 1, 100, 10, 28, 14, 8, 8, 10, 3, 7, 26, false, false, 0, 0, 0, 2)
+        }
+        68 => {
+            ("mobs.harpyScout", "Harpy Scout", "harpy_scout", 6, 12, "trash", 2, 100, 10, 24, 13, 6, 6, 12, 3, 6, 24, false, false, 0, 0, 0, 2)
+        }
+        69 => {
+            ("mobs.harpyWindcaller", "Harpy Windcaller", "harpy_windcaller", 6, 12, "elite", 3, 100, 13, 45, 16, 12, 16, 9, 5, 10, 44, true, false, 0, 0, 2, 3)
+        }
+        70 => {
+            ("mobs.harpyMatriarch", "Harpy Matriarch", "harpy_matriarch", 6, 12, "mini_boss", 4, 100, 16, 70, 18, 16, 18, 8, 6, 12, 64, true, false, 0, 0, 3, 5)
+        }
+        71 => {
+            ("mobs.skeleton", "Skeleton", "skeleton", 8, 13, "trash", 1, 100, 18, 40, 17, 16, 8, 3, 5, 9, 36, false, false, 0, 0, 0, 2)
+        }
+        72 => {
+            ("mobs.zombie", "Zombie", "zombie", 8, 13, "trash", 1, 100, 18, 55, 15, 12, 6, 1, 4, 10, 34, false, false, 0, 0, 0, 2)
+        }
+        73 => {
+            ("mobs.wraith", "Wraith", "wraith", 8, 13, "elite", 3, 100, 22, 60, 19, 14, 20, 10, 6, 12, 56, true, false, 0, 0, 2, 3)
+        }
+        74 => {
+            ("mobs.deathKnight", "Death Knight", "death_knight", 8, 13, "mini_boss", 4, 100, 26, 100, 21, 24, 14, 4, 8, 16, 85, false, false, 0, 0, 3, 4)
+        }
+        75 => {
+            ("mobs.bogToad", "Bog Toad", "bog_toad", 8, 14, "trash", 1, 100, 18, 45, 16, 14, 5, 4, 4, 9, 34, false, false, 0, 0, 1, 2)
+        }
+        76 => {
+            ("mobs.marshCrawlerMob", "Marsh Crawler", "marsh_crawler", 8, 14, "trash", 2, 100, 19, 50, 15, 18, 6, 2, 5, 9, 36, false, false, 0, 0, 0, 2)
+        }
+        77 => {
+            ("mobs.swampHydra", "Swamp Hydra", "swamp_hydra", 8, 14, "elite", 3, 100, 23, 80, 18, 20, 8, 3, 6, 12, 58, false, false, 0, 0, 2, 3)
+        }
+        78 => {
+            ("mobs.ancientCrocodile", "Ancient Crocodile", "ancient_crocodile", 8, 14, "mini_boss", 4, 100, 27, 110, 20, 26, 8, 1, 8, 16, 82, false, false, 0, 0, 3, 5)
+        }
+        79 => {
+            ("mobs.hagServant", "Hag Servant", "hag_servant", 8, 15, "trash", 1, 100, 18, 35, 16, 10, 14, 6, 4, 8, 32, true, false, 0, 0, 1, 2)
+        }
+        80 => {
+            ("mobs.cursedVillager", "Cursed Villager", "cursed_villager", 8, 15, "trash", 1, 100, 18, 45, 14, 14, 8, 3, 4, 9, 30, false, false, 0, 0, 0, 2)
+        }
+        81 => {
+            ("mobs.bogWitch", "Bog Witch", "bog_witch", 8, 15, "elite", 3, 100, 23, 55, 18, 12, 18, 8, 5, 11, 54, true, false, 0, 0, 3, 3)
+        }
+        82 => {
+            ("mobs.covenMother", "Coven Mother", "coven_mother", 8, 15, "mini_boss", 4, 100, 27, 85, 20, 18, 24, 7, 7, 14, 80, true, false, 0, 0, 4, 5)
+        }
+        83 => {
+            ("mobs.goblinGemHunter", "Goblin Gem Hunter", "goblin_gem_hunter", 9, 9, "trash", 1, 100, 18, 38, 17, 12, 7, 6, 4, 9, 36, false, false, 0, 0, 0, 3)
+        }
+        84 => {
+            ("mobs.goblinTunneler", "Goblin Tunneler", "goblin_tunneler", 9, 9, "trash", 2, 100, 19, 42, 16, 14, 8, 4, 5, 9, 38, false, false, 0, 0, 0, 3)
+        }
+        85 => {
+            ("mobs.goblinArtificer", "Goblin Artificer", "goblin_artificer", 9, 9, "elite", 3, 100, 23, 60, 19, 16, 10, 5, 6, 11, 56, false, false, 0, 0, 2, 3)
+        }
+        86 => {
+            ("mobs.goblinKingMob", "Goblin King", "goblin_king", 9, 9, "mini_boss", 4, 100, 27, 95, 21, 22, 14, 5, 7, 15, 82, false, false, 0, 0, 4, 5)
+        }
+        87 => {
+            ("mobs.crystalGolemCav", "Crystal Golem", "crystal_golem", 9, 10, "trash", 2, 100, 19, 60, 14, 26, 10, 0, 5, 10, 38, false, false, 0, 0, 0, 2)
+        }
+        88 => {
+            ("mobs.gemConstruct", "Gem Construct", "gem_construct", 9, 10, "trash", 2, 100, 19, 55, 15, 24, 10, 0, 5, 9, 36, false, false, 0, 0, 0, 2)
+        }
+        89 => {
+            ("mobs.diamondGolemMob", "Diamond Golem", "diamond_golem", 9, 10, "elite", 3, 100, 24, 90, 17, 32, 12, 0, 7, 13, 60, false, false, 0, 0, 2, 2)
+        }
+        90 => {
+            ("mobs.golemOverlord", "Golem Overlord", "golem_overlord", 9, 10, "mini_boss", 4, 100, 28, 130, 19, 36, 14, 0, 8, 16, 90, false, false, 0, 0, 4, 4)
+        }
+        91 => {
+            ("mobs.shardElemental", "Shard Elemental", "shard_elemental", 9, 16, "trash", 2, 100, 19, 40, 18, 14, 18, 8, 5, 9, 38, true, false, 0, 0, 1, 2)
+        }
+        92 => {
+            ("mobs.crystalWispMob", "Crystal Wisp", "crystal_wisp", 9, 16, "trash", 2, 100, 19, 30, 17, 10, 14, 12, 4, 8, 36, true, false, 0, 0, 0, 2)
+        }
+        93 => {
+            ("mobs.stormCrystalMob", "Storm Crystal", "storm_crystal", 9, 16, "elite", 3, 100, 23, 55, 20, 18, 22, 7, 6, 12, 58, true, false, 0, 0, 2, 3)
+        }
+        94 => {
+            ("mobs.crystalTitan", "Crystal Titan", "crystal_titan", 9, 16, "mini_boss", 4, 100, 27, 90, 22, 24, 28, 5, 8, 16, 85, true, false, 0, 0, 4, 5)
+        }
+        95 => {
+            ("mobs.drownedSailor", "Drowned Sailor", "drowned_sailor", 10, 13, "trash", 1, 100, 28, 55, 20, 18, 10, 4, 6, 11, 48, false, false, 0, 0, 0, 2)
+        }
+        96 => {
+            ("mobs.skeletalKnight", "Skeletal Knight", "skeletal_knight", 10, 13, "trash", 2, 100, 29, 65, 21, 22, 12, 3, 6, 12, 52, false, false, 0, 0, 0, 3)
+        }
+        97 => {
+            ("mobs.spectralCaptain", "Spectral Captain", "spectral_captain", 10, 13, "elite", 3, 100, 32, 80, 23, 20, 24, 8, 8, 14, 72, true, false, 0, 0, 2, 4)
+        }
+        98 => {
+            ("mobs.lich", "Lich", "lich", 10, 13, "mini_boss", 4, 100, 36, 120, 25, 26, 34, 6, 9, 18, 110, true, false, 0, 0, 4, 5)
+        }
+        99 => {
+            ("mobs.seaSnake", "Sea Snake", "sea_snake", 10, 17, "trash", 1, 100, 28, 45, 21, 14, 6, 10, 5, 10, 48, false, false, 0, 0, 1, 2)
+        }
+        100 => {
+            ("mobs.marshViper", "Marsh Viper", "marsh_viper", 10, 17, "trash", 1, 100, 28, 40, 22, 12, 5, 12, 5, 11, 50, false, false, 0, 0, 0, 2)
+        }
+        101 => {
+            ("mobs.nagaWarrior", "Naga Warrior", "naga_warrior", 10, 17, "elite", 3, 100, 32, 70, 24, 22, 16, 8, 7, 14, 74, false, false, 0, 0, 2, 3)
+        }
+        102 => {
+            ("mobs.nagaQueenMob", "Naga Queen", "naga_queen", 10, 17, "mini_boss", 4, 100, 36, 110, 26, 28, 22, 7, 9, 18, 105, true, false, 0, 0, 4, 5)
+        }
+        103 => {
+            ("mobs.ooze", "Ooze", "ooze", 10, 18, "trash", 1, 100, 28, 60, 17, 20, 8, 0, 5, 10, 46, false, false, 0, 0, 1, 2)
+        }
+        104 => {
+            ("mobs.tentacleHorror", "Tentacle Horror", "tentacle_horror", 10, 18, "trash", 2, 100, 29, 50, 20, 16, 10, 4, 6, 11, 50, false, false, 0, 0, 1, 3)
+        }
+        105 => {
+            ("mobs.fleshGolem", "Flesh Golem", "flesh_golem", 10, 18, "elite", 3, 100, 32, 90, 22, 24, 8, 0, 8, 14, 72, false, false, 0, 0, 2, 2)
+        }
+        106 => {
+            ("mobs.eldritchAbomination", "Eldritch Abomination", "eldritch_abomination", 10, 18, "mini_boss", 4, 100, 36, 140, 24, 28, 32, 3, 10, 20, 120, true, false, 0, 0, 4, 5)
+        }
+        _ => return .None
+    }
+    .Some(realm.roster.Mob {
+        id, key: key.clone(), name: name.clone(), icon: icon.clone(), zone, family, role: role.clone(), tier,
+        weight, level, hp, accuracy, defence, magic_defence, evasion, low, high, xp, magic, boss, boss_aoe,
+        boss_hp, spells, drops, difficulty: realm.atlas.difficulty(zone),
+    })
+}
+
+fn resource(id: u32) -> Option<realm.roster.Resource> {
+    if id >= 25 { return .None }
+    let (zone, item, gem, skill, level, base_yield, min_capacity, max_capacity, weight, chance_percent): (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32) = match id {
+        0 => (1, 5, 8, 0, 1, 1, 15, 80, 100, 35)
+        1 => (1, 6, 9, 1, 1, 1, 15, 80, 100, 35)
+        2 => (1, 7, 10, 2, 1, 1, 15, 80, 100, 25)
+        3 => (2, 12, 76, 0, 5, 1, 20, 100, 100, 30)
+        4 => (2, 18, 84, 1, 5, 1, 20, 100, 100, 30)
+        5 => (2, 25, 80, 2, 5, 1, 20, 100, 100, 20)
+        6 => (3, 12, 76, 0, 5, 1, 20, 100, 100, 30)
+        7 => (3, 19, 84, 1, 5, 1, 20, 100, 100, 25)
+        8 => (3, 26, 80, 2, 5, 1, 20, 100, 100, 20)
+        9 => (4, 20, 85, 1, 12, 1, 25, 120, 100, 25)
+        10 => (4, 27, 81, 2, 12, 1, 25, 120, 100, 20)
+        11 => (5, 13, 77, 0, 12, 1, 25, 120, 100, 25)
+        12 => (5, 28, 81, 2, 12, 1, 25, 120, 100, 20)
+        13 => (6, 14, 77, 0, 12, 1, 25, 120, 100, 25)
+        14 => (6, 21, 85, 1, 12, 1, 25, 120, 100, 25)
+        15 => (6, 29, 81, 2, 12, 1, 25, 120, 100, 20)
+        16 => (8, 15, 78, 0, 20, 1, 30, 150, 100, 20)
+        17 => (8, 22, 86, 1, 20, 1, 30, 150, 100, 20)
+        18 => (8, 30, 82, 2, 20, 1, 30, 150, 100, 15)
+        19 => (9, 16, 78, 0, 20, 1, 30, 150, 100, 20)
+        20 => (9, 23, 86, 1, 20, 1, 30, 150, 100, 20)
+        21 => (9, 31, 82, 2, 20, 1, 30, 150, 100, 15)
+        22 => (10, 17, 79, 0, 30, 1, 40, 200, 100, 15)
+        23 => (10, 24, 87, 1, 30, 1, 40, 200, 100, 15)
+        24 => (10, 32, 83, 2, 30, 1, 40, 200, 100, 12)
+        _ => return .None
+    }
+    .Some(realm.roster.Resource {
+        id, zone, item, gem, skill, level, base_yield, min_capacity, max_capacity, weight, chance_percent,
+        difficulty: realm.atlas.difficulty(zone),
+    })
+}
+
+fn item(id: u32) -> Option<realm.roster.Item> {
+    if id >= 88 { return .None }
+    let (key, name, icon, tier, consumable): (str, str, str, u32, bool) = match id {
+        0 => ("drop.ratTail", "Rat Tail", "rat_tail", 1, false)
+        1 => ("drop.ratPelt", "Rat Pelt", "rat_pelt", 1, false)
+        2 => ("drop.spiderSilk", "Spider Silk", "spider_silk", 1, false)
+        3 => ("drop.boarHide", "Boar Hide", "boar_hide", 1, false)
+        4 => ("drop.boarTusk", "Boar Tusk", "boar_tusk", 1, false)
+        5 => ("res.copperOre", "Copper Ore", "copper_ore", 1, false)
+        6 => ("res.oakLog", "Oak Log", "oak_log", 1, false)
+        7 => ("res.forestSage", "Forest Sage", "forest_sage", 1, false)
+        8 => ("gems.roughRuby", "Rough Ruby", "rough_ruby", 1, false)
+        9 => ("gems.treeResin", "Tree Resin", "tree_resin", 1, false)
+        10 => ("gems.rawAmber", "Raw Amber", "raw_amber", 1, false)
+        11 => ("pots.minorHealthPotion", "Minor Health Potion", "minor_health_potion", 1, true)
+        12 => ("res.tinOre", "Tin Ore", "tin_ore", 2, false)
+        13 => ("res.ironOre", "Iron Ore", "iron_ore", 3, false)
+        14 => ("res.sandstone", "Sandstone", "sandstone", 3, false)
+        15 => ("res.darkIronOre", "Dark Iron Ore", "dark_iron_ore", 4, false)
+        16 => ("res.mithrilOre", "Mithril Ore", "mithril_ore", 4, false)
+        17 => ("res.ancientOre", "Ancient Ore", "ancient_ore", 5, false)
+        18 => ("res.mapleLog", "Maple Log", "maple_log", 2, false)
+        19 => ("res.fungalWood", "Fungal Wood", "fungal_wood", 2, false)
+        20 => ("res.elderwoodLog", "Elderwood Log", "elderwood_log", 3, false)
+        21 => ("res.willowLog", "Willow Log", "willow_log", 3, false)
+        22 => ("res.bogwoodLog", "Bogwood Log", "bogwood_log", 4, false)
+        23 => ("res.crystalWood", "Crystal Wood", "crystal_wood", 4, false)
+        24 => ("res.petrifiedWood", "Petrified Wood", "petrified_wood", 5, false)
+        25 => ("res.moonpetal", "Moonpetal", "moonpetal", 2, false)
+        26 => ("res.caveMoss", "Cave Moss", "cave_moss", 2, false)
+        27 => ("res.starbloom", "Starbloom", "starbloom", 3, false)
+        28 => ("res.glowcapMushroom", "Glowcap Mushroom", "glowcap_mushroom", 3, false)
+        29 => ("res.windbloom", "Windbloom", "windbloom", 3, false)
+        30 => ("res.gravemoss", "Gravemoss", "gravemoss", 4, false)
+        31 => ("res.shimmerFern", "Shimmer Fern", "shimmer_fern", 4, false)
+        32 => ("res.abyssalKelp", "Abyssal Kelp", "abyssal_kelp", 5, false)
+        33 => ("drop.wolfPelt", "Wolf Pelt", "wolf_pelt", 2, false)
+        34 => ("drop.banditCloth", "Bandit Cloth", "bandit_cloth", 2, false)
+        35 => ("drop.wolfFang", "Wolf Fang", "wolf_fang", 2, false)
+        36 => ("drop.ancientBark", "Ancient Bark", "ancient_bark", 2, false)
+        37 => ("drop.batWing", "Bat Wing", "bat_wing", 2, false)
+        38 => ("drop.goblinRag", "Goblin Rag", "goblin_rag", 2, false)
+        39 => ("drop.batFang", "Bat Fang", "bat_fang", 2, false)
+        40 => ("drop.stolenCoin", "Stolen Coin", "stolen_coin", 2, false)
+        41 => ("drop.crudeGemstone", "Crude Gemstone", "crude_gemstone", 2, false)
+        42 => ("drop.faeSilk", "Fae Silk", "fae_silk", 3, false)
+        43 => ("drop.dryadThread", "Dryad Thread", "dryad_thread", 3, false)
+        44 => ("drop.spriteDust", "Sprite Dust", "sprite_dust", 3, false)
+        45 => ("drop.pixieWing", "Pixie Wing", "pixie_wing", 3, false)
+        46 => ("drop.crawlerChitin", "Crawler Chitin", "crawler_chitin", 3, false)
+        47 => ("drop.roughGem", "Rough Gem", "rough_gem", 3, false)
+        48 => ("drop.stolenOre", "Stolen Ore", "stolen_ore", 3, false)
+        49 => ("drop.crystalShard", "Crystal Shard", "crystal_shard", 3, false)
+        50 => ("drop.wargHide", "Warg Hide", "warg_hide", 3, false)
+        51 => ("drop.harpyFeather", "Harpy Feather", "harpy_feather", 3, false)
+        52 => ("drop.harpyTalon", "Harpy Talon", "harpy_talon", 3, false)
+        53 => ("drop.crocHide", "Croc Hide", "croc_hide", 4, false)
+        54 => ("drop.hydraScale", "Hydra Scale", "hydra_scale", 4, false)
+        55 => ("drop.witchCloth", "Witch Cloth", "witch_cloth", 4, false)
+        56 => ("drop.wraithEssence", "Wraith Essence", "wraith_essence", 4, false)
+        57 => ("drop.boneFragment", "Bone Fragment", "bone_fragment", 4, false)
+        58 => ("drop.bogHeart", "Bog Heart", "bog_heart", 4, false)
+        59 => ("drop.cutGem", "Cut Gem", "cut_gem", 4, false)
+        60 => ("drop.goblinGold", "Goblin Gold", "goblin_gold", 4, false)
+        61 => ("drop.darkCrystal", "Dark Crystal", "dark_crystal", 4, false)
+        62 => ("drop.nagaScale", "Naga Scale", "naga_scale", 5, false)
+        63 => ("drop.spectralSilk", "Spectral Silk", "spectral_silk", 5, false)
+        64 => ("drop.oozeResidue", "Ooze Residue", "ooze_residue", 5, false)
+        65 => ("drop.eldritchFragment", "Eldritch Fragment", "eldritch_fragment", 5, false)
+        66 => ("drop.lichDust", "Lich Dust", "lich_dust", 5, false)
+        67 => ("drop.nagaPearl", "Naga Pearl", "naga_pearl", 5, false)
+        68 => ("drop.ancientRelic", "Ancient Relic", "ancient_relic", 5, false)
+        69 => ("pots.healthPotion", "Health Potion", "health_potion", 2, true)
+        70 => ("pots.greaterHealthPotion", "Greater Health Potion", "greater_health_potion", 3, true)
+        71 => ("pots.resistPotion", "Resist Potion", "resist_potion", 4, true)
+        72 => ("pots.elixirOfPower", "Elixir of Power", "elixir_of_power", 5, true)
+        73 => ("pots.manaPotion2", "Mana Potion", "mana_potion", 2, true)
+        74 => ("pots.manaPotion3", "Focused Mana Potion", "mana_potion", 3, true)
+        75 => ("pots.manaPotion", "Greater Mana Potion", "greater_mana_potion", 4, true)
+        76 => ("gems.roughSapphire", "Rough Sapphire", "rough_sapphire", 2, false)
+        77 => ("gems.roughEmerald", "Rough Emerald", "rough_emerald", 3, false)
+        78 => ("gems.roughDiamond", "Rough Diamond", "rough_diamond", 4, false)
+        79 => ("gems.roughOpal", "Rough Opal", "rough_opal", 5, false)
+        80 => ("gems.rawPearl", "Raw Pearl", "raw_pearl", 2, false)
+        81 => ("gems.rawJade", "Raw Jade", "raw_jade", 3, false)
+        82 => ("gems.rawMoonstone", "Raw Moonstone", "raw_moonstone", 4, false)
+        83 => ("gems.rawStarcrystal", "Raw Starcrystal", "raw_starcrystal", 5, false)
+        84 => ("gems.fossilizedSap", "Fossilized Sap", "fossilized_sap", 2, false)
+        85 => ("gems.crystalBark", "Crystal Bark", "crystal_bark", 3, false)
+        86 => ("gems.heartwoodGem", "Heartwood Gem", "heartwood_gem", 4, false)
+        87 => ("gems.ancientAmber", "Ancient Amber", "ancient_amber", 5, false)
+        _ => return .None
+    }
+    .Some(realm.roster.Item { id, key: key.clone(), name: name.clone(), icon: icon.clone(), tier, consumable })
+}
+
+fn family(id: u32) -> Option<realm.roster.Family> {
+    if id >= 19 { return .None }
+    let (key, name, icon, small, medium, large): (str, str, str, str, str, str) = match id {
+        0 => ("families.vermin", "Vermin", "vermin", "Nest", "Warren", "Burrow")
+        1 => ("families.spiders", "Spiders", "spiders", "Web", "Nest", "Lair")
+        2 => ("families.boars", "Boars", "boars", "Herd", "Mud Wallow", "Territory")
+        3 => ("families.wolves", "Wolves", "wolves", "Pack", "Den", "Territory")
+        4 => ("families.bandits", "Bandits", "bandits", "Patrol", "Camp", "Stronghold")
+        5 => ("families.treants", "Treants", "treants", "Thicket", "Grove", "Heart")
+        6 => ("families.spirits", "Spirits", "spirits", "Cluster", "Circle", "Sanctum")
+        7 => ("families.fae", "Fae", "fae", "Glade", "Court", "Throne")
+        8 => ("families.bats", "Bats", "bats", "Roost", "Colony", "Cavern")
+        9 => ("families.goblins", "Goblins", "goblins", "Patrol", "Camp", "Warren")
+        10 => ("families.golems", "Golems", "golems", "Vein", "Cavern", "Core")
+        11 => ("families.crawlers", "Crawlers", "crawlers", "Tunnel", "Nest", "Deep Burrow")
+        12 => ("families.harpies", "Harpies", "harpies", "Roost", "Aerie", "Eyrie")
+        13 => ("families.undead", "Undead", "undead", "Grave", "Crypt", "Tomb")
+        14 => ("families.swampBeasts", "Swamp Beasts", "swamp_beasts", "Pool", "Mire", "Depths")
+        15 => ("families.witches", "Witches", "witches", "Hut", "Circle", "Coven")
+        16 => ("families.elementals", "Elementals", "elementals", "Cluster", "Nexus", "Core")
+        17 => ("families.serpents", "Serpents", "serpents", "Nest", "Temple", "Throne")
+        18 => ("families.abominations", "Abominations", "abominations", "Pool", "Cavern", "Abyss")
+        _ => return .None
+    }
+    .Some(realm.roster.Family {
+        id, key: key.clone(), name: name.clone(), icon: icon.clone(), small: small.clone(),
+        medium: medium.clone(), large: large.clone(),
+    })
+}
+
+fn site(id: u32) -> Option<realm.roster.Site> {
+    if id >= 27 { return .None }
+    let (zone, family, weight, min_size, max_size): (u32, u32, u32, u32, u32) = match id {
+        0 => (1, 0, 110, 0, 1)
+        1 => (1, 1, 90, 0, 1)
+        2 => (1, 2, 80, 0, 1)
+        3 => (2, 3, 100, 0, 2)
+        4 => (2, 4, 80, 0, 2)
+        5 => (2, 5, 70, 0, 1)
+        6 => (4, 6, 90, 0, 2)
+        7 => (4, 5, 80, 1, 2)
+        8 => (4, 7, 70, 0, 2)
+        9 => (3, 0, 100, 0, 1)
+        10 => (3, 8, 90, 0, 2)
+        11 => (3, 9, 80, 0, 2)
+        12 => (5, 9, 100, 0, 2)
+        13 => (5, 10, 80, 0, 2)
+        14 => (5, 11, 70, 0, 2)
+        15 => (6, 3, 90, 0, 2)
+        16 => (6, 4, 80, 0, 2)
+        17 => (6, 12, 70, 0, 2)
+        18 => (8, 13, 100, 0, 2)
+        19 => (8, 14, 80, 0, 2)
+        20 => (8, 15, 70, 0, 2)
+        21 => (9, 9, 90, 0, 2)
+        22 => (9, 10, 80, 1, 2)
+        23 => (9, 16, 70, 0, 2)
+        24 => (10, 13, 100, 1, 2)
+        25 => (10, 17, 80, 0, 2)
+        26 => (10, 18, 70, 1, 2)
+        _ => return .None
+    }
+    .Some(
+        realm.roster.Site { id, zone, family, weight, min_size, max_size, difficulty: realm.atlas.difficulty(zone) },
+    )
+}
+
+fn spell(id: u32, slot: u32) -> Option<realm.roster.Spell> {
+    if id >= 107 || slot >= 4 { return .None }
+    let (round, name, damage, heal, stat, modifier, duration): (u32, str, u32, u32, str, i32, u32) = match (id, slot) {
+        (3, 0) => (3, "Frenzy", 6, 0, "", 0, 0)
+        (6, 0) => (4, "Venom Bite", 5, 0, "", 0, 0)
+        (7, 0) => (3, "Web Spit", 4, 0, "", 0, 0)
+        (7, 1) => (6, "Poison Spray", 8, 0, "", 0, 0)
+        (10, 0) => (4, "Charge", 8, 0, "", 0, 0)
+        (14, 0) => (3, "Howl", 0, 0, "attack", 2, 3)
+        (14, 1) => (5, "Lunge", 10, 0, "", 0, 0)
+        (18, 0) => (2, "Rally", 0, 0, "attack", 2, 3)
+        (18, 1) => (5, "Power Strike", 12, 0, "", 0, 0)
+        (21, 0) => (4, "Root Slam", 7, 0, "", 0, 0)
+        (22, 0) => (3, "Vine Whip", 6, 0, "", 0, 0)
+        (22, 1) => (6, "Nature's Wrath", 12, 0, "", 0, 0)
+        (23, 0) => (3, "Sparkle", 4, 0, "", 0, 0)
+        (25, 0) => (3, "Heal Self", 0, 8, "", 0, 0)
+        (25, 1) => (5, "Thorn Burst", 9, 0, "", 0, 0)
+        (26, 0) => (2, "Spirit Shield", 0, 0, "defence", 4, 3)
+        (26, 1) => (4, "Soul Drain", 10, 0, "", 0, 0)
+        (26, 2) => (7, "Wrath", 15, 0, "", 0, 0)
+        (29, 0) => (3, "Root Cage", 8, 0, "", 0, 0)
+        (29, 1) => (6, "Bark Shield", 0, 0, "defence", 3, 3)
+        (30, 0) => (3, "Earthquake", 10, 0, "", 0, 0)
+        (30, 1) => (5, "Regenerate", 0, 12, "", 0, 0)
+        (30, 2) => (8, "Ancient Fury", 18, 0, "", 0, 0)
+        (31, 0) => (2, "Confusion", 0, 0, "accuracy", -3, 2)
+        (32, 0) => (3, "Thorn Shot", 5, 0, "", 0, 0)
+        (33, 0) => (2, "Enchanted Blade", 0, 0, "attack", 3, 3)
+        (33, 1) => (5, "Fae Strike", 11, 0, "", 0, 0)
+        (34, 0) => (2, "Royal Guard", 0, 0, "defence", 4, 3)
+        (34, 1) => (4, "Charm", 0, 0, "attack", -4, 2)
+        (34, 2) => (6, "Fae Wrath", 16, 0, "", 0, 0)
+        (37, 0) => (3, "Web Trap", 0, 0, "evasion", -2, 2)
+        (38, 0) => (3, "Summon Swarm", 6, 0, "", 0, 0)
+        (38, 1) => (6, "Frenzy", 10, 0, "", 0, 0)
+        (41, 0) => (3, "Life Drain", 5, 5, "", 0, 0)
+        (42, 0) => (2, "Screech", 0, 0, "accuracy", -2, 2)
+        (42, 1) => (5, "Swarm", 10, 0, "", 0, 0)
+        (46, 0) => (2, "Hex", 0, 0, "accuracy", -3, 2)
+        (46, 1) => (4, "Fire Bolt", 8, 0, "", 0, 0)
+        (46, 2) => (6, "Dark Ritual", 12, 0, "", 0, 0)
+        (48, 0) => (3, "Bomb", 7, 0, "", 0, 0)
+        (49, 0) => (4, "Whip Crack", 0, 0, "attack", 3, 3)
+        (50, 0) => (2, "War Cry", 0, 0, "attack", 4, 3)
+        (50, 1) => (4, "Cleave", 10, 0, "", 0, 0)
+        (50, 2) => (7, "Execute", 15, 0, "", 0, 0)
+        (53, 0) => (4, "Ground Pound", 9, 0, "", 0, 0)
+        (54, 0) => (3, "Crystal Barrage", 8, 0, "", 0, 0)
+        (54, 1) => (5, "Harden", 0, 0, "defence", 5, 3)
+        (54, 2) => (8, "Shatter", 16, 0, "", 0, 0)
+        (57, 0) => (3, "Burrow", 0, 0, "evasion", 4, 2)
+        (57, 1) => (5, "Ambush", 11, 0, "", 0, 0)
+        (58, 0) => (3, "Tremor", 8, 0, "", 0, 0)
+        (58, 1) => (5, "Acid Spit", 12, 0, "", 0, 0)
+        (58, 2) => (8, "Swallow", 18, 0, "", 0, 0)
+        (61, 0) => (3, "Pounce", 9, 0, "", 0, 0)
+        (62, 0) => (2, "Howl", 0, 0, "attack", 4, 3)
+        (62, 1) => (4, "Savage Bite", 12, 0, "", 0, 0)
+        (62, 2) => (7, "Frenzy", 16, 0, "", 0, 0)
+        (65, 0) => (3, "Dirty Trick", 0, 0, "accuracy", -3, 2)
+        (66, 0) => (2, "Battle Cry", 0, 0, "attack", 4, 3)
+        (66, 1) => (4, "Shield Bash", 8, 0, "", 0, 0)
+        (66, 2) => (6, "Devastating Blow", 14, 0, "", 0, 0)
+        (69, 0) => (3, "Gust", 6, 0, "", 0, 0)
+        (69, 1) => (5, "Wind Shear", 10, 0, "", 0, 0)
+        (70, 0) => (2, "Screech", 0, 0, "accuracy", -2, 2)
+        (70, 1) => (4, "Talon Fury", 10, 0, "", 0, 0)
+        (70, 2) => (7, "Tempest", 16, 0, "", 0, 0)
+        (73, 0) => (3, "Life Drain", 8, 8, "", 0, 0)
+        (73, 1) => (5, "Fear", 0, 0, "attack", -4, 2)
+        (74, 0) => (2, "Dark Aura", 0, 0, "attack", 5, 3)
+        (74, 1) => (4, "Soul Strike", 12, 0, "", 0, 0)
+        (74, 2) => (7, "Death Blow", 20, 0, "", 0, 0)
+        (75, 0) => (3, "Tongue Lash", 5, 0, "", 0, 0)
+        (77, 0) => (3, "Acid Spray", 8, 0, "", 0, 0)
+        (77, 1) => (5, "Regenerate", 0, 6, "", 0, 0)
+        (78, 0) => (3, "Death Roll", 12, 0, "", 0, 0)
+        (78, 1) => (5, "Submerge", 0, 0, "evasion", 5, 2)
+        (78, 2) => (7, "Jaws", 18, 0, "", 0, 0)
+        (79, 0) => (3, "Curse", 0, 0, "defence", -3, 2)
+        (81, 0) => (2, "Hex", 0, 0, "accuracy", -3, 2)
+        (81, 1) => (4, "Shadow Bolt", 9, 0, "", 0, 0)
+        (81, 2) => (6, "Drain Life", 7, 7, "", 0, 0)
+        (82, 0) => (2, "Dark Shield", 0, 0, "defence", 5, 3)
+        (82, 1) => (4, "Poison Cloud", 10, 0, "", 0, 0)
+        (82, 2) => (6, "Curse of Weakness", 0, 0, "defence", -4, 2)
+        (82, 3) => (8, "Cataclysm", 18, 0, "", 0, 0)
+        (85, 0) => (3, "Bomb Trap", 9, 0, "", 0, 0)
+        (85, 1) => (5, "Gadget Shield", 0, 0, "defence", 4, 3)
+        (86, 0) => (2, "Royal Decree", 0, 0, "attack", 5, 3)
+        (86, 1) => (4, "Golden Strike", 12, 0, "", 0, 0)
+        (86, 2) => (6, "Gem Barrage", 14, 0, "", 0, 0)
+        (86, 3) => (8, "Crown's Fury", 20, 0, "", 0, 0)
+        (89, 0) => (4, "Crystal Slam", 11, 0, "", 0, 0)
+        (89, 1) => (6, "Diamond Shell", 0, 0, "defence", 5, 3)
+        (90, 0) => (3, "Shockwave", 10, 0, "", 0, 0)
+        (90, 1) => (5, "Crystal Prison", 0, 0, "evasion", -6, 3)
+        (90, 2) => (7, "Overload", 16, 0, "", 0, 0)
+        (90, 3) => (9, "Collapse", 22, 0, "", 0, 0)
+        (91, 0) => (3, "Crystal Shard", 6, 0, "", 0, 0)
+        (93, 0) => (3, "Lightning Arc", 9, 0, "", 0, 0)
+        (93, 1) => (5, "Static Field", 0, 0, "evasion", -4, 2)
+        (94, 0) => (2, "Resonance", 0, 0, "attack", 5, 3)
+        (94, 1) => (4, "Crystal Storm", 12, 0, "", 0, 0)
+        (94, 2) => (6, "Prism Beam", 16, 0, "", 0, 0)
+        (94, 3) => (8, "Shatter All", 22, 0, "", 0, 0)
+        (97, 0) => (3, "Ghost Blade", 10, 0, "", 0, 0)
+        (97, 1) => (5, "Spectral Chains", 0, 0, "evasion", -5, 2)
+        (98, 0) => (2, "Death Ward", 0, 0, "defence", 5, 3)
+        (98, 1) => (4, "Necrotic Bolt", 14, 0, "", 0, 0)
+        (98, 2) => (6, "Raise Dead", 0, 0, "attack", 6, 3)
+        (98, 3) => (8, "Soul Harvest", 22, 0, "", 0, 0)
+        (99, 0) => (3, "Venom Strike", 6, 0, "", 0, 0)
+        (101, 0) => (3, "Trident Thrust", 11, 0, "", 0, 0)
+        (101, 1) => (5, "Scale Shield", 0, 0, "defence", 5, 3)
+        (102, 0) => (2, "Tidal Blessing", 0, 0, "attack", 6, 3)
+        (102, 1) => (4, "Water Jet", 14, 0, "", 0, 0)
+        (102, 2) => (6, "Constrict", 0, 0, "evasion", -5, 3)
+        (102, 3) => (8, "Tsunami", 24, 0, "", 0, 0)
+        (103, 0) => (3, "Acid Splash", 6, 0, "", 0, 0)
+        (104, 0) => (3, "Grapple", 0, 0, "evasion", -4, 2)
+        (105, 0) => (3, "Slam", 10, 0, "", 0, 0)
+        (105, 1) => (6, "Regenerate", 0, 10, "", 0, 0)
+        (106, 0) => (2, "Madness Aura", 0, 0, "accuracy", -5, 3)
+        (106, 1) => (4, "Void Bolt", 14, 0, "", 0, 0)
+        (106, 2) => (6, "Tentacle Storm", 18, 0, "", 0, 0)
+        (106, 3) => (9, "Consume", 28, 0, "", 0, 0)
+        _ => return .None
+    }
+    .Some(realm.roster.Spell { round, name: name.clone(), damage, heal, stat: stat.clone(), modifier, duration })
+}

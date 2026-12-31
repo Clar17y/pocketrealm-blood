@@ -1,0 +1,357 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.rounds
+
+enum Action {
+    RaidClock(str),
+    RaidPage(Option<str>),
+    Force(realm.parts.rounds.raid.Attempt),
+    BossClock(str),
+    SpawnClock,
+    BossActive,
+    BossDetail(str),
+    BossSignup(str, bool, realm.parts.rounds.orders.Order),
+    BossRefused(realm.works.Done),
+    HistoryRefused(realm.works.Done),
+    Events,
+    // World events
+    EventsByZone(str),
+    EventDetail(str),
+    // Admin events, boss, expedition, scheduler
+    AdminEventTemplates,
+    AdminEventsActive,
+    AdminEventSpawn { template_index: f64, zone_id: str, duration_hours: f64, target: Option<str> },
+    AdminEventCancel(str),
+    AdminSchedulerStatus,
+    Shop(Option<str>),
+    AdminBossSpawn(str, str),
+    Fill,
+    Reset,
+    BossRound(str, f64),
+    BossHistory(f64, u32),
+    Cooldowns,
+    History(f64, u32),
+    Launch(u32),
+    Command(str, realm.parts.rounds.expedition.Command),
+}
+
+struct Rounds {
+    player: str,
+    request: str,
+    seed: u32,
+    action: Action,
+    /// This page shows what is saved, without catching up first.
+    saved: bool,
+    /// What this action knows about the round of its boss before it begins, in a shared world.
+    turn: realm.parts.rounds.turn.Turn,
+    /// The next room of its raid, in a shared world.
+    rest: realm.parts.rounds.rest.Rest,
+}
+
+/// Address ownership is independent of request validation and authentication.
+fn handles(route: realm.api.routes.Route) -> bool {
+    match (route.method, route.path.clone()) { (.Post, "/api/v1/admin/boss/spawn") | (.Post, "/api/v1/admin/events/:id/cancel") | (.Get, "/api/v1/admin/events/active") | (.Post, "/api/v1/admin/events/spawn") | (.Get, "/api/v1/admin/events/templates") | (.Post, "/api/v1/admin/expedition/fill") | (.Post, "/api/v1/admin/expedition/reset-cooldowns") | (.Get, "/api/v1/admin/scheduler-status") | (.Get, "/api/v1/boss/:id") | (.Get, "/api/v1/boss/:id/round/:num") | (.Post, "/api/v1/boss/:id/signup") | (.Get, "/api/v1/boss/active") | (.Get, "/api/v1/boss/history") | (.Get, "/api/v1/events") | (.Get, "/api/v1/events/:id") | (.Get, "/api/v1/events/zone/:zoneId") | (.Get, "/api/v1/expedition/:id") | (.Post, "/api/v1/expedition/:id/abandon") | (.Post, "/api/v1/expedition/:id/auto-resolve") | (.Post, "/api/v1/expedition/:id/force-round") | (.Post, "/api/v1/expedition/:id/force-start") | (.Patch, "/api/v1/expedition/:id/heal-target") | (.Post, "/api/v1/expedition/:id/recover") | (.Post, "/api/v1/expedition/:id/signup") | (.Patch, "/api/v1/expedition/:id/target") | (.Get, "/api/v1/expedition/active") | (.Get, "/api/v1/expedition/cooldowns") | (.Get, "/api/v1/expedition/history") | (.Post, "/api/v1/expedition/launch") | (.Get, "/api/v1/expedition/shop") | (.Post, "/api/v1/expedition/shop/purchase") => true, _ => false }
+}
+
+/// The action behind a checked request, or None if the address belongs to another part.
+fn route(
+    route: realm.api.routes.Route, input: realm.api.input.Input, claims: Option<realm.jwt.Claims>, id: str,
+    seed: u32,
+) -> Option<realm.acts.Act> needs { realm.parts.rounds.orders.Book } fails { realm.api.Refusal } {
+    let .Some(sender) = claims else { return .None }
+    let action: Action = match (route.method, route.path.clone(), input.clone()) {
+        (.Get, "/api/v1/events", .Empty) => .Events
+        (.Get, "/api/v1/boss/active", .Empty) => .BossActive
+        (.Get, "/api/v1/boss/:id", .Id { id }) => .BossDetail(id.clone())
+        (.Post, "/api/v1/boss/:id/signup", .Signup { id, auto_sign_up }) => .BossSignup(
+            id.clone(), auto_sign_up,
+            realm.parts.rounds.orders.Order.admit(realm.parts.rounds.orders.seat(id, sender.player)),
+        )
+        (.Get, "/api/v1/boss/:id", .Refused(error)) | (.Post, "/api/v1/boss/:id/signup", .Refused(error)) => { .BossRefused(realm.parts.refused(error, id)) }
+        (.Get, "/api/v1/expedition/history", .Refused(error)) => .HistoryRefused(realm.parts.refused(error, id))
+        (.Get, "/api/v1/events/zone/:zoneId", .Zone { zone_id }) => .EventsByZone(zone_id.clone())
+        (.Get, "/api/v1/events/:id", .Id { id }) => .EventDetail(id.clone())
+        (.Get, "/api/v1/admin/events/templates", .Empty) => .AdminEventTemplates
+        (.Get, "/api/v1/admin/events/active", .Empty) => .AdminEventsActive
+        (.Post, "/api/v1/admin/events/spawn", .SpawnEvent { template_index, zone_id, duration_hours, target }) => {
+            .AdminEventSpawn { template_index, zone_id: zone_id.clone(), duration_hours, target: target.clone() }
+        }
+        (.Post, "/api/v1/admin/events/:id/cancel", .Id { id }) => .AdminEventCancel(id.clone())
+        (.Get, "/api/v1/admin/scheduler-status", .Empty) => .AdminSchedulerStatus
+        (.Get, "/api/v1/expedition/active", .Empty) => .RaidPage(.None)
+        (.Get, "/api/v1/expedition/:id", .Id { id }) => .RaidPage(.Some(id.clone()))
+        (.Post, "/api/v1/expedition/:id/auto-resolve", .Id { id }) => { .Force(realm.parts.rounds.raid.Attempt.new(id, true)) }
+        (.Post, "/api/v1/expedition/:id/force-round", .Id { id }) => { .Force(realm.parts.rounds.raid.Attempt.new(id, false)) }
+        (.Get, "/api/v1/expedition/shop", .Empty) => .Shop(.None)
+        (.Post, "/api/v1/expedition/shop/purchase", .Item { item_id }) => .Shop(.Some(item_id.clone()))
+        (.Get, "/api/v1/expedition/cooldowns", .Empty) => .Cooldowns
+        (.Get, "/api/v1/expedition/history", .Pagination { page, page_size }) => .History(page, page_size.to_u32())
+        (.Post, "/api/v1/expedition/launch", .Launch { tier }) => .Launch(tier.to_u32())
+        (.Post, "/api/v1/expedition/:id/signup", .Id { id }) => .Command(id.clone(), .Signup)
+        (.Post, "/api/v1/expedition/:id/force-start", .Id { id }) => .Command(id.clone(), .Start)
+        (.Post, "/api/v1/expedition/:id/recover", .Id { id }) => .Command(id.clone(), .Recover)
+        (.Post, "/api/v1/expedition/:id/abandon", .Id { id }) => .Command(id.clone(), .Abandon)
+        (.Patch, "/api/v1/expedition/:id/target", .TargetMob { id, target_mob_id }) => { .Command(id.clone(), .Target(target_mob_id.clone())) }
+        (.Patch, "/api/v1/expedition/:id/heal-target", .Heal { id, heal_target_player_id }) => { .Command(id.clone(), .Heal(heal_target_player_id.clone())) }
+        (.Post, "/api/v1/admin/boss/spawn", .SpawnBoss { mob_template_id, zone_id }) => { .AdminBossSpawn(mob_template_id.clone(), zone_id.clone()) }
+        (.Post, "/api/v1/admin/expedition/reset-cooldowns", .Empty) => .Reset
+        (.Post, "/api/v1/admin/expedition/fill", .Empty) => .Fill
+        (.Get, "/api/v1/boss/:id/round/:num", .BossRound { id, num }) => .BossRound(id.clone(), num)
+        (.Get, "/api/v1/boss/history", .Pagination { page, page_size }) => .BossHistory(page, page_size.to_u32())
+        _ => return .None
+    }
+    .Some(.Rounds(Rounds {
+        player: sender.player.clone(), request: id.clone(), seed, action: move action, saved: false,
+        turn: realm.parts.rounds.turn.Turn.default(), rest: realm.parts.rounds.rest.Rest.default(),
+    }))
+}
+
+fn clock(move action: Action, seed: u32) -> realm.acts.Act {
+    .Rounds(Rounds {
+        player: "", request: "", seed, action: move action, saved: false,
+        turn: realm.parts.rounds.turn.Turn.default(), rest: realm.parts.rounds.rest.Rest.default(),
+    })
+}
+
+fn spawn_job(seed: u32) -> realm.acts.Act { clock(.SpawnClock, seed) }
+
+fn empty() -> realm.works.Done { realm.works.Done { status: 204, body: "", headers: [], live: [], save_refusal: false } }
+
+fn Rounds.players(me: Rounds) -> Vec<str> {
+    match me.action {
+        .RaidClock(_) | .BossClock(_) | .SpawnClock | .Events | .BossActive | .EventsByZone(_) | .EventDetail(_) | .AdminEventTemplates | .AdminEventsActive | .AdminSchedulerStatus => { [] }
+        _ => [me.player.clone()]
+    }
+}
+
+fn Rounds.shared_keys(me: Rounds) -> Vec<str> {
+    match me.action {
+        .SpawnClock | .AdminEventSpawn { .. } | .AdminEventCancel(_) | .AdminBossSpawn(_, _) => ["events/spawn"]
+        .BossClock(id) | .BossSignup(id, _, _) | .BossDetail(id) => ["boss/$id"]
+        .RaidClock(id) | .Command(id, _) => [realm.parts.rounds.orders.run(id)]
+        .Force(attempt) => [realm.parts.rounds.orders.run(attempt.id)]
+        _ => []
+    }
+}
+
+fn Rounds.mode(me: Rounds) -> realm.works.Mode {
+    match me.action {
+        .EventsByZone(_) | .EventDetail(_) | .AdminEventTemplates | .AdminEventsActive => .Snapshot
+        .AdminSchedulerStatus | .Shop(.None) | .Cooldowns | .History(_, _) | .BossHistory(_, _) | .BossRound(_, _) | .HistoryRefused(_) => { .Snapshot }
+        .BossActive | .BossRefused(_) => .Snapshot
+        .Events | .BossDetail(_) | .RaidPage(_) | .SpawnClock => .View
+        _ => .Write
+    }
+}
+
+fn Rounds.seed(me: Rounds) -> u32 { me.seed }
+
+fn Rounds.as_saved(mut me: Rounds) -> bool {
+    me.action is .Events | .BossDetail(_) | .RaidPage(_) && !std.mem.replace(mut me.saved, true)
+}
+
+fn Rounds.locks(
+    mut me: Rounds, mut db: realm.works.Tx, as_of: u64,
+) -> realm.works.Locks needs { realm.sql.Database } fails { realm.works.Fault } {
+    if me.saved { return realm.works.Locks.default() }
+    let roots: Vec<realm.works.Root> = []
+    match me.action {
+        .BossClock(id) | .BossDetail(id) | .BossSignup(id, _, _) => roots.push(.Boss(id.clone()))
+        .RaidClock(id) => roots.push(.Run(id.clone()))
+        .RaidPage(id) => realm.parts.rounds.raid.plan(mut db, me.player, id, mut roots)?
+        _ => ()
+    }
+    if me.action is .Events {
+        let slot = db.ask("SELECT pg_try_advisory_xact_lock($1::bigint)", [.Some("${realm.shared.events.schedule.SPAWN_SLOT}")])?
+        if (!(slot.get(0) is .Some(r) && (match (try r.get_bool(0)).ok() {
+            .Some(x) => x
+            .None => Option<bool>.None
+        }) == .Some(true))) {
+            me.saved = true
+            return realm.works.Locks.default()
+        }
+    }
+    if me.action is .Events | .SpawnClock {
+        if me.action is .SpawnClock { roots.push(.Slot(realm.shared.events.schedule.SPAWN_SLOT)) }
+        let stale = db.ask(
+            "SELECT b.id FROM boss_encounters b JOIN world_events e ON e.id=b.event_id\n                WHERE e.status='active' AND e.expires_at<=TIMESTAMP 'epoch'+$1::bigint*INTERVAL '1 ms'\n                AND b.status IN ('waiting','in_progress')",
+            [.Some("$as_of")],
+        )?
+        for r in stale.list { roots.push(.Boss(realm.rows.common.text(r, 0)? ?? fail .BadRow)) }
+    }
+    if (me.action is .AdminEventCancel(_) | .AdminEventSpawn { .. } | .AdminBossSpawn(_, _)) {
+        roots.push(.Slot(realm.shared.events.schedule.SPAWN_SLOT))
+    }
+    if me.action is .AdminEventCancel(event) {
+        let rows = db.ask("SELECT id FROM boss_encounters WHERE event_id=$1::text", [.Some(event.clone())])?
+        for row in rows.list { roots.push(.Boss(realm.rows.common.text(row, 0)? ?? fail .BadRow)) }
+    }
+    if me.action is .Command(id, _) { roots.push(.Run(id.clone())) }
+    if me.action is .Force(_) { roots.push(.Run(me.observe(mut db)?)) }
+    if me.action is .Fill | .Reset {
+        let query: str = if me.action is .Reset {
+            realm.parts.rounds.admin.FINISHED.clone()
+        } else {
+            "SELECT e.id FROM guild_expeditions e JOIN guild_members m ON m.guild_id=e.guild_id\n                    WHERE m.player_id=$1::text AND e.status='recruiting'"
+        }
+        let rows = db.ask(query, [.Some(me.player.clone())])?
+        for row in rows.list { roots.push(.Run(realm.rows.common.text(row, 0)? ?? fail .BadRow)) }
+    }
+    realm.works.Locks { roots: move roots, due: me.action is .BossClock(_) | .RaidClock(_) | .SpawnClock }
+}
+
+fn Rounds.roster(
+    me: Rounds, mut db: realm.works.Tx, roots: [realm.works.Root],
+) -> Vec<str> needs { realm.sql.Database } fails { realm.works.Fault } {
+    if me.action is .Events | .SpawnClock | .Reset { return [] }
+    let ids: Vec<str> = []
+    for r in roots {
+        if (match r {
+            .Run(id) => Option<str>.Some(id.clone())
+            _ => Option<str>.None
+        }) is .Some(x) { ids.push(move x) }
+    }
+    if ids.is_empty() { return realm.parts.rounds.boss_resolve.boss_roster(mut db, roots)? }
+    let rows = db.ask(
+        "SELECT player_id FROM guild_expedition_members WHERE expedition_id=ANY($1::text[])",
+        [.Some(realm.sql.array_of_text(ids))],
+    )?
+    let out: Vec<str> = []
+    for r in rows.list { out.push(realm.rows.common.text(r, 0)? ?? fail .BadRow) }
+    out
+}
+
+fn Rounds.guilds(me: Rounds, mut db: realm.works.Tx, _ids: [str]) -> Vec<str>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    if !(me.action is .Launch(_) | .Fill | .Reset | .Command(_, .Start | .Abandon)) { return [] }
+    let rows = db.ask("SELECT guild_id FROM guild_members WHERE player_id=$1::text", [.Some(me.player.clone())])?
+    let out: Vec<str> = []
+    for r in rows.list { out.push(realm.rows.common.text(r, 0)? ?? fail .BadRow) }
+    out
+}
+
+fn Rounds.leave(mut me: Rounds, known: bool) needs { realm.link.Redis, realm.sql.Database, std.sys.Clock } {
+    if realm.link.shared() is .Some(store) { me.turn.give_back(store, known) }
+    me.rest.open()
+}
+
+fn Rounds.run(mut me: Rounds, mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    me.rest.reset()
+    match me.action {
+        .RaidPage(id) => me.raids(mut tx, id, false)?
+        .RaidClock(id) => me.raids(mut tx, .Some(id.clone()), true)?
+        .Force(attempt) => me.forced(mut tx, attempt)?
+        .HistoryRefused(refusal) => if (realm.shared.tax.guild_id(mut tx, me.player)?).is_none() {
+            me.history(mut tx, 1.0, 10)?
+        } else {
+            refusal.clone()
+        }
+        .BossActive => realm.parts.rounds.boss.active(mut tx)?
+        .BossClock(id) | .BossDetail(id) | .BossSignup(id, _, _) => me.boss(mut tx, id)?
+        .BossRefused(refusal) => refusal.clone()
+        .Events => realm.parts.rounds.events.page(mut tx, mut me.saved)?
+        .SpawnClock => realm.parts.rounds.events.background(mut tx)?
+        .EventsByZone(z) => realm.parts.rounds.events.by_zone(mut tx, z)?
+        .EventDetail(id) => realm.parts.rounds.events.detail(mut tx, id, me.request)?
+        .AdminEventTemplates => realm.parts.rounds.admin.event_templates()?
+        .AdminEventsActive => realm.parts.rounds.admin.active_events(mut tx)?
+        .AdminEventSpawn { template_index, zone_id, duration_hours, target } => {
+            realm.parts.rounds.admin.spawn_event(mut tx, me.player, template_index, zone_id, duration_hours, target)?
+        }
+        .AdminEventCancel(id) => realm.parts.rounds.admin.cancel_event(mut tx, me.player, id)?
+        .AdminSchedulerStatus => realm.parts.rounds.admin.scheduler_status(mut tx)?
+        .AdminBossSpawn(mob, zone) => realm.parts.rounds.admin.spawn_boss(mut tx, me.player, mob, zone)?
+        .Fill => realm.parts.rounds.admin.fill_expedition(mut tx, me.player, me.request)?
+        .Reset => realm.parts.rounds.admin.reset_expedition_cooldowns(mut tx, me.player, me.request)?
+        .BossRound(id, num) => realm.parts.rounds.boss.round_detail(mut tx, id, num, me.player, me.request)?
+        .BossHistory(page, size) => realm.parts.rounds.boss.history(mut tx, me.player, page, size)?
+        .Cooldowns => me.cooldowns(mut tx)?
+        .History(page, size) => me.history(mut tx, page, size)?
+        .Launch(tier) => me.launch(mut tx, tier)?
+        .Command(id, cmd) => me.command(mut tx, id, cmd)?
+        .Shop(buy) => realm.parts.rounds.shop.visit(mut tx, me.player, buy, me.request)?
+    }
+}
+
+/// Lets an attempt look at its raid. Gives the raid.
+fn Rounds.observe(mut me: Rounds, mut db: realm.works.Tx) -> str
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Force(attempt) = std.mem.replace(mut me.action, .Fill) else { fail .BadRow }
+    let attempt = move attempt
+    let seen = try attempt.observe(mut db)
+    let id = attempt.id.clone()
+    me.action = .Force(move attempt)
+    seen?
+    id
+}
+
+/// Asks Redis before the first transaction what the round of a boss needs. Everything else needs nothing from it.
+fn Rounds.may_go(mut me: Rounds, store: realm.link.Store) -> bool
+    needs { realm.link.Redis, realm.parts.rounds.turn.Refused, std.sys.Clock } {
+    match me.action {
+        .BossClock(id) => me.turn.take(store, id, realm.carry.Instant.now())
+        .BossSignup(id, _, _) => {
+            me.turn.look(store, id)
+            true
+        }
+        _ => true
+    }
+}
+
+fn Rounds.boss(
+    me: Rounds, mut tx: realm.works.Tx, id: str,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let live: Vec<realm.works.Live> = []
+    let awards: realm.parts.rounds.boss_resolve.Awards = realm.parts.rounds.boss_resolve.Awards.default()
+    // In a shared world only the clock's job has the lock for a round. `CatchUp` runs it before these pages.
+    let plays = me.action is .BossClock(_) || !tx.shared()
+    if plays && !me.saved { realm.parts.rounds.boss_resolve.resolve(mut tx, id, mut live, mut awards)? }
+    let done: realm.works.Done = match me.action {
+        .BossDetail(id) => realm.parts.rounds.boss.detail(mut tx, id, me.player, me.request)?
+        .BossSignup(id, auto, order) => {
+            // An automatic signup is for the next round in any case.
+            let bought: Option<i32> = if auto { .None } else { order.late() }
+            let reply = realm.parts.rounds.boss.signup(mut tx, id, me.player, auto, bought, me.turn, me.request)?
+            if reply.status == 200 { awards.registered(me.player) }
+            reply
+        }
+        _ => empty()
+    }
+    awards.finish(mut tx, move done, move live)?
+}
+
+fn usernames(
+    mut tx: realm.works.Tx, move pids: Vec<str>,
+) -> realm.carry.TreeMap<str, str> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let usernames: realm.carry.TreeMap<str, str> = realm.carry.TreeMap.new()
+    if !pids.is_empty() {
+        let urows = tx.ask("SELECT id, username FROM players WHERE id = ANY($1::text[])", [.Some(realm.sql.array_of_text(pids))])?
+        for r in urows.list {
+            let items = realm.rows.common.text(r, 0)?
+            let list = realm.rows.common.text(r, 1)?
+            if items is .Some(uid) && list is .Some(name) {
+                let _ = usernames.insert(uid.clone(), name.clone())
+            }
+        }
+    }
+    usernames
+}
+
+// By hand, from tools/carry/by_hand.
+
+fn Rounds.enter(mut me: Rounds, mut _base: realm.works.Tx) -> Option<realm.works.Done>
+    needs { realm.parts.rounds.turn.Refused, realm.link.Redis, std.sys.Clock } fails { realm.works.Failure } {
+    let .Some(store) = realm.link.shared() else { return .None }
+    if me.action is .RaidClock(_) | .RaidPage(_) | .Force(_) { me.rest.enter() }
+    if me.may_go(store) { .None } else { .Some(empty()) }
+}
+
+/// Orders leave the book with their action, also if it was never tried.
+fn Rounds.over(me: Rounds) needs { realm.parts.rounds.orders.Book } {
+    match me.action {
+        .BossSignup(_, _, order) => order.over()
+        .Force(attempt) => attempt.order.over()
+        _ => ()
+    }
+}

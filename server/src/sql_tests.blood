@@ -1,0 +1,145 @@
+/// A database that nobody can use. The reasons are those that a host reads after a failed start.
+namespace realm.sql
+
+const FILE: str = "/authority.pem"
+
+/// Everything stands in this one file.
+layer Page(text: str): std.sys.Fs needs { std.sys.Fs } {
+    fn read_text(path: str) -> str fails { std.sys.IoError } {
+        if path != FILE { fail std.sys.io(.Invalid, "path") }
+        text.clone()
+    }
+    ..
+}
+
+layer World = {
+    std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemFs, realm.pretend.web.Here,
+    crypto.Unaudited, tls.Unaudited,
+}
+
+/// What stands at the host and port of the database.
+enum There {
+    Nobody,
+    /// It says this and then waits until the other side has gone.
+    Says(str),
+    /// It ends the connection.
+    Leaves,
+    /// It has encryption with a certificate for this name, and behind that it refuses everybody with this code.
+    Refuses { name: str, code: str },
+}
+
+fn stand(listener: std.os.Fd, there: There) needs { std.sys.Net, tls.Tls } {
+    let fd = std.sys.Net.accept(listener) ?? return
+    // The question for encryption, or the beginning of the names.
+    let _ = realm.pretend.take(fd, 8)
+    match there {
+        .Nobody | .Leaves => ()
+        .Says(text) => {
+            let _ = realm.pretend.tell(fd, realm.carry.bytes(text))
+            let got = std.bytes.Bytes.new()
+            while (std.sys.Net.recv_upto(fd, mut got, 1_000) ?? 0) > 0 { got.clear() }
+        }
+        .Refuses { name, code } => {
+            let _ = realm.pretend.tell(fd, b"S")
+            let server = realm.pretend.web.server(name)
+            if move realm.pretend.web.open(move fd, server) is .Some(stream) {
+                let got = std.bytes.Bytes.new()
+                let (stream, _) = stream.read(mut got)
+                let (stream, _) = stream.write(realm.pretend.message('E', realm.carry.bytes("SFATAL\0C$code\0Mno\0\0")))
+                stream.close()
+            }
+            tls.Tls.close_server(move server)
+            return
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// What a failed start says.
+fn failure() -> str needs { Database } {
+    match move try Database.first() {
+        .Ok(link) => {
+            Database.close(move link)
+            ""
+        }
+        .Err(why) => why.text.clone()
+    }
+}
+
+/// Why there is no connection to this host.
+fn reason_at(host: str, is_secure: bool, there: There) -> str
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks, realm.names.Names, crypto.Crypto, tls.Tls,
+    } {
+    let listener = realm.pretend.port() ?? { assert false }
+    let port = std.sys.Net.local_port(listener) ?? { assert false }
+    let options = if is_secure { "sslmode=require&sslrootcert=$FILE" } else { "sslmode=disable" }
+    let address = realm.storage.client.address.Address.read("postgres://u:p@$host:$port/d?$options") ?? { assert false }
+    let source = provide { std.sys.Env.Empty } { realm.app.source(address, 0) ?? { assert false } }
+    source.place.connect_timeout_ms = 1_000
+    provide { Database.Live(source) } {
+        if there is .Nobody {
+            std.sys.Net.close_quiet(move listener)
+            return failure()
+        }
+        let why = scope {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { stand(listener, there) }
+            let why = failure()
+            task.cancel()
+            why
+        }
+        std.sys.Net.close_quiet(move listener)
+        why
+    }
+}
+
+test "the reason why a connection is of no use" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World, realm.pretend.Diary.Live } {
+        for (reply, expected) in [
+            (realm.pretend.Reply.Refused("42501"), "The database refuses the settings of a session."), (.Cut, "The connection broke after"),
+        ] {
+            let listener = realm.pretend.port()?
+            defer std.sys.Net.close_quiet(move listener)
+            let why = provide { Database.Live(realm.pretend.way(listener)?) } {
+                scope {
+                    let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                        realm.pretend.serve(listener, [realm.pretend.Rule { begins: SETTINGS.clone(), reply: reply.clone() }])
+                    }
+                    let why = failure()
+                    task.cancel()
+                    why
+                }
+            }
+            assert why.starts_with(expected)
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "the reason why there is no connection" {
+    let authority = std.enc.base64_str(realm.pretend.web.root(realm.pretend.web.AUTHORITY), .Standard)
+    let page = "-----BEGIN CERTIFICATE-----\n$authority\n-----END CERTIFICATE-----\n"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World, Page(page) } {
+        for (host, is_secure, there, expected) in [
+            ("db", false, There.Nobody, "Nobody answers at its host and port"), ("db", true, .Nobody, "Nobody answers at its host and port"),
+            ("db", false, .Leaves, "The connection broke"), ("db", true, .Leaves, "The connection broke"),
+            ("db", false, .Says(""), "There was no answer in time."), ("db", true, .Says(""), "There was no answer in time."),
+            ("db", true, .Says("S"), "There was no answer in time."),
+            ("db", false, .Says("HTTP/1.1 400 Bad Request\r\n\r\n"), "Its host and port answer, but not as PostgreSQL does."),
+            ("db", true, .Says("HTTP/1.1 400 Bad Request\r\n\r\n"), "Its host and port answer, but not as PostgreSQL does."),
+            ("db", true, .Says("N"), "The database there has no encryption."),
+            ("127.0.0.1", true, .Says("N"), "The database there has no encryption."),
+            ("db", true, .Refuses { name: "db", code: "28P01" }, "The database refuses this user or password."),
+            ("db", true, .Refuses { name: "db", code: "3D000" }, "There is no database of this name."),
+            ("db", true, .Refuses { name: "db", code: "53300" }, "The database refuses with the code 53300."),
+            // A certificate counts for exactly its name, and that may be an address.
+            ("127.0.0.1", true, .Refuses { name: "127.0.0.1", code: "28P01" }, "The database refuses this user or password."),
+            ("db", true, .Refuses { name: "other", code: "28P01" }, "The encryption failed."),
+            ("db", true, .Refuses { name: "127.0.0.1", code: "28P01" }, "The encryption failed."),
+            ("127.0.0.1", true, .Refuses { name: "127.0.0.2", code: "28P01" }, "The encryption failed."),
+            ("127.0.0.1", true, .Refuses { name: "db", code: "28P01" }, "The encryption failed."),
+        ] {
+            assert reason_at(host, is_secure, there).starts_with(expected)
+        }
+    }
+}

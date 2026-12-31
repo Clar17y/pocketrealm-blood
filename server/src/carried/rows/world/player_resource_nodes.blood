@@ -1,0 +1,62 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.world.player_resource_nodes
+
+const COLUMNS: str = "id,player_id,resource_node_id,remaining_capacity,decayed_capacity,(extract(epoch from discovered_at)*1000)::bigint AS rattle_discovered_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "player_resource_nodes", projection: COLUMNS.clone(), unique: [],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "player_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "resource_node_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "remaining_capacity", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "decayed_capacity", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "discovered_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+    ],
+}
+
+@derive(Default)
+struct PlayerResourceNode {
+    id: str,
+    player_id: str,
+    resource_node_id: str,
+    remaining_capacity: i32,
+    decayed_capacity: i32,
+    discovered_at: i64,
+}
+
+impl realm.rows.common.Record for PlayerResourceNode {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> PlayerResourceNode fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        PlayerResourceNode {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            player_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            resource_node_id: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            remaining_capacity: realm.rows.common.int(row, 3)? ?? fail .BadRow,
+            decayed_capacity: realm.rows.common.int(row, 4)? ?? fail .BadRow,
+            discovered_at: realm.rows.common.ms(row, 5)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: PlayerResourceNode) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.player_id.clone()))
+        values.push(.Some(me.resource_node_id.clone()))
+        values.push(.Some("${me.remaining_capacity}"))
+        values.push(.Some("${me.decayed_capacity}"))
+        values.push(.Some("${me.discovered_at}"))
+        values
+    }
+}

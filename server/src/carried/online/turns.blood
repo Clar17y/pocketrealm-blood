@@ -1,0 +1,124 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.online.turns
+
+/// More is never in a bank, so a larger number means the same to the rules.
+const FULL: u64 = 95_041
+
+/// The longest time that the rules know, about a year. Every bank is full after a day.
+const LONGEST: u64 = 31_536_000_999
+
+struct Bank { stored: u64, carry: u64, last: u64, champion: bool }
+
+const READ: str = "SELECT t.current_turns, t.regen_progress, (extract(epoch FROM t.last_regen_at) * 1000)::bigint, a.is_premium, (extract(epoch FROM a.premium_expires_at) * 1000)::bigint FROM turn_banks t JOIN players p ON p.id = t.player_id JOIN accounts a ON a.id = p.account_id WHERE t.player_id = $1::text"
+const WRITE: str = "UPDATE turn_banks SET current_turns = $2::integer, regen_progress = $3::integer, last_regen_at = TIMESTAMP 'epoch' + $4::bigint * INTERVAL '1 ms' WHERE player_id = $1::text"
+
+fn count(row: realm.sql.Row, i: u64) -> u64 fails { realm.works.Fault } {
+    match (match (try row.get_i64(i)).ok() {
+        .Some(x) => x
+        .None => Option<i64>.None
+    }) {
+        .Some(n) => match (try realm.carry.i64_to_u64(n)).ok() {
+            .Some(it) => it
+            .None => fail .BadRow
+        }
+        .None => fail .BadRow
+    }
+}
+
+fn read(mut base: realm.works.Tx, player: str, now: u64) -> Option<Bank>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = base.ask(READ, [.Some(player.clone())])?
+    let .Some(row) = rows.get(0) else { return .None }
+    let until = (row.get_i64(4) ?? fail .BadRow) ?? 0
+    let champion = ((match (try row.get_bool(3)).ok() {
+        .Some(x) => x
+        .None => Option<bool>.None
+    }) ?? fail .BadRow) && (match (try realm.carry.i64_to_u64(until)) {
+        .Ok(until) => until > now
+        .Err(_) => false
+    })
+    .Some(Bank { stored: count(row, 0)?, carry: count(row, 1)?, last: count(row, 2)?, champion })
+}
+
+/// What the rules get in place of a longer time. The bank is full either way, and the part of a turn
+/// that is left over repeats every ten seconds.
+fn known(elapsed: u64) -> u64 { if elapsed <= LONGEST { elapsed } else { 31_535_990_000 + elapsed % 10_000 } }
+
+fn iso_ms(ms: i64) -> str fails { realm.works.Fault } { iso(realm.carry.i64_to_u64(ms) ?? fail .BadRow) }
+
+/// The form that JavaScript gives a date.
+fn iso(millis: u64) -> str {
+    let days = millis / 86_400_000
+    let rest = millis % 86_400_000
+    // Years begin in March here, so that the leap day is the last one.
+    let z = days + 719_468
+    let era = z / 146_097
+    let day = z % 146_097
+    let year = (day - day / 1_460 + day / 36_524 - day / 146_096) / 365
+    let day = day - (365 * year + year / 4 - year / 100)
+    let month = (5 * day + 2) / 153
+    let date = day - (153 * month + 2) / 5 + 1
+    let (month, year): (u64, u64) = if month < 10 { (month + 3, year + era * 400) } else { (month - 9, year + era * 400 + 1) }
+    "${realm.carry.padded(year, 4)}-${realm.carry.padded(month, 2)}-${realm.carry.padded(date, 2)}T${realm.carry.padded(rest / 3_600_000, 2)}:${realm.carry.padded(rest / 60_000 % 60, 2)}:${realm.carry.padded(rest / 1_000 % 60, 2)}.${realm.carry.padded(rest % 1_000, 3)}Z"
+}
+
+struct State { turns: u64, wait: Option<u64>, last: u64 }
+
+enum Change { Invalid, Missing, Insufficient, Saved(realm.bank.Step) }
+
+/// The common HTTP result. Credits and callers with a different zero-cost rule check that first.
+fn checked_change(
+    mut tx: realm.works.Tx, player: str, amount: u32, refund: bool,
+) -> Result<realm.bank.Step, realm.api.Refusal> needs { realm.sql.Database } fails { realm.works.Fault } {
+    match change(mut tx, player, amount, refund)? {
+        .Invalid => .Err(realm.api.refusal(400, "INVALID_TURNS", "Turn spend amount must be a positive integer"))
+        .Missing => .Err(realm.api.refusal(404, "NOT_FOUND", "Turn bank not found"))
+        .Insufficient => .Err(realm.api.refusal(400, "INSUFFICIENT_TURNS", "Insufficient turns"))
+        .Saved(step) => .Ok(move step)
+    }
+}
+
+fn state(mut tx: realm.works.Tx, player: str) -> Option<State>
+    needs { realm.sql.Database } fails { realm.works.Fault } { state_at(mut tx, player, tx.now)? }
+
+fn state_at(mut tx: realm.works.Tx, player: str, now: u64) -> Option<State>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some(bank) = read(mut tx, player, now)? else { return .None }
+    if bank.carry > 99 { fail .BadRow }
+    let stored = std.num.min(bank.stored, FULL)
+    let elapsed = known(now.saturating_sub(bank.last))
+    let (whole, _, left): (u64, u64, Option<u64>) = if bank.champion {
+        realm.regen.read_champion(stored, bank.carry, elapsed)
+    } else {
+        realm.regen.read_free(stored, bank.carry, elapsed)
+    }
+    .Some(State { turns: whole, wait: left, last: bank.last })
+}
+
+fn change(
+    mut tx: realm.works.Tx, player: str, amount: u32, refund: bool,
+) -> Change needs { realm.sql.Database } fails { realm.works.Fault } {
+    let now = tx.now
+    if amount == 0 { return .Invalid }
+    let .Some(Bank { stored, carry, last, champion }) = read(mut tx, player, now)? else { return .Missing }
+    if carry > 99 { fail .BadRow }
+    let elapsed = known(now.saturating_sub(last))
+    // Above both caps, every debit fails and every credit fills the bank.
+    let step = realm.bank.project(
+        if champion { 1 } else { 0 }, if refund { 1 } else { 0 }, std.num.min(amount, 95_042), 1,
+        std.num.min(stored, FULL), carry, elapsed, 1,
+    )
+    match step.code {
+        0 => ()
+        3 => return .Insufficient
+        _ => fail .BadRow
+    }
+    // A slower server counted no growth. It must not let a faster one count the same second again.
+    // Only one second of skew is allowed. A corrected clock must not freeze the bank for hours.
+    let saved: u64 = if tx.shared() {
+        std.num.min(std.num.max(now, last), now.saturating_add(1_000))
+    } else { now }
+    let changed = tx.ask(WRITE, [.Some(player.clone()), .Some("${step.balance}"), .Some("${step.progress}"), .Some("$saved")])?
+    if changed.rows_affected() != .Some(1) { fail .BadRow }
+    .Saved(move step)
+}

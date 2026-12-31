@@ -1,0 +1,14 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.rounds.raid
+
+test "a round counts once in the whole world" {
+    for rule in ["status='in_progress'", "round_number=$6::integer", "($7::boolean OR next_round_at IS NOT NULL)"] {
+        assert match realm.carry.split_once(PLAYED, "WHERE") {
+            .Some((_, rules)) => rules.contains(rule)
+            .None => false
+        }
+    }
+    assert ending(.Force, .None, true)
+    // Alone, a forced round still ends a room that was left without a deadline.
+    assert !ending(.Force, .None, false) && !ending(.Force, .Some(1), true) && !ending(.Auto, .None, true)
+}

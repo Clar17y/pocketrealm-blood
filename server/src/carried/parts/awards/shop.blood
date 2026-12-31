@@ -1,0 +1,529 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.awards.shop
+
+const XP_WINDOW_MS: i64 = 12 * 60 * 60 * 1000
+
+fn contract_index(key: str) -> Option<u32> {
+    match (std.slice.find_index(realm.shared.tax.CONTRACT_KEYS, { k => k == key })) {
+        .Some(i) => .Some(i.to_u32())
+        .None => .None
+    }
+}
+
+enum Outcome { Ok(realm.json.Json, Vec<realm.works.Live>), Refuse(realm.works.Done) }
+
+/// Otherwise a player could put plate on, reset, and keep it without strength.
+fn take_off(mut tx: realm.works.Tx, player: str) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let numbers = realm.shared.numbers.table.read(mut tx)?
+    let sql = "SELECT e.slot,${realm.shared.bag.JOINED_ITEM_COLS} FROM player_equipment e\n        JOIN items i ON i.id=e.item_id JOIN item_templates t ON t.id=i.template_id WHERE e.player_id=$1::text"
+    let slots: Vec<str> = []
+    for row in (tx.ask(sql, [.Some(player.clone())])?).list {
+        if numbers.asks((realm.shared.bag.read_joined(row, 1)?).1).is_some() {
+            slots.push(realm.rows.common.text(row, 0)? ?? fail .BadRow)
+        }
+    }
+    if !slots.is_empty() {
+        let _ = tx.ask(
+            "UPDATE player_equipment SET item_id=NULL WHERE player_id=$1::text AND slot=ANY($2::text[])",
+            [.Some(player.clone()), .Some(realm.sql.array_of_text(slots))],
+        )?
+    }
+}
+
+fn realm.parts.awards.Awards.shop_list(
+    me: realm.parts.awards.Awards, mut tx: realm.works.Tx,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let player = me.player()?
+    let q = "${realm.rows.quests.shop_items.TABLE.select()} WHERE enabled=true ORDER BY sort_order ASC"
+    let item_rows = tx.ask(q, [])?
+
+    let state_rows = tx.ask("SELECT quest_tokens FROM player_quest_state WHERE player_id=$1::text", [.Some(player.clone())])?
+    let quest_tokens: i32 = match state_rows.get(0) {
+        .Some(row) => realm.rows.common.int(row, 0)? ?? fail .BadRow
+        .None => 0
+    }
+
+    let week_start = realm.carry.u64_to_i64(realm.quests.week(tx.now)) ?? fail .BadRow
+    let purchases = tx.ask(
+        "SELECT shop_item_id,\n                    LEAST(count(*) FILTER (WHERE (extract(epoch FROM purchased_at)*1000)::bigint >= $2::bigint),2147483647)::int,\n                    LEAST(count(*),2147483647)::int\n             FROM player_shop_purchases WHERE player_id=$1::text GROUP BY shop_item_id",
+        [.Some(player.clone()), .Some("$week_start")],
+    )?
+    let counts: realm.carry.TreeMap<str, (i32, i32)> = realm.carry.TreeMap.new()
+    for row in purchases.list {
+        let id = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        let _ = counts.insert(move id, (realm.rows.common.int(row, 1)? ?? fail .BadRow, realm.rows.common.int(row, 2)? ?? fail .BadRow))
+    }
+
+    let buffs = tx.ask("SELECT buff_type FROM player_buffs WHERE player_id=$1::text", [.Some(player.clone())])?
+    let active_buffs: realm.carry.TreeSet<str> = realm.carry.TreeSet.new()
+    for row in buffs.list { let _ = active_buffs.insert(realm.rows.common.text(row, 0)? ?? fail .BadRow) }
+
+    let out: Vec<realm.json.Json> = []
+    for row in item_rows.list {
+        let item = realm.rows.quests.shop_items.ShopItem.read(row)?
+        let (this_week, all_time) = counts.get(item.id).cloned() ?? (0, 0)
+        let has_buff = item.buff_type is .Some(bt) && active_buffs.has(bt)
+        let within_weekly = match item.weekly_limit {
+            .Some(cap) => this_week < cap
+            .None => true
+        }
+        let within_lifetime = match item.lifetime_limit {
+            .Some(cap) => all_time < cap
+            .None => true
+        }
+        let can_purchase = quest_tokens >= item.cost && within_weekly && within_lifetime && !has_buff
+
+        out.push(.Object([
+            ("id", .Text(item.id.clone())), ("key", .Text(item.key.clone())), ("name", .Text(item.name.clone())),
+            ("description", .Text(item.description.clone())), ("cost", .Number(item.cost.to_f64())),
+            ("category", .Text(item.category.clone())),
+            ("weeklyLimit", match item.weekly_limit {
+                .Some(x) => .Number(x.to_f64())
+                .None => .Null
+            }),
+            ("lifetimeLimit", match item.lifetime_limit {
+                .Some(it) => .Number(it.to_f64())
+                .None => .Null
+            }),
+            ("buffType", match item.buff_type {
+                .Some(x2) => .Text(x2.clone())
+                .None => .Null
+            }),
+            ("buffValue", match item.buff_value {
+                .Some(x3) => .Number(x3)
+                .None => .Null
+            }),
+            ("buffUses", match item.buff_uses {
+                .Some(x4) => .Number(x4.to_f64())
+                .None => .Null
+            }),
+            ("enabled", .Flag(true)), ("sortOrder", .Number(item.sort_order.to_f64())),
+            ("purchasesThisWeek", .Number(this_week.to_f64())), ("purchasesLifetime", .Number(all_time.to_f64())),
+            ("canPurchase", .Flag(can_purchase)),
+        ]))
+    }
+
+    realm.parts.json(200, .Object([("items", .List(move out)), ("questTokens", .Number(quest_tokens.to_f64()))]))
+}
+
+fn realm.parts.awards.Awards.shop_purchase(
+    me: realm.parts.awards.Awards, mut tx: realm.works.Tx, item_id: str, target_zone_id: Option<str>,
+    target_mob_template_id: Option<str>, target_contract_id: Option<str>,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let player = me.player()?
+    let q = "${realm.rows.quests.shop_items.TABLE.select()} WHERE id=$1::text"
+    let item_rows = tx.ask(q, [.Some(item_id.clone())])?
+    let .Some(row) = item_rows.get(0) else { return me.error(404, "SHOP_ITEM_NOT_FOUND", "Shop item not found") }
+    let item = realm.rows.quests.shop_items.ShopItem.read(row)?
+    if !item.enabled { return me.error(404, "SHOP_ITEM_NOT_FOUND", "Shop item not found") }
+
+    let state_rows = tx.ask("SELECT quest_tokens FROM player_quest_state WHERE player_id=$1::text", [.Some(player.clone())])?
+    let balance: i32 = match state_rows.get(0) {
+        .Some(r) => realm.rows.common.int(r, 0)? ?? fail .BadRow
+        .None => -1
+    }
+    if balance < item.cost { return me.error(400, "INSUFFICIENT_TOKENS", "Not enough quest tokens") }
+
+    let week_start = realm.carry.u64_to_i64(realm.quests.week(tx.now)) ?? fail .BadRow
+    if item.weekly_limit.is_some() || item.lifetime_limit.is_some() {
+        let rows = tx.ask(
+            "SELECT count(*) FILTER (WHERE purchased_at>=TIMESTAMP 'epoch'+($3::bigint/86400000)*INTERVAL '1 day'\n                        +($3::bigint%86400000)*INTERVAL '1 ms'), count(*)\n                 FROM player_shop_purchases WHERE player_id=$1::text AND shop_item_id=$2::text",
+            [.Some(player.clone()), .Some(item.id.clone()), .Some("$week_start")],
+        )?
+        let row = rows.get(0) ?? fail .BadRow
+        let weekly = realm.rows.common.big(row, 0)? ?? fail .BadRow
+        let lifetime = realm.rows.common.big(row, 1)? ?? fail .BadRow
+        if item.weekly_limit is .Some(cap) && weekly >= cap.to_i64() {
+            return me.error(400, "WEEKLY_LIMIT_REACHED", "Weekly purchase limit reached")
+        }
+        if item.lifetime_limit is .Some(cap) && lifetime >= cap.to_i64() {
+            return me.error(400, "LIFETIME_LIMIT_REACHED", "Lifetime purchase limit reached")
+        }
+    }
+
+    if item.buff_type is .Some(buff_type) {
+        let existing = tx.ask(
+            "SELECT 1 FROM player_buffs WHERE player_id=$1::text AND buff_type=$2::text",
+            [.Some(player.clone()), .Some(buff_type.clone())],
+        )?
+        if existing.get(0).is_some() { return me.error(400, "BUFF_ALREADY_ACTIVE", "Buff already active") }
+    }
+
+    let debited = tx.ask(
+        "UPDATE player_quest_state SET quest_tokens=quest_tokens-$2::integer WHERE player_id=$1::text RETURNING quest_tokens",
+        [.Some(player.clone()), .Some("${item.cost}")],
+    )?
+    let new_balance = realm.rows.common.int(debited.get(0) ?? fail .BadRow, 0)? ?? fail .BadRow
+
+    let _ = realm.rows.common.create(
+        realm.rows.quests.player_shop_purchases.PlayerShopPurchase {
+            player_id: player.clone(), shop_item_id: item.id.clone(),
+            ..realm.rows.quests.player_shop_purchases.PlayerShopPurchase.default(),
+        },
+        mut tx, [],
+    )?
+
+    let (effect, live): (realm.json.Json, Vec<realm.works.Live>) = match me.apply_effect(mut tx, player, item, target_zone_id, target_mob_template_id, target_contract_id)? {
+        .Ok(effect, live) => (move effect, move live)
+        .Refuse(done) => return done
+    }
+
+    let buff = match effect.get("type") { .Some(.Text(s)) if s == "buff" => true, _ => false }
+    let body: realm.json.Json = .Object([
+        ("success", .Flag(true)), ("newBalance", .Number(new_balance.to_f64())),
+        ("itemKey", .Text(item.key.clone())), ("effect", effect),
+    ])
+
+    if buff {
+        realm.parts.awards.append(mut body, "stateUpdates", realm.shared.bag.updates(mut tx, player, [.Buffs])?)
+    }
+
+    let done = realm.parts.json(200, body)
+    done.live = move live
+    done
+}
+
+fn realm.parts.awards.Awards.apply_effect(
+    me: realm.parts.awards.Awards, mut tx: realm.works.Tx, player: str,
+    item: realm.rows.quests.shop_items.ShopItem, target_zone_id: Option<str>,
+    target_mob_template_id: Option<str>, target_contract_id: Option<str>,
+) -> Outcome
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    match item.key {
+        "attribute_reset_scroll" => me.apply_attribute_reset(mut tx, player)?
+        "talent_reset_scroll" => me.apply_talent_reset(mut tx, player)?
+        "efficiency_reset_scroll" => me.apply_efficiency_reset(mut tx, player)?
+        "teleport_scroll" => me.apply_teleport(mut tx, player, target_zone_id)?
+        "hearthstone" => me.apply_hearthstone(mut tx, player)?
+        "bestiary_tome" => me.apply_bestiary_tome(mut tx, player, target_mob_template_id)?
+        "recipe_scroll" => me.apply_recipe_scroll(mut tx, player)?
+        "guild_contract_reroll" => me.apply_contract_reroll(mut tx, player, target_contract_id)?
+        "title_questmaster" => me.apply_prestige_title(mut tx, player, "shop_title_questmaster")?
+        "title_token_hoarder" => me.apply_prestige_title(mut tx, player, "shop_title_token_hoarder")?
+        _ => if item.buff_type is .Some(bt) && item.buff_value is .Some(bv) && item.buff_uses is .Some(bu) {
+            let _ = realm.rows.common.create(
+                realm.rows.quests.player_buffs.PlayerBuff {
+                    player_id: player.clone(), buff_type: bt.clone(), remaining_uses: bu, bonus_value: bv,
+                    shop_item_id: item.id.clone(), ..realm.rows.quests.player_buffs.PlayerBuff.default(),
+                },
+                mut tx, [],
+            )?
+            .Ok(
+                .Object([
+                    ("type", .Text("buff")), ("buffType", .Text(bt.clone())), ("uses", .Number(bu.to_f64())),
+                    ("value", .Number(bv)),
+                ]),
+                [],
+            )
+        } else {
+            .Ok(.Object([("type", .Text("unknown"))]), [])
+        }
+    }
+}
+
+fn realm.parts.awards.Awards.apply_attribute_reset(
+    me: realm.parts.awards.Awards, mut tx: realm.works.Tx, player: str,
+) -> Outcome needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask("SELECT attributes::text FROM players WHERE id=$1::text", [.Some(player.clone())])?
+    let .Some(row) = rows.get(0) else { return .Refuse(me.error(404, "PLAYER_NOT_FOUND", "Player not found")) }
+    let raw = realm.rows.common.text(row, 0)? ?? fail .BadRow
+    let parsed = realm.json.read(realm.carry.bytes(raw)) ?? fail .BadRow
+    let .Object(fields) = move parsed else { fail .BadRow }
+
+    let total: i32 = 0
+    let reset_fields: Vec<(str, realm.json.Json)> = []
+    for (k, v) in move fields {
+        if v is .Number(n) {
+            if !n.is_finite() || n < 0.0 || n > std.i32.MAX.to_f64() { fail .BadRow }
+            total = total.checked_add(n.to_i32()) ?? fail .BadRow
+        }
+        reset_fields.push((move k, .Number(0.0)))
+    }
+    let reset_json = realm.parts.encode(.Object(move reset_fields))
+    let _ = tx.ask(
+        "UPDATE players SET attributes=$2::jsonb,attribute_points=attribute_points+$3::integer WHERE id=$1::text",
+        [.Some(player.clone()), .Some(reset_json.clone()), .Some("$total")],
+    )?
+    take_off(mut tx, player)?
+    .Ok(.Object([("type", .Text("attribute_reset")), ("refundedPoints", .Number(total.to_f64()))]), [])
+}
+
+fn realm.parts.awards.Awards.apply_talent_reset(
+    me: realm.parts.awards.Awards, mut tx: realm.works.Tx, player: str,
+) -> Outcome needs { realm.sql.Database } fails { realm.works.Fault } {
+    let now = realm.parts.awards.now_ms(tx)?
+    let _ = tx.ask(
+        "INSERT INTO skill_point_allocations(id,player_id,allocations,created_at,updated_at) VALUES(gen_random_uuid()::text,$1::text,'{}'::jsonb,(TIMESTAMP 'epoch'+($2::bigint/86400000)*INTERVAL '1 day'+($2::bigint%86400000)*INTERVAL '1 ms'),(TIMESTAMP 'epoch'+($2::bigint/86400000)*INTERVAL '1 day'+($2::bigint%86400000)*INTERVAL '1 ms')) ON CONFLICT (player_id) DO UPDATE SET allocations='{}'::jsonb,updated_at=EXCLUDED.updated_at",
+        [.Some(player.clone()), .Some("$now")],
+    )?
+    .Ok(.Object([("type", .Text("talent_reset"))]), [])
+}
+
+fn realm.parts.awards.Awards.apply_efficiency_reset(
+    me: realm.parts.awards.Awards, mut tx: realm.works.Tx, player: str,
+) -> Outcome needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT (extract(epoch FROM last_xp_reset_at)*1000)::bigint FROM player_skills WHERE player_id=$1::text ORDER BY last_xp_reset_at DESC LIMIT 1",
+        [.Some(player.clone())],
+    )?
+    if rows.get(0) is .Some(row) {
+        let last_reset = realm.rows.common.ms(row, 0)? ?? fail .BadRow
+        let now = realm.parts.awards.now_ms(tx)?
+        let elapsed = now.saturating_sub(last_reset)
+        if now < last_reset || elapsed < XP_WINDOW_MS {
+            return .Refuse(me.error(400, "WINDOW_NOT_EXPIRED", "XP efficiency window is still active"))
+        }
+    }
+    let _ = tx.ask("UPDATE player_skills SET daily_xp_gained=0 WHERE player_id=$1::text", [.Some(player.clone())])?
+    .Ok(.Object([("type", .Text("efficiency_reset"))]), [])
+}
+
+fn realm.parts.awards.Awards.check_travel_locks(
+    me: realm.parts.awards.Awards, mut tx: realm.works.Tx, player: str, recovering_msg: str,
+) -> Result<(Option<str>, Option<str>), realm.works.Done>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT is_recovering,current_hp,current_zone_id,home_town_id FROM players WHERE id=$1::text",
+        [.Some(player.clone())],
+    )?
+    let .Some(row) = rows.get(0) else { return .Err(me.error(404, "PLAYER_NOT_FOUND", "Player not found")) }
+    let recovering = realm.rows.common.flag(row, 0)? ?? fail .BadRow
+    let hp = realm.rows.common.int(row, 1)? ?? fail .BadRow
+    let current_zone = realm.rows.common.text(row, 2)?
+    let home_town = realm.rows.common.text(row, 3)?
+
+    if recovering || hp <= 0 { return .Err(me.error(400, "IS_RECOVERING", recovering_msg)) }
+
+    if realm.shared.events.manage.check_expedition(mut tx, player)? is .Some(err) {
+        return .Err(realm.parts.refused(err, me.request))
+    }
+
+    if realm.shared.bag.assert_not_over_encumbered(mut tx, player)? is .Err(err) {
+        return .Err(realm.parts.refused(err, me.request))
+    }
+
+    .Ok((move current_zone, move home_town))
+}
+
+fn realm.parts.awards.Awards.apply_teleport(
+    me: realm.parts.awards.Awards, mut tx: realm.works.Tx, player: str, target_zone_id: Option<str>,
+) -> Outcome needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some(zone_id) = target_zone_id else { return .Refuse(me.error(400, "MISSING_TARGET_ZONE", "Target zone required")) }
+    let (current_zone, _): (Option<str>, Option<str>) = match me.check_travel_locks(mut tx, player, "Cannot teleport while recovering")? {
+        .Ok(v) => v
+        .Err(done) => return .Refuse(move done)
+    }
+
+    let zone_rows = tx.ask(
+        "SELECT name, EXISTS (\n            SELECT 1 FROM player_zone_discoveries WHERE player_id=$2::text AND zone_id=$1::text)\n            FROM zones WHERE id=$1::text",
+        [.Some(zone_id.clone()), .Some(player.clone())],
+    )?
+    let .Some(zrow) = zone_rows.get(0) else { return .Refuse(me.error(404, "ZONE_NOT_FOUND", "Zone not found")) }
+    let zone_name = realm.rows.common.text(zrow, 0)? ?? fail .BadRow
+
+    if realm.rows.common.flag(zrow, 1)? != .Some(true) {
+        return .Refuse(me.error(400, "ZONE_NOT_DISCOVERED", "Zone not discovered"))
+    }
+
+    let prev = current_zone.clone() ?? zone_id.clone()
+    let _ = tx.ask(
+        "UPDATE players SET current_zone_id=$2::text,last_travelled_from_zone_id=$3::text WHERE id=$1::text",
+        [.Some(player.clone()), .Some(zone_id.clone()), .Some(prev.clone())],
+    )?
+    .Ok(
+        .Object([("type", .Text("teleport")), ("zoneId", .Text(zone_id.clone())), ("zoneName", .Text(move zone_name))]),
+        [],
+    )
+}
+
+fn realm.parts.awards.Awards.apply_hearthstone(
+    me: realm.parts.awards.Awards, mut tx: realm.works.Tx, player: str,
+) -> Outcome needs { realm.sql.Database } fails { realm.works.Fault } {
+    let (current_zone, home_town): (Option<str>, Option<str>) = match me.check_travel_locks(mut tx, player, "Cannot use hearthstone while recovering")? {
+        .Ok(v) => v
+        .Err(done) => return .Refuse(move done)
+    }
+    let .Some(home) = move home_town else { return .Refuse(me.error(400, "NO_HOME_TOWN", "No home town set")) }
+    let prev = current_zone.clone() ?? home.clone()
+    let _ = tx.ask(
+        "UPDATE players SET current_zone_id=$2::text,last_travelled_from_zone_id=$3::text WHERE id=$1::text",
+        [.Some(player.clone()), .Some(home.clone()), .Some(prev.clone())],
+    )?
+    .Ok(.Object([("type", .Text("hearthstone")), ("zoneId", .Text(move home))]), [])
+}
+
+fn realm.parts.awards.Awards.apply_bestiary_tome(
+    me: realm.parts.awards.Awards, mut tx: realm.works.Tx, player: str, target_mob_id: Option<str>,
+) -> Outcome needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some(mob_id) = target_mob_id else {
+        return .Refuse(me.error(400, "MISSING_TARGET_MOB", "Target mob template required"))
+    }
+    let mob_rows = tx.ask("SELECT name FROM mob_templates WHERE id=$1::text", [.Some(mob_id.clone())])?
+    let .Some(mrow) = mob_rows.get(0) else { return .Refuse(me.error(404, "MOB_NOT_FOUND", "Mob template not found")) }
+    let mob_name = realm.rows.common.text(mrow, 0)? ?? fail .BadRow
+    let now = realm.parts.awards.now_ms(tx)?
+
+    let _ = tx.ask(
+        "INSERT INTO player_bestiary(player_id,mob_template_id,kills,first_encountered_at) VALUES($1::text,$2::text,1,(TIMESTAMP 'epoch'+($3::bigint/86400000)*INTERVAL '1 day'+($3::bigint%86400000)*INTERVAL '1 ms')) ON CONFLICT (player_id,mob_template_id) DO UPDATE SET kills=GREATEST(player_bestiary.kills,1)",
+        [.Some(player.clone()), .Some(mob_id.clone()), .Some("$now")],
+    )?
+
+    let prefixes: Vec<str> = [s.clone() for s in realm.parts.awards.quests.MOB_PREFIX_KEYS]
+    let saved = tx.ask(
+        "INSERT INTO player_bestiary_prefixes(player_id,mob_template_id,prefix,kills,first_seen_at)\n             SELECT $1::text,$2::text,key,10,\n                    TIMESTAMP 'epoch'+($4::bigint/86400000)*INTERVAL '1 day'+($4::bigint%86400000)*INTERVAL '1 ms'\n             FROM unnest($3::text[]) WITH ORDINALITY AS p(key,pos) ORDER BY pos\n             ON CONFLICT (player_id,mob_template_id,prefix) DO UPDATE SET kills=GREATEST(player_bestiary_prefixes.kills,10)",
+        [.Some(player.clone()), .Some(mob_id.clone()), .Some(realm.sql.array_of_text(prefixes)), .Some("$now")],
+    )?
+    if saved.rows_affected() != .Some(prefixes.len()) { fail .BadRow }
+
+    .Ok(
+        .Object([
+            ("type", .Text("bestiary_tome")), ("mobName", .Text(move mob_name)),
+            ("prefixCount", .Number(realm.parts.awards.quests.MOB_PREFIX_KEYS.len().to_f64())),
+        ]),
+        [],
+    )
+}
+
+fn realm.parts.awards.Awards.apply_recipe_scroll(
+    me: realm.parts.awards.Awards, mut tx: realm.works.Tx, player: str,
+) -> Outcome
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let r#all = tx.ask(
+        "SELECT cr.id,cr.skill_type,cr.required_level,it.name FROM crafting_recipes cr JOIN item_templates it ON it.id=cr.result_template_id WHERE cr.soulbound=true",
+        [],
+    )?
+    let known_rows = tx.ask("SELECT recipe_id FROM player_recipes WHERE player_id=$1::text", [.Some(player.clone())])?
+    let known: realm.carry.TreeSet<str> = realm.carry.TreeSet.new()
+    for row in known_rows.list { let _ = known.insert(realm.rows.common.text(row, 0)? ?? fail .BadRow) }
+    let skill_rows = tx.ask("SELECT skill_type,level FROM player_skills WHERE player_id=$1::text", [.Some(player.clone())])?
+    let levels: realm.carry.TreeMap<str, i32> = realm.carry.TreeMap.new()
+    for row in skill_rows.list {
+        let _ = levels.insert(realm.rows.common.text(row, 0)? ?? fail .BadRow, realm.rows.common.int(row, 1)? ?? fail .BadRow)
+    }
+
+    let eligible: Vec<(str, str)> = []
+    for row in r#all.list {
+        let rid = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        let skill = realm.rows.common.text(row, 1)? ?? fail .BadRow
+        let req = realm.rows.common.int(row, 2)? ?? 0
+        let name = realm.rows.common.text(row, 3)? ?? fail .BadRow
+        if known.has(rid) { continue }
+        if (levels.get(skill).cloned() ?? 0) >= req { eligible.push((move rid, move name)) }
+    }
+
+    if eligible.is_empty() {
+        return .Refuse(me.error(400, "NO_ELIGIBLE_RECIPES", "No eligible recipes to learn"))
+    }
+
+    let (recipe_id, recipe_name) = realm.parts.awards.choose(mut tx, eligible)?
+    let _ = realm.rows.common.create(
+        realm.rows.world.player_recipes.PlayerRecipe {
+            player_id: player.clone(), recipe_id: recipe_id.clone(),
+            ..realm.rows.world.player_recipes.PlayerRecipe.default(),
+        },
+        mut tx, [],
+    )?
+
+    .Ok(.Object([("type", .Text("recipe_scroll")), ("recipeName", .Text(recipe_name.clone()))]), [])
+}
+
+fn realm.parts.awards.Awards.apply_contract_reroll(
+    me: realm.parts.awards.Awards, mut tx: realm.works.Tx, player: str, target_contract_id: Option<str>,
+) -> Outcome
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let .Some(contract_id) = target_contract_id else {
+        return .Refuse(me.error(400, "MISSING_TARGET_CONTRACT", "Target contract required"))
+    }
+
+    let member = tx.ask(
+        "SELECT m.guild_id,g.level FROM guild_members m LEFT JOIN guilds g ON g.id=m.guild_id\n             WHERE m.player_id=$1::text AND m.role IN ('leader','officer') LIMIT 1",
+        [.Some(player.clone())],
+    )?
+    let .Some(mrow) = member.get(0) else {
+        return .Refuse(me.error(403, "INSUFFICIENT_GUILD_ROLE", "Must be guild leader or officer"))
+    }
+    let guild_id = realm.rows.common.text(mrow, 0)? ?? fail .BadRow
+    if !tx.guilds.contains(guild_id) { fail .Replan }
+
+    let guild_level = std.num.max(realm.rows.common.int(mrow, 1)? ?? 1, 1).to_u32()
+    let active = tx.ask(
+        "SELECT id,contract_key,(extract(epoch FROM week_started_at)*1000)::bigint,\n                (extract(epoch FROM expires_at)*1000)::bigint\n             FROM guild_contracts WHERE guild_id=$1::text AND status='active'",
+        [.Some(guild_id.clone())],
+    )?
+    let used: Vec<u32> = []
+    let target: Option<(str, i64, i64)> = .None
+    for row in active.list {
+        let key = realm.rows.common.text(row, 1)? ?? fail .BadRow
+        if contract_index(key) is .Some(idx) { used.push(idx) }
+        if realm.rows.common.text(row, 0)? == .Some(contract_id.clone()) {
+            target = .Some((move key, realm.rows.common.ms(row, 2)? ?? fail .BadRow, realm.rows.common.ms(row, 3)? ?? fail .BadRow))
+        }
+    }
+    let .Some((old_key, week_started_at, expires_at)) = move target else { return .Refuse(me.error(400, "INVALID_CONTRACT", "Invalid contract")) }
+
+    let .Some((offer, next_seed)) = realm.guildworks.reroll(tx.rng.x, used, guild_level) else {
+        return .Refuse(me.error(400, "NO_CONTRACTS_AVAILABLE", "No alternative contracts available"))
+    }
+    tx.rng.x = next_seed
+    tx.rng.count = tx.rng.count.saturating_add(3)
+    let new_key = realm.carry.at(realm.shared.tax.CONTRACT_KEYS, offer.kind.to_u64()) ?? fail .BadRow
+
+    if tx.shared() {
+        let gone = tx.ask(
+            "DELETE FROM guild_contracts WHERE id=$1::text AND guild_id=$2::text AND status='active'",
+            [.Some(contract_id.clone()), .Some(guild_id.clone())],
+        )?
+        if gone.rows_affected() != .Some(1) {
+            return .Refuse(me.error(400, "INVALID_CONTRACT", "Invalid contract"))
+        }
+    } else {
+        let _ = tx.ask("DELETE FROM guild_contracts WHERE id=$1::text", [.Some(contract_id.clone())])?
+    }
+    let _ = realm.rows.common.create(
+        realm.rows.guilds.guild_contracts.GuildContract {
+            guild_id: guild_id.clone(), contract_key: new_key.to_owned(),
+            target_value: realm.carry.u32_to_i32(offer.target) ?? fail .BadRow,
+            reward_guild_xp: realm.carry.u32_to_i32(offer.xp) ?? fail .BadRow,
+            reward_treasury_turns: realm.carry.u32_to_i32(offer.treasury) ?? fail .BadRow, reward_renown: 0,
+            week_started_at, expires_at, ..realm.rows.guilds.guild_contracts.GuildContract.default(),
+        },
+        mut tx,
+        [
+            realm.rows.guilds.guild_contracts.REWARD_GUILD_XP.clone(),
+            realm.rows.guilds.guild_contracts.REWARD_TREASURY_TURNS.clone(),
+        ],
+    )?
+
+    realm.shared.tax.add_log(
+        mut tx, guild_id, "contract_rerolled", "Contract rerolled from $old_key to $new_key",
+        .Some(.Object([
+            ("oldKey", .Text(old_key.clone())), ("newKey", .Text(new_key.to_owned())),
+            ("playerId", .Text(player.clone())),
+        ])),
+    )?
+
+    .Ok(
+        .Object([("type", .Text("contract_reroll")), ("oldKey", .Text(move old_key)), ("newKey", .Text(new_key.to_owned()))]),
+        [],
+    )
+}
+
+fn realm.parts.awards.Awards.apply_prestige_title(
+    me: realm.parts.awards.Awards, mut tx: realm.works.Tx, player: str, achievement_id: str,
+) -> Outcome
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let now = realm.parts.awards.now_ms(tx)?
+    let _ = tx.ask(
+        "INSERT INTO player_achievements(player_id,achievement_id,unlocked_at) VALUES($1::text,$2::text,(TIMESTAMP 'epoch'+($3::bigint/86400000)*INTERVAL '1 day'+($3::bigint%86400000)*INTERVAL '1 ms')) ON CONFLICT (player_id,achievement_id) DO NOTHING",
+        [.Some(player.clone()), .Some(achievement_id.clone()), .Some("$now")],
+    )?
+    let live: Vec<realm.works.Live> = []
+    if realm.parts.awards.achievements.find_badge(achievement_id) is .Some(def) {
+        let ach = realm.shared.progress.Achievement {
+            id: def.id.clone(), title: def.title.clone(), category: def.category.clone(),
+        }
+        realm.shared.progress.emit(mut tx, player, [move ach], mut live)?
+    }
+    .Ok(.Object([("type", .Text("prestige")), ("achievementId", .Text(achievement_id.clone()))]), move live)
+}

@@ -1,0 +1,28 @@
+/// The same server for comparisons with the recordings of the original. Its clock stands at 17 June 2026, 12:00 UTC, and
+/// all random numbers follow from the ID of a request.
+namespace realm.standstill
+
+layer Still: std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_781_697_600_000_000_000 } }
+    ..
+}
+
+/// The certificates of the stand-ins are from today. In the lab only this function of the C library still knows the day.
+shareable extern service Library {
+    fn time(mut out: i64) -> i64 = "time"
+}
+
+layer Today: realm.https.Calendar needs { Library } {
+    fn now() -> std.time.Timestamp {
+        let seconds: i64 = 0
+        let _ = Library.time(mut seconds)
+        std.time.Timestamp { ns: seconds * 1_000_000_000 }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide {
+        Still, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live, realm.door.System,
+        Library, Today, std.tasks.Tasks = std.tasks.PoolTasks,
+    } { realm.app.run(true) }
+}

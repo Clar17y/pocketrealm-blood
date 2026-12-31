@@ -1,0 +1,178 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.progress.stats
+
+const TOTAL_PREFIX_COUNT: i64 = 10
+
+const FAMILY_NAMES: [(str, str, u32); 19] = [
+    ("Vermin", "vermin", 36), ("Spiders", "spiders", 37), ("Boars", "boars", 38), ("Wolves", "wolves", 39),
+    ("Bandits", "bandits", 40), ("Treants", "treants", 41), ("Spirits", "spirits", 42), ("Fae", "fae", 43),
+    ("Bats", "bats", 44), ("Goblins", "goblins", 45), ("Golems", "golems", 46),
+    ("Crawlers", "crawlers", 47), ("Harpies", "harpies", 48), ("Undead", "undead", 49),
+    ("Swamp Beasts", "swampBeasts", 50), ("Witches", "witches", 51), ("Elementals", "elementals", 52),
+    ("Serpents", "serpents", 53), ("Abominations", "abominations", 54),
+]
+
+// Indices are the badge kernel's metric numbers. Family metrics follow these.
+const STAT_KEYS: [str; 36] = [
+    "totalKills", "totalZonesDiscovered", "totalZonesFullyExplored", "totalCrafts", "totalRaresCrafted",
+    "totalEpicsCrafted", "totalForgeUpgrades", "highestCharacterLevel", "highestSkillLevel",
+    "totalGatheringActions", "totalUniqueMonsterKills", "totalBestiaryCompleted", "totalTurnsSpent",
+    "totalDeaths", "totalRecipesLearned", "totalLegendariesCrafted", "totalSalvages", "totalBossKills",
+    "totalPvpWins", "bestPvpWinStreak", "guildContractsCompleted", "guildLevel", "guildMemberCount",
+    "guildTurnsContributed", "peakGoldHeld", "totalBetsPlaced", "totalGoldWagered", "totalTurnsExchanged",
+    "tutorialCompleted", "crowns_pvp", "crowns_combat", "crowns_skills", "crowns_crafting",
+    "crowns_gathering", "crowns_progression", "crowns_casino",
+]
+
+fn stat_metric(key: str) -> Option<u32> {
+    match (std.slice.find_index(STAT_KEYS, { name => name == key })) {
+        .Some(i) => .Some(i.to_u32())
+        .None => .None
+    }
+}
+
+fn metric_stat_key(metric: u32) -> Option<str> { realm.carry.at(STAT_KEYS, metric.to_u64()).cloned() }
+
+fn family_metric_by_name(name: str) -> Option<u32> {
+    let found: Option<(str, str, u32)> = for (db_name, other, rest) in FAMILY_NAMES {
+        if db_name == name { break .Some((db_name.clone(), other.clone(), rest)) }
+    } else { .None }
+    match found {
+        .Some((_, _, metric)) => .Some(metric)
+        .None => .None
+    }
+}
+
+fn metric_family_key(metric: u32) -> Option<str> {
+    let found: Option<(str, str, u32)> = for (other, rest, m) in FAMILY_NAMES { if m == metric { break .Some((other.clone(), rest.clone(), m)) } } else { .None }
+    match found {
+        .Some((_, key, _)) => .Some(key.clone())
+        .None => .None
+    }
+}
+
+fn crown_metric(category: str) -> Option<u64> {
+    match category {
+        "pvp_rating" | "pvp_wins" | "pvp_best_rating" | "pvp_win_streak" => .Some(29)
+        "total_kills" | "boss_damage" => .Some(30)
+        "skill_melee" | "skill_ranged" | "skill_magic" | "skill_mining" => .Some(31)
+        "skill_refining" | "skill_tanning" | "skill_weaving" | "skill_weaponsmithing" | "skill_armorsmithing" | "skill_leatherworking" | "skill_tailoring" | "skill_alchemy" => { .Some(32) }
+        "skill_foraging" | "skill_woodcutting" => .Some(33)
+        "character_level" | "character_xp" | "total_skill_level" => .Some(34)
+        "casino_profit" | "casino_wagered" => .Some(35)
+        _ => .None
+    }
+}
+
+/// The same group selects a collector's top groups and the badges checked after a payout.
+fn crown_group(category: str) -> Option<str> { (try realm.carry.at(STAT_KEYS, crown_metric(category)?)?.strip_prefix("crowns_")).ok() }
+
+fn non_neg_u64(v: Option<i64>) -> u64 fails { realm.works.Fault } { std.num.max(v ?? fail .BadRow, 0).to_u64() }
+
+/// Resolve metrics 0..36 (derived stats, player_stats counters, guild stats and crown counts).
+fn resolve_stats_values(mut tx: realm.works.Tx, player: str) -> [u64; 55]
+    needs { realm.sql.Database } fails { realm.works.Fault } { selected(mut tx, player, .None)? }
+
+fn selected(
+    mut tx: realm.works.Tx, player: str, metrics: Option<Vec<u32>>,
+) -> [u64; 55] needs { realm.sql.Database } fails { realm.works.Fault } {
+    let values: [u64; 55] = [0; 55]
+
+    let derived_metrics: [u32; 11] = [0, 17, 18, 19, 1, 2, 14, 11, 10, 7, 8]
+    if (match metrics {
+        .Some(keys) => std.slice.any(keys, { key => realm.carry.contains(derived_metrics, key) })
+        .None => true
+    }) {
+        let derived = tx.ask(
+            "SELECT b.total,COALESCE((SELECT COUNT(DISTINCT bp.encounter_id)::bigint FROM boss_participants bp JOIN boss_encounters be ON be.id=bp.encounter_id WHERE bp.player_id=$1::text AND be.status='defeated'),0),COALESCE(p.wins::bigint,0),COALESCE(p.best_win_streak::bigint,0),COALESCE((SELECT COUNT(*)::bigint FROM player_zone_discoveries WHERE player_id=$1::text),0),COALESCE((SELECT COUNT(*)::bigint FROM player_zone_explorations pze JOIN zones z ON z.id=pze.zone_id WHERE pze.player_id=$1::text AND z.turns_to_explore IS NOT NULL AND pze.turns_explored>=z.turns_to_explore),0),COALESCE((SELECT COUNT(*)::bigint FROM player_recipes WHERE player_id=$1::text),0),COALESCE((SELECT COUNT(*)::bigint FROM (SELECT pb.mob_template_id FROM player_bestiary_prefixes pb WHERE pb.player_id=$1::text GROUP BY pb.mob_template_id HAVING COUNT(DISTINCT pb.prefix)>=$2::bigint) c),0),b.kinds,COALESCE((SELECT character_level::bigint FROM players WHERE id=$1::text),1),COALESCE((SELECT MAX(level)::bigint FROM player_skills WHERE player_id=$1::text),1)\n             FROM (SELECT COALESCE(SUM(kills)::bigint,0) AS total, COUNT(*) FILTER (WHERE kills>0) AS kinds\n                   FROM player_bestiary WHERE player_id=$1::text) b\n             LEFT JOIN pvp_ratings p ON p.player_id=$1::text",
+            [.Some(player.clone()), .Some("${TOTAL_PREFIX_COUNT}")],
+        )?
+        let d = derived.get(0) ?? fail .BadRow
+        for i in 0..derived_metrics.len() {
+            let metric = derived_metrics[i]
+            let at: u64 = metric.to_u64()
+            if !(at < values.len()) { fail .BadRow }
+            values[at] = non_neg_u64(realm.rows.common.big(d, i)?)?
+        }
+    }
+
+    let counter_metrics: [u32; 14] = [3, 4, 5, 15, 16, 6, 9, 12, 13, 28, 25, 26, 27, 24]
+    if (match metrics {
+        .Some(keys) => std.slice.any(keys, { key => realm.carry.contains(counter_metrics, key) })
+        .None => true
+    }) {
+        let counters = tx.ask(
+            "SELECT total_crafts,total_rares_crafted,total_epics_crafted,total_legendaries_crafted,total_salvages,total_forge_upgrades,total_gathering_actions,total_turns_spent,total_deaths,tutorial_completed,total_bets_placed,total_gold_wagered,total_turns_exchanged,peak_gold_held FROM player_stats WHERE player_id=$1::text",
+            [.Some(player.clone())],
+        )?
+        if counters.get(0) is .Some(c) {
+            for i in 0..counter_metrics.len() {
+                let metric = counter_metrics[i]
+                let place: u64 = metric.to_u64()
+                if !(place < values.len()) { fail .BadRow }
+                values[place] = std.num.max(realm.rows.common.int(c, i)? ?? fail .BadRow, 0).to_u64()
+            }
+        }
+    }
+
+    let guild_metrics: [u32; 4] = [21, 20, 23, 22]
+    if (match metrics {
+        .Some(keys) => std.slice.any(keys, { key => realm.carry.contains(guild_metrics, key) })
+        .None => true
+    }) {
+        let guild = tx.ask(
+            "SELECT COALESCE(g.level,0)::bigint,COALESCE((SELECT COUNT(*)::bigint FROM guild_contracts gc WHERE gc.guild_id=gm.guild_id AND gc.status='completed'),0),COALESCE(gm.total_turns_contributed,0)::bigint,COALESCE((SELECT COUNT(*)::bigint FROM guild_members gm2 WHERE gm2.guild_id=gm.guild_id),0) FROM guild_members gm JOIN guilds g ON g.id=gm.guild_id WHERE gm.player_id=$1::text LIMIT 1",
+            [.Some(player.clone())],
+        )?
+        if guild.get(0) is .Some(g) {
+            for i in 0..guild_metrics.len() {
+                let metric = guild_metrics[i]
+                let at2: u64 = metric.to_u64()
+                if !(at2 < values.len()) { fail .BadRow }
+                values[at2] = non_neg_u64(realm.rows.common.big(g, i)?)?
+            }
+        }
+    }
+
+    if ({
+        let group: Vec<u32> = [29, 30, 31, 32, 33, 34, 35]
+        match metrics {
+            .Some(keys) => std.slice.any(keys, { key => realm.carry.contains(group, key) })
+            .None => true
+        }
+    }) {
+        let crowns = tx.ask(
+            "SELECT category,count(*) FROM player_crowns WHERE player_id=$1::text GROUP BY category",
+            [.Some(player.clone())],
+        )?
+        for row in crowns.list {
+            let cat = realm.rows.common.text(row, 0)? ?? fail .BadRow
+            if crown_metric(cat) is .Some(index) {
+                if index < values.len() {
+                    values[index] = values[index].saturating_add(non_neg_u64(realm.rows.common.big(row, 1)?)?)
+                }
+            }
+        }
+    }
+
+    values
+}
+
+/// Resolve all 55 achievement metrics (stats + guild + crowns + all 19 mob families).
+fn resolve_all_values(mut tx: realm.works.Tx, player: str) -> [u64; 55]
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let values = resolve_stats_values(mut tx, player)?
+    let rows = tx.ask(
+        "SELECT mf.name, COALESCE(SUM(pb.kills)::bigint,0) FROM player_bestiary pb JOIN mob_family_members mfm ON mfm.mob_template_id=pb.mob_template_id JOIN mob_families mf ON mf.id=mfm.mob_family_id WHERE pb.player_id=$1::text GROUP BY mf.id, mf.name",
+        [.Some(player.clone())],
+    )?
+    for row in rows.list {
+        let name = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        let kills = non_neg_u64(realm.rows.common.big(row, 1)?)?
+        if family_metric_by_name(name) is .Some(metric) {
+            let at: u64 = metric.to_u64()
+            if at < values.len() { values[at] = values[at].saturating_add(kills) }
+        }
+    }
+    values
+}

@@ -1,0 +1,51 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.packets.tests
+
+fn both_ways(text: str, packets: [realm.packets.Packet]) {
+    let out: Vec<u8> = []
+    realm.packets.push_packets(mut out, packets)
+    assert realm.carry.sure((try std.text.from_utf8_slice(out)).ok()) == text
+    assert realm.carry.same(realm.carry.sure(realm.packets.read_packets(realm.carry.bytes(text))), packets)
+}
+
+// The steps of a connection as engine.io 6.6 and socket.io 4.8 write them.
+test "a whole connection" {
+    let open: realm.json.Json = .Object([
+        ("sid", .Text("lv_VI97HAXpY6yYWAAAC")),
+        ("upgrades", .List(realm.json.Json.list_of_text(["websocket"]))), ("pingInterval", .Number(25000.0)),
+        ("pingTimeout", .Number(20000.0)), ("maxPayload", .Number(1000000.0)),
+    ])
+    both_ways(
+        "0{\"sid\":\"lv_VI97HAXpY6yYWAAAC\",\"upgrades\":[\"websocket\"],\"pingInterval\":25000,\"pingTimeout\":20000,\"maxPayload\":1000000}",
+        [.Open(move open)],
+    )
+    both_ways("40{\"token\":\"a.b.c\"}", [.Connect(.Object([("token", .Text("a.b.c"))]))])
+    let refused: realm.packets.Packet = .Refused(.Object([("message", .Text("Invalid or expired token"))]))
+    both_ways("44{\"message\":\"Invalid or expired token\"}", [move refused])
+    both_ways("2probe", [.PingProbe])
+    both_ways("3probe", [.PongProbe])
+    both_ways("5", [.Upgrade])
+    both_ways("6", [.Nothing])
+    both_ways("41\u{1e}1", [.Disconnect, .Close])
+}
+
+test "several events in one answer" {
+    let counts: realm.json.Json = .Object([("worldOnline", .Number(1.0)), ("zoneOnline", .Object([]))])
+    let presence: realm.packets.Packet = .Event("chat:presence", [move counts])
+    both_ways(
+        "2\u{1e}42[\"chat:presence\",{\"worldOnline\":1,\"zoneOnline\":{}}]\u{1e}42[\"ready\"]\u{1e}3",
+        [.Ping, move presence, .Event("ready", []), .Pong],
+    )
+    both_ways("42[\"a\\\"b\",null,[true]]", [.Event("a\"b", [.Null, .List([.Flag(true)])])])
+    // Such a byte inside of a text is escaped.
+    both_ways("42[\"a\",\"\\u001e\"]", [.Event("a", [.Text("\u{1e}")])])
+}
+
+test "other texts are refused" {
+    for text in [
+        "", "7", "22", "2prob", "4", "42", "42[]", "42[1]", "42{}", "42/other,[\"a\"]", "421[\"a\"]", "43[]",
+        "45", "46", "b4AAAA", "2\u{1e}", "40[]", "40null", "40\"a\"", "42[\"connect\"]",
+        "42[\"connect_error\",1]", "42[\"disconnect\"]", "42[\"disconnecting\"]", "42[\"newListener\"]",
+        "42[\"removeListener\"]",
+    ] { assert realm.packets.read_packets(realm.carry.bytes(text)).is_none() }
+}

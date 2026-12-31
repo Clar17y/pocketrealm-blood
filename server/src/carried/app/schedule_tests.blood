@@ -1,0 +1,31 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.app.schedule
+
+test "resident pages" {
+    assert resident_mb("2048 288 20 1") == 1.13
+    assert resident_mb("2048 287") == 1.12
+    assert resident_mb("") == 0.0
+    assert resident_mb("2048 -1") == 0.0
+}
+
+test "discord requires a key and runs once per five minute slot" {
+    let schedule: Schedule = Schedule.default()
+    assert !schedule.notices_due(0, false)
+    assert schedule.notices_due(270_000, true)
+    assert !schedule.notices_due(300_000, true)
+    assert !schedule.notices_due(569_999, true)
+    assert schedule.notices_due(570_000, true)
+    assert schedule.notices_due(1_500_000, true)
+    assert !schedule.notices_due(1_500_000, true)
+    assert schedule.notices_due(1_770_000, true)
+    assert !schedule.notices_due(300_000, true)
+}
+
+test "missed ticks and backwards clock" {
+    let schedule: Schedule = Schedule.default()
+    for (now, expected) in [(0u64, 8u64), (999, 0), (1000, 3), (120_000, 6), (0, 0), (3_600_000, 7), (86_400_000, 8)] {
+        let slots: Vec<Slot> = []
+        schedule.due(now, { slot => slots.push(slot) })
+        assert slots.len() == expected
+    }
+}

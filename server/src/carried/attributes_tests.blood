@@ -1,0 +1,87 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.attributes.tests
+
+test "free allocation checks combined budget and error order" {
+    let s = realm.attributes.Stats { vitality: 0, dexterity: 4, ..realm.attributes.starter() }
+    assert (try realm.attributes.allocate(s, 1, 6, 0)) == .Err(realm.carry.Why { text: "INVALID_POINTS" })
+    assert (try realm.attributes.allocate(s, 1, 6, 2)) == .Err(realm.carry.Why { text: "INVALID_ATTRIBUTE" })
+    assert (try realm.attributes.allocate(s, 1, 0, std.u32.MAX)) == .Err(realm.carry.Why { text: "INSUFFICIENT_ATTRIBUTE_POINTS" })
+    assert (try realm.attributes.allocate(s, 100, 5, 1)) == .Ok((realm.attributes.Stats { evasion: 1, ..s }, 99))
+    for balance in [101u32, std.u32.MAX] {
+        assert (try realm.attributes.allocate(s, balance, 5, 1)) == .Err(realm.carry.Why { text: "INVALID_STATE" })
+    }
+    for bad in [
+        realm.attributes.Stats { luck: 101, ..s },
+        realm.attributes.Stats { strength: std.u32.MAX, vitality: std.u32.MAX, ..s },
+    ] {
+        assert !realm.attributes.valid_build(bad)
+        assert (try realm.attributes.allocate(bad, 1, 2, 1)) == .Err(realm.carry.Why { text: "INVALID_STATE" })
+    }
+    assert (try realm.attributes.allocate(realm.attributes.starter(), 99, 2, 99)) == (try realm.attributes.grant(realm.attributes.starter(), 99, 2, 99))
+}
+
+test "one stat per debit" {
+    let s = realm.attributes.starter()
+    assert s == realm.attributes.Stats { vitality: 5, strength: 0, dexterity: 0, intelligence: 0, luck: 0, evasion: 0 }
+    assert (try realm.attributes.grant(s, 0, 0, 1)) == .Err(realm.carry.Why { text: "INSUFFICIENT_ATTRIBUTE_POINTS" })
+    let balance: u32 = 21
+    let expected: [u32; 6] = [5, 0, 0, 0, 0, 0]
+    for attr in 0u32..6 {
+        let quantity = attr + 1
+        let (next, left) = realm.carry.sure((try realm.attributes.grant(s, balance, attr, quantity)).ok())
+        expected[attr.to_u64()] += quantity
+        assert realm.carry.same([next.vitality, next.strength, next.dexterity, next.intelligence, next.luck, next.evasion], expected)
+        assert left + quantity == balance
+        assert realm.attributes.valid(next)
+        s = next
+        balance = left
+    }
+    assert balance == 0
+    assert (try realm.attributes.grant(s, balance, 5, 6)) == .Err(realm.carry.Why { text: "INSUFFICIENT_ATTRIBUTE_POINTS" })
+}
+
+test "confirmed credit limits each attribute and the unspent balance" {
+    let empty = realm.attributes.Stats { vitality: 0, ..realm.attributes.starter() }
+    for earned in [0u32, 1, 55, 56] {
+        let limit = 104 + earned
+        for attr in 0u32..6 {
+            let (full, left) = realm.carry.sure((try realm.attributes.rewarded(empty, limit, attr, limit, true, earned)).ok())
+            let expected: [u32; 6] = [0; 6]
+            expected[attr.to_u64()] = limit
+            assert realm.carry.same([full.vitality, full.strength, full.dexterity, full.intelligence, full.luck, full.evasion], expected)
+            assert left == 0
+            assert realm.attributes.extended(full, true, earned)
+            assert realm.attributes.extended(full, false, earned) == (attr == 0)
+            assert realm.attributes.valid_build(full) == (earned == 0)
+            assert (try realm.attributes.rewarded(full, 1, attr, 1, true, earned)) == .Err(realm.carry.Why { text: "INVALID_STATE" })
+            assert (try realm.attributes.rewarded(empty, limit + 1, attr, 1, true, earned)) == .Err(realm.carry.Why { text: "INVALID_STATE" })
+            if earned > 0 {
+                assert !realm.attributes.extended(full, true, earned - 1)
+                assert (try realm.attributes.allocate(empty, limit, attr, 1)) == .Err(realm.carry.Why { text: "INVALID_STATE" })
+            }
+        }
+    }
+}
+
+test "credit never creates balance or bypasses state checks" {
+    let s = realm.attributes.starter()
+    for earned in [57u32, std.u32.MAX] {
+        assert !realm.attributes.extended(s, true, earned)
+        assert (try realm.attributes.rewarded(s, 0, 6, 0, true, earned)) == .Err(realm.carry.Why { text: "INVALID_POINTS" })
+        assert (try realm.attributes.rewarded(s, 0, 6, 1, true, earned)) == .Err(realm.carry.Why { text: "INVALID_ATTRIBUTE" })
+        assert (try realm.attributes.rewarded(s, 0, 0, 1, true, earned)) == .Err(realm.carry.Why { text: "INVALID_STATE" })
+        assert (try realm.attributes.rewarded(s, 1, 0, 1, false, earned)) == .Err(realm.carry.Why { text: "INVALID_STATE" })
+    }
+    for named in [false, true] {
+        assert (try realm.attributes.rewarded(s, 0, 1, 1, named, 56)) == .Err(realm.carry.Why { text: "INSUFFICIENT_ATTRIBUTE_POINTS" })
+        assert (try realm.attributes.rewarded(s, 1, 1, std.u32.MAX, named, 56)) == .Err(realm.carry.Why { text: "INSUFFICIENT_ATTRIBUTE_POINTS" })
+        assert (try realm.attributes.rewarded(s, std.u32.MAX, 1, 1, named, 56)) == .Err(realm.carry.Why { text: "INVALID_STATE" })
+        let bad = realm.attributes.Stats { strength: std.u32.MAX, evasion: std.u32.MAX, ..s }
+        assert !realm.attributes.extended(bad, named, 56)
+        assert (try realm.attributes.rewarded(bad, 1, 1, 1, named, 56)) == .Err(realm.carry.Why { text: "INVALID_STATE" })
+    }
+    let low = realm.attributes.Stats { vitality: 4, ..s }
+    assert !realm.attributes.extended(low, false, 56)
+    assert (try realm.attributes.rewarded(low, 1, 0, 1, false, 56)) == .Err(realm.carry.Why { text: "INVALID_STATE" })
+    assert (try realm.attributes.rewarded(low, 1, 0, 1, true, 56)) == .Ok((s, 0))
+}

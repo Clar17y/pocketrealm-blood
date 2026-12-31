@@ -1,0 +1,179 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.common.write
+
+fn random() -> u64
+    needs { std.sys.Random } fails { realm.works.Fault } { realm.carry.from_le_bytes_u64(realm.crypto.array_8() ?? fail .BadRow) }
+
+fn bind(
+    mut args: Vec<Option<str>>, col: realm.rows.common.Column, move value: Option<str>,
+) -> str fails { realm.works.Fault } {
+    if value is .Some(s) {
+        match col.cast {
+            "ms" => if !realm.rows.common.pure.in_range((realm.carry.parse_i64(s) ?? fail .BadRow).unsigned_abs()) {
+                fail .BadRow
+            }
+            "numeric" => if !realm.rows.common.pure.valid_decimal(s) { fail .BadRow }
+            "double precision" => if !(realm.carry.parse_f64(s) ?? fail .BadRow).is_finite() { fail .BadRow }
+            _ => ()
+        }
+    }
+    args.push(move value)
+    let n = args.len()
+    if col.cast == "ms" {
+        "(timestamp 'epoch'+($$$n::bigint/86400000)*interval '1 day'+($$$n::bigint%86400000)*interval '1 ms')"
+    } else { "$$$n::${col.cast}" }
+}
+
+fn validate(
+    table: realm.rows.common.Table, values: [Option<str>], mask: [str], patch: bool,
+) fails { realm.works.Fault } {
+    if values.len() != table.columns.len() { fail .BadRow }
+    for name in mask {
+        if (!std.slice.any(table.columns, { c => c.name == name && (!patch || c.key == 0) })) {
+            fail .BadRow
+        }
+    }
+}
+
+fn insert(
+    mut t: realm.works.Tx, table: realm.rows.common.Table, move values: Vec<Option<str>>,
+    overrides: Option<Vec<str>>,
+) -> realm.sql.Rows
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    validate(table, values, overrides.clone() ?? [], false)?
+    for x in 0i32..4 {
+        let names: Vec<str> = []
+        let params: Vec<str> = []
+        let args: Vec<Option<str>> = []
+        let conflict: str = ""
+        for i in 0..std.num.min(table.columns.len(), values.len()) {
+            let col = table.columns[i]
+            let value = values[i]
+            let fill: realm.rows.common.Fill = if overrides is .Some(names) && !realm.carry.contains(names, col.name) {
+                col.fill
+            } else {
+                .Required
+            }
+            let arg: Option<str> = match fill {
+                .Database => continue
+                .Required => value.clone()
+                .Now | .Updated => .Some("${t.now}")
+                .Uuid | .Cuid => {
+                    conflict = " ON CONFLICT (${col.name}) DO NOTHING"
+                    .Some(if fill == .Uuid {
+                        realm.rows.common.pure.uuid(realm.crypto.array_16() ?? fail .BadRow)
+                    } else { cuid(t.now)? })
+                }
+            }
+            names.push(col.name.clone())
+            params.push(bind(mut args, col, move arg)?)
+        }
+        let part: str = std.text.join(names, ",")
+        let piece: str = std.text.join(params, ",")
+        let sql = "INSERT INTO public.${table.name} ($part) VALUES ($piece)$conflict RETURNING ${table.projection}"
+        let rows = ask(mut t, sql, args)?
+        if rows.len() == 1 { return rows }
+        if !rows.is_empty() || conflict.is_empty() { fail .BadRow }
+    }
+    fail .Replan
+}
+
+// Guard the key and all old values, including the sign of zero.
+fn guarded(
+    mut t: realm.works.Tx, table: realm.rows.common.Table, move sql: str, move old: Vec<Option<str>>,
+    move args: Vec<Option<str>>,
+) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let tests: Vec<str> = []
+    for i in 0..std.num.min(table.columns.len(), old.len()) {
+        let col = table.columns[i]
+        let value = old[i].clone()
+        let param = bind(mut args, col, move value)?
+        let name = col.name
+        tests.push(if col.cast == "double precision" {
+            "float8send($name) IS NOT DISTINCT FROM float8send($param)"
+        } else if col.cast == "jsonb" {
+            // JSONB equality ignores numeric scale, which is visible in the row text.
+            "$name::text IS NOT DISTINCT FROM ($param)::text"
+        } else if col.key != 0 { "$name=$param" } else { "$name IS NOT DISTINCT FROM $param" })
+    }
+    let part: str = std.text.join(tests, " AND ")
+    let rows = ask(mut t, "$sql WHERE $part", args)?
+    match rows.rows_affected() {
+        .Some(1) => ()
+        .Some(0) => fail .Replan
+        _ => fail .BadRow
+    }
+}
+
+fn delete(
+    mut t: realm.works.Tx, table: realm.rows.common.Table, move old: Vec<Option<str>>,
+) needs { realm.sql.Database } fails { realm.works.Fault } {
+    validate(table, old, [], false)?
+    guarded(mut t, table, "DELETE FROM public.${table.name}", move old, [])?
+}
+
+fn patch(
+    mut t: realm.works.Tx, table: realm.rows.common.Table, move old: Vec<Option<str>>,
+    move next: Vec<Option<str>>, mask: [str], force: bool,
+) needs { realm.sql.Database } fails { realm.works.Fault } {
+    validate(table, old, mask, true)?
+    if next.len() != old.len() { fail .BadRow }
+    let sets: Vec<str> = []
+    let args: Vec<Option<str>> = []
+    for i in 0..std.num.min(std.num.min(table.columns.len(), next.len()), old.len()) {
+        let col = table.columns[i]
+        let value = next[i].clone()
+        let before = old[i]
+        if col.key != 0 && value != before { fail .BadRow }
+        if realm.carry.contains(mask, col.name) && (force || value != before) {
+            sets.push("${col.name}=${bind(mut args, col, move value)?}")
+        }
+    }
+    if sets.is_empty() { return }
+    for col in table.columns {
+        if col.fill == .Updated && !realm.carry.contains(mask, col.name) {
+            let param = bind(mut args, col, .Some("${t.now}"))?
+            sets.push("${col.name}=$param")
+        }
+    }
+    let part: str = std.text.join(sets, ",")
+    guarded(mut t, table, "UPDATE public.${table.name} SET $part", move old, move args)?
+}
+
+// By hand, from tools/carry/by_hand.
+
+// In place of Rattle's COUNT, PROCESS.
+
+/// What makes the short IDs of one process different from each other and from those of other processes.
+shareable service Ids {
+    /// A new number each time.
+    fn count() -> u64;
+    /// The number of this process: the first one that somebody offers, unless it is 0.
+    fn process(offer: u64) -> u64;
+}
+
+layer Ids.Live: Ids {
+    let counted: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let mine: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn count() -> u64 { counted.fetch_add(1, .Relaxed) }
+    fn process(offer: u64) -> u64 {
+        let (old, changed) = mine.compare_exchange(0, offer, .Relaxed, .Relaxed)
+        if changed { offer } else { old }
+    }
+}
+
+fn cuid(now: u64) -> str needs { Ids, std.sys.Random } fails { realm.works.Fault } {
+    let known = Ids.process(0)
+    let process = if known == 0 { Ids.process(std.num.max(random()?, 1)) } else { known }
+    let time = realm.rows.common.pure.digits(now, 8)
+    let count = realm.rows.common.pure.digits(Ids.count(), 4)
+    let place = realm.rows.common.pure.digits(process, 4)
+    let rest = realm.rows.common.pure.digits(random()?, 8)
+    "c$time$count$place$rest"
+}
+
+fn ask(mut t: realm.works.Tx, sql: str, args: [Option<str>]) -> realm.sql.Rows
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    t.ask(sql, args)?
+}

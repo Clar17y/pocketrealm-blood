@@ -1,0 +1,27 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.worldevents.tests
+
+test "a page names only what concerns it" {
+    // Everything here, wolves and maples.
+    for (m, enemy, resource) in [
+        ((6u32, 0u32), true, false), ((0, 0), false, true), ((2, 0), false, true), ((58, 3), true, false),
+        ((34, 3), false, true),
+    ] {
+        assert realm.worldevents.shown(m, realm.worldevents.ENEMY, 3) == enemy
+        assert realm.worldevents.shown(m, realm.worldevents.RESOURCE, 3) == resource
+        assert realm.worldevents.shown(m, realm.worldevents.ENEMY, 4) == (enemy && m.1 == 0)
+        assert realm.worldevents.shown(m, realm.worldevents.RESOURCE, 4) == (resource && m.1 == 0)
+        assert !realm.worldevents.shown(m, 0, 0)
+    }
+}
+
+// 8 raises health by 30 percent, 13 the number of one family by 75, 12 the
+// damage of one family by 40.
+test "a changed enemy keeps its other numbers" {
+    let m = realm.carry.sure(realm.roster.data.mob(11))
+    let e = realm.worldevents.changed(m, [(12, m.family), (8, 0), (13, m.family)])
+    assert (e.hp, e.low, e.high) == ((m.hp * 13 + 5) / 10, (m.low * 14 + 5) / 10, (m.high * 14 + 5) / 10)
+    assert e.id == m.id && e.accuracy == m.accuracy && e.defence == m.defence && e.evasion == m.evasion && e.xp == m.xp
+    let e = realm.worldevents.changed(m, [(12, m.family + 1), (0, 0)])
+    assert (e.hp, e.low, e.high) == (m.hp, m.low, m.high)
+}

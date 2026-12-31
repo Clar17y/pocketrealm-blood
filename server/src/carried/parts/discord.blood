@@ -1,0 +1,18 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.discord
+
+fn handles(route: realm.api.routes.Route) -> bool { route.path.starts_with("/api/v1/discord/") }
+
+fn route(
+    route: realm.api.routes.Route, input: realm.api.input.Input, claims: Option<realm.jwt.Claims>, id: str,
+    seed: u32,
+) -> Option<realm.acts.Act> fails { realm.api.Refusal } {
+    if (match (match realm.parts.discord.xp.route(input, id, seed) {
+        .Some(x) => Option<realm.acts.Act>.Some(move x)
+        .None => realm.parts.discord.tickets.route(route, input, id, seed)
+    }) {
+        .Some(it) => Option<realm.acts.Act>.Some(move it)
+        .None => realm.parts.discord.notes.route(route, input, id, seed)
+    }) is .Some(job) { return .Some(job.clone()) }
+    realm.parts.discord.links.route(route, input, claims, id, seed)?
+}

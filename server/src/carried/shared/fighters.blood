@@ -1,0 +1,391 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.fighters
+
+@derive(Copy)
+struct BySkill { melee: f64, ranged: f64, magic: f64 }
+
+struct Scaling {
+    levels: BySkill,
+    attributes: realm.attributes.Stats,
+    weapon_power: BySkill,
+    accuracy: f64,
+    required_skill: Option<str>,
+    guild_damage: Option<f64>,
+}
+
+struct Prepared {
+    attack_skill: str,
+    attack_level: i32,
+    progression: realm.shared.growth.Progression,
+    equipment: realm.shared.gear.Stats,
+    guild: realm.shared.tax.Modifiers,
+    scaling: Scaling,
+    template: Vec<realm.rows.quests.combat_template_slots.CombatTemplateSlot>,
+    potions: Vec<realm.json.Json>,
+    resources: realm.shared.pools.Resources,
+    unlocked_actions: Vec<str>,
+}
+
+struct Victory {
+    mob_id: str,
+    level: i32,
+    drop_multiplier: f64,
+    xp_reward: i32,
+    prefix: Option<str>,
+    attack_skill: str,
+    damage: Option<BySkill>,
+    cost: Option<BySkill>,
+    guild_xp_boost: Option<f64>,
+    include_bestiary: bool,
+}
+
+struct Rewards {
+    loot: Vec<realm.json.Json>,
+    overflow: Vec<realm.shared.bag.Pending>,
+    pending_session: Option<str>,
+    granted: realm.shared.bag.Granted,
+    xp: Vec<realm.shared.growth.Grant>,
+    quest_progress: Vec<realm.json.Json>,
+    /// What the kill owes to the guild. The action settles it at its very end.
+    dues: realm.shared.settle.Dues,
+}
+
+/// What a fighter may use in the next round.
+struct Fresh {
+    template: Vec<realm.rows.quests.combat_template_slots.CombatTemplateSlot>,
+    actions: realm.json.Json,
+    potions: Vec<realm.json.Json>,
+}
+
+/// How a lost fight ended.
+struct Defeat {
+    outcome: str,
+    hp: u32,
+    gold_lost: u32,
+    /// The turns until the player is well again. Only a knockout has them.
+    recovery_cost: Option<u32>,
+    /// ID and name of the town where a knocked out player wakes up.
+    town: Option<(str, str)>,
+}
+
+/// combatTemplateService.ts:102. An active empty template is still a template.
+fn active_template(
+    mut tx: realm.works.Tx, player: str,
+) -> Vec<realm.rows.quests.combat_template_slots.CombatTemplateSlot>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let sql = "WITH active AS (SELECT id AS plan FROM combat_templates WHERE player_id=$1::text AND is_active LIMIT 1)\n        SELECT ${realm.rows.quests.combat_template_slots.TABLE.projection} FROM active LEFT JOIN combat_template_slots ON template_id=plan ORDER BY sort_order"
+    let found = tx.ask(sql, [.Some(player.clone())])?
+    if found.is_empty() {
+        return [realm.rows.quests.combat_template_slots.CombatTemplateSlot {
+            id: "default", action_id: "light_attack",
+            ..realm.rows.quests.combat_template_slots.CombatTemplateSlot.default(),
+        }]
+    }
+    let slots: Vec<realm.rows.quests.combat_template_slots.CombatTemplateSlot> = []
+    for row in found.list {
+        if (realm.rows.common.text(row, 0)?).is_some() {
+            slots.push(realm.rows.quests.combat_template_slots.CombatTemplateSlot.read(row)?)
+        }
+    }
+    slots
+}
+
+fn slots(
+    mut tx: realm.works.Tx, template: str,
+) -> Vec<realm.rows.quests.combat_template_slots.CombatTemplateSlot>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let sql = "${realm.rows.quests.combat_template_slots.TABLE.select()} WHERE template_id=$1::text ORDER BY sort_order"
+    let slots: Vec<realm.rows.quests.combat_template_slots.CombatTemplateSlot> = []
+    for row in (tx.ask(sql, [.Some(template.clone())])?).list {
+        slots.push(realm.rows.quests.combat_template_slots.CombatTemplateSlot.read(row)?)
+    }
+    slots
+}
+
+/// combatStatsService.ts:12. A broken weapon still selects the attack skill.
+fn main_hand(mut tx: realm.works.Tx, player: str) -> Option<str>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let found = tx.ask(
+        "SELECT t.required_skill FROM player_equipment e JOIN items i ON e.item_id=i.id\n        JOIN item_templates t ON i.template_id=t.id WHERE e.player_id=$1::text AND e.slot='main_hand'\n        AND t.required_skill IN ('melee','ranged','magic')",
+        [.Some(player.clone())],
+    )?
+    match found.get(0) {
+        .None => .None
+        .Some(row) => realm.rows.common.text(row, 0)?
+    }
+}
+
+/// combatStatsService.ts:43
+fn scaling(
+    mut tx: realm.works.Tx, player: str, guild_damage: Option<f64>,
+) -> Scaling needs { realm.sql.Database } fails { realm.works.Fault } {
+    let equipment = realm.shared.gear.stats(mut tx, player)?
+    let attributes = (realm.shared.growth.progression(mut tx, player)? ?? fail .BadRow).attributes
+    let hand = main_hand(mut tx, player)?
+    let levels = BySkill { melee: 1.0, ranged: 1.0, magic: 1.0 }
+    for row in (tx.ask(
+        "SELECT skill_type,level FROM player_skills WHERE player_id=$1::text\n        AND skill_type IN ('melee','ranged','magic')",
+        [.Some(player.clone())],
+    )?).list {
+        let value = (realm.rows.common.int(row, 1)? ?? fail .BadRow).to_f64()
+        match realm.rows.common.text(row, 0)? {
+            .Some("melee") => { levels.melee = value }
+            .Some("ranged") => { levels.ranged = value }
+            .Some("magic") => { levels.magic = value }
+            _ => fail .BadRow
+        }
+    }
+    build(levels, equipment, attributes, move hand, guild_damage)
+}
+
+fn build(
+    levels: BySkill, gear: realm.shared.gear.Stats, attributes: realm.attributes.Stats,
+    move required_skill: Option<str>, guild_damage: Option<f64>,
+) -> Scaling {
+    let weapon_power = BySkill { melee: gear.attack, ranged: gear.ranged_power, magic: gear.magic_power }
+    Scaling {
+        levels, attributes, weapon_power, accuracy: gear.accuracy, required_skill: move required_skill,
+        guild_damage,
+    }
+}
+
+/// combatOrchestrationService.ts:57. A missing allocation is created in this transaction.
+/// The gear comes from the health's reading. A second one could find other values, because a worn item can change at any time.
+fn prepare(
+    mut tx: realm.works.Tx, player: str, requested_skill: Option<str>, hp: realm.shared.pools.Hp,
+) -> Prepared
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } { load(mut tx, player, requested_skill, hp.gear, .Some(hp.max))? }
+
+/// trainingService.ts. Town practice excludes potions and guild bonuses.
+fn practice(
+    mut tx: realm.works.Tx, player: str, gear: realm.shared.gear.Stats,
+) -> Prepared
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } { load(mut tx, player, .None, gear, .None)? }
+
+fn load(
+    mut tx: realm.works.Tx, player: str, requested_skill: Option<str>, equipment: realm.shared.gear.Stats,
+    field_hp: Option<u32>,
+) -> Prepared
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let hand = main_hand(mut tx, player)?
+    let attack_skill = (match hand {
+        .Some(x) => Option<str>.Some(x.clone())
+        .None => requested_skill.clone()
+    }) ?? "melee"
+    let progression = realm.shared.growth.progression(mut tx, player)? ?? fail .BadRow
+    let guild: realm.shared.tax.Modifiers = if field_hp.is_some() {
+        realm.shared.tax.modifiers(mut tx, player)?
+    } else { realm.shared.tax.Modifiers.default() }
+    let template = active_template(mut tx, player)?
+    let points = realm.shared.growth.skill_points(mut tx, player)?
+    // The first three progression skills are combat skills. Evasion has no progression row.
+    let melee = points.levels[0]
+    let ranged = points.levels[1]
+    let magic = points.levels[2]
+    let pools = realm.shared.pools.Levels { melee: melee.to_i32(), ranged: ranged.to_i32(), magic: magic.to_i32(), evasion: 1 }
+    let resources = realm.shared.pools.resources(mut tx, player, .Some(pools))? ?? fail .BadRow
+    let levels = BySkill { melee: melee.to_f64(), ranged: ranged.to_f64(), magic: magic.to_f64() }
+    let scaling = build(
+        levels, equipment, progression.attributes, move hand,
+        match field_hp {
+            .Some(it) => .Some(guild.combat_damage)
+            .None => .None
+        },
+    )
+    let attack_level = realm.carry.f64(match attack_skill {
+        "melee" => scaling.levels.melee
+        "ranged" => scaling.levels.ranged
+        "magic" => scaling.levels.magic
+        _ => fail .BadRow
+    }).to_i32()
+    let potions: Vec<realm.json.Json> = match field_hp {
+        .Some(hp) => realm.shared.fighters.potions(mut tx, player, hp, template)?
+        .None => []
+    }
+    Prepared {
+        attack_skill: move attack_skill, attack_level, progression: move progression, equipment, guild,
+        scaling: move scaling, template: move template, potions: move potions, resources,
+        unlocked_actions: move points.unlocked_actions,
+    }
+}
+
+/// combatOrchestrationService.ts:124. A plan that changes between two rounds counts at once.
+fn fresh(mut tx: realm.works.Tx, player: str, max_hp: u32) -> Fresh
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let template = active_template(mut tx, player)?
+    let actions = realm.shared.fighters.wire.usable(
+        (realm.shared.growth.skill_points(mut tx, player)?).unlocked_actions, template,
+    )?
+    let potions = realm.shared.fighters.potions(mut tx, player, max_hp, template)?
+    Fresh { template: move template, actions: move actions, potions: move potions }
+}
+
+fn potion_action(id: str) -> bool {
+    id is "use_hp_potion" | "use_stamina_potion" | "use_mana_potion" | "use_cleanse_potion" | "use_resist_potion" | "use_elixir_of_power"
+}
+
+/// potionService.ts. Preserve stack order, including equal potions in distinct stacks.
+fn potions(
+    mut tx: realm.works.Tx, player: str, max_hp: u32,
+    template: [realm.rows.quests.combat_template_slots.CombatTemplateSlot],
+) -> Vec<realm.json.Json> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let result: Vec<realm.json.Json> = []
+    let found: bool = for s in template {
+        if potion_action(s.action_id) || s.condition_type.is_some() && (s.then_action_id is .Some(x) && potion_action(x)) { break true }
+    } else { false }
+    if !found { return result }
+    for row in (tx.ask(
+        "SELECT t.id,t.name,t.consumable_effect::text,i.quantity FROM items i\n        JOIN item_templates t ON t.id=i.template_id WHERE i.owner_id=$1::text AND NOT i.in_stash\n        AND t.item_type='consumable'",
+        [.Some(player.clone())],
+    )?).list {
+        let .Some(raw) = realm.rows.common.text(row, 2)? else { continue }
+        let effect = realm.json.read(realm.carry.bytes(raw)) ?? fail .BadRow
+        let .Some(potion) = realm.shared.fighters.wire.potion(
+            realm.rows.common.text(row, 0)? ?? fail .BadRow, realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            effect, max_hp,
+        ) else { continue }
+        let count = std.num.max(realm.rows.common.int(row, 3)? ?? fail .BadRow, 0).to_u64()
+        let end = result.len().checked_add(count) ?? fail .BadRow
+        if end > 100_000 { fail .BadRow }
+        realm.carry.resize(mut result, end, move potion)
+    }
+    result
+}
+
+fn weights(input: Option<BySkill>) -> [u32; 3] fails { realm.works.Fault } {
+    let .Some(s) = input else { return [0; 3] }
+    [
+        {
+            let n = s.melee
+            if n == n.to_u32().to_f64() { n.to_u32() } else { fail .BadRow }
+        },
+        {
+            let n = s.ranged
+            if n == n.to_u32().to_f64() { n.to_u32() } else { fail .BadRow }
+        },
+        {
+            let n = s.magic
+            if n == n.to_u32().to_f64() { n.to_u32() } else { fail .BadRow }
+        },
+    ]
+}
+
+fn grants(v: Victory) -> Vec<(str, u32)> fails { realm.works.Fault } {
+    split(std.num.max(v.xp_reward, 0).to_u32(), v.attack_skill, weights(v.damage)?, weights(v.cost)?)?
+}
+
+fn split(
+    xp: u32, attack: str, damage: [u32; 3], cost: [u32; 3],
+) -> Vec<(str, u32)> fails { realm.works.Fault } {
+    let fallback: u32 = match attack {
+        "melee" => 0
+        "ranged" => 1
+        "magic" => 2
+        _ => fail .BadRow
+    }
+    let shares = realm.shares.split(xp, fallback, damage, cost) ?? fail .BadRow
+    let grants: Vec<(str, u32)> = []
+    let zero = realm.shared.fighters.rules.zero_grant(damage, cost, fallback)
+    let items: [str; 3] = ["melee", "ranged", "magic"]
+    for i in 0..std.num.min(items.len(), shares.len()) {
+        let skill = items[i]
+        let amount = shares[i]
+        if amount > 0 || xp == 0 && zero == .Some(i.to_u32()) { grants.push((skill.clone(), amount)) }
+    }
+    grants
+}
+
+fn bestiary(
+    mut tx: realm.works.Tx, player: str, mob: str, prefix: Option<str>,
+) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let now = tx.now
+    let _ = tx.ask(
+        "INSERT INTO player_bestiary(player_id,mob_template_id,kills,first_encountered_at)\n        VALUES($1::text,$2::text,1,timestamp 'epoch'+$3::bigint*interval '1 ms')\n        ON CONFLICT(player_id,mob_template_id) DO UPDATE SET kills=player_bestiary.kills+1",
+        [.Some(player.clone()), .Some(mob.clone()), .Some("$now")],
+    )?
+    if (match prefix {
+        .Some(s) => if !s.is_empty() { Option<str>.Some(s.clone()) } else { Option<str>.None }
+        .None => Option<str>.None
+    }) is .Some(name) {
+        let _ = tx.ask(
+            "INSERT INTO player_bestiary_prefixes(player_id,mob_template_id,prefix,kills,first_seen_at)\n            VALUES($1::text,$2::text,$3::text,1,timestamp 'epoch'+$4::bigint*interval '1 ms')\n            ON CONFLICT(player_id,mob_template_id,prefix) DO UPDATE SET kills=player_bestiary_prefixes.kills+1",
+            [.Some(player.clone()), .Some(mob.clone()), .Some(name.clone()), .Some("$now")],
+        )?
+    }
+}
+
+/// combatOrchestrationService.ts:238. A failed write aborts the entire settlement.
+/// Nothing is announced here since the guild is settled at the end. `_live` stays until no caller passes it any more.
+fn victory(
+    mut tx: realm.works.Tx, player: str, v: Victory, mut _live: Vec<realm.works.Live>,
+) -> Rewards
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let whole = realm.shared.fighters.loot.loot(mut tx, player, v.mob_id, v.level, v.drop_multiplier, true)?
+    let rewards = Rewards {
+        loot: move whole.drops, overflow: move whole.overflow, pending_session: move whole.pending_session,
+        granted: move whole.granted, xp: [], quest_progress: [], dues: realm.shared.settle.Dues.default(),
+    }
+    for (skill, amount) in grants(v)? {
+        rewards.xp.push(realm.shared.growth.grant_skill_xp(mut tx, player, skill, amount, v.guild_xp_boost)?)
+    }
+    if v.include_bestiary { bestiary(mut tx, player, v.mob_id, v.prefix)? }
+    rewards.dues.kill()
+    let meta: realm.shared.progress.Metadata = realm.shared.progress.Metadata.default()
+    rewards.quest_progress = realm.shared.progress.track(mut tx, player, "kill_count", 1, meta)?
+    if (match v.prefix {
+        .Some(s) => if !s.is_empty() { Option<str>.Some(s.clone()) } else { Option<str>.None }
+        .None => Option<str>.None
+    }) is .Some(prefix) {
+        meta.prefix = .Some(prefix.clone())
+        rewards.quest_progress.append_move(realm.shared.progress.track(mut tx, player, "kill_prefix", 1, meta)?)
+    }
+    rewards
+}
+
+/// ../utils/routeHelpers.ts:213,243. Only with `home` does a knocked out player wake up in the home town.
+/// The caller counts the death, because a trip counts it together with its turns.
+fn defeat(
+    mut tx: realm.works.Tx, player: str, evasion: u32, mob_level: u32, max_hp: u32, home: bool,
+) -> Defeat needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask("SELECT gold FROM players WHERE id=$1::text", [.Some(player.clone())])?
+    let gold = std.num.max(realm.rows.common.int(rows.get(0) ?? fail .BadRow, 0)? ?? fail .BadRow, 0).to_u32()
+    let end = realm.escape.defeat(evasion, mob_level, max_hp, gold, tx.rng.unit())
+    if end.lost > 0 {
+        let _ = tx.ask(
+            "UPDATE players SET gold=gold-$2::integer WHERE id=$1::text",
+            [.Some(player.clone()), .Some("${end.lost}")],
+        )?
+    }
+    let fallen = end.outcome == 0
+    if fallen {
+        realm.shared.pools.enter_recovering(mut tx, player, max_hp)?
+    } else {
+        realm.shared.pools.set_hp(mut tx, player, end.hp.to_f64())?
+    }
+    let town: Option<(str, str)> = if fallen && home { .Some(respawn(mut tx, player)?) } else { .None }
+    let outcome: str = match end.outcome {
+        0 => "knockout"
+        1 => "wounded_escape"
+        _ => "clean_escape"
+    }
+    Defeat {
+        outcome: outcome.clone(), hp: end.hp, gold_lost: end.lost,
+        recovery_cost: if fallen { .Some(end.cost) } else { .None }, town: move town,
+    }
+}
+
+/// zoneDiscoveryService.ts:230
+fn respawn(mut tx: realm.works.Tx, player: str) -> (str, str)
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let zones = tx.ask(
+        "SELECT z.id,z.name FROM players p JOIN zones z ON z.id=p.home_town_id\n        OR (p.home_town_id IS NULL AND z.is_starter) WHERE p.id=$1::text LIMIT 1",
+        [.Some(player.clone())],
+    )?
+    let town = zones.get(0) ?? fail .BadRow
+    let id = realm.rows.common.text(town, 0)? ?? fail .BadRow
+    let _ = tx.ask(
+        "UPDATE players SET current_zone_id=$2::text,last_travelled_from_zone_id=NULL WHERE id=$1::text",
+        [.Some(player.clone()), .Some(id.clone())],
+    )?
+    (move id, realm.rows.common.text(town, 1)? ?? fail .BadRow)
+}

@@ -1,0 +1,238 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.people
+
+enum PeopleAction {
+    // Friends & blocks
+    SendRequest { target_id: str },
+    SearchPlayer { username: str },
+    IncomingRequests,
+    OutgoingRequests,
+    AcceptRequest { friendship_id: str },
+    DeclineRequest { friendship_id: str },
+    ListFriends,
+    Unfriend { friendship_id: str },
+    FriendProfile { friendship_id: str },
+    BlockPlayer { target_id: str },
+    UnblockPlayer { block_id: str },
+    ListBlocks,
+    // Mail
+    SendMail { recipient_id: str, subject: str, body: str },
+    Inbox { page: f64 },
+    Sent { page: f64 },
+    UnreadCount,
+    ReadMail { mail_id: str },
+    DeleteMail { mail_id: str },
+    Spar(str),
+    Contest { scout: bool, target: Result<str, realm.api.Refusal> },
+    Standings { ladder: bool },
+    History { page: f64, size: f64 },
+    Detail(str),
+    Unread { scouts: bool, count: bool },
+    Acknowledge { scouts: bool, ids: Option<Vec<str>> },
+    // Chat HTTP
+    ChatHistory { channel_type: str, channel_id: str, message_type: Option<str> },
+    NpcReaction { npc_key: str },
+}
+
+struct PeopleAct {
+    players: Vec<str>,
+    actor_id: str,
+    username: str,
+    was_close: bool,
+    request: str,
+    seed: u32,
+    action: PeopleAction,
+}
+
+fn err_done(request: str, status: u16, code: str, message: str) -> realm.works.Done { realm.parts.refused(realm.api.refusal(status, code, message), request) }
+
+fn missing_player(request: str) -> realm.works.Done { err_done(request, 404, "NOT_FOUND", "Player not found") }
+
+const EXPAND_ACCOUNT_PLAYERS: str = "SELECT id FROM players WHERE account_id IN (SELECT account_id FROM players WHERE id = ANY($1::text[]))"
+const FRIENDSHIP_PLAYERS: str = "SELECT p.id FROM friendships f JOIN players p ON p.account_id = f.sender_id OR p.account_id = f.receiver_id WHERE f.id = $1::text"
+
+// A spar takes the two accounts of a friendship for players, as the original does.
+const SPAR_PLAYERS: str = "SELECT p.id FROM friendships f JOIN players p ON p.id = f.sender_id OR p.id = f.receiver_id WHERE f.id = $1::text"
+
+const BLOCK_PLAYERS: str = "SELECT p.id FROM player_blocks b JOIN players p ON p.account_id = b.blocker_id OR p.account_id = b.blocked_id WHERE b.id = $1::text"
+const MAIL_PLAYERS: str = "SELECT p.id FROM friend_mails m JOIN players p ON p.account_id = m.sender_id OR p.account_id = m.recipient_id WHERE m.id = $1::text"
+
+fn collect_ids(
+    mut base: realm.works.Tx, sql: str, id: str, mut extra: Vec<str>,
+) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = base.ask(sql, [.Some(id.clone())])?
+    for i in 0..rows.len() {
+        let row = rows.get(i) ?? fail .BadRow
+        if (row.get_text(0) ?? fail .BadRow) is .Some(pid) { extra.push(pid.to_owned()) }
+    }
+}
+
+fn expand_accounts(
+    mut base: realm.works.Tx, move seed_ids: Vec<str>,
+) -> Vec<str> needs { realm.sql.Database } fails { realm.works.Fault } {
+    if seed_ids.is_empty() { return seed_ids }
+    let rows = base.ask(EXPAND_ACCOUNT_PLAYERS, [.Some(realm.sql.array_of_text(seed_ids))])?
+    let out = move seed_ids
+    for i in 0..rows.len() {
+        let row = rows.get(i) ?? fail .BadRow
+        if (row.get_text(0) ?? fail .BadRow) is .Some(pid) { out.push(pid.to_owned()) }
+    }
+    out
+}
+
+fn PeopleAct.players(me: PeopleAct) -> Vec<str> { me.players.clone() }
+
+fn PeopleAct.mode(me: PeopleAct) -> realm.works.Mode {
+    match me.action {
+        .Standings { .. } => .View
+        .History { .. } => .Snapshot
+        .Detail(_) | .Unread { .. } => .One
+        .SearchPlayer { .. } | .IncomingRequests | .OutgoingRequests | .ListFriends | .FriendProfile { .. } | .ListBlocks | .Inbox { .. } | .Sent { .. } | .UnreadCount | .ChatHistory { .. } => { .Snapshot }
+        _ => .Write
+    }
+}
+
+fn PeopleAct.seed(me: PeopleAct) -> u32 { me.seed }
+
+fn PeopleAct.roster(
+    mut me: PeopleAct, mut db: realm.works.Tx, _roots: [realm.works.Root],
+) -> Vec<str> needs { realm.sql.Database } fails { realm.works.Fault } {
+    if me.action is .Contest { scout: false, target: .Ok(target) } {
+        me.was_close = realm.parts.people.duel.eligible(mut db, me.actor_id, target)?
+    }
+    let ids = me.players.clone()
+    match me.action {
+        .SendRequest { .. } | .BlockPlayer { .. } | .SendMail { .. } => return expand_accounts(mut db, move ids)?
+        .Spar(friendship_id) => collect_ids(mut db, SPAR_PLAYERS, friendship_id, mut ids)?
+        .AcceptRequest { friendship_id } | .DeclineRequest { friendship_id } | .Unfriend { friendship_id } => { collect_ids(mut db, FRIENDSHIP_PLAYERS, friendship_id, mut ids)? }
+        .UnblockPlayer { block_id } => collect_ids(mut db, BLOCK_PLAYERS, block_id, mut ids)?
+        .ReadMail { mail_id } | .DeleteMail { mail_id } => collect_ids(mut db, MAIL_PLAYERS, mail_id, mut ids)?
+        _ => ()
+    }
+    ids
+}
+
+fn PeopleAct.run(me: PeopleAct, mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let actor = me.actor_id
+    let req = me.request
+    match me.action {
+        .SendRequest { target_id } => realm.parts.people.friends.send_request(mut tx, actor, target_id, req)?
+        .SearchPlayer { username } => realm.parts.people.friends.search_player(mut tx, actor, username, req)?
+        .IncomingRequests => realm.parts.people.friends.incoming_requests(mut tx, actor, req)?
+        .OutgoingRequests => realm.parts.people.friends.outgoing_requests(mut tx, actor, req)?
+        .AcceptRequest { friendship_id } => {
+            realm.parts.people.friends.change_friendship(mut tx, actor, friendship_id, realm.friends.ACCEPT, req)?
+        }
+        .DeclineRequest { friendship_id } => {
+            realm.parts.people.friends.change_friendship(mut tx, actor, friendship_id, realm.friends.DECLINE, req)?
+        }
+        .ListFriends => realm.parts.people.friends.list_friends(mut tx, actor, req)?
+        .Unfriend { friendship_id } => {
+            realm.parts.people.friends.change_friendship(mut tx, actor, friendship_id, realm.friends.REMOVE, req)?
+        }
+        .FriendProfile { friendship_id } => { realm.parts.people.friends.friend_profile(mut tx, actor, friendship_id, req)? }
+        .BlockPlayer { target_id } => realm.parts.people.friends.block_player(mut tx, actor, target_id, req)?
+        .UnblockPlayer { block_id } => realm.parts.people.friends.unblock_player(mut tx, actor, block_id, req)?
+        .ListBlocks => realm.parts.people.friends.list_blocks(mut tx, actor, req)?
+        .SendMail { recipient_id, subject, body } => { realm.parts.people.mail.send_mail(mut tx, actor, recipient_id, subject, body, req)? }
+        .Inbox { page } => realm.parts.people.mail.inbox(mut tx, actor, page, req)?
+        .Sent { page } => realm.parts.people.mail.sent(mut tx, actor, page, req)?
+        .UnreadCount => realm.parts.people.mail.unread_count(mut tx, actor, req)?
+        .ReadMail { mail_id } => realm.parts.people.mail.read_mail(mut tx, actor, mail_id, req)?
+        .DeleteMail { mail_id } => realm.parts.people.mail.delete_mail(mut tx, actor, mail_id, req)?
+        .ChatHistory { channel_type, channel_id, message_type } => {
+            realm.parts.people.chat.history(mut tx, actor, channel_type, channel_id, message_type, req)?
+        }
+        .Spar(id) => realm.parts.people.duel.spar(mut tx, actor, me.username, id, req)?
+        .Contest { scout, target } => {
+            realm.parts.people.duel.contest(mut tx, actor, me.username, scout, target, me.was_close, req)?
+        }
+        .Standings { ladder } => realm.parts.people.arena.standings(mut tx, actor, ladder)?
+        .History { page, size } => realm.parts.people.arena.history(mut tx, actor, page, size)?
+        .Detail(id) => realm.parts.people.arena.detail(mut tx, actor, id, req)?
+        .Unread { scouts, count } => realm.parts.people.arena.unread(mut tx, actor, scouts, count)?
+        .Acknowledge { scouts, ids } => realm.parts.people.arena.acknowledge(mut tx, actor, scouts, ids)?
+        .NpcReaction { npc_key } => realm.parts.people.chat.npc_reaction(mut tx, actor, npc_key)?
+    }
+}
+
+fn handles(route: realm.api.routes.Route) -> bool {
+    route.path == "/api/v1/friends" || route.path.starts_with("/api/v1/friends/") || route.path.starts_with("/api/v1/chat/") || route.path.starts_with("/api/v1/pvp/")
+}
+
+/// The action behind a checked HTTP request, or `None` if the route belongs to another part.
+fn route(
+    route: realm.api.routes.Route, input: realm.api.input.Input, claims: Option<realm.jwt.Claims>, id: str,
+    seed: u32,
+) -> Option<realm.acts.Act> fails { realm.api.Refusal } {
+    let .Some(sender) = claims else { return .None }
+    let players: Vec<str> = [sender.player.clone()]
+    let action: PeopleAction = match (route.method, route.path.clone(), input.clone()) {
+        (.Post, "/api/v1/friends/request", .Target { target_id }) => {
+            if target_id != sender.player { players.push(target_id.clone()) }
+            .SendRequest { target_id: target_id.clone() }
+        }
+        (.Post, "/api/v1/friends/request/search", .Username { username }) => { .SearchPlayer { username: username.clone() } }
+        (.Get, "/api/v1/friends/requests/incoming", .Empty) => .IncomingRequests
+        (.Get, "/api/v1/friends/requests/outgoing", .Empty) => .OutgoingRequests
+        (.Post, "/api/v1/friends/requests/:id/accept", .Id { id: fid }) => { .AcceptRequest { friendship_id: fid.clone() } }
+        (.Post, "/api/v1/friends/requests/:id/decline", .Id { id: fid }) => { .DeclineRequest { friendship_id: fid.clone() } }
+        (.Get, "/api/v1/friends", .Empty) => .ListFriends
+        (.Delete, "/api/v1/friends/:id", .Id { id: fid }) => .Unfriend { friendship_id: fid.clone() }
+        (.Get, "/api/v1/friends/:id/profile", .Id { id: fid }) => .FriendProfile { friendship_id: fid.clone() }
+        (.Post, "/api/v1/friends/block", .Target { target_id }) => {
+            if target_id != sender.player { players.push(target_id.clone()) }
+            .BlockPlayer { target_id: target_id.clone() }
+        }
+        (.Delete, "/api/v1/friends/block/:id", .Id { id: bid }) => .UnblockPlayer { block_id: bid.clone() }
+        (.Get, "/api/v1/friends/block", .Empty) => .ListBlocks
+        (.Post, "/api/v1/friends/mail", .Mail { recipient_id, subject, message }) => {
+            if recipient_id != sender.player { players.push(recipient_id.clone()) }
+            .SendMail { recipient_id: recipient_id.clone(), subject: subject.clone(), body: message.clone() }
+        }
+        (.Get, "/api/v1/friends/mail/inbox", .Page { page }) => .Inbox { page }
+        (.Get, "/api/v1/friends/mail/sent", .Page { page }) => .Sent { page }
+        (.Get, "/api/v1/friends/mail/unread-count", .Empty) => .UnreadCount
+        (.Get, "/api/v1/friends/mail/:id", .Id { id: mid }) => .ReadMail { mail_id: mid.clone() }
+        (.Delete, "/api/v1/friends/mail/:id", .Id { id: mid }) => .DeleteMail { mail_id: mid.clone() }
+        (.Get, "/api/v1/chat/history", .Chat { channel_type, channel_id, message_type }) => .ChatHistory {
+            channel_type: channel_type.clone(), channel_id: channel_id.clone(), message_type: message_type.clone(),
+        }
+        (.Get, "/api/v1/chat/activity/npc-reaction", .Npc { npc_key }) => .NpcReaction { npc_key: npc_key.clone() }
+        (.Post, "/api/v1/friends/:id/spar", .Id { id }) => .Spar(id.clone())
+        (.Post, "/api/v1/pvp/challenge" | "/api/v1/pvp/scout", checked) => {
+            let target: Result<str, realm.api.Refusal> = match checked {
+                .Refused(error) => .Err(error.clone())
+                .Target { target_id } => {
+                    if target_id != sender.player { players.push(target_id.clone()) }
+                    .Ok(target_id.clone())
+                }
+                _ => return .None
+            }
+            .Contest { scout: route.path == "/api/v1/pvp/scout", target: move target }
+        }
+        (.Get, "/api/v1/pvp/rating", .Empty) => .Standings { ladder: false }
+        (.Get, "/api/v1/pvp/ladder", .Empty) => .Standings { ladder: true }
+        (.Get, "/api/v1/pvp/history", .Pagination { page, page_size }) => .History { page, size: page_size }
+        (.Get, "/api/v1/pvp/history/:matchId", .Match { match_id }) => .Detail(match_id.clone())
+        (.Get, "/api/v1/pvp/notifications", .Empty) => .Unread { scouts: false, count: false }
+        (.Get, "/api/v1/pvp/notifications/count", .Empty) => .Unread { scouts: false, count: true }
+        (.Get, "/api/v1/pvp/notifications/scouts", .Empty) => .Unread { scouts: true, count: false }
+        (.Get, "/api/v1/pvp/notifications/scouts/count", .Empty) => .Unread { scouts: true, count: true }
+        (.Post, "/api/v1/pvp/notifications/read", .Matches { match_ids }) => { .Acknowledge { scouts: false, ids: match_ids.clone() } }
+        (.Post, "/api/v1/pvp/notifications/scouts/read", .Scouts { ids }) => { .Acknowledge { scouts: true, ids: ids.clone() } }
+        _ => return .None
+    }
+    .Some(.PeopleAct(PeopleAct {
+        players: move players, actor_id: sender.player.clone(), username: sender.username.clone(),
+        was_close: false, request: id.clone(), seed, action: move action,
+    }))
+}
+
+/// Submit an admitted chat send. The application resolves pins through its read-only role lookup.
+fn chat(
+    move socket: str, move actor: realm.jwt.Claims, move event: str, move value: realm.json.Json, seed: u32,
+) -> Option<realm.acts.Act> {
+    realm.parts.people.chat.live_action(move socket, move actor, move event, move value, seed)
+}

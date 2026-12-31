@@ -1,0 +1,63 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rotations
+
+const STAMINA_POTION: u32 = 7
+
+@derive(Eq)
+struct Slot { normal: u32, condition: u32, resource: u32, threshold: u32, effect: str, then: u32 }
+
+fn plain(index: u32) -> Slot {
+    Slot { normal: index, condition: 0, resource: 0, threshold: 0, effect: "", then: realm.rotations.data.COUNT }
+}
+
+fn shape(kind: u32, pool: u32, threshold: u32, named: bool, present: bool) -> bool {
+    if kind > 8 || (kind != 0) != present { return false }
+    if kind == 1 || kind == 2 { return pool < 3 && threshold <= 100 && !named }
+    pool == 0 && threshold == 0 && named == (kind >= 3 && kind <= 6)
+}
+
+fn unlocked(a: realm.rotations.data.Action, book: [u32; 4]) -> bool { a.unlock == realm.talents.data.COUNT || realm.talents.has(book, a.unlock) }
+
+fn available(index: u32, book: [u32; 4]) -> bool {
+    match realm.rotations.data.action(index) {
+        .Some(a) => unlocked(a, book)
+        .None => false
+    }
+}
+
+// The registry is dense. COUNT denotes absence only in the then field.
+fn admission(id: u32, allowed: bool) -> u32 { if id >= realm.rotations.data.COUNT { 1 } else if !allowed { 2 } else { 0 } }
+
+fn check_action(index: u32, book: Option<[u32; 4]>) fails { realm.carry.Why } {
+    let allowed: bool = match book {
+        .Some(b) => available(index, b)
+        .None => true
+    }
+    match admission(index, allowed) {
+        0 => ()
+        1 => fail realm.carry.Why { text: "UNKNOWN_ACTION" }
+        _ => fail realm.carry.Why { text: "ACTION_UNAVAILABLE" }
+    }
+}
+
+fn check(slot: Slot, book: Option<[u32; 4]>) fails { realm.carry.Why } {
+    let present = slot.then != realm.rotations.data.COUNT
+    if !shape(slot.condition, slot.resource, slot.threshold, slot.effect.len() != 0, present) {
+        fail realm.carry.Why { text: "INVALID_SLOT" }
+    }
+    check_action(slot.normal, book)?
+    if present { check_action(slot.then, book)? }
+}
+
+fn valid(slot: Slot) -> bool { (try check(slot, .None)).is_ok() }
+
+fn limit(champion: bool) -> u32 { if champion { 20 } else { 5 } }
+
+fn kind(id: u32, allowed: bool) -> u32 { if !allowed { 0 } else if id == STAMINA_POTION { 2 } else { 1 } }
+
+fn costs(index: u32, book: [u32; 4]) -> (u32, u32, u32) {
+    match realm.rotations.data.action(index) {
+        .Some(a) => (kind(index, unlocked(a, book)), a.stamina, a.mana)
+        .None => (0, 0, 0)
+    }
+}

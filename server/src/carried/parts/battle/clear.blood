@@ -1,0 +1,322 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.battle.clear
+
+fn strategy(
+    site: realm.rows.world.encounter_sites.EncounterSite,
+) -> Vec<realm.json.Json> fails { realm.works.Fault } {
+    match (match site.room_strategy {
+        .Some(x) => Option<realm.json.Json>.Some(realm.parts.battle.parse(x)?)
+        .None => Option<realm.json.Json>.None
+    }) {
+        .Some(.List(v)) => v
+        _ => []
+    }
+}
+
+fn chest(
+    mut tx: realm.works.Tx, site: realm.rows.world.encounter_sites.EncounterSite,
+    mobs: [realm.shared.ground.Mob], modes: [realm.json.Json], slots: u32,
+) -> realm.shared.ground.Rewards
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let total: u64 = 0
+    for m in modes {
+        if (match m.get("mode") { .Some(.Text(s)) if s == "auto" => true, _ => false }) { total += 1 }
+    }
+    let request = realm.shared.ground.Chest {
+        family_id: site.mob_family_id.clone(), total_rooms: std.num.max(site.total_rooms, 1).to_u32(),
+        auto_resolved_bonus_rooms: total.to_u32(), zone_id: .Some(site.zone_id.clone()),
+        available_slots: .Some(slots),
+        elites: {
+            let role = "elite"
+            let n: u64 = 0
+            for m in mobs { if m.status == .Defeated && m.role == role { n += 1 } }
+            n.to_u32()
+        },
+        mini_bosses: {
+            let role = "mini_boss"
+            let count2: u64 = 0
+            for m in mobs { if m.status == .Defeated && m.role == role { count2 += 1 } }
+            count2.to_u32()
+        },
+    }
+    let reward = realm.shared.ground.rewards.chest(mut tx, site.player_id, request)?
+    // The locked site may already have a new mobs value after decay.
+    let deleted = tx.ask(
+        "DELETE FROM encounter_sites WHERE id=$1::text AND player_id=$2::text",
+        [.Some(site.id.clone()), .Some(site.player_id.clone())],
+    )?
+    if deleted.rows_affected() != .Some(1) { fail .Replan }
+    reward
+}
+
+fn recorded(c: realm.shared.ground.Rewards) -> realm.json.Json {
+    let overflow: Vec<realm.json.Json> = []
+    for p in c.overflow {
+        overflow.push(.Object([
+            ("templateId", .Text(p.template_id.clone())), ("templateName", .Text(p.template_name.clone())),
+            ("quantity", .Number(p.quantity.to_f64())), ("rarity", .Text(p.rarity.clone())),
+            ("bonusStats", p.bonus_stats.clone() ?? .Null),
+            ("currentDurability", match p.current_durability {
+                .Some(x) => .Number(x)
+                .None => .Null
+            }),
+            ("maxDurability", match p.max_durability {
+                .Some(it) => .Number(it)
+                .None => .Null
+            }),
+        ]))
+    }
+    .Object([
+        ("chestRarity", .Text(c.chest_rarity.clone())), ("materialRolls", .Number(c.material_rolls.to_f64())),
+        ("loot", .List(c.loot.clone())), ("recipeUnlocked", c.recipe_unlocked.clone() ?? .Null),
+        ("overflow", .List(move overflow)), ("slotsConsumed", .Number(c.slots_consumed.to_f64())),
+        ("newItemIds", .List(realm.json.Json.list_of_text(c.granted.new_item_ids.clone()))),
+        ("updatedItemIds", .List(realm.json.Json.list_of_text(c.granted.updated_item_ids.clone()))),
+    ])
+}
+
+fn deliver(
+    mut tx: realm.works.Tx, player: str, move c: Option<realm.shared.ground.Rewards>,
+    mut reply: realm.json.Json,
+) -> realm.shared.bag.Granted needs { realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let .Some(c) = move c else { return realm.shared.bag.Granted.default() }
+    let pending: Option<str> = if c.overflow.is_empty() { .None } else {
+        .Some(realm.shared.bag.store_pending(mut tx, player, c.overflow)?)
+    }
+    let materials: Vec<realm.json.Json> = []
+    let ids: Vec<str> = []
+    for item in c.loot { ids.push(realm.shared.foes.text(item, "itemTemplateId")?) }
+    let names = realm.shared.bag.template_names(mut tx, ids)?
+    for i in 0..std.num.min(c.loot.len(), ids.len()) {
+        let item = c.loot[i]
+        let id = ids[i]
+        materials.push(.Object([
+            ("itemTemplateId", .Text(id.clone())), ("name", .Text(names.get(id).cloned() ?? id.clone())),
+            ("quantity", .Number(realm.parts.battle.session.number(item, "quantity")?)),
+        ]))
+    }
+    let recipe: realm.json.Json = match move c.recipe_unlocked {
+        .Some(r) => .Object([
+            ("recipeId", .Text(realm.shared.foes.text(r, "recipeId")?)),
+            ("name", .Text(realm.shared.foes.text(r, "recipeName")?)),
+        ])
+        .None => .Null
+    }
+    realm.shared.foes.put(
+        mut reply, "chestReward",
+        .Object([("rarity", .Text(move c.chest_rarity)), ("materials", .List(move materials)), ("recipe", recipe)]),
+    )
+    if pending is .Some(id) {
+        realm.shared.foes.put(mut reply, "pendingLootSessionId", .Text(id.clone()))
+    }
+    c.granted
+}
+
+fn track(
+    mut tx: realm.works.Tx, player: str, killed: [Option<str>],
+) -> Vec<realm.json.Json> needs { realm.sql.Database } fails { realm.works.Fault } {
+    if killed.is_empty() { return [] }
+    let meta: realm.shared.progress.Metadata = realm.shared.progress.Metadata.default()
+    let result = realm.shared.progress.track(mut tx, player, "kill_count", killed.len().to_u32(), meta)?
+    let counts: Vec<(str, u32)> = []
+    for x in killed {
+        if x is .Some(prefix) {
+            if counts.find_index({ it => it.0 == prefix }) is .Some(at) {
+                counts[at].1 = counts[at].1.saturating_add(1)
+            } else { counts.push((prefix.clone(), 1)) }
+        }
+    }
+    for (prefix, count) in counts {
+        meta.prefix = .Some(prefix.clone())
+        result.append_move(realm.shared.progress.track(mut tx, player, "kill_prefix", count, meta)?)
+    }
+    result
+}
+
+fn save(
+    mut tx: realm.works.Tx, site: realm.rows.world.encounter_sites.EncounterSite,
+    mobs: [realm.shared.ground.Mob], current: i32, move modes: Option<Vec<realm.json.Json>>,
+) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let state = realm.parts.encode(realm.shared.ground.serialize(mobs))
+    let history: Option<str> = match move modes {
+        .Some(v) => .Some(realm.parts.encode(.List(move v)))
+        .None => .None
+    }
+    let _ = tx.ask(
+        "UPDATE encounter_sites SET mobs=$2::text::jsonb,current_room=$3::integer,\n        room_strategy=COALESCE($4::text::jsonb,room_strategy) WHERE id=$1::text",
+        [.Some(site.id.clone()), .Some(state.clone()), .Some("$current"), history.clone()],
+    )?
+}
+
+fn realm.parts.battle.Battle.decayed(
+    me: realm.parts.battle.Battle, mut tx: realm.works.Tx,
+    site: realm.rows.world.encounter_sites.EncounterSite, mobs: [realm.shared.ground.Mob], manual: bool,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let slots = (realm.shared.bag.state(mut tx, me.player)?).available_slots
+    let reward = chest(mut tx, site, mobs, strategy(site)?, slots)?
+    realm.parts.battle.sites.lockout(mut tx, me.player, .None)?
+    let reply: realm.json.Json = if manual {
+        .Object([("siteAutoCleared", .Flag(true))])
+    } else {
+        .Object([
+            ("outcome", .Text("site_cleared")), ("rounds", .List([])), ("initialMobs", .List([])),
+            ("fleeResult", .Null), ("respawnedTo", .Null),
+        ])
+    }
+    let grant = deliver(mut tx, me.player, .Some(move reward), mut reply)?
+    me.room_updates(mut tx, mut reply, move grant, !manual, .None)?
+    realm.parts.json(200, reply)
+}
+
+fn realm.parts.battle.Battle.room_updates(
+    me: realm.parts.battle.Battle, mut tx: realm.works.Tx, mut reply: realm.json.Json,
+    move grant: realm.shared.bag.Granted, full: bool, town: Option<realm.json.Json>,
+) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let fields: [realm.shared.bag.Field; 5] = [.Hp, .Resources, .Buffs, .Skills, .CharacterProgression]
+    let updates: realm.json.Json = if full {
+        realm.shared.bag.updates(mut tx, me.player, fields)?
+    } else { .Object([]) }
+    realm.shared.foes.put(mut updates, "activeEncounterSiteId", .Null)
+    if !grant.new_item_ids.is_empty() || !grant.updated_item_ids.is_empty() {
+        realm.shared.bag.merge_loot(mut tx, me.player, grant, mut updates)?
+    }
+    if town is .Some(respawn) {
+        realm.shared.foes.put(mut updates, "currentZoneId", .Text(realm.shared.foes.text(respawn, "townId")?))
+    }
+    realm.shared.foes.put(mut reply, "stateUpdates", move updates)
+}
+
+fn realm.parts.battle.Battle.finish_room(
+    me: realm.parts.battle.Battle, mut tx: realm.works.Tx, id: str, room: realm.parts.battle.session.Room,
+    move reply: realm.json.Json, mut dues: realm.shared.settle.Dues,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let player = me.player
+    let f = room.fight
+    let base = room.base
+    let slots = (realm.shared.bag.state(mut tx, player)?).available_slots
+    let current = realm.carry.u32_to_i32(realm.parts.battle.session.uint(base, "room")?) ?? fail .BadRow
+    let .Some(site) = match realm.parts.battle.rooms.find(mut tx, player, id)? {
+        .Some(s) => if s.current_room == current { Option<realm.rows.world.encounter_sites.EncounterSite>.Some(move s) } else { Option<realm.rows.world.encounter_sites.EncounterSite>.None }
+        .None => Option<realm.rows.world.encounter_sites.EncounterSite>.None
+    } else {
+        return realm.parts.battle.saved(me.error(409, "ENCOUNTER_SITE_UNAVAILABLE", "Encounter site is no longer available"))
+    }
+    let mobs = realm.shared.ground.parse_mobs(realm.parts.battle.parse(site.mobs)?)?
+    let _ = realm.shared.ground.decay(mut mobs, site.discovered_at, tx.now)?
+    let foes = f.foes.len().to_u32()
+    if foes > 5 { fail .BadRow }
+    let price = realm.parts.battle.siteplay.price(foes)
+    if price == 0 { fail .BadRow }
+    if realm.online.turns.checked_change(mut tx, player, price, false)? is .Err(r) {
+        return realm.parts.battle.saved(realm.parts.refused(r, me.request))
+    }
+    let won = f.outcome is 1 | 3
+    let kills: Vec<Option<str>> = []
+    let xp: u32 = 0
+    let items = realm.parts.battle.session.list(base, "party")?
+    for i in 0..std.num.min(items.len(), f.foes.len()) {
+        let member = items[i]
+        let foe = f.foes[i]
+        if foe.hp != 0 || f.by_hand && !won { continue }
+        let slot = realm.parts.battle.session.number(member, "slot")?
+        if mobs.find_index({ m => m.room == current && m.slot.to_f64() == slot && m.status == .Alive }) is .Some(at) {
+            mobs[at].status = .Defeated
+            if won {
+                kills.push(mobs[at].prefix.clone())
+                xp = xp.checked_add(foe.xp) ?? fail .BadRow
+            }
+        }
+    }
+    let mode: str = if f.by_hand { "manual" } else { "auto" }
+    let modes = strategy(site)?
+    let advanced = !kills.is_empty()
+    if advanced {
+        modes.push(.Object([("room", .Number(current.to_f64())), ("mode", .Text(mode.clone())), ("bonusEligible", .Flag(!f.by_hand))]))
+    }
+    let next: Option<i32> = .None
+    for m in mobs {
+        if m.status == .Alive && m.room > current {
+            if next is .Some(b) && !(m.room < b) { continue }
+            next = .Some(m.room)
+        }
+    }
+    let cleared = advanced && next.is_none()
+    let reward: Option<realm.shared.ground.Rewards> = if cleared {
+        .Some(chest(mut tx, site, mobs, modes, slots)?)
+    } else {
+        let next: i32 = if advanced { next ?? current } else { current }
+        save(mut tx, site, mobs, next, if advanced { .Some(move modes) } else { .None })?
+        .None
+    }
+    let _ = realm.shared.bag.deduct_potions(mut tx, player, room.consumed)?
+    let rounds: realm.json.Json = if f.by_hand { .List(room.logs.clone()) } else {
+        reply.get("rounds").cloned() ?? fail .BadRow
+    }
+    let log: realm.json.Json = .Object([
+        ("source", .Text("encounter_site_room")), ("siteId", .Text(id.clone())),
+        ("siteName", .Text(realm.shared.foes.text(base, "siteName")?)),
+        ("mobFamilyName", .Text(realm.shared.foes.text(base, "mobFamilyName")?)),
+        ("mobFamilyId", .Text(move site.mob_family_id)), ("zoneId", .Text(move site.zone_id)),
+        ("zoneName", .Text(realm.shared.foes.text(base, "zoneName")?)), ("room", .Number(current.to_f64())),
+        ("totalRooms", .Number((realm.parts.battle.session.uint(base, "totalRooms")?).to_f64())),
+        ("outcome", .Text(if won { "cleared" } else { "defeated" })), ("mode", .Text(mode.clone())),
+        ("roundsResolved", .Number(f.rounds.to_f64())), ("rounds", rounds),
+        ("initialMobs", .List(room.initial(false)?)), ("siteCleared", .Flag(cleared)),
+        ("chestReward", match reward {
+            .Some(x) => recorded(x)
+            .None => .Null
+        }),
+        ("rewards", .Object([("xp", .Number(xp.to_f64()))])),
+    ])
+    let _ = realm.parts.battle.settle.log(mut tx, player, price, move log)?
+    realm.shared.pools.set_all(
+        mut tx, player, f.hp.to_f64(), realm.parts.battle.session.real(f.stamina),
+        realm.parts.battle.session.real(f.mana),
+    )?
+    let losses = realm.shared.gear.degrade(mut tx, player, f.player_hits, f.mob_hits, 1.0)?
+    let defeated = f.outcome is 2 | 3
+    let outcome: str = if cleared && !f.by_hand {
+        "site_cleared"
+    } else if defeated && !cleared {
+        "defeated"
+    } else {
+        "cleared"
+    }
+    realm.shared.foes.put(mut reply, "outcome", .Text(outcome.clone()))
+    if f.by_hand {
+        realm.shared.foes.put(mut reply, "defeated", .Flag(outcome == "defeated"))
+        realm.shared.foes.put(mut reply, "roomCleared", .Flag(outcome == "cleared"))
+        realm.shared.foes.put(mut reply, "siteCleared", .Flag(cleared))
+    }
+    let grant = deliver(mut tx, player, move reward, mut reply)?
+    for l in move losses { grant.updated_item_ids.push(move l.item_id) }
+    if xp > 0 {
+        let grants: Vec<realm.json.Json> = []
+        for (skill, amount) in realm.shared.fighters.split(xp, realm.shared.foes.text(base, "attackSkill")?, f.damage, f.cost)? {
+            grants.push(realm.shared.growth.grant_json(realm.shared.growth.grant_skill_xp(
+                mut tx, player, skill, amount, .Some(realm.parts.battle.session.number(base, "boost")?),
+            )?))
+        }
+        realm.shared.foes.put(mut reply, "skillXpGrants", .List(move grants))
+    }
+    let progress = track(mut tx, player, kills)?
+    if !progress.is_empty() { realm.shared.foes.put(mut reply, "questProgress", .List(move progress)) }
+    let live: Vec<realm.works.Live> = []
+    let (flee, town): (realm.json.Json, Option<realm.json.Json>) = if defeated {
+        let hp = realm.shared.pools.hp(mut tx, player)? ?? fail .BadRow
+        let p = realm.shared.growth.progression(mut tx, player)? ?? fail .BadRow
+        me.defeat(mut tx, p.attributes.evasion, 1, hp.max, mut live)?
+    } else { (.Null, .None) }
+    realm.parts.battle.sites.lockout(mut tx, player, .None)?
+    realm.shared.foes.put(mut reply, "fleeResult", move flee)
+    realm.shared.foes.put(mut reply, "respawnedTo", town.clone() ?? .Null)
+    me.room_updates(mut tx, mut reply, move grant, true, town)?
+    // encounterSiteProgressService.ts:11. A site pays no experience to the guild.
+    let killed = kills.len().to_u32()
+    realm.carry.extend(mut dues.contracts, [("kill_count", killed), ("kill_family", killed)])
+    let done = realm.parts.json(200, reply)
+    done.live = move live
+    done
+}

@@ -1,0 +1,15 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.app.log
+
+test "a line has the place of the failure and no message" {
+    provide { std.sys.Clock.Live } {
+        let (route, _) = realm.carry.sure(realm.api.routes.find(.Get, "/api/v1/combat/logs/secret"))
+        let trace = Trace.new("49b2bb4e-0000-4000-8000-000000000001", .Get, .Some(route.clone()), realm.carry.Instant.now())
+        let failure = realm.works.Failure.new(.Broken, "23514", "INSERT INTO activity_logs (id) VALUES ($1)")
+        assert trace.line(1_781_697_600_000, 500, "INTERNAL_ERROR", .Some(failure.clone())) == "2026-06-17T12:00:00.000Z 49b2bb4e-0000-4000-8000-000000000001 GET /api/v1/combat/logs/:id 500 INTERNAL_ERROR 23514 INSERT INTO activity_logs (id) VALUES ($1)"
+        assert Trace.new("", .Post, .None, realm.carry.Instant.now()).line(0, 500, "-", .None).ends_with(" POST - 500 - - -")
+        assert code("{\"error\":{\"message\":\"secret\",\"code\":\"NO_MEMBERS\"}}") == "NO_MEMBERS"
+        assert code("{\"error\":\"secret\",\"code\":\"RATE_LIMITED\"}") == "RATE_LIMITED"
+        assert code("<html>secret") == "-"
+    }
+}

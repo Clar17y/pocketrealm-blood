@@ -1,0 +1,59 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.arena
+
+/// A missing allocation is empty. Never create one or consult the player's current pools.
+fn ghost_fighter(
+    mut tx: realm.works.Tx, player: str,
+) -> realm.shared.hand.pvp.fight.Fighter needs { realm.sql.Database } fails { realm.works.Fault } {
+    let stats = (realm.shared.growth.progression(mut tx, player)? ?? fail .BadRow).attributes
+    let gear = realm.shared.gear.stats(mut tx, player)?
+    let hand = realm.shared.fighters.main_hand(mut tx, player)?
+    let (mask, worn) = realm.shared.fighters.load.equipped(hand, gear)
+    let slots: Vec<realm.rotations.Slot> = []
+    for x in realm.shared.fighters.active_template(mut tx, player)? { slots.push(realm.shared.fighters.load.slot(x)?) }
+    let allocations = tx.ask("SELECT allocations::text FROM skill_point_allocations WHERE player_id=$1", [.Some(player.clone())])?
+    let raw: Option<str> = match (match allocations.get(0) {
+        .Some(row) => Option<Option<str>>.Some(realm.rows.common.text(row, 0)?)
+        .None => Option<Option<str>>.None
+    }) {
+        .Some(it) => it
+        .None => .None
+    }
+    let points = realm.shared.growth.points([1; 15], raw.clone() ?? "{}")?
+    let book = realm.shared.fighters.load.book(points.unlocked_actions)?
+    let melee: u32 = {
+        let skill = "melee"
+        {
+            let n = realm.shared.growth.skill_level(mut tx, player, skill)?
+            std.num.clamp(n, 1, 100).to_u32()
+        }
+    }
+    let form = realm.styles.Form {
+        ranged: {
+            let skill = "ranged"
+            {
+                let n = realm.shared.growth.skill_level(mut tx, player, skill)?
+                std.num.clamp(n, 1, 100).to_u32()
+            }
+        },
+        magic: {
+            let skill = "magic"
+            {
+                let n = realm.shared.growth.skill_level(mut tx, player, skill)?
+                std.num.clamp(n, 1, 100).to_u32()
+            }
+        },
+        broken: 0,
+    }
+    realm.shared.hand.pvp.fight.fighter(
+        realm.shared.hand.pvp.fight.Loadout { stats, melee, form, mask, worn, slots: move slots, book },
+    ) ?? fail .BadRow
+}
+
+fn entries(
+    fight: realm.shared.hand.pvp.fight.Fight, left: str, right: str,
+) -> realm.json.Json fails { realm.works.Fault } {
+    let rows: Vec<realm.json.Json> = []
+    for e in fight.log { rows.push(realm.shared.arena.journal.line(e, left, right)?) }
+    .List(realm.shared.fighters.wire.map_log(rows)?)
+}

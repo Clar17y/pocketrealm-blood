@@ -1,0 +1,23 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.encounters
+
+/// The caller checks for signed-up players before resolving a due round.
+fn due(active: bool, at: u64, now: u64) -> bool { active && now >= at }
+
+/// The maximum for this many fighters. The boss's current health follows by [`rescaled`].
+fn health(tier: u32, count: u32) -> u32 {
+    if tier < 2 { return 150 * count }
+    if tier == 2 { return 300 * count }
+    if tier == 3 { return 600 * count }
+    if tier == 4 { return 1000 * count }
+    1500 * count
+}
+
+fn fp(n: u32) -> f64 { n.to_f64() }
+
+/// Health after a change of maximum from `cap` to `scaled`. A boss with a sliver
+/// of health left can round down to zero. It then falls in the round that follows.
+fn rescaled(hp: u32, cap: u32, scaled: u32) -> u32 {
+    if cap == 0 { return scaled }
+    (fp(scaled) * (fp(hp) / fp(cap))).round().to_u32()
+}

@@ -1,0 +1,42 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rarity
+
+// The server leaves this out, but tests need it.
+
+struct Choice { total: f64, tier: u32, used: u32 }
+
+fn rank(slots: u32) -> u32 { std.num.min(slots, 4) }
+
+fn total_weight(a: f64, b: f64, c: f64, d: f64, e: f64) -> f64 { a + b + c + d + e }
+
+fn unit_draw(supplied: u32, draw: f64) -> f64 {
+    if 0 < supplied {
+        frac(999_999_999, 1_000_000_000).min(draw)
+    } else { draw }
+}
+
+fn choose_tier(a: f64, b: f64, c: f64, d: f64, sum: f64, draw: f64) -> u32 {
+    let zero = fp(0)
+    if sum <= zero { 0 } else {
+        let r0 = draw * sum - a
+        if r0 <= zero { 0 } else {
+            let r1 = r0 - b
+            if r1 <= zero { 1 } else {
+                let r2 = r1 - c
+                if r2 <= zero { 2 } else {
+                    let r3 = r2 - d
+                    if r3 <= zero { 3 } else { 4 }
+                }
+            }
+        }
+    }
+}
+
+fn draws_used(supplied: u32, sum: f64) -> u32 { if 0 < supplied { 0 } else if sum <= fp(0) { 0 } else { 1 } }
+
+fn select(a: f64, b: f64, c: f64, d: f64, e: f64, supplied: u32, draw: f64) -> Choice {
+    let total = total_weight(a, b, c, d, e)
+    let used = draws_used(supplied, total)
+    let tier = choose_tier(a, b, c, d, total, unit_draw(supplied, draw))
+    Choice { total, tier, used }
+}

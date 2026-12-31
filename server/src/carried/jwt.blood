@@ -1,0 +1,98 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.jwt
+
+/// `{"alg":"HS256","typ":"JWT"}`
+const HEADER: [u8; 27] = b"{\"alg\":\"HS256\",\"typ\":\"JWT\"}"
+
+/// Three parts in Base64 with points between them. The signature covers the first two.
+fn signed(payload: [u8], key: [u8]) -> Vec<u8> {
+    let token: Vec<u8> = []
+    realm.base64.push_base64(mut token, HEADER, realm.base64.URL)
+    token.push('.')
+    realm.base64.push_base64(mut token, payload, realm.base64.URL)
+    let signature = realm.digest.hmac(key, token)
+    token.push('.')
+    realm.base64.push_base64(mut token, signature, realm.base64.URL)
+    token
+}
+
+/// What was signed, if the token is one that `signed` makes with this key.
+fn payload(token: [u8], key: [u8]) -> Option<Vec<u8>> {
+    // The header has 36 letters and a signature 43, each with a point.
+    let letters = realm.carry.between(token, 37, (try token.len().checked_sub(44)).ok()?)?
+    let payload = realm.base64.read_base64(letters, realm.base64.URL)?
+    if same(signed(payload, key), token) { .Some(move payload) } else { .None }
+}
+
+/// Who is signed in. The names of rows are UUIDs.
+@derive(Eq)
+struct Claims {
+    account: str,
+    player: str,
+    username: str,
+    season: Option<str>,
+    role: str,
+    /// Only a refresh token has a name of its own, which makes each of them another text.
+    name: Option<str>,
+}
+
+fn seconds(n: u64) -> f64 {
+    let rounded: f64 = n.to_f64()
+    std.f64.from_bits(rounded.to_bits())
+}
+
+/// Times are whole seconds since 1970. An unrepresentable expiry or oversized input yields no token.
+fn issue(claims: Claims, now: u64, lifetime: u64, key: [u8]) -> Vec<u8> {
+    let .Some(end) = (try now.checked_add(lifetime)).ok() else { return [] }
+    if key.len() >= 1 << 50 { return [] }
+    let members: Vec<(str, realm.json.Json)> = [
+        ("accountId", .Text(claims.account.clone())), ("playerId", .Text(claims.player.clone())),
+        ("username", .Text(claims.username.clone())),
+        ("seasonId", match claims.season {
+            .Some(value) => .Text(value.clone())
+            .None => .Null
+        }),
+        ("role", .Text(claims.role.clone())), ("iat", .Number(seconds(now))), ("exp", .Number(seconds(end))),
+    ]
+    if claims.name is .Some(name) { members.push(("jti", .Text(name.clone()))) }
+    let payload: Vec<u8> = []
+    realm.json.push_value(mut payload, .Object(move members))
+    if payload.len() >= 1 << 50 { return [] }
+    signed(payload, key)
+}
+
+fn field(payload: realm.json.Json, name: str) -> Option<str> {
+    match payload.get(name) {
+        .Some(.Text(text)) => .Some(text.clone())
+        _ => .None
+    }
+}
+
+fn claims_of(payload: realm.json.Json, now: u64) -> Option<(Claims, f64)> {
+    let .Some(.Number(end)) = payload.get("exp") else { return .None }
+    if seconds(now) >= end { return .None }
+    let claims = Claims {
+        account: field(payload, "accountId")?, player: field(payload, "playerId")?,
+        username: field(payload, "username")?, season: field(payload, "seasonId"),
+        role: field(payload, "role")?, name: field(payload, "jti"),
+    }
+    .Some((move claims, end))
+}
+
+/// Return the signed expiry in seconds alongside the claims.
+fn check_with_exp(token: [u8], now: u64, key: [u8]) -> Option<(Claims, f64)> {
+    if token.len() >= 1 << 50 || key.len() >= 1 << 50 { return .None }
+    let payload = realm.json.read(realm.jwt.payload(token, key)?)?
+    claims_of(payload, now)
+}
+
+/// The claims of a token that this key has signed, until its time is over.
+fn check(token: [u8], now: u64, key: [u8]) -> Option<Claims> {
+    let (claims, _) = check_with_exp(token, now, key)?
+    .Some(move claims)
+}
+
+// By hand, from tools/carry/by_hand.
+
+/// Every pair of bytes is compared, whatever the earlier ones gave.
+fn same(a: [u8], b: [u8]) -> bool { std.crypto.ct_eq(a, b) }

@@ -1,0 +1,74 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rooms
+
+fn need(tier: u32) -> u64 { if tier == 0 { 18 } else if tier == 1 { 26 } else { 36 } }
+
+fn draw(tape: [f64], i: u64) -> f64 { if i < tape.len() { tape[i] } else { 0.0 } }
+
+fn swap_index(top: u32, n: u32, tape: [f64]) -> u32 {
+    if n < top { 0 } else {
+        let idx = (n - top).to_u64()
+        realm.expedition.index(top, draw(tape, idx))
+    }
+}
+
+fn compute_swaps(n: u32, tape: [f64]) -> (u32, u32, u32, u32, u32, u32) {
+    (swap_index(1, n, tape), swap_index(2, n, tape), swap_index(3, n, tape), swap_index(4, n, tape), swap_index(5, n, tape), swap_index(6, n, tape))
+}
+
+fn lookup(roster: [(u32, u32)], code: u32) -> (u32, u32, u32) {
+    let item = roster[code.to_u64()]
+    (code, item.0, item.1)
+}
+
+fn compute_slot(
+    kind: u32, count: u32, at: u32, cursor: u32, tape: [f64], roster: [(u32, u32)],
+) -> (u32, u32, u32) {
+    if at < count {
+        let roll: f64 = if kind == 4 || kind == 2 && at == 0 { 0.0 } else {
+            let fixed: u32 = if kind == 2 { 1 } else { 0 }
+            let offset: u64 = (cursor + (at - fixed)).to_u64()
+            draw(tape, offset)
+        }
+        let m = realm.expedition.member(kind, at, roll)
+        lookup(roster, m.code)
+    } else { (8, 0, 0) }
+}
+
+fn compute_frame(
+    kind: u32, count: u32, event: u32, cursor: u32, tape: [f64], roster: [(u32, u32)],
+) -> (u32, u32, u32, (u32, u32, u32), (u32, u32, u32), (u32, u32, u32), (u32, u32, u32), (u32, u32, u32)) {
+    let s0 = compute_slot(kind, count, 0, cursor, tape, roster)
+    let s1 = compute_slot(kind, count, 1, cursor, tape, roster)
+    let s2 = compute_slot(kind, count, 2, cursor, tape, roster)
+    let s3 = compute_slot(kind, count, 3, cursor, tape, roster)
+    let s4 = compute_slot(kind, count, 4, cursor, tape, roster)
+    (kind, count, event, s0, s1, s2, s3, s4)
+}
+
+fn walk(
+    tier: u32, pos: u32, cursor: u32, swaps: (u32, u32, u32, u32, u32, u32), tape: [f64],
+    roster: [(u32, u32)],
+    mut out: [(u32, u32, u32, (u32, u32, u32), (u32, u32, u32), (u32, u32, u32), (u32, u32, u32), (u32, u32, u32))],
+) -> u32 {
+    if out.len() == 0 { cursor } else {
+        let size = realm.expedition.layout(tier).size
+        if pos < size {
+            let r = realm.expedition.room(tier, pos, swaps.0, swaps.1, swaps.2, swaps.3, swaps.4, swaps.5)
+            out[0] = compute_frame(r.kind, r.count, r.event, cursor, tape, roster)
+            walk(tier, pos + 1, cursor + r.choices, swaps, tape, roster, mut out[1..])
+        } else { cursor }
+    }
+}
+
+fn generate(
+    tier: u32, tape: [f64], roster: [(u32, u32)],
+    mut out: [(u32, u32, u32, (u32, u32, u32), (u32, u32, u32), (u32, u32, u32), (u32, u32, u32), (u32, u32, u32))],
+) -> (u32, u32) {
+    if 2 < tier || tape.len() < need(tier) { (0, 0) } else {
+        let layout = realm.expedition.layout(tier)
+        let sw = compute_swaps(layout.draws, tape)
+        let consumed = walk(tier, 0, layout.draws, sw, tape, roster, mut out)
+        (layout.size, consumed)
+    }
+}

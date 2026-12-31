@@ -1,0 +1,432 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.battle.rounds
+
+fn member(base: realm.json.Json, foe: u32) -> realm.json.Json fails { realm.works.Fault } {
+    (realm.carry.at(realm.parts.battle.session.list(base, "party")?, (foe.checked_sub(1) ?? fail .BadRow).to_u64()) ?? fail .BadRow).to_owned()
+}
+
+fn source(skill: u32) -> Option<realm.json.Json> {
+    match realm.carry.at(["melee", "ranged", "magic"], skill.to_u64()) {
+        .Some(name) => .Some(.Text(name.to_owned()))
+        .None => .None
+    }
+}
+
+fn active(values: [realm.parts.battle.siteplay.round.Active]) -> Vec<realm.json.Json> {
+    let out: Vec<realm.json.Json> = []
+    for a in values {
+        out.push(realm.shared.fighters.wire.active_effect(
+            a.name, a.stat, a.gain.to_f64() - a.loss.to_f64(), a.left, a.damage, a.physical, source(a.skill),
+        ))
+    }
+    out
+}
+
+fn player(f: realm.parts.battle.siteplay.round.Fight) -> realm.json.Json {
+    .Object([
+        ("hp", .Number(f.hp.to_f64())), ("maxHp", .Number(f.hero.stats.cap.to_f64())),
+        ("stamina", .Number(realm.parts.battle.session.real(f.stamina))),
+        ("maxStamina", .Number(f.hero.stamina.to_f64())),
+        ("mana", .Number(realm.parts.battle.session.real(f.mana))), ("maxMana", .Number(f.hero.mana.to_f64())),
+        ("activeEffects", .List(if f.by_hand { [] } else { active(f.effects) })),
+    ])
+}
+
+fn action(kind: u32, mini: bool, magic: bool) -> str {
+    if kind == realm.parts.battle.siteplay.data.PINNED { return "pinned" }
+    let key: str = match kind {
+        realm.parts.battle.siteplay.data.ATTACK => if magic { "magic_attack" } else { "physical_attack" }
+        realm.parts.battle.siteplay.data.ENRAGE => "enrage"
+        realm.parts.battle.siteplay.data.FRENZY => "frenzy"
+        realm.parts.battle.siteplay.data.ROOT => "root"
+        realm.parts.battle.siteplay.data.SMOKE => "smoke_bomb"
+        realm.parts.battle.siteplay.data.WITHER => "wither"
+        realm.parts.battle.siteplay.data.WEAKEN => "weaken"
+        realm.parts.battle.siteplay.data.VENOM => "venom_strike"
+        realm.parts.battle.siteplay.data.MAUL => "maul"
+        realm.parts.battle.siteplay.data.CRUSH => "crushing_blow"
+        realm.parts.battle.siteplay.data.LANCE => "arcane_lance"
+        realm.parts.battle.siteplay.data.DRAIN => "draining_strike"
+        realm.parts.battle.siteplay.data.FINISH => if magic { "arcane_spike" } else { "execution_strike" }
+        realm.parts.battle.siteplay.data.BACKSTAB => "backstab"
+        _ => "pinned"
+    }
+    let tag: str = if kind <= realm.parts.battle.siteplay.data.FRENZY {
+        "boss"
+    } else if mini {
+        "mini_boss"
+    } else if kind < realm.parts.battle.siteplay.data.VENOM {
+        "boss"
+    } else {
+        "elite"
+    }
+    "${tag}_$key"
+}
+
+fn realm.parts.battle.session.Room.initial(
+    me: realm.parts.battle.session.Room, start: bool,
+) -> Vec<realm.json.Json> fails { realm.works.Fault } {
+    let result: Vec<realm.json.Json> = []
+    let items = realm.parts.battle.session.list(me.base, "party")?
+    for i in 0..std.num.min(items.len(), me.fight.foes.len()) {
+        let m = items[i]
+        let foe = me.fight.foes[i]
+        if start && foe.hp == 0 { continue }
+        let entry: realm.json.Json = .Object([
+            ("mobId", .Text(realm.shared.foes.text(m, "mobId")?)),
+            ("name", .Text(realm.parts.battle.load.variant(realm.shared.foes.text(m, "name")?, foe.prefix))),
+            ("prefix", m.get("prefix").cloned() ?? realm.json.Json.Null),
+            ("role", .Text(realm.shared.foes.text(m, "role")?)),
+            ("hp", .Number(realm.carry.u32(if start { foe.hp } else { foe.cap }).to_f64())),
+            ("maxHp", .Number(foe.cap.to_f64())),
+        ])
+        if !start {
+            realm.shared.foes.put(mut entry, "slot", .Number((realm.parts.battle.session.uint(m, "slot")?).to_f64()))
+        }
+        result.push(move entry)
+    }
+    result
+}
+
+fn realm.parts.battle.session.Room.start_reply(
+    me: realm.parts.battle.session.Room,
+) -> realm.works.Done fails { realm.works.Fault } {
+    realm.parts.json(
+        200,
+        .Object([
+            ("currentRoom", .Number((realm.parts.battle.session.uint(me.base, "room")?).to_f64())),
+            ("totalRooms", .Number((realm.parts.battle.session.uint(me.base, "totalRooms")?).to_f64())),
+            ("mobs", .List(me.initial(true)?)), ("playerState", player(me.fight)),
+            ("roundNumber", .Number(me.fight.rounds.to_f64())), ("roundLogs", .List(me.logs.clone())),
+        ]),
+    )
+}
+
+fn realm.parts.battle.session.Room.states(
+    me: realm.parts.battle.session.Room,
+) -> Vec<realm.json.Json> fails { realm.works.Fault } {
+    let result: Vec<realm.json.Json> = []
+    let items = realm.parts.battle.session.list(me.base, "party")?
+    for i in 0..std.num.min(items.len(), me.fight.foes.len()) {
+        let m = items[i]
+        let foe = me.fight.foes[i]
+        if me.fight.by_hand && foe.hp == 0 { continue }
+        let effects: Vec<realm.json.Json> = if foe.hp == 0 { [] } else { active(foe.effects) }
+        let item: realm.json.Json = .Object([
+            ("slot", .Number((realm.parts.battle.session.uint(m, "slot")?).to_f64())),
+            ("hp", .Number(foe.hp.to_f64())), ("maxHp", .Number(foe.cap.to_f64())),
+        ])
+        if me.fight.by_hand {
+            realm.shared.foes.put(mut item, "role", .Text(realm.shared.foes.text(m, "role")?))
+        }
+        realm.shared.foes.put(mut item, "alive", .Flag(foe.hp != 0))
+        realm.shared.foes.put(mut item, "activeEffects", .List(move effects))
+        result.push(move item)
+    }
+    result
+}
+
+fn realm.parts.battle.session.Room.play(
+    mut me: realm.parts.battle.session.Room, mut tx: realm.works.Tx, plan: [realm.rotations.Slot],
+    target: Option<f64>,
+) -> realm.json.Json fails { realm.works.Fault } {
+    let chosen: u32 = match (std.slice.find_index(realm.parts.battle.session.list(me.base, "party")?, { m => target.is_some() && (try realm.parts.battle.session.number(m, "slot")).ok() == target })) {
+        .Some(i) => i.to_u32().saturating_add(1)
+        .None => 0
+    }
+    let before: u64 = 0
+    for m in me.fight.foes { if m.hp > 0 { before += 1 } }
+    let cures = realm.parts.battle.rounds.cures(me.fight.effects)
+    let slot = realm.parts.battle.siteplay.round.played(plan, me.fight.rounds.checked_add(1) ?? fail .BadRow)
+    realm.parts.battle.siteplay.round.round(mut me.fight, slot, chosen) ?? fail .BadRow
+    // Manual play has no turn limit here. Keep the real counter for plans, phases and history.
+    if (me.fight.by_hand && me.fight.rounds >= realm.parts.battle.siteplay.MANUAL_ROUNDS && me.fight.hp > 0 && std.slice.any(me.fight.foes, { m => m.hp > 0 })) {
+        me.fight.outcome = 0
+    }
+    // The kernel exposes its cursor. Each strike or reply takes at most three draws.
+    for x in 0i32..64 {
+        if tx.rng.x == me.fight.seed { break }
+        let _ = tx.rng.unit()
+    }
+    if tx.rng.x != me.fight.seed { fail .BadRow }
+    let row = realm.carry.last(me.fight.log) ?? fail .BadRow
+    if row.potion != realm.parts.battle.siteplay.data.NO_POTION {
+        me.consumed.push((bottle(me.base, me.fight, row.potion)?).id.clone())
+    }
+    let log = journal(me.base, me.fight, row, before, cures)?
+    let state = player(me.fight)
+    if me.fight.by_hand {
+        me.logs.push(log.clone())
+        .Object([
+            ("roundNumber", .Number(me.fight.rounds.to_f64())), ("roundLog", log),
+            ("mobStates", .List(me.states()?)), ("playerState", state),
+        ])
+    } else {
+        .Object([
+            ("roundNumber", .Number(me.fight.rounds.to_f64())), ("playerState", state), ("log", log),
+            ("mobStates", .List(me.states()?)),
+        ])
+    }
+}
+
+/// What the latest round has drunk. A room that an earlier version saved knows one potion of each kind and no counts.
+fn bottle(
+    base: realm.json.Json, f: realm.parts.battle.siteplay.round.Fight, kind: u32,
+) -> realm.shared.foes.Bottle fails { realm.works.Fault } {
+    let bag: Vec<realm.shared.foes.Bottle> = []
+    for b in realm.parts.battle.session.list(base, "bottles")? {
+        bag.push(realm.shared.foes.Bottle {
+            index: realm.parts.battle.session.uint(b, "index")?, id: realm.shared.foes.text(b, "id")?,
+            name: realm.shared.foes.text(b, "name")?,
+            count: realm.parts.battle.session.uint(b, "count") ?? std.u32.MAX,
+        })
+    }
+    let drunk: u32 = match realm.carry.at(f.consumed, kind.to_u64()) {
+        .Some(n) => match (try n.checked_sub(1)).ok() {
+            .Some(x) => x
+            .None => fail .BadRow
+        }
+        .None => fail .BadRow
+    }
+    realm.shared.foes.dose(bag, kind, drunk)?
+}
+
+/// What a Cleansing Potion takes away: first what weakens the hero, then poison, each name with its number.
+fn cures(effects: [realm.parts.battle.siteplay.round.Active]) -> str {
+    let found: Vec<(str, u32)> = []
+    let items: Vec<realm.parts.battle.siteplay.round.Active> = [a.clone() for a in effects if a.damage == 0 && a.loss > 0]
+    let weak = realm.carry.walk(move items)
+    let list: Vec<realm.parts.battle.siteplay.round.Active> = []
+    while weak.next() is .Some(x) { list.push(x.clone()) }
+    for a in effects { if a.damage > 0 && !a.physical { list.push(a.clone()) } }
+    for a in list {
+        if found.find_index({ it => it.0 == a.name }) is .Some(at) { found[at].1 = found[at].1.saturating_add(1) } else { found.push((a.name.clone(), 1)) }
+    }
+    let out: Vec<str> = []
+    for (name, n) in found { out.push("${n}x $name") }
+    std.text.join(out, ", ")
+}
+
+fn journal(
+    base: realm.json.Json, f: realm.parts.battle.siteplay.round.Fight,
+    row: realm.parts.battle.siteplay.round.Row, initial: u64, cures: str,
+) -> realm.json.Json fails { realm.works.Fault } {
+    let id = realm.shared.foes.text(base, "playerId")?
+    let user = realm.shared.foes.text(base, "username")?
+    let a = realm.rotations.data.action(row.action) ?? fail .BadRow
+    let attacks: Vec<realm.json.Json> = []
+    let defences: Vec<realm.json.Json> = []
+    let shortage: str = match row.reason {
+        1 => "stamina"
+        2 => "mana"
+        3 => "stamina_and_mana"
+        4 => "invalid_action"
+        _ => ""
+    }
+    if !shortage.is_empty() {
+        let wanted = realm.rotations.data.action(row.intended) ?? fail .BadRow
+        attacks.push(.Object([
+            ("entryType", .Text("exhausted")), ("playerId", .Text(id.clone())), ("username", .Text(user.clone())),
+            ("intendedActionId", .Text(wanted.id.clone())), ("intendedActionLabel", .Text(wanted.name.clone())),
+            ("fallbackActionId", .Text(a.id.clone())), ("fallbackActionLabel", .Text(a.name.clone())),
+            ("reason", .Text(shortage.clone())),
+        ]))
+    }
+    if a.category == "defensive" && (row.reason == 0 || row.reason >= realm.parts.battle.siteplay.round.ROOTED) {
+        defences.push(.Object([
+            ("entryType", .Text("defensive")), ("playerId", .Text(id.clone())), ("username", .Text(user.clone())),
+            ("actionId", .Text(a.id.clone())), ("actionLabel", .Text(a.name.clone())),
+        ]))
+    }
+    let sweep = row.action is 14 | 18 | 25 | 28 | 37 | 40 | 46
+    for s in row.strikes {
+        if !s.jumped {
+            let m = member(base, s.foe)?
+            let attack: realm.json.Json = .Object([
+                ("entryType", .Text("attack")), ("playerId", .Text(id.clone())), ("username", .Text(user.clone())),
+                ("actionId", .Text(a.id.clone())), ("actionLabel", .Text(a.name.clone())),
+                ("targetMobId", .Text(realm.shared.foes.text(m, "mobId")?)),
+                ("targetMobName", .Text(realm.shared.foes.text(m, "display")?)),
+            ])
+            if s.aim.word is .Some(word) {
+                realm.shared.foes.put(mut attack, "hitChance", .Number(realm.parts.battle.session.real(s.aim.chance())))
+                realm.shared.foes.put(
+                    mut attack, "hitRollValue", .Number(realm.parts.battle.session.real(realm.wilds.draw(word))),
+                )
+            }
+            realm.shared.foes.put(mut attack, "attackerHitScore", .Number(s.aim.score.to_f64()))
+            realm.shared.foes.put(mut attack, "defenderAvoidScore", .Number(s.aim.avoid.to_f64()))
+            realm.shared.foes.put(mut attack, "staminaCost", .Number(a.stamina.to_f64()))
+            realm.shared.foes.put(mut attack, "manaCost", .Number(a.mana.to_f64()))
+            realm.shared.foes.put(mut attack, "hit", .Flag(s.landed))
+            realm.shared.foes.put(mut attack, "crit", .Flag(s.critical))
+            if s.landed {
+                realm.shared.foes.put(mut attack, "damageRoll", .Number(s.raw.to_f64()))
+                realm.shared.foes.put(mut attack, "totalDamage", .Number(s.damage.to_f64()))
+            }
+            if !s.landed && !sweep {
+                let cascade: Vec<realm.json.Json> = []
+                for s in row.strikes {
+                    if s.jumped {
+                        let target = member(base, s.foe)?
+                        let attempt: realm.json.Json = .Object([
+                            ("targetMobName", .Text(realm.shared.foes.text(target, "display")?)), ("hit", .Flag(s.landed)),
+                            ("attackerHitScore", .Number(s.aim.score.to_f64())),
+                            ("defenderAvoidScore", .Number(s.aim.avoid.to_f64())),
+                            ("hitChance", .Number(realm.parts.battle.session.real(s.aim.chance()))),
+                            ("hitRollValue", .Number(realm.parts.battle.session.real(realm.wilds.draw(s.aim.word ?? fail .BadRow)))),
+                        ])
+                        if s.landed {
+                            {
+                                realm.shared.foes.put(mut attack, "hit", .Flag(true))
+                                realm.shared.foes.put(mut attack, "crit", .Flag(s.critical))
+                                realm.shared.foes.put(mut attack, "damageRoll", .Number(s.raw.to_f64()))
+                                realm.shared.foes.put(mut attack, "totalDamage", .Number(s.damage.to_f64()))
+                            }
+                            {
+                                realm.shared.foes.put(mut attempt, "hit", .Flag(true))
+                                realm.shared.foes.put(mut attempt, "crit", .Flag(s.critical))
+                                realm.shared.foes.put(mut attempt, "damageRoll", .Number(s.raw.to_f64()))
+                                realm.shared.foes.put(mut attempt, "totalDamage", .Number(s.damage.to_f64()))
+                            }
+                        }
+                        cascade.push(move attempt)
+                    }
+                }
+                realm.shared.foes.put(mut attack, "splashCascade", .List(move cascade))
+            }
+            attacks.push(move attack)
+        }
+    }
+    let moves: Vec<realm.json.Json> = []
+    for r in row.replies {
+        let m = member(base, r.foe)?
+        // The enemy has chosen the move even when a previous blow left it no target.
+        let foe = f.foes.get_view((r.foe.checked_sub(1) ?? fail .BadRow).to_u64()) ?? fail .BadRow
+        let mini = foe.role == 2
+        let targets: Vec<realm.json.Json> = []
+        if r.result != 0 {
+            let target: realm.json.Json = .Object([
+                ("playerId", .Text(id.clone())), ("username", .Text(user.clone())),
+                ("damageTaken", .Number(r.damage.to_f64())), ("blocked", .Flag(r.result == 1)),
+                ("dodged", .Flag(r.result == 2)), ("knockedOut", .Flag(r.after == 0)),
+            ])
+            if r.aim.word is .Some(word) {
+                realm.shared.foes.put(mut target, "hitChance", .Number(realm.parts.battle.session.real(r.aim.chance())))
+                realm.shared.foes.put(
+                    mut target, "hitRollValue", .Number(realm.parts.battle.session.real(realm.wilds.draw(word))),
+                )
+            }
+            realm.shared.foes.put(mut target, "mobHitScore", .Number(r.aim.score.to_f64()))
+            realm.shared.foes.put(mut target, "playerAvoidScore", .Number(r.aim.avoid.to_f64()))
+            if r.result == 3 { realm.shared.foes.put(mut target, "damageRoll", .Number(r.raw.to_f64())) }
+            targets.push(move target)
+        }
+        moves.push(.Object([
+            ("mobId", .Text(realm.shared.foes.text(m, "mobId")?)),
+            ("mobName", .Text(realm.shared.foes.text(m, "display")?)),
+            ("actionId", .Text(action(r.kind, mini, foe.magic))),
+            ("actionLabel", .Text(realm.parts.battle.siteplay.data.name(r.kind, mini, foe.magic))),
+            ("targetMode", .Text("single_target")),
+            ("wasTelegraphed", .Flag(r.kind == realm.parts.battle.siteplay.data.FINISH)),
+            ("targets", .List(move targets)),
+        ]))
+    }
+    let ticks: Vec<realm.json.Json> = []
+    for t in row.ticks {
+        let (kind, target, name): (str, str, str) = if t.foe == 0 { ("player", id.clone(), user.clone()) } else {
+            let m = member(base, t.foe)?
+            ("mob", realm.shared.foes.text(m, "mobId")?, realm.shared.foes.text(m, "display")?)
+        }
+        let tick: realm.json.Json = .Object([
+            ("targetType", .Text(kind.clone())), ("targetId", .Text(target.clone())),
+            ("targetName", .Text(name.clone())), ("effectName", .Text(t.name.clone())),
+            ("damage", .Number(t.damage.to_f64())),
+            ("damageType", .Text(if t.name == "Bleed" { "physical" } else { "magic" })),
+        ])
+        if source(t.skill) is .Some(skill) {
+            realm.shared.foes.put(mut tick, "sourceScalingStat", skill.clone())
+        }
+        realm.shared.foes.put(mut tick, "hpAfter", .Number(t.after.to_f64()))
+        ticks.push(move tick)
+    }
+    let telegraphs: Vec<realm.json.Json> = []
+    let items = realm.parts.battle.session.list(base, "party")?
+    for i in 0..std.num.min(items.len(), f.foes.len()) {
+        let m = items[i]
+        let foe = f.foes[i]
+        // Elite and mini-boss moves repeat every four and five rounds respectively.
+        if foe.hp == 0 || !realm.parts.battle.siteplay.announced(foe.role, f.rounds % 20) { continue }
+        let name = realm.shared.foes.text(m, "display")?
+        let label = std.text.ascii_upper_str(realm.parts.battle.siteplay.data.name(realm.parts.battle.siteplay.data.FINISH, true, foe.magic))
+        telegraphs.push(.Object([
+            ("mobId", .Text(realm.shared.foes.text(m, "mobId")?)), ("mobName", .Text(name.clone())),
+            ("actionId", .Text(action(realm.parts.battle.siteplay.data.FINISH, true, foe.magic))),
+            ("actionLabel", .Text(label.clone())), ("targetMode", .Text("single_target")),
+            ("warningText", .Text("$name is preparing $label!")),
+        ]))
+    }
+    let healing: Vec<realm.json.Json> = []
+    let label: Option<str> = if row.potion == realm.parts.battle.siteplay.data.NO_POTION {
+        let lifts = row.reason != realm.parts.battle.siteplay.round.REPLACED && (realm.shared.hand.tactics.data.effect(row.action) is .Some(e) && !e.debuff && e.heal == 0)
+        if row.healed > 0 || lifts { .Some(a.name.clone()) } else { .None }
+    } else {
+        let name = (bottle(base, f, row.potion)?).name.clone()
+        // Potions for body and mind are named only when they heal.
+        match realm.shared.fighters.wire.potion_label(name, realm.shared.hand.tactics.data.potion(row.potion), cures) {
+            .Some(x) => .Some(move x)
+            .None => if row.healed > 0 { .Some(move name) } else { .None }
+        }
+    }
+    if label is .Some(label) {
+        healing.push(.Object([
+            ("playerId", .Text(id.clone())), ("username", .Text(user.clone())),
+            ("actionLabel", .Text(label.clone())), ("amountHealed", .Number(row.healed.to_f64())),
+            ("targetPlayerId", .Text(id.clone())), ("targetUsername", .Text(user.clone())),
+        ]))
+    }
+    let alive: u64 = 0
+    for m in f.foes { if m.hp > 0 { alive += 1 } }
+    let outcome: realm.json.Json = .Object([
+        ("mobsAlive", .Number(alive.to_f64())), ("mobsKilled", .Number(initial.saturating_sub(alive).to_f64())),
+        ("playersAlive", .Number(realm.carry.u32(if f.hp > 0 { 1 } else { 0 }).to_f64())),
+        ("playersKnockedOut", .Number(realm.carry.u32(if f.hp == 0 { 1 } else { 0 }).to_f64())),
+        ("roomCleared", .Flag(alive == 0)), ("wipe", .Flag(f.hp == 0)),
+    ])
+    let phases: realm.json.Json = .Object([
+        ("playerAttacks", .List(move attacks)), ("defences", .List(move defences)),
+        ("mobActions", .List(move moves)), ("healing", .List(move healing)), ("effectTicks", .List(move ticks)),
+        ("outcome", outcome),
+    ])
+    .Object([
+        ("round", .Number(f.rounds.to_f64())), ("roomIndex", .Number(0.0)), ("phases", phases),
+        ("telegraphs", .List(move telegraphs)),
+    ])
+}
+
+// By hand, from tools/carry/by_hand.
+
+/// Shows every effect with the rounds that it still has in the round it is listed for.
+fn finish_effects(mut rounds: [realm.json.Json]) fails { realm.works.Fault } {
+    let later: [u32; 5] = [0; 5]
+    let k = rounds.len()
+    while k > 0 {
+        k -= 1
+        let .Some((at, states)) = realm.json.take_out(mut rounds[k], "mobStates") else { fail .BadRow }
+        if !(states is .List(_)) { fail .BadRow }
+        let foes = realm.json.take_items(mut states)
+        for i in 0..std.num.min(foes.len(), 5) {
+            if !(foes[i].get("alive") is .Some(.Flag(true))) { continue }
+            let .Some((place, listed)) = realm.json.take_out(mut foes[i], "activeEffects") else { fail .BadRow }
+            if !(listed is .List(_)) { fail .BadRow }
+            let effects = realm.json.take_items(mut listed)
+            for j in 0..effects.len() {
+                let left = realm.parts.battle.session.uint(effects[j], "roundsRemaining")?.saturating_sub(later[i])
+                realm.shared.foes.put(mut effects[j], "roundsRemaining", .Number(left.to_f64()))
+            }
+            realm.json.put_back(mut foes[i], place, .List(move effects))
+            later[i] = later[i].saturating_add(1)
+        }
+        realm.json.put_back(mut rounds[k], at, .List(move foes))
+    }
+}

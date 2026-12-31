@@ -1,0 +1,41 @@
+namespace realm.rows.common
+
+/// A row of one table.
+trait Record {
+    fn table() -> Table;
+    fn read(row: realm.sql.Row) -> Self fails { realm.works.Fault };
+    fn values(me: Self) -> Vec<Option<str>>;
+}
+
+/// Uses every field, including explicit IDs and times.
+fn insert<T: Record>(me: T, mut tx: realm.works.Tx) -> T
+    needs { realm.sql.Database, realm.rows.common.write.Ids, std.sys.Random } fails { realm.works.Fault } {
+    let rows = realm.rows.common.write.insert(mut tx, Record.table<T>(), me.values(), .None)?
+    Record.read<T>(rows.get(0) ?? fail .BadRow)?
+}
+
+/// Supply required fields and the listed overrides. This fills the remaining defaults.
+fn create<T: Record + std.Default>(me: T, mut tx: realm.works.Tx, overrides: [str]) -> T
+    needs { realm.sql.Database, realm.rows.common.write.Ids, std.sys.Random } fails { realm.works.Fault } {
+    let table = Record.table<T>()
+    let values = me.values()
+    let new: T = std.Default.default<T>()
+    let defaults = new.values()
+    if defaults.len() != values.len() { fail .BadRow }
+    for i in 0..std.num.min(table.columns.len(), values.len()) {
+        let column = table.columns[i]
+        if column.fill != .Required && !realm.carry.contains(overrides, column.name) && values[i] != defaults[i] { fail .BadRow }
+    }
+    let rows = realm.rows.common.write.insert(mut tx, table, move values, .Some(overrides.to_vec()))?
+    Record.read<T>(rows.get(0) ?? fail .BadRow)?
+}
+
+/// Writes the listed fields that are different, or all of them if they are forced.
+fn patch<T: Record>(me: T, mut tx: realm.works.Tx, next: T, mask: [str], force: bool)
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    realm.rows.common.write.patch(mut tx, Record.table<T>(), me.values(), next.values(), mask, force)?
+}
+
+fn delete<T: Record>(me: T, mut tx: realm.works.Tx) needs { realm.sql.Database } fails { realm.works.Fault } {
+    realm.rows.common.write.delete(mut tx, Record.table<T>(), me.values())?
+}

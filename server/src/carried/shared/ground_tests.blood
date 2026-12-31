@@ -1,0 +1,19 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.ground.tests
+
+test "bad slots are skipped and decay is idempotent" {
+    let data = b"{\"mobs\":[null,{\"slot\":3.4,\"mobTemplateId\":\"x\",\"role\":\"boss\",\"status\":\"alive\"},\x0a            {\"slot\":0,\"mobTemplateId\":\"z\",\"role\":\"trash\",\"status\":\"defeated\"},\x0a            {\"slot\":2,\"mobTemplateId\":\"y\",\"role\":\"trash\",\"status\":\"alive\",\"room\":2.9},\x0a            {\"slot\":1,\"mobTemplateId\":\"\",\"role\":\"elite\",\"status\":\"alive\"}]}"
+    let mobs = realm.carry.sure((try realm.shared.ground.parse_mobs(realm.carry.sure(realm.json.read(data)))).ok())
+    assert mobs.len() == 3
+    assert mobs[2].role == "mini_boss"
+    assert (mobs[1].room, mobs[2].room) == (2, 1)
+    assert !realm.carry.sure((try realm.shared.ground.decay(mut mobs, 12, 0)).ok())
+    assert !realm.carry.sure((try realm.shared.ground.decay(mut mobs, 12, 14_400_011)).ok())
+    assert realm.carry.sure((try realm.shared.ground.decay(mut mobs, 12, 14_400_012)).ok())
+    let saved = realm.carry.sure((try realm.shared.ground.parse_mobs(realm.shared.ground.serialize(mobs))).ok())
+    assert saved[1].status == .Decayed
+    assert !realm.carry.sure((try realm.shared.ground.decay(mut saved, 12, 14_400_012)).ok())
+    let c = realm.carry.sure((try realm.shared.ground.count(saved)).ok())
+    assert (c.alive, c.defeated, c.decayed) == (1, 1, 1)
+    assert realm.carry.sure((try realm.shared.ground.decay(mut saved, std.i64.MIN, std.u64.MAX)).ok())
+}

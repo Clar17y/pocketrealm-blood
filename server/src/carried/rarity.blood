@@ -1,0 +1,112 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rarity
+
+struct Forge {
+    slots: u32,
+    next: u32,
+    upgrade: u32,
+    reroll: u32,
+    price: u32,
+    chance: f64,
+    adjusted: f64,
+    status: u32,
+    after: u32,
+    sacrifice: u32,
+    draws: u32,
+    consumed: u32,
+    reported: u32,
+}
+
+fn fp(n: u32) -> f64 { n.to_f64() }
+
+fn frac(n: u32, d: u32) -> f64 { fp(n) / fp(d) }
+
+fn discounted(base: u32, skill: u32, need: u32) -> u32 {
+    let surplus: u32 = skill.saturating_sub(need)
+    if surplus < 5 {
+        let discount: f64 = fp(surplus) * frac(1, 5)
+        let reduced: f64 = fp(base) * (fp(1) - discount)
+        let adjusted: f64 = reduced + frac(1, 1_000_000_000)
+        adjusted.to_u32()
+    } else { 0 }
+}
+
+fn upgrade_price(k: u32) -> u32 {
+    if k < 1 { 100 } else if k < 2 { 250 } else if k < 3 { 500 } else if k < 4 { 1000 } else { 0 }
+}
+
+fn reroll_price(k: u32) -> u32 {
+    if k < 1 { 0 } else if k < 2 { 75 } else if k < 3 { 150 } else if k < 4 { 300 } else { 600 }
+}
+
+fn base_prob(k: u32) -> f64 {
+    if k < 1 {
+        frac(3, 5)
+    } else if k < 2 {
+        frac(7, 20)
+    } else if k < 3 {
+        frac(3, 20)
+    } else {
+        frac(1, 20)
+    }
+}
+
+fn upgrade_chance(k: u32, luck: u32) -> f64 {
+    if k < 4 {
+        let bonus: f64 = frac(1, 10).min(fp(luck) * frac(1, 1000))
+        fp(0).max(fp(1).min(base_prob(k) + bonus))
+    } else { fp(0) }
+}
+
+fn adjusted_chance(value: f64, buff: u32) -> f64 { if 0 < buff { fp(1).min(value * frac(buff, 100)) } else { value } }
+
+fn forge_status(k: u32, probability: f64, draw: f64, protected: u32) -> u32 {
+    if k < 4 {
+        if draw < probability { 1 } else if 0 < protected { 2 } else { 3 }
+    } else { 0 }
+}
+
+fn after_rank(k: u32, code: u32) -> u32 { if code < 1 { k } else if code < 2 { k + 1 } else if code < 3 { k } else { 5 } }
+
+fn present(code: u32) -> u32 { if 0 < code { 1 } else { 0 } }
+
+fn forge_draws(code: u32) -> u32 { if code < 1 { 0 } else if code < 2 { 3 } else { 1 } }
+
+fn consumed_buffs(code: u32, buff: u32, protected: u32) -> u32 {
+    if code < 1 { 0 } else if code < 2 { present(buff) } else { present(buff) + 2 * protected }
+}
+
+fn reported_buff(code: u32, buff: u32, protected: u32) -> u32 {
+    if code < 1 {
+        0
+    } else if code < 2 {
+        if 0 < buff { 1 } else { 2 * protected }
+    } else if 0 < protected {
+        2
+    } else {
+        present(buff)
+    }
+}
+
+fn forge(
+    k: u32, luck: u32, skill: u32, need: u32, known: u32, buff: u32, protected: u32, draw: f64,
+) -> Forge {
+    let slots = k
+    let next = k + 1
+    let upgrade = upgrade_price(k)
+    let reroll = reroll_price(k)
+    let price: u32 = if 0 < known { discounted(upgrade, skill, need) } else { upgrade }
+    let chance = upgrade_chance(k, luck)
+    let adjusted = adjusted_chance(chance, buff)
+    let status = forge_status(k, adjusted, draw, protected)
+    let after = after_rank(k, status)
+    let sacrifice = present(status)
+    let draws = forge_draws(status)
+    let consumed = consumed_buffs(status, buff, protected)
+    let reported = reported_buff(status, buff, protected)
+
+    Forge {
+        slots, next, upgrade, reroll, price, chance, adjusted, status, after, sacrifice, draws, consumed,
+        reported,
+    }
+}

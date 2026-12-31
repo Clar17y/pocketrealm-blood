@@ -1,0 +1,42 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.api.heads.inventory
+
+fn post_loot_claim(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let session_id = body.at("sessionId").text(mut body).uuid(mut body).get()
+    let selected_indices = body.at("selectedIndices").list(
+        mut body, 0, std.u64.MAX,
+        { mut fields, move item => item.whole(mut fields).least(mut fields, 0).get() },
+    )
+    body.end()?
+    .Loot { session_id: move session_id, selected_indices: move selected_indices }
+}
+
+fn get_loot_session_id(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let address = realm.api.check.Fields.new(call.address)
+    let session_id = address.at("sessionId").text(mut address).uuid(mut address).get()
+    address.end()?
+    .Session { session_id: move session_id }
+}
+
+fn stack(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let item_id = body.at("itemId").text(mut body).uuid(mut body).get()
+    let quantity: Option<f64> = match body.at("quantity").given() {
+        .Some(it) => .Some(it.coerced(mut body).positive(mut body).get())
+        .None => .None
+    }
+    body.end()?
+    .Stack { item_id: move item_id, quantity }
+}
+
+fn delete_inventory_id(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let id = realm.api.heads.uuid(call)?
+    let query = realm.api.check.Fields.new(call.query)
+    let quantity: Option<f64> = match query.at("quantity").given() {
+        .Some(it) => .Some(it.coerced(mut query).positive(mut query).get())
+        .None => .None
+    }
+    query.end()?
+    .Discard { id: move id, quantity }
+}

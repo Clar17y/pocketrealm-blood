@@ -1,0 +1,69 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.online.triage.pure
+
+const DEADLINE_MS: u64 = 5_000
+const PRIVATE: str = "Private report body withheld. Review in staff support tools."
+
+fn restricted(privacy: str) -> bool { privacy is "private" | "not_sure" }
+
+fn safe(text: str, limit: u64) -> str {
+    let clean = realm.online.triage.pure.redact.redact_support_text(text)
+    if realm.shared.news.pure.utf16_len(clean) <= limit { return clean }
+    let short = realm.shared.news.pure.truncate_utf16(clean, limit.saturating_sub(3))
+    let value = realm.carry.trim_end_matches(short, { c => realm.online.triage.pure.redact.js_space(c) })
+    value.push("...")
+    value
+}
+
+fn title(text: str) -> str { safe(text, 80) }
+
+fn summary(privacy: str, description: str) -> str { if restricted(privacy) { PRIVATE.clone() } else { safe(description, 240) } }
+
+fn public_id(bytes: [u8; 4]) -> str {
+    let text = "SUP-"
+    for byte in bytes { text.push("${std.text.fmt_hex_u64_upper(byte.to_u64(), 2)}") }
+    text
+}
+
+struct Card {
+    public_id: str,
+    title: str,
+    privacy: str,
+    category: str,
+    area: str,
+    name: str,
+    realm: str,
+    screen: Option<str>,
+}
+
+fn field(name: str, value: str) -> realm.json.Json {
+    .Object([("name", .Text(name.clone())), ("value", .Text(value.clone())), ("inline", .Flag(true))])
+}
+
+fn webhook(card: Card, stamp: str) -> Vec<u8> {
+    let id = card.public_id
+    let reporter: str = if restricted(card.privacy) { "Reporter $id" } else { card.name.clone() }
+    let title: str = if card.title.is_empty() { id.clone() } else {
+        realm.online.triage.pure.redact.redact_support_text(card.title)
+    }
+    let title = realm.shared.news.pure.truncate_utf16("$id: $title", 256)
+    let screen: str = match card.screen {
+        .Some(value) if !value.is_empty() => value.clone()
+        _ => "unknown"
+    }
+    let fields: Vec<realm.json.Json> = [
+        field("Privacy", card.privacy), field("Category", card.category), field("Area", card.area),
+        field("Reporter", reporter), field("Realm", card.realm), field("Screen", screen),
+    ]
+    let embed: realm.json.Json = .Object([
+        ("title", .Text(move title)), ("description", .Text("New support ticket created in PocketRealm.")),
+        ("color", .Number(realm.carry.u32(0xd4a84b).to_f64())), ("fields", .List(move fields)),
+        ("timestamp", .Text(stamp.clone())),
+    ])
+    let bytes: Vec<u8> = []
+    realm.json.push_value(
+        mut bytes,
+        .Object([("username", .Text("PocketRealm Support")), ("embeds", .List([move embed]))]),
+    )
+    bytes
+}

@@ -1,0 +1,230 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.people.chat
+
+const SELECT_PLAYER_ZONE: str = "SELECT current_zone_id FROM players WHERE id = $1::text"
+const SELECT_PLAYER_GUILD: str = "SELECT guild_id FROM guild_members WHERE player_id = $1::text"
+const SELECT_ACTIVE_TITLE: str = "SELECT active_title FROM players WHERE id = $1::text"
+const CHECK_CHAT_RATE_LIMIT: str = "SELECT 1 FROM chat_messages WHERE player_id = $1::text AND channel_type = $2::text AND channel_id = $4::text AND message_type = 'player' AND created_at > (TIMESTAMP 'epoch' + ($3::bigint / 86400000) * INTERVAL '1 day' + ($3::bigint % 86400000) * INTERVAL '1 ms') LIMIT 1"
+
+// Activity lines without a live announcement are hidden even in an unfiltered channel.
+// The newest come first, also among lines of the same time. `history` turns them around.
+const HISTORY: str = "SELECT m.id,m.player_id,m.username,m.message,m.message_type,\n    (extract(epoch FROM m.created_at)*1000)::bigint,p.active_title\n    FROM chat_messages m LEFT JOIN players p ON p.id=m.player_id\n    WHERE m.channel_type=$1 AND m.channel_id=$2\n      AND ($3::text IS NULL OR m.message_type=$3 OR ($3='non_activity' AND m.message_type<>'activity'))\n      AND (m.message_type<>'activity' OR EXISTS (\n        SELECT 1 FROM chat_activities a WHERE a.chat_message_id=m.id\n          AND a.expires_at>=TIMESTAMP 'epoch'+$4::bigint*INTERVAL '1 ms'))\n    ORDER BY m.created_at DESC,m.ctid DESC LIMIT $5::bigint"
+
+fn can_access_channel(
+    mut tx: realm.works.Tx, player_id: str, channel_type: str, channel_id: str,
+) -> bool needs { realm.sql.Database } fails { realm.works.Fault } {
+    match channel_type {
+        "world" => channel_id == "world"
+        "casino" => channel_id == "casino"
+        "zone" => {
+            let .Some(zone_id) = realm.shared.news.pure.parse_scoped_channel("zone", channel_id) else { return false }
+            let rows = tx.ask(SELECT_PLAYER_ZONE, [.Some(player_id.clone())])?
+            let current: Option<str> = match (try {
+                match rows.get(0) {
+                    .Some(r) => Option<Option<str>>.Some(r.get_text(0)?.cloned())
+                    .None => Option<Option<str>>.None
+                }
+            } catch { _ => fail .BadRow }) {
+                .Some(x) => x.clone()
+                .None => .None
+            }
+            current == .Some(zone_id.clone())
+        }
+        "guild" => {
+            let .Some(guild_id) = realm.shared.news.pure.parse_scoped_channel("guild", channel_id) else { return false }
+            let rows = tx.ask(SELECT_PLAYER_GUILD, [.Some(player_id.clone())])?
+            let current: Option<str> = match (try {
+                match rows.get(0) {
+                    .Some(r) => Option<Option<str>>.Some(r.get_text(0)?.cloned())
+                    .None => Option<Option<str>>.None
+                }
+            } catch { _ => fail .BadRow }) {
+                .Some(it) => it.clone()
+                .None => .None
+            }
+            current == .Some(guild_id.clone())
+        }
+        _ => false
+    }
+}
+
+fn history(
+    mut tx: realm.works.Tx, actor_id: str, channel_type: str, channel_id: str, message_type: Option<str>,
+    req: str,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    if !can_access_channel(mut tx, actor_id, channel_type, channel_id)? {
+        return realm.parts.people.err_done(req, 403, "FORBIDDEN", "You cannot read that chat channel.")
+    }
+    let now = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
+    let filter: Option<str> = match message_type {
+        .Some(x) => .Some(x.clone())
+        .None => .None
+    }
+    let rows = tx.ask(HISTORY, [
+        .Some(channel_type.clone()), .Some(channel_id.clone()), filter.clone(), .Some("$now"),
+        .Some("${realm.shared.news.pure.HISTORY_LIMIT}"),
+    ])?
+    let messages: Vec<realm.json.Json> = []
+    for k in 0..rows.len() {
+        let i = rows.len() - 1 - k
+        let row = rows.get(i) ?? fail .BadRow
+        let stamp = realm.rows.common.ms(row, 5)? ?? fail .BadRow
+        let created = realm.online.turns.iso(realm.carry.i64_to_u64(stamp) ?? fail .BadRow)
+        let message: realm.json.Json = .Object([
+            ("id", .Text({
+                let index: u64 = 0
+                realm.rows.common.text(row, index)? ?? fail .BadRow
+            })),
+            ("channelType", .Text(channel_type.clone())), ("channelId", .Text(channel_id.clone())),
+            ("playerId", .Text({
+                let index: u64 = 1
+                realm.rows.common.text(row, index)? ?? fail .BadRow
+            })),
+            ("username", .Text({
+                let index: u64 = 2
+                realm.rows.common.text(row, index)? ?? fail .BadRow
+            })),
+        ])
+        if message is .Object(_) {
+            let .Object(fields) = std.mem.replace(mut message, .Null) else { assert false }
+            realm.shared.news.push_title_fields(mut fields, realm.rows.common.text(row, 6)?)
+            fields.push(("message", .Text({
+                let index: u64 = 3
+                realm.rows.common.text(row, index)? ?? fail .BadRow
+            })))
+            fields.push(("messageType", .Text({
+                let index: u64 = 4
+                realm.rows.common.text(row, index)? ?? fail .BadRow
+            })))
+            fields.push(("createdAt", .Text(move created)))
+            message = .Object(move fields)
+        }
+        messages.push(move message)
+    }
+    realm.parts.json(200, .Object([("messages", .List(move messages))]))
+}
+
+fn npc_reaction(
+    mut tx: realm.works.Tx, actor_id: str, npc_key: str,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let reaction: realm.json.Json = match realm.shared.news.activity.get_npc_activity_reaction(mut tx, actor_id, npc_key)? {
+        .Some(item) => .Object([
+            ("activityId", .Text(move item.activity_id)), ("eventType", .Text(move item.event_type)),
+            ("line", .Text(move item.line)),
+        ])
+        .None => .Null
+    }
+    realm.parts.json(200, .Object([("reaction", reaction)]))
+}
+
+struct LiveChatAct { socket: str, actor: realm.jwt.Claims, value: realm.json.Json, seed: u32 }
+
+fn live_action(
+    move socket: str, move actor: realm.jwt.Claims, move event: str, move value: realm.json.Json, seed: u32,
+) -> Option<realm.acts.Act> {
+    if event != "chat:send" { return .None }
+    .Some(.LiveChatAct(LiveChatAct { socket: move socket, actor: move actor, value: move value, seed }))
+}
+
+fn text_field(value: realm.json.Json, key: str) -> Option<str> {
+    match value.get(key) {
+        .Some(.Text(s)) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+fn reply(move live: Vec<realm.works.Live>) -> realm.works.Done {
+    realm.works.Done { status: 204, body: "", headers: [], live: move live, save_refusal: false }
+}
+
+/// The wait counts on all servers of a shared world. It begins before the other checks, as in the memory of one server.
+fn LiveChatAct.early(me: LiveChatAct, store: realm.link.Store) -> bool needs { realm.link.Redis } {
+    let .Some(kind) = match text_field(me.value, "channelType") {
+        .Some(kind) => if realm.shared.news.pure.is_valid_channel_type(kind) { Option<str>.Some(kind.clone()) } else { Option<str>.None }
+        .None => Option<str>.None
+    } else { return false }
+    let ms = realm.carry.u64_to_u32(realm.shared.news.pure.chat_rate_limit_ms(kind)) ?? std.u32.MAX
+    // Without Redis that memory and the table count, as before.
+    (try realm.waits.admits(store, "chat:rl:${me.actor.player}:$kind", ms)) == .Ok(false)
+}
+
+fn LiveChatAct.too_fast(me: LiveChatAct) -> realm.works.Done {
+    let live: Vec<realm.works.Live> = []
+    realm.shared.news.emit_socket(
+        mut live, me.socket, "chat:error",
+        .Object([("code", .Text("RATE_LIMITED")), ("message", .Text("Sending too fast, slow down."))]),
+    )
+    reply(move live)
+}
+
+fn LiveChatAct.players(me: LiveChatAct) -> Vec<str> { [me.actor.player.clone()] }
+
+fn LiveChatAct.mode(me: LiveChatAct) -> realm.works.Mode {
+    // Mode::Write retains a receipt so Done.live is preserved and delivered after COMMIT.
+    .Write
+}
+
+fn LiveChatAct.seed(me: LiveChatAct) -> u32 { me.seed }
+
+fn LiveChatAct.enter(
+    me: LiveChatAct, mut _a: realm.works.Tx,
+) -> Option<realm.works.Done> needs { realm.link.Redis } fails { realm.works.Failure } {
+    match realm.link.shared() {
+        .Some(store) => if me.early(store) { .Some(me.too_fast()) } else { .None }
+        .None => .None
+    }
+}
+
+fn LiveChatAct.run(
+    me: LiveChatAct, mut tx: realm.works.Tx,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let live: Vec<realm.works.Live> = []
+    let (.Some(channel_type), .Some(channel_id), .Some(raw_message)) = (text_field(me.value, "channelType"), text_field(me.value, "channelId"), text_field(me.value, "message")) else { return reply(move live) }
+    if !realm.shared.news.pure.is_valid_channel_type(channel_type) { return reply(move live) }
+    if !can_access_channel(mut tx, me.actor.player, channel_type, channel_id)? {
+        realm.shared.news.emit_socket(
+            mut live, me.socket, "chat:error",
+            .Object([("code", .Text("NOT_IN_CHANNEL")), ("message", .Text("You are not in that channel."))]),
+        )
+        return reply(move live)
+    }
+    // The hub trims before removing controls. Trimming again would remove
+    // spaces originally protected by a leading or trailing control.
+    let cleaned = realm.shared.news.pure.sanitize_user_text(raw_message)
+    if cleaned.is_empty() || realm.shared.news.pure.utf16_len(cleaned) > realm.shared.news.pure.MAX_MESSAGE_LENGTH {
+        return reply(move live)
+    }
+    let cutoff = realm.carry.u64_to_i64(realm.shared.news.pure.rate_limit_cutoff(tx.now, realm.shared.news.pure.chat_rate_limit_ms(channel_type))) ?? fail .BadRow
+    let recent = tx.ask(
+        CHECK_CHAT_RATE_LIMIT,
+        [.Some(me.actor.player.clone()), .Some(channel_type.clone()), .Some("$cutoff"), .Some(channel_id.clone())],
+    )?
+    if !recent.is_empty() { return me.too_fast() }
+
+    let saved = realm.shared.news.save_message(mut tx, channel_type, channel_id, me.actor.player, me.actor.username, cleaned)?
+    let title_rows = tx.ask(SELECT_ACTIVE_TITLE, [.Some(me.actor.player.clone())])?
+    let active_title: Option<str> = match (try {
+        match title_rows.get(0) {
+            .Some(r) => Option<Option<str>>.Some(r.get_text(0)?.cloned())
+            .None => Option<Option<str>>.None
+        }
+    } catch { _ => fail .BadRow }) {
+        .Some(x) => x.clone()
+        .None => .None
+    }
+
+    let fields: Vec<(str, realm.json.Json)> = []
+    fields.push(("id", .Text(saved.id.clone())))
+    fields.push(("channelType", .Text(channel_type.clone())))
+    fields.push(("channelId", .Text(channel_id.clone())))
+    fields.push(("playerId", .Text(me.actor.player.clone())))
+    fields.push(("username", .Text(me.actor.username.clone())))
+    realm.shared.news.push_title_fields(mut fields, active_title)
+    fields.push(("message", .Text(cleaned.clone())))
+    fields.push(("createdAt", .Text(realm.online.turns.iso(tx.now))))
+    fields.push(("role", .Text(me.actor.role.clone())))
+    let room = "chat:$channel_id"
+    realm.shared.news.emit_room(mut live, room, "chat:message", .Object(move fields))
+    reply(move live)
+}

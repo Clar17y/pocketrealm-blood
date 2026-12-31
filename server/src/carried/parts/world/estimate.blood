@@ -1,0 +1,77 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.world.estimate
+
+fn number(n: f64) -> f64 { std.f64.from_bits(n.to_bits()) }
+
+fn preview(turns: f64, exit: f64, spawn: f64, premium: bool) -> realm.json.Json {
+    let one: f64 = 1.0
+    let rates = realm.exploration.rates(turns.to_u32(), spawn, one, one, if premium { 1 } else { 0 }, 0.0002 * 1.1, exit, 0.0)
+    .Object([
+        ("turns", .Number(turns)),
+        ("ambushChance", .Number({
+            let p = rates.ambush
+            let r#view = realm.exploration.preview(turns.to_u32(), p)
+            let power = realm.exploration.native_power(number(r#view.base), turns)
+            number(realm.exploration.probability(r#view.kind, power))
+        })),
+        ("encounterSiteChance", .Number({
+            let p = rates.site
+            let r#view = realm.exploration.preview(turns.to_u32(), p)
+            let power = realm.exploration.native_power(number(r#view.base), turns)
+            number(realm.exploration.probability(r#view.kind, power))
+        })),
+        ("resourceNodeChance", .Number({
+            let p = rates.resource
+            let r#view = realm.exploration.preview(turns.to_u32(), p)
+            let power = realm.exploration.native_power(number(r#view.base), turns)
+            number(realm.exploration.probability(r#view.kind, power))
+        })),
+        ("hiddenCacheChance", .Number({
+            let p = rates.cache
+            let r#view = realm.exploration.preview(turns.to_u32(), p)
+            let power = realm.exploration.native_power(number(r#view.base), turns)
+            number(realm.exploration.probability(r#view.kind, power))
+        })),
+        ("zoneExitChance", .Number({
+            let p = rates.exit
+            let r#view = realm.exploration.preview(turns.to_u32(), p)
+            let power = realm.exploration.native_power(number(r#view.base), turns)
+            number(realm.exploration.probability(r#view.kind, power))
+        })),
+        ("expectedAmbushes", .Number(turns * number(rates.ambush))),
+        ("expectedEncounterSites", .Number(turns * number(rates.site))),
+    ])
+}
+
+fn realm.parts.world.World.estimate(
+    me: realm.parts.world.World, mut tx: realm.works.Tx, turns: f64, id: Option<str>,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let spawn: f64 = 1.0
+    let exit: f64 = 0.0
+    if id is .Some(id) {
+        if !me.discovered(mut tx, id)? {
+            return me.error(403, "ZONE_NOT_DISCOVERED", "Zone has not been discovered")
+        }
+        exit = match realm.shared.ground.zone(mut tx, .Id(id.clone()))? {
+            .Some(z) => match z.zone_exit_chance {
+                .Some(x) => x
+                .None => 0.0
+            }
+            .None => 0.0
+        }
+        let here = realm.shared.events.active(mut tx, .Some(id.clone()))?
+        let global = realm.shared.events.active(mut tx, .None)?
+        spawn = (realm.shared.events.effects(here, global, .None, .None)?).multipliers.mob_spawn_rate
+    }
+    let rate = (realm.shared.tax.rate(mut tx, me.player)?).percent
+    let effective: f64 = if turns.fract() == 0.0 {
+        (realm.shared.tax.effective_turns(turns.to_u32(), rate)?).to_f64()
+    } else if rate == 0 { turns } else {
+        (turns * (1.0 - rate.to_f64() / 100.0)).floor()
+    }
+    let estimate = preview(effective, exit, spawn, realm.shared.growth.premium(mut tx, me.player)?)
+    realm.parts.json(
+        200,
+        .Object([("estimate", estimate), ("taxRate", .Number(rate.to_f64())), ("effectiveTurns", .Number(effective))]),
+    )
+}

@@ -1,0 +1,73 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.styles
+
+/// Additional historical inputs. Melee and active gear remain in the
+/// earlier fields. Nonzero broken identifies an inactive main hand.
+@derive(Copy, Eq)
+struct Form { ranged: u32, magic: u32, broken: u32 }
+
+fn levels(melee: u32, form: Form) -> realm.outfit.Levels { realm.outfit.Levels { character: 100, melee, ranged: form.ranged, magic: form.magic } }
+
+fn resolve(working: u32, broken: u32) -> u32 fails { realm.carry.Why } {
+    if broken == 0 { return working }
+    // Main hands through the Ancient Bow are drops, starters or craftable.
+    // The Bandit Lord's Blade is the only additional main hand.
+    if working != 0 || broken > 54 && broken != 148 || realm.wardrobe.data.slot(broken) != 1 {
+        fail realm.carry.Why { text: "INVALID_SLOT" }
+    }
+    broken
+}
+
+/// Weapon is 0, 1, 2 for melee, ranged, magic or 3 for an empty hand.
+/// The room constructs the participant once. Direct combat instead
+/// resolves weapon scaling for each Light Attack.
+fn scaling(weapon: u32, melee: u32, ranged: u32, magic: u32, room: bool) -> u32 {
+    let mode: u32 = if room && weapon >= 3 { 0 } else { 3 }
+    realm.damage.select_skill(mode, weapon, melee, ranged, magic)
+}
+
+fn chosen(melee: u32, form: Form, mask: u32, worn: [u32; 12], room: bool) -> u32 fails { realm.carry.Why } { (selection(melee, form, mask, worn, room)?).0 }
+
+fn selection(
+    melee: u32, form: Form, mask: u32, worn: [u32; 12], room: bool,
+) -> (u32, realm.outfit.Stats) fails { realm.carry.Why } {
+    if melee == 0 || melee > 100 || form.ranged == 0 || form.ranged > 100 || form.magic == 0 || form.magic > 100 {
+        fail realm.carry.Why { text: "invalid combat stats" }
+    }
+    let (stats, working) = realm.outfit.working(mask, worn)?
+    let kind = resolve(working, form.broken)?
+    let weapon: u32 = if kind == 0 { 3 } else {
+        realm.outfit.eligible(kind, 1, levels(melee, form), true, 1)?
+        let skill = realm.wardrobe.data.skill(kind)
+        if skill == 0 || skill > 3 { fail realm.carry.Why { text: "INVALID_SLOT" } }
+        skill - 1
+    }
+    (scaling(weapon, melee, form.ranged, form.magic, room), stats)
+}
+
+/// The caller has checked the character's earned points at departure.
+fn rewarded(
+    s: realm.attributes.Stats, hp: u32, melee: u32, mask: u32, worn: [u32; 12], form: Form, room: bool,
+) -> realm.damage.Player fails { realm.carry.Why } { prepare_with(s, hp, melee, mask, worn, form, room, 56)? }
+
+fn prepare_with(
+    s: realm.attributes.Stats, hp: u32, melee: u32, mask: u32, worn: [u32; 12], form: Form, room: bool,
+    allowance: u32,
+) -> realm.damage.Player fails { realm.carry.Why } {
+    let (style, g) = selection(melee, form, mask, worn, room)?
+    if !realm.attributes.extended(s, true, allowance) || melee > 100 || form.ranged > 100 || form.magic > 100 || style > 2 {
+        fail realm.carry.Why { text: "invalid combat stats" }
+    }
+    // The Crystal Core Charm adds five to the previous maximum of 249.
+    let armour_limit: u32 = if worn[10] == 154 { 254 } else { 249 }
+    if g.health > realm.outfit.MAX_HEALTH || g.armour > armour_limit || g.attack > 200 || g.accuracy > 200 || g.magic_defence > 200 || g.dodge > 200 || g.magic_power > 200 || g.ranged_power > 200 || g.luck > 200 || g.inventory_slots > 200 {
+        fail realm.carry.Why { text: "invalid equipment" }
+    }
+    let cap = realm.outfit.expanded_health(s.vitality, g.health)
+    if hp == 0 || hp > cap { fail realm.carry.Why { text: "invalid combat stats" } }
+    realm.damage.player(
+        style, 3, melee, form.ranged, form.magic, g.attack, g.ranged_power, g.magic_power, s.strength,
+        s.dexterity, s.intelligence, g.accuracy, hp, cap, g.armour, g.magic_defence, g.dodge, s.evasion,
+        g.crit_chance, g.crit_damage,
+    )
+}

@@ -1,0 +1,25 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.api.heads.friends
+
+fn post_mail(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let recipient_id = body.at("recipientId").text(mut body).uuid(mut body).get()
+    let subject = body.at("subject").text(mut body).least(mut body, 1).most(mut body, 100).get()
+    let message = body.at("body").text(mut body).least(mut body, 1).most(mut body, 1000).get()
+    body.end()?
+    .Mail { recipient_id: move recipient_id, subject: move subject, message: move message }
+}
+
+fn mail_page(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let query = realm.api.check.Fields.new(call.query)
+    let page = realm.api.heads.page(mut query)
+    query.end()?
+    .Page { page }
+}
+
+fn post_request_search(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let username = body.at("username").text(mut body).least(mut body, 1).most(mut body, 32).get()
+    body.end()?
+    .Username { username: move username }
+}

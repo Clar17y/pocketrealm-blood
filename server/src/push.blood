@@ -1,0 +1,220 @@
+/// Notifications for devices that a player has registered. They leave after the commit.
+namespace realm.push
+
+const SECOND: u64 = 1_000_000_000
+
+shareable service Push {
+    /// `.None` on a server without keys of its own. Then all of this does nothing.
+    fn public_key() -> Option<str>;
+    /// For the next note.
+    fn number() -> u64;
+    /// False if there is no place left, or if the server stops.
+    fn put(move job: Job) -> bool;
+    /// Waits for a job that can begin.
+    fn take() -> (realm.https.queue.Turn, Job);
+    fn done(turn: realm.https.queue.Turn);
+    /// Whether nobody should write to this device now.
+    fn is_resting(device: str, now: u64) -> bool;
+    /// How long its service took for the last answer.
+    fn record(device: str, took: u64, now: u64);
+    fn stop();
+    fn is_finished() -> bool;
+    fn dropped() -> u64;
+}
+
+layer Push.Live(key: Option<str>): Push {
+    let desk: realm.https.queue.Desk<Job> = no_jobs()
+    defer end_jobs(move desk)
+    let slow: std.sync.Shared<std.sync.Mutex<Slow>> = nobody()
+    let notes: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn public_key() -> Option<str> { key.clone() }
+    fn number() -> u64 { notes.fetch_add(1, .SeqCst) }
+    fn put(move job: Job) -> bool { key.is_some() && desk.put(job.turn(), move job) == .Done }
+    fn take() -> (realm.https.queue.Turn, Job) { desk.take() }
+    fn done(turn: realm.https.queue.Turn) { desk.done(turn) }
+    fn is_resting(device: str, now: u64) -> bool { slow.with_mutex({ mut slow => slow.is_resting(device, now) }) }
+    fn record(device: str, took: u64, now: u64) { slow.with_mutex({ mut slow => slow.record(device, took, now) }) }
+    fn stop() { desk.stop() }
+    fn is_finished() -> bool { desk.is_finished() }
+    fn dropped() -> u64 { desk.dropped() }
+}
+
+fn no_jobs() -> realm.https.queue.Desk<Job> {
+    realm.https.queue.Desk.new(realm.push.pure.wire.THREADS, realm.https.queue.Limits {
+        places: realm.push.pure.wire.WAITING, each: realm.push.pure.wire.PER_SERVICE, behind: realm.push.pure.wire.BEHIND,
+    })
+}
+
+fn end_jobs(move desk: realm.https.queue.Desk<Job>) { desk.end() }
+
+fn nobody() -> std.sync.Shared<std.sync.Mutex<Slow>> { std.sync.Shared.new_mutex(Slow { devices: Map.new<str, (u8, u64)>() }) }
+
+/// Devices whose last answers took too long: how many in a row, and when the last one came.
+struct Slow { devices: Map<str, (u8, u64)> }
+
+/// After three slow answers in a row a device rests for an hour. The count stays until it answers quickly.
+fn Slow.is_resting(me: Slow, device: str, now: u64) -> bool {
+    let (count, last) = me.devices.get_cloned_str(device) ?? return false
+    count >= 3 && now.saturating_sub(last) < 3600 * SECOND
+}
+
+fn Slow.record(mut me: Slow, device: str, took: u64, now: u64) {
+    let (count, _) = me.devices.remove(device) ?? (0u8, 0u64)
+    if took <= 5 * SECOND { return }
+    if me.devices.len() >= realm.push.pure.wire.WAITING {
+        let oldest: Option<(str, u64)> = .None
+        me.devices.for_each({ id, seen =>
+            let is_older = match oldest {
+                .Some(other) => seen.1 < other.1
+                .None => true
+            }
+            if is_older { oldest = .Some((id.clone(), seen.1)) }
+        })
+        if oldest is .Some(oldest) { let _ = me.devices.remove(oldest.0) }
+    }
+    me.devices.insert(device.clone(), (realm.carry.saturating_add_u8(count, 1), now))
+}
+
+enum Audience {
+    Players(Vec<str>),
+    Guild(str),
+    All,
+}
+
+struct Device {
+    player: str,
+    id: str,
+    endpoint: str,
+    service: str,
+    p256dh: str,
+    auth: str,
+}
+
+struct Note {
+    kind: realm.push.pure.Kind,
+    payload: Vec<u8>,
+    /// All jobs of one notification have the same number.
+    number: u64,
+}
+
+fn Note.new(kind: realm.push.pure.Kind, move payload: Vec<u8>) -> Note needs { Push } {
+    Note { kind, payload: move payload, number: Push.number() }
+}
+
+enum Job {
+    /// The next page of players, behind this one.
+    Select { note: Note, audience: Audience, cursor: str },
+    Post { note: Note, device: Device },
+}
+
+/// A page of a note waits until the devices of the last one are nearly through. So one slow player can't hold up the others.
+fn Job.turn(me: Job) -> realm.https.queue.Turn {
+    match me {
+        .Select { note, cursor, .. } => if cursor.is_empty() { .Free } else { .After(note.number) }
+        .Post { note, device } => .Keyed { player: device.player.clone(), service: device.service.clone(), note: note.number }
+    }
+}
+
+fn public_key() -> Option<str> needs { Push } { Push.public_key() }
+
+fn send(mut tx: realm.works.Tx, message: realm.push.pure.Message, audience: () -> Audience) needs { Push } {
+    if Push.public_key().is_none() { return }
+    let (kind, payload) = message.payload()
+    let job: Job = .Select { note: Note.new(kind, move payload), audience: audience(), cursor: "" }
+    tx.after_commit(.Push([move job]))
+}
+
+fn player(mut tx: realm.works.Tx, message: realm.push.pure.Message, id: str) needs { Push } {
+    send(mut tx, message, { => .Players([id.clone()]) })
+}
+
+/// The devices of bots disappear with them in this very transaction, so they are read before the commit.
+fn finish(mut tx: realm.works.Tx, message: realm.push.pure.Message, roster: () -> Vec<str>)
+    needs { Push, realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.sql.Database, realm.works.Log, std.sys.Stdio }
+    fails { realm.works.Fault } {
+    if Push.public_key().is_none() { return }
+    let (kind, payload) = message.payload()
+    let note = Note.new(kind, move payload)
+    let players = roster()
+    let bots = tx.aside({ mut tx =>
+        try {
+            let rows = tx.ask(DEVICES, [.Some(realm.sql.array_of_text(players)), .Some("${kind.preference()}"), .Some("true")])?
+            let found: Vec<Device> = []
+            for row in rows.list {
+                if subscription(row) is .Some(device) { found.push(device.clone()) }
+            }
+            found
+        }
+    })?
+    let jobs: Vec<Job> = []
+    if bots is .Some(devices) {
+        for device in devices { jobs.push(.Post { note: note.clone(), device: device.clone() }) }
+    }
+    jobs.push(.Select { note: move note, audience: .Players(move players), cursor: "" })
+    tx.after_commit(.Push(move jobs))
+}
+
+// A due boss can be saved even when the surrounding request is refused. Such a commit keeps the live messages but
+// drops what comes after a success, so these two travel among the messages, and `take` finds them there.
+const APPEARED: str = "push:bossAppeared"
+const KILLED: str = "push:bossKilled"
+
+fn appearance(mut live: Vec<realm.works.Live>, name: str, zone: str) needs { Push } {
+    if Push.public_key().is_none() { return }
+    let (_, payload) = realm.push.pure.Message.payload(.Appeared(name.clone(), zone.clone()))
+    let json = std.bytes.to_str(payload) ?? return
+    live.push(realm.works.Live { to: .Room("world"), event: APPEARED.clone(), json: move json })
+}
+
+fn defeat(mut live: Vec<realm.works.Live>, name: str, id: str, move players: realm.carry.Walk<str>) needs { Push } {
+    if Push.public_key().is_none() { return }
+    let (_, payload) = realm.push.pure.Message.payload(.Killed(name.clone(), id.clone()))
+    let json = std.bytes.to_str(payload) ?? return
+    while players.next() is .Some(player) {
+        live.push(realm.works.Live { to: .Room(player.clone()), event: KILLED.clone(), json: json.clone() })
+    }
+}
+
+/// Takes the messages for devices out before the rest reaches a connection.
+fn take(event: realm.works.Live) -> bool needs { Push } {
+    let (kind, audience): (realm.push.pure.Kind, Audience) = if event.event == APPEARED { (.Appeared, .All) } else {
+        if event.event != KILLED { return false }
+        let .Room(id) = event.to else { return false }
+        (.Killed, .Players([id.clone()]))
+    }
+    let _ = Push.put(.Select { note: Note.new(kind, std.bytes.of_str(event.json)), audience: move audience, cursor: "" })
+    true
+}
+
+// The cursor is read by itself, so the next page is reached even if a query for devices fails.
+const PAGE: str = """
+    SELECT p.id FROM players p
+    WHERE ($1::boolean OR p.id=ANY($2::text[]) OR p.id IN
+        (SELECT player_id FROM guild_members WHERE guild_id=$3::text))
+    AND p.id COLLATE "C" > $4::text
+    AND EXISTS (SELECT 1 FROM push_subscriptions s WHERE s.player_id=p.id)
+    ORDER BY p.id COLLATE "C" LIMIT 50
+    """
+
+// At most 50 players and 500 devices. Disappearing bots are read in the same way.
+const DEVICES: str = """
+    SELECT s.id, s.endpoint, s.p256dh, s.auth, p.id
+    FROM players p CROSS JOIN LATERAL (
+        SELECT id, endpoint, p256dh, auth FROM push_subscriptions
+        WHERE player_id=p.id AND octet_length(endpoint)<=2048
+        ORDER BY created_at DESC, endpoint COLLATE "C" DESC LIMIT 10
+    ) s WHERE p.id=ANY($1::text[]) AND (NOT $3::boolean OR p.is_bot)
+    AND (ARRAY[p.notify_pvp_attack, p.notify_pvp_scout, p.notify_boss_appeared, p.notify_boss_killed,
+        p.notify_turn_bank_full, p.notify_expedition_started, p.notify_expedition_finished])[$2::integer]
+    """
+
+fn subscription(row: realm.sql.Row) -> Option<Device> {
+    let text: Vec<str> = []
+    for i in 0u64..5 { text.push(((try row.get_text(i)).ok() ?? .None).cloned()?) }
+    let service = realm.push.pure.wire.audience(realm.push.pure.wire.destination(text[1])) ?? ""
+    .Some(Device {
+        player: text[4].clone(), id: text[0].clone(), endpoint: text[1].clone(), service: move service, p256dh: text[2].clone(),
+        auth: text[3].clone(),
+    })
+}

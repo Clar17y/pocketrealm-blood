@@ -1,0 +1,29 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.friends
+
+const ACCEPT: u32 = 2
+const DECLINE: u32 = 3
+const REMOVE: u32 = 4
+const UNBLOCK: u32 = 6
+const PENDING: u32 = 1
+const ACCEPTED: u32 = 2
+const BLOCKED: u32 = 3
+
+fn capacity(mine: u32, other: u32) -> u32 { if mine >= 50 { 7 } else if other >= 50 { 8 } else { 0 } }
+
+/// Called after address resolution. Kind zero denotes an empty pair.
+fn admission(kind: u32, outgoing: u32, mine: u32, other: u32) -> u32 {
+    if kind == BLOCKED { return 3 }
+    if kind == ACCEPTED { return 4 }
+    if kind == PENDING { return 5 }
+    if outgoing >= 20 { return 6 }
+    capacity(mine, other)
+}
+
+/// For an exact ID match, sender and receiver indicate the actor's role.
+fn authority(op: u32, kind: u32, sender: bool, receiver: bool) -> bool {
+    if op == ACCEPT { return kind == PENDING && receiver }
+    if op == DECLINE { return kind == PENDING && (sender || receiver) }
+    if op == REMOVE { return kind == ACCEPTED && (sender || receiver) }
+    op == UNBLOCK && kind == BLOCKED && sender
+}

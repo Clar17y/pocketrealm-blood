@@ -1,0 +1,485 @@
+/// Rattle's own tests that the translation program can't carry over, because their subject is written by hand here or
+/// because Blood has another form for it. The values are Rattle's. All the others stand in `carried`.
+namespace realm.rattle
+
+fn same_spot(a: (u32, u32, u32, u32, u32), b: (u32, u32, u32, u32, u32)) -> bool {
+    a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && a.3 == b.3 && a.4 == b.4
+}
+
+// In place of Rattle's realm.casino.tests.every_place_on_the_board_is_a_different_bet.
+test "every place on the board is a different bet" {
+    for (id, place) in [
+        (0u32, (0u32, 0u32, 0u32, 0u32, 0u32)), (36, (0, 36, 0, 0, 0)), (37, (2, 0, 0, 0, 0)), (40, (5, 0, 0, 0, 0)),
+        (41, (6, 1, 0, 0, 0)), (43, (6, 3, 0, 0, 0)), (44, (7, 1, 0, 0, 0)), (46, (7, 3, 0, 0, 0)),
+        (47, (8, 1, 2, 4, 5)), (48, (8, 2, 3, 5, 6)), (68, (8, 32, 33, 35, 36)),
+        (69, (1, 0, 1, 0, 0)), (71, (1, 0, 3, 0, 0)), (72, (1, 1, 2, 0, 0)), (95, (1, 35, 36, 0, 0)),
+        (96, (1, 1, 4, 0, 0)), (128, (1, 33, 36, 0, 0)), (129, (9, 0, 0, 0, 0)), (std.u32.MAX, (9, 0, 0, 0, 0)),
+    ] { assert same_spot(realm.casino.spot(id), place) }
+    let seen: Vec<(u32, u32, u32, u32, u32)> = []
+    for id in 0u32..129 {
+        let spot = realm.casino.spot(id)
+        assert !seen.any({ x => same_spot(x, spot) })
+        seen.push(spot)
+    }
+}
+
+// In place of Rattle's realm.online.desk.tests.nobody_is_overtaken_by_an_action_of_the_same_player.
+test "nobody is overtaken by an action of the same player" {
+    // The first one waits for player 1. Player 2 could go on, but then it might wait for ever.
+    let waiting: Vec<Vec<u64>> = [[1, 2], [2], [3, 2], [3]]
+    assert realm.online.desk.pick(waiting, [1]) == 4
+    let waiting: Vec<Vec<u64>> = [[1, 2], [2], [3]]
+    assert realm.online.desk.pick(waiting, [1]) == 2
+    let taken: Vec<u64> = [1]
+    realm.online.desk.join(mut taken, [2, 1, 2, 3])
+    assert taken == [1, 2, 3]
+}
+
+// In place of Rattle's realm.parts.rounds.turn.tests.an_action_ends_at_least_five_seconds_before_its_lock.
+test "an action ends at least five seconds before its lock" {
+    assert realm.works.BUDGET + 5_000_000_000 <= realm.parts.rounds.turn.LIFE.to_u64() * 1_000_000_000
+}
+
+// In place of Rattle's realm.shared.champion.tests.authentic_bytes_before_json.
+test "authentic bytes before json" {
+    let raw = "{\"data\":{},\"type\":\"other\"}"
+    let tag = realm.shared.champion.pure.signature(b"local", raw, "t=100", 100) ?? { assert false }
+    let header = "t=100,v1=other,v1=$tag"
+    assert (try realm.shared.champion.webhook(b"local", raw, header, 400_000, "", 0)).is_ok()
+    assert (try realm.shared.champion.webhook(b"local", raw, header, 401_000, "", 0)).is_err()
+    assert (try realm.shared.champion.webhook(b"local", b"{}", header, 100_000, "", 0)).is_err()
+
+    let tag = realm.shared.champion.pure.signature(b"local", b"{", "t=100", 100) ?? { assert false }
+    let header = "t=100,v1=$tag"
+    for (raw, cause) in [("{", "answer"), ("{}", "signature")] {
+        let .Err(error) = try realm.shared.champion.webhook(b"local", raw, header, 100_000, "", 0) else { assert false }
+        assert error.refusal.status == 500 && error.refusal.code == "INTERNAL_ERROR"
+        assert error.cause is .Some(failure) && failure.state == cause
+    }
+}
+
+fn parts(text: str) -> str {
+    match realm.storage.client.address.Address.read(text) {
+        .Some(a) => "${a.host}|${a.port}|${a.user}|${a.password}|${a.database}|${a.secure}"
+        .None => "none"
+    }
+}
+
+// In place of Rattle's realm.storage.client.address.tests.addresses_of_hosting_services_are_understood.
+test "addresses of hosting services are understood" {
+    assert parts("postgres://game:pw@db-1a:5433/realm") == "db-1a|5433|game|pw|realm|false"
+    assert parts("postgresql://game@localhost") == "localhost|5432|game||game|false"
+    assert parts("postgres://game:a%40b%3A%2f%C3%A9@127.0.0.1/r") == "127.0.0.1|5432|game|a@b:/é|r|false"
+    // Whatever leaves the private network is encrypted, also without a word about it.
+    for options in ["", "?sslmode=require", "?sslmode=verify-full&channel_binding=require"] {
+        assert parts("postgres://g:p@db.example.org/r$options") == "db.example.org|5432|g|p|r|true"
+    }
+    assert parts("postgres://g:p@db.example.org/r?sslmode=disable") == "db.example.org|5432|g|p|r|false"
+    assert parts("postgres://g:p@db/r?sslmode=require") == "db|5432|g|p|r|true"
+    for (option, bound) in [("", false), ("&channel_binding=prefer", false), ("&channel_binding=require", true)] {
+        let read = realm.storage.client.address.Address.read("postgres://g:p@db/r?sslmode=require$option")
+        assert read is .Some(a) && a.bound == bound
+    }
+    let system = realm.storage.client.address.SYSTEM.clone()
+    for (option, file) in [
+        ("", system.clone()), ("&sslrootcert=system", system.clone()),
+        ("&sslrootcert=/run/my%20root.crt", "/run/my root.crt"),
+    ] {
+        let read = realm.storage.client.address.Address.read("postgres://g:p@db/r?sslmode=require$option")
+        assert read is .Some(a) && a.authorities == file
+    }
+}
+
+// In place of Rattle's realm.app.entry.exactly_one_owner_for_each_route.
+test "exactly one owner for each route" {
+    assert realm.api.routes.ROUTES.len() == 278
+    let entry = 0u64
+    for route in realm.api.routes.ROUTES {
+        let here = 0u64
+        let others = 0u64
+        if route.path == "/api/v1/premium/webhook/stripe" { here += 1 }
+        if realm.app.entry.health(route.path, false, true).is_some() { here += 1 }
+        if realm.parts.entry.handles(route) { here += 1 }
+        for owns in [
+            realm.parts.office.handles(route), realm.parts.awards.handles(route), realm.parts.battle.handles(route),
+            realm.parts.discord.handles(route), realm.parts.goods.handles(route), realm.parts.hall.handles(route),
+            realm.parts.hero.handles(route), realm.parts.people.handles(route), realm.parts.rounds.handles(route),
+            realm.parts.world.handles(route),
+        ] { if owns { others += 1 } }
+        assert here + others == 1
+        entry += here
+    }
+    assert entry == 27
+}
+
+// In place of Rattle's realm.parts.rounds.orders.saved_steps_count_from_admission_to_turn.
+@timeout(ms: 20000)
+test "saved steps count from admission to turn" {
+    provide { std.sys.Clock.Live, realm.parts.rounds.orders.Book.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let cave = realm.parts.rounds.orders.run("cave")
+        let first = realm.parts.rounds.orders.Order.admit(cave.clone())
+        let other = realm.parts.rounds.orders.Order.admit(realm.parts.rounds.orders.run("nest"))
+        assert first.late() == .None
+        realm.parts.rounds.orders.Book.begin(cave, 4)
+        let second = realm.parts.rounds.orders.Order.admit(cave.clone())
+        // Nobody hears how it ended.
+        assert first.late() == .Some(4) && other.late() == .None
+        // Nothing has changed, neither for them nor for the repeat of the same order.
+        scope {
+            let news = fork {
+                std.sys.Clock.sleep(std.time.millis(20))
+                realm.parts.rounds.orders.Book.done("run/cave", 4, true)
+            }
+            assert first.late() == .None && second.late() == .None
+            news.join_ok()
+        }
+        realm.parts.rounds.orders.Book.begin(cave, 4)
+        let third = realm.parts.rounds.orders.Order.admit(cave.clone())
+        realm.parts.rounds.orders.Book.done(cave, 4, false)
+        // A later step that is undone leaves the round of the saved one.
+        realm.parts.rounds.orders.Book.begin(cave, 5)
+        realm.parts.rounds.orders.Book.done(cave, 5, true)
+        assert first.late() == .Some(4) && second.late() == .Some(4) && third.late() == .Some(4)
+        let fourth = realm.parts.rounds.orders.Order.admit(cave.clone())
+        assert other.late() == .None && fourth.late() == .None
+        first.over()
+        second.over()
+        third.over()
+        fourth.over()
+        // Without orders the count begins anew.
+        assert realm.parts.rounds.orders.Order.admit(cave.clone()).seen == 0
+    }
+}
+
+// In place of Rattle's realm.parts.battle.rooms.overlapping_orders_are_scoped_and_released.
+test "overlapping orders are scoped and released" {
+    provide { realm.parts.battle.rooms.Pending.Live } {
+        let first = realm.parts.battle.rooms.Order.admit("alice", "nest")
+        assert !first.overlap
+        for (player, site) in [("bob", "nest"), ("alice", "cave")] {
+            let other = realm.parts.battle.rooms.Order.admit(player, site)
+            assert !other.overlap
+            other.over()
+        }
+        let second = realm.parts.battle.rooms.Order.admit("alice", "nest")
+        assert second.overlap
+        first.over()
+        let third = realm.parts.battle.rooms.Order.admit("alice", "nest")
+        assert third.overlap
+        third.over()
+        second.over()
+        assert !(realm.parts.battle.rooms.Order.admit("alice", "nest")).overlap
+    }
+}
+
+// In place of Rattle's realm.parts.world.zones.tests.hints_keep_the_first_discovered_source.
+test "hints keep the first discovered source" {
+    let edges: Vec<realm.rows.items.zone_connections.ZoneConnection> = []
+    for (from_, to) in [("c", "a"), ("a", "b"), ("b", "c"), ("a", "c")] {
+        edges.push(realm.rows.items.zone_connections.ZoneConnection {
+            from_zone_id: from_.clone(), to_zone_id: to.clone(), ..realm.rows.items.zone_connections.ZoneConnection.default()
+        })
+    }
+    let known: realm.carry.TreeSet<str> = realm.carry.TreeSet.new()
+    for id in ["a", "b"] { let _ = known.insert(id.clone()) }
+    let (paths, hints) = realm.parts.world.zones.links(edges, known)
+    assert paths.len() == 1 && hints.len() == 1
+    assert hints[0].get("fromZoneId") is .Some(.Text(from_)) && from_ == "b"
+}
+
+fn line(kind: u32, what: u32, amount: u32) -> realm.shared.hand.raidfight.Line {
+    realm.shared.hand.raidfight.Line { kind, who: 0, what, whom: 0, amount, rolled: 0, word: 0, score: 0, avoid: 0, mark: 0 }
+}
+
+// In place of Rattle's realm.parts.rounds.raid_log.a_potion_tells_what_it_did.
+test "a potion tells what it did" {
+    let cured: Vec<realm.shared.hand.raidfight.Line> = [
+        line(realm.shared.hand.raidfight.CURED, 25, 2), line(realm.shared.hand.raidfight.CURED, 15, 1),
+        line(realm.shared.hand.raidfight.ATTACK, 3, 0),
+    ]
+    for (kind, after, name, told) in [
+        (4u32, 2u64, "Resist Potion", " (defence +15 (5 rds), magicDefence +15 (5 rds))"),
+        (5, 2, "Elixir of Power", " (attackPercent +0.25 (5 rds))"), (2, 2, "Health Potion", ""),
+        (9, 0, "Cleansing Potion", " (cleanse 2x Suppressed, 1x Poison)"),
+    ] {
+        let lines = realm.carry.walk(cured[after..].to_vec())
+        assert realm.parts.rounds.raid_log.potion(kind, name, mut lines)? == "$name$told"
+        assert lines.next() is .Some(next) && next.kind == realm.shared.hand.raidfight.ATTACK
+    }
+}
+
+// In place of Rattle's realm.app.tests.probes_during_outages_and_shutdown.
+test "probes during outages and shutdown" {
+    for (stopping, well, path, status, word) in [
+        (true, false, "/health/live", 200u16, "ok"), (true, true, "/health/ready", 503, "shutting_down"),
+        (false, false, "/health/ready", 503, "error"), (false, false, "/health", 200, "degraded"),
+        (true, true, "/health", 200, "ok"),
+    ] {
+        let .Some(.Say(done)) = realm.app.entry.health(path, stopping, well) else { assert false }
+        assert done.status == status && done.body == "{\"status\":\"$word\"}"
+    }
+}
+
+fn somebody() -> realm.jwt.Claims {
+    realm.jwt.Claims { account: "a", player: "p", username: "Name", season: .None, role: "player", name: .None }
+}
+
+fn taken(route: realm.api.routes.Route, input: realm.api.input.Input) -> u16 needs { realm.memory.Memory, std.sys.Clock } {
+    match (try realm.app.entry.action(route, input.clone(), .Some(somebody()), "", 0)) {
+        .Ok(_) => 200u16
+        .Err(refusal) => refusal.status
+    }
+}
+
+// In place of Rattle's realm.app.entry.the_owner_of_a_marked_route_answers_before_its_wrong_fields_count.
+test "the owner of a marked route answers before its wrong fields count" {
+    let (route, _) = realm.api.routes.find(.Post, "/api/v1/training/fight") ?? { assert false }
+    let wrong: realm.api.input.Input = .Refused(realm.api.refusal(400, "VALIDATION_ERROR", "Wrong"))
+    provide { realm.memory.Memory, std.sys.Clock.Test } {
+        // The part of the fights takes it, because an activity elsewhere has another answer.
+        assert taken(route, wrong) == 200
+        let nobody = realm.api.routes.Route { path: "/api/v1/nobody", ..route }
+        assert taken(nobody, wrong) == 400 && taken(nobody, .Empty) == 404
+    }
+}
+
+fn nested(depth: u64, level: [u8]) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for _ in 0u64..depth { bytes.push_bytes(level) }
+    bytes.push(0xc0)
+    bytes
+}
+
+fn long(size: u64) -> Vec<u8> {
+    let values: Vec<realm.json.Json> = [.Text("x".repeat(size))]
+    realm.online.link.wire.message(realm.online.link.wire.Message {
+        r#from: "a", rooms: [], except: [], event: "e", values: move values,
+    }).1.clone()
+}
+
+/// An answer of an original about so many people, each with headers of this size.
+fn crowd(count: u64, size: u64) -> Vec<u8> {
+    let headers = "{\"headers\":{\"cookie\":\"${"x".repeat(size)}\"}}"
+    let person = "{\"id\":\"a\",\"handshake\":$headers,\"rooms\":[\"r\"],\"data\":{\"playerId\":\"p\"}}"
+    let people = std.text.join(Vec.filled<str>(count, person), ",")
+    std.bytes.of_str("{\"requestId\":\"q\",\"sockets\":[$people]}")
+}
+
+@timeout(ms: 3000)
+test "long texts in many small pieces take no longer than their length" {
+    let head = realm.online.words.head(b"POST / HTTP/1.1\x0d\x0ahost: a\x0d\x0atransfer-encoding: chunked")?
+    let body = realm.online.words.body.Body.new(head, 100_000)?
+    let out: Vec<u8> = []
+    let wire = std.text.repeat("1\r\nx\r\n", 100_000)
+    assert (try body.feed(realm.carry.bytes(wire), mut out)) == .Ok((wire.len(), false)) && out.len() == 100_000
+
+    let names: realm.json.Json = .List(Vec.filled<realm.json.Json>(19_999, .Text(std.text.repeat("a", 50))))
+    let message = realm.online.link.wire.tests.packed(names)
+    assert realm.online.link.wire.pack.read(message) == .Some(move names)
+
+    let letters: Vec<u8> = []
+    realm.base64.push_base64(mut letters, Vec.filled<u8>(300_000, 7), realm.base64.URL)
+    assert letters.len() == 400_000 && realm.base64.read_base64(letters, realm.base64.URL) == .Some(Vec.filled<u8>(300_000, 7))
+}
+
+// In place of Rattle's realm.online.link.wire.tests.depth_number_and_length_have_an_end.
+test "depth number and length have an end" {
+    for level in [realm.carry.list<u8>(b"\x91"), realm.carry.list<u8>(b"\x81\xa1n")] {
+        assert realm.online.link.wire.pack.read(nested(32, level)).is_some()
+        assert realm.online.link.wire.pack.read(nested(33, level)).is_none()
+    }
+    assert realm.online.link.wire.pack.read(nested(1 << 20, b"\x91")).is_none()
+    // The list counts too.
+    for (count, fits) in [(19_999u64, true), (20_000, false)] {
+        let many: realm.json.Json = .List(Vec.filled<realm.json.Json>(count, .Null))
+        assert realm.online.link.wire.pack.read(realm.online.link.wire.tests.packed(many)).is_some() == fits
+    }
+
+    let longest = realm.online.link.wire.LONGEST
+    let room = longest - (long(65_536).len() - 65_536)
+    assert realm.online.link.wire.read_message(long(room)).is_some()
+    assert realm.online.link.wire.read_message(long(room + 1)).is_none()
+    for (size, fits) in [(longest - 100, true), (longest, false)] {
+        let text = "x".repeat(size)
+        let order = "{\"uid\":\"a\",\"type\":4,\"opts\":{\"rooms\":[\"$text\"]}}"
+        assert realm.online.link.wire.read_request(order).is_some() == fits
+        assert realm.online.link.wire.read_chat("{\"channelId\":\"world\",\"message\":\"$text\"}").is_some() == fits
+    }
+
+    // An original with many people in one place, each with the headers and the token of a browser.
+    let many = crowd(6_000, 1_200)
+    assert many.len() > 7 * longest
+    assert realm.online.link.wire.read_people(many) is .Some(answer) && answer.1.len() == 6_000
+    let rest = realm.online.link.wire.LONGEST_ANSWER - crowd(1, 0).len()
+    let most = realm.online.link.wire.CROWD
+    for (count, size, fits) in [(1u64, rest, true), (1, rest + 1, false), (most, 0, true), (most + 1, 0, false)] {
+        assert realm.online.link.wire.read_people(crowd(count, size)).is_some() == fits
+    }
+}
+
+fn told(value: realm.json.Json, field: str) -> str { (try realm.shared.foes.text(value, field)).ok() ?? { assert false } }
+
+fn weakness(name: str, stat: str, loss: u32, damage: u32) -> realm.parts.battle.siteplay.round.Active {
+    realm.parts.battle.siteplay.round.Active {
+        name: name.clone(), stat: stat.clone(), gain: 0, loss, left: 3, damage, physical: false, skill: 3,
+    }
+}
+
+/// What the log of a round tells about attacks and about healing. `stamina` 0 leaves it as it is.
+fn explained(
+    base: realm.json.Json, stamina: f64, move effects: Vec<realm.parts.battle.siteplay.round.Active>, slot: realm.rotations.Slot,
+) -> (Vec<realm.json.Json>, Vec<realm.json.Json>) {
+    let room = (try realm.parts.battle.session.Room.open(base.clone(), 42, true)).ok() ?? { assert false }
+    if stamina > 0.0 { room.fight.stamina = stamina }
+    room.fight.effects.append_move(move effects)
+    let cures = realm.parts.battle.rounds.cures(room.fight.effects)
+    assert (try realm.parts.battle.siteplay.round.round(mut room.fight, slot, 1)).is_ok()
+    let row = room.fight.log[0].clone()
+    let log = (try realm.parts.battle.rounds.journal(room.base, room.fight, row, 1, cures)).ok() ?? { assert false }
+    let phases = log.get("phases").cloned() ?? { assert false }
+    let attacks = (try realm.parts.battle.session.list(phases, "playerAttacks")).ok() ?? { assert false }
+    let healing = (try realm.parts.battle.session.list(phases, "healing")).ok() ?? { assert false }
+    (attacks.clone(), healing.clone())
+}
+
+// In place of Rattle's realm.parts.battle.rounds.tests.the_log_explains_exhaustion_and_potions.
+test "the log explains exhaustion and potions" {
+    let base = realm.parts.battle.rounds.tests.fixture(0)
+    realm.shared.foes.put(mut base, "stamina", .Number(1.0))
+    let stock = Vec.filled<u32>(14, 0)
+    let bottles: Vec<realm.json.Json> = []
+    for (index, name) in [(4u32, "Resist Potion"), (5, "Elixir of Power"), (9, "Cleansing Potion")] {
+        stock[index] = 1
+        bottles.push(.Object([("index", .Number(index.to_f64())), ("id", .Text(name.clone())), ("name", .Text(name.clone()))]))
+    }
+    realm.shared.foes.put(mut base, "stock", .List(realm.json.Json.list_of_whole(stock)))
+    realm.shared.foes.put(mut base, "bottles", .List(move bottles))
+
+    let (attacks, healing) = explained(base, 0.0, [], realm.rotations.plain(16))
+    assert attacks.len() == 1 && healing.len() == 0
+    for (field, text) in [("intendedActionLabel", "Battle Cry"), ("fallbackActionId", "defend"), ("reason", "stamina")] {
+        assert told(attacks[0], field) == text
+    }
+    let curses: Vec<realm.parts.battle.siteplay.round.Active> = [
+        weakness("Withered", "accuracy", 1, 0), weakness("Blinded", "accuracy", 1, 0), weakness("Withered", "accuracy", 1, 0),
+        weakness("Venom-Touched", "poison", 0, 1),
+    ]
+    let none: Vec<realm.parts.battle.siteplay.round.Active> = []
+    for (effects, action, label) in [
+        (none.clone(), 10u32, "Resist Potion (defence +15 (5 rds), magicDefence +15 (5 rds))"),
+        (none.clone(), 11, "Elixir of Power (attackPercent +0.25 (5 rds))"), (none.clone(), 16, "Battle Cry"),
+        (move curses, 9, "Cleansing Potion (cleanse 2x Withered, 1x Blinded, 1x Venom-Touched)"),
+    ] {
+        let (_, healing) = explained(base, 100.0, effects.clone(), realm.rotations.plain(action))
+        assert healing.len() == 1 && told(healing[0], "actionLabel") == label
+        assert (try realm.parts.battle.session.uint(healing[0], "amountHealed")).ok() == .Some(0)
+    }
+    // Without a debuff the potion stays in the bag. The other action's lift comes too late to count, and the log doesn't
+    // name it.
+    let slot = realm.rotations.Slot {
+        normal: 16, condition: 1, resource: 0, threshold: 100, then: 9, ..realm.rotations.plain(0)
+    }
+    let (_, healing) = explained(base, 100.0, move none, slot)
+    assert healing.is_empty()
+}
+
+fn look(action: realm.parts.battle.Action, said: Result<realm.link.Answer, realm.link.Away>)
+    -> (Result<bool, realm.link.Away>, u64, str) {
+    let act = realm.parts.battle.Battle {
+        player: "p", username: "Trial", request: "", seed: 0, action: action.clone(), order: .None, elsewhere: .Ok(false),
+        observed: .None, wait: 0,
+    }
+    provide { realm.pretend.Diary.Live, realm.pretend.Echo(said) } {
+        act.look(realm.link.Store {})
+        (act.elsewhere, act.wait, realm.pretend.told())
+    }
+}
+
+// In place of Rattle's realm.parts.battle.tests.a_fight_by_hand_looks_at_other_websites.
+test "a fight by hand looks at other websites" {
+    let away: Result<realm.link.Answer, realm.link.Away> = .Err(realm.link.Away {})
+    let one: Result<realm.link.Answer, realm.link.Away> = .Ok(.Number(1))
+    assert look(.Enter("nest", true), one) == (.Ok(true), 0, "EXISTS encounter-combat:p:nest")
+    for action in [realm.parts.battle.Action.Abandon(.None, .Some("nest")), .Round("nest", .None)] {
+        for (said, elsewhere) in [
+            (Result<realm.link.Answer, realm.link.Away>.Ok(.Text([1])), Result<bool, realm.link.Away>.Ok(true)),
+            (.Ok(.Nothing), .Ok(false)), (one.clone(), .Err(realm.link.Away {})), (away.clone(), .Err(realm.link.Away {})),
+        ] {
+            let (seen, wait, command) = look(action, said)
+            assert seen == elsewhere && wait == 0
+            assert command.starts_with("EVAL ") && command.ends_with(" 1 encounter-combat:p:nest")
+            for part in ["STRLEN", "GETRANGE',k,0,1999", "GETRANGE',k,-2000,-1"] { assert command.contains(part) }
+        }
+    }
+    for action in [realm.parts.battle.Action.Cooldown, .Train("mouse", .None)] {
+        // Without a wait Redis says -2.
+        for (said, wait) in [
+            (Result<realm.link.Answer, realm.link.Away>.Ok(.Number(42)), 42u64), (.Ok(.Number(-2)), 0), (away.clone(), 0),
+        ] { assert look(action, said) == (.Ok(false), wait, "TTL training:cooldown:p") }
+    }
+    for action in [realm.parts.battle.Action.Enter("nest", false), .Abandon(.None, .None)] {
+        assert look(action, one) == (.Ok(false), 0, "")
+    }
+}
+
+fn speak(kind: str, said: Result<realm.link.Answer, realm.link.Away>) -> (bool, str) {
+    let act = realm.parts.people.chat.LiveChatAct {
+        socket: "s", actor: somebody(), seed: 0,
+        value: .Object([
+            ("channelType", .Text(kind.clone())), ("channelId", .Text(kind.clone())), ("message", .Text("hello")),
+        ]),
+    }
+    provide { realm.pretend.Diary.Live, realm.pretend.Echo(said) } {
+        let early = act.early(realm.link.Store {})
+        (early, realm.pretend.told())
+    }
+}
+
+// In place of Rattle's realm.parts.people.chat.tests.a_message_waits_for_the_last_one_of_every_server.
+test "a message waits for the last one of every server" {
+    let ok: Result<realm.link.Answer, realm.link.Away> = .Ok(.Text(std.bytes.of_str("OK")))
+    assert speak("world", ok) == (false, "SET chat:rl:p:world 1 PX 2000 NX")
+    assert speak("guild", .Ok(.Nothing)) == (true, "SET chat:rl:p:guild 1 PX 1000 NX")
+    // Without Redis everybody may speak, and an unknown room asks nothing.
+    assert !speak("zone", .Err(realm.link.Away {})).0
+    assert speak("moon", ok) == (false, "")
+}
+
+fn asks(action: realm.parts.rounds.Action) -> (bool, str) {
+    let act = realm.parts.rounds.Rounds {
+        player: "", request: "", seed: 1, action: action.clone(), saved: false, turn: realm.parts.rounds.turn.Turn.default(),
+        rest: realm.parts.rounds.rest.Rest.default(),
+    }
+    provide { realm.pretend.Diary.Live, realm.pretend.Echo(.Ok(.Nothing)), realm.parts.rounds.turn.Refused.Live, std.sys.Clock.Test } {
+        let goes = act.may_go(realm.link.Store {})
+        (goes, realm.pretend.told())
+    }
+}
+
+// In place of Rattle's realm.parts.rounds.tests.only_the_round_of_a_boss_asks_redis.
+test "only the round of a boss asks redis" {
+    // Somebody else has the lock, so this clock does not play. A signup may still be right.
+    assert asks(.BossClock("wolf")) == (false, "SET boss_resolve:wolf token EX 30 NX")
+    provide { realm.parts.rounds.orders.Book.Live } {
+        let order = realm.parts.rounds.orders.Order.admit("test/wolf")
+        assert asks(.BossSignup("wolf", false, order.clone())) == (true, "EXISTS boss_resolve:wolf")
+        order.over()
+    }
+    for action in [
+        realm.parts.rounds.Action.BossDetail("wolf"), .BossActive, .RaidClock("run"), .RaidPage(.None), .Events, .SpawnClock,
+    ] { assert asks(action) == (true, "") }
+}
+
+// Rattle has this rule from its formatter. The expected numbers come from Python, which rounds in the same way.
+test "a stored number keeps sixteen digits, and from the middle it goes to the even one" {
+    for (n, kept) in [
+        (3976.3936767578125f64, 3976.393676757812f64), (656.81121826171875, 656.8112182617188), (380867091426.21875, 380867091426.2188),
+        (5293066662.9140625, 5293066662.914062), (34334517.119140625, 34334517.11914062), (23.052764892578125, 23.05276489257812),
+        (0.11312103271484375, 0.1131210327148438), (0.0073795318603515625, 0.007379531860351562),
+        (3.1948089599609375e-5, 3.194808959960938e-5), (6.9141387939453125e-6, 6.914138793945312e-6),
+        (5.9604644775390625e-8, 5.960464477539062e-8), (-23.052764892578125, -23.05276489257812), (-0.11312103271484375, -0.1131210327148438),
+        // These don't stand in the middle.
+        (0.1, 0.1), (0.30000000000000004, 0.3), (1.0e-300, 1.0e-300), (5.0e-324, 4.940656458412465e-324), (0.0, 0.0), (12.0, 12.0),
+        (1.0e22, 1.0e22), (std.f64.MAX, std.f64.MAX),
+    ] { assert (realm.shared.progress.stored_number(n) ?? -1.0).to_bits() == kept.to_bits() }
+}

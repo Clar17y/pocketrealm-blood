@@ -1,0 +1,370 @@
+/// The PostgreSQL that has the original's tables. For each failure this says whether the statement has certainly
+/// done nothing.
+namespace realm.sql
+
+/// What went wrong.
+@derive(Eq, Show)
+enum Trouble {
+    /// The database has refused the statement with this code, or it never got there and the text is empty. The
+    /// statement has certainly done nothing, and the connection still works.
+    Refused(str),
+    /// There is no complete answer, so nobody knows what the statement did. The connection is over.
+    Lost,
+}
+
+const BEGIN: str = "BEGIN ISOLATION LEVEL READ COMMITTED, READ WRITE"
+const SNAPSHOT: str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
+const COMMIT: str = "COMMIT"
+const ROLLBACK: str = "ROLLBACK"
+
+// Answers
+
+/// One row. Each value is the text that PostgreSQL writes, and `.None` is NULL.
+struct Row { cells: Vec<Option<str>> }
+
+/// How many columns there are.
+fn Row.len(me: Row) -> u64 { me.cells.len() }
+
+fn Row.get_text(me: Row, i: u64) -> Option<view str> fails { realm.carry.Unreadable } {
+    let cell = me.cells.get_view(i) ?? fail realm.carry.Unreadable {}
+    match cell {
+        .Some(text) => .Some(text)
+        .None => .None
+    }
+}
+
+fn Row.get_i64(me: Row, i: u64) -> Option<i64> fails { realm.carry.Unreadable } {
+    match me.get_text(i)? {
+        .Some(text) => .Some(realm.carry.parse_i64(text)?)
+        .None => .None
+    }
+}
+
+fn Row.get_i32(me: Row, i: u64) -> Option<i32> fails { realm.carry.Unreadable } {
+    match me.get_text(i)? {
+        .Some(text) => .Some(realm.carry.parse_i32(text)?)
+        .None => .None
+    }
+}
+
+/// PostgreSQL writes `t` or `f`.
+fn Row.get_bool(me: Row, i: u64) -> Option<bool> fails { realm.carry.Unreadable } {
+    match me.get_text(i)? {
+        .Some(text) => if text == "t" { .Some(true) } else if text == "f" { .Some(false) } else { fail realm.carry.Unreadable {} }
+        .None => .None
+    }
+}
+
+/// A number that is too large to be one is refused, and only the word for it is infinite.
+fn Row.get_f64(me: Row, i: u64) -> Option<f64> fails { realm.carry.Unreadable } {
+    let .Some(text) = me.get_text(i)? else { return .None }
+    let value = realm.carry.parse_f64(text)?
+    if !value.is_finite() && !value.is_nan() && !text.lower().contains("inf") { fail realm.carry.Unreadable {} }
+    .Some(value)
+}
+
+fn Row.get_array(me: Row, i: u64) -> Option<Vec<Option<str>>> fails { realm.carry.Unreadable } {
+    let .Some(text) = me.get_text(i)? else { return .None }
+    .Some(pg.decode_text_array(text) ?? fail realm.carry.Unreadable {})
+}
+
+/// The answer to one statement.
+@derive(Default)
+struct Rows { list: Vec<Row>, tag: str }
+
+fn Rows.len(me: Rows) -> u64 { me.list.len() }
+
+fn Rows.is_empty(me: Rows) -> bool { me.list.is_empty() }
+
+fn Rows.get(me: Rows, i: u64) -> Option<view Row> { me.list.get_view(i) }
+
+/// The count of a statement that changes or reads rows. Others have none.
+fn Rows.rows_affected(me: Rows) -> Option<u64> {
+    let at = me.tag.rfind(" ") ?? return .None
+    (try std.num.parse_u64(me.tag[at + 1..])).ok()
+}
+
+// Values for statements
+
+fn array_of_text(items: [str]) -> str { pg.encode_text_array([.Some(x.clone()) for x in items]) }
+
+fn array_of_maybe(items: [Option<str>]) -> str { pg.encode_text_array(items) }
+
+/// PostgreSQL reads a fraction from its digits, and a word stands for what has none.
+fn real(x: f64) -> str {
+    if x.is_nan() { "NaN" } else if x.is_finite() { realm.carry.number(x) } else if x > 0.0 { "Infinity" } else { "-Infinity" }
+}
+
+// Connections
+
+const MS: u64 = 1_000_000
+
+/// How long the database works for us before it stops by itself, in milliseconds.
+@derive(Copy)
+struct Limits {
+    statement: u64 = 5_000,
+    /// Waiting for a row that another transaction holds.
+    lock: u64 = 3_000,
+    /// A transaction in which we say nothing.
+    idle: u64 = 5_000,
+}
+
+/// How long we wait for each answer.
+fn Limits.wait(me: Limits) -> u64 { (me.statement + 500) * MS }
+
+/// Where new connections come from.
+struct Source {
+    place: pg.Config,
+    limits: Limits,
+    /// Who may vouch for the server. Empty for a connection without encryption.
+    roots: tls.TrustStore,
+}
+
+/// One connection. Closing it ends it, and the database rolls back what is open. All times are those of
+/// `std.sys.Clock.now`.
+linear struct Link {
+    line: pg.Conn,
+    /// How long we wait for each answer. That is longer than the database gives a statement, so that its own words
+    /// arrive.
+    timeout: u64,
+    /// When the action that uses the connection has to be over.
+    end: u64,
+    /// Whether another action may use it. A connection from the end of an action has too little time for each answer.
+    lasting: bool,
+    /// The last statement. It has none of the values.
+    said: str,
+}
+
+fn Link.is_open(me: Link) -> bool { !(me.line.tx_status() is .Idle) }
+
+/// The beginning of the last statement, in one line for a log.
+fn Link.last(me: Link) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in me.said.chars() {
+        if n == 120 { break }
+        out.push_char(if realm.carry.char_is_control(c) { std.text.Char(' ') } else { c })
+        n += 1
+    }
+    out
+}
+
+/// The database as everything else sees it.
+shareable service Database {
+    /// A new connection. With an end it fits in what is left until then, also its first statement.
+    fn open(end: Option<u64>) -> Link fails { Trouble };
+    /// The first connection of a program. A failure tells its host where to look, without a value of the address.
+    fn first() -> Link fails { realm.carry.Why };
+    /// Sends one statement and waits a limited time for its answer. The values travel as text beside the statement,
+    /// never inside it.
+    fn ask(mut link: Link, statement: str, values: [Option<str>]) -> Rows fails { Trouble };
+    fn close(move link: Link);
+}
+
+layer Database.Live(source: Source): Database
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, realm.names.Names, crypto.Crypto, tls.Tls } {
+    fn open(end: Option<u64>) -> Link fails { Trouble } { connect(source, end)? }
+    fn first() -> Link fails { realm.carry.Why } { first(source)? }
+    fn ask(mut link: Link, statement: str, values: [Option<str>]) -> Rows fails { Trouble } {
+        say(mut link, statement, values)?
+    }
+    fn close(move link: Link) {
+        let Link { line, .. } = move link
+        line.close()
+    }
+}
+
+/// Blood's packages for PostgreSQL and Redis wait for an answer as long as it takes, so this ends the wait. The package
+/// then gives up the connection.
+layer Until(end: u64): std.sys.Poll needs { std.sys.Poll, std.sys.Clock } {
+    fn wait(
+        mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        let now = std.sys.Clock.now()
+        if now >= end { fail std.sys.io(.TimedOut, "answer") }
+        std.sys.Poll.wait(mut p, mut out, .Some(std.num.min(timeout_ns ?? end - now, end - now)))?
+    }
+    ..
+}
+
+/// Both packages keep their socket to themselves. This knows the last one that they have opened, or -1.
+shareable service Socket {
+    fn opened(number: i32);
+    fn number() -> i32;
+}
+
+layer Socket.Live: Socket {
+    let last: std.sync.Atomic<i32> = std.sync.Atomic.new(-1)
+
+    fn opened(number: i32) { last.store(number, .SeqCst) }
+    fn number() -> i32 { last.load(.SeqCst) }
+}
+
+layer Seen: std.sys.Net needs { std.sys.Net, Socket } {
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Net.connect(addr, timeout)?
+        Socket.opened(fd.borrow().raw_fd())
+        fd
+    }
+    ..
+}
+
+/// An answer that is larger, or has more rows, would only fill the memory. It ends the connection.
+const LARGEST: u64 = 16_777_216
+const MOST_ROWS: u64 = 100_000
+
+/// Counts what comes in for one statement. The package itself takes everything.
+layer Bounded: std.sys.Net needs { std.sys.Net } {
+    let came: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, spare: u64) -> u64 fails { std.sys.IoError } {
+        let count = std.sys.Net.recv_upto(fd, mut into, spare)?
+        if came.fetch_add(count, .SeqCst) + count > LARGEST { fail std.sys.io(.Invalid, "answer") }
+        count
+    }
+    ..
+}
+
+// Only a statement that certainly did nothing counts as refused.
+fn trouble(error: pg.Error) -> Trouble {
+    match error {
+        .Server(e) => {
+            // Even an error that leaves the connection open can say that it does not know: a service in between has
+            // lost the database (08), or the end of the statement is unknown (40003).
+            let lost = e.severity == "FATAL" || e.severity == "PANIC" || e.code.starts_with("08") || e.code == "40003"
+            if lost { .Lost } else { .Refused(e.code.clone()) }
+        }
+        _ => .Lost
+    }
+}
+
+const SETTINGS: str = """
+    SELECT set_config('statement_timeout', $1::text, false), set_config('lock_timeout', $2::text, false),
+        set_config('idle_in_transaction_session_timeout', $3::text, false),
+        set_config('TimeZone', 'UTC', false), set_config('extra_float_digits', '3', false)
+    """
+
+fn first(source: Source) -> Link
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, realm.names.Names, crypto.Crypto, tls.Tls }
+    fails { realm.carry.Why } {
+    let end = std.sys.Clock.now() + source.place.connect_timeout_ms * MS
+    let was_there = false
+    let dialed = provide { Socket.Live, Seen } {
+        let dialed = dial(source.place, source.roots)
+        was_there = Socket.number() >= 0
+        move dialed
+    }
+    match move dialed {
+        .Ok(line) => ready(Link { line: move line, timeout: source.limits.wait(), end: std.u64.MAX, lasting: true, said: "" }, source.limits) catch {
+            Trouble.Refused(_) => fail realm.carry.Why { text: "The database refuses the settings of a session." }
+            Trouble.Lost => fail realm.carry.Why { text: "The connection broke after the sign-in, or there was no answer in time." }
+        }
+        .Err(error) => fail realm.carry.Why { text: reason(error, was_there, std.sys.Clock.now() >= end) }
+    }
+}
+
+/// Why nobody could sign in. `was_there` says that somebody has taken the connection.
+fn reason(error: pg.Error, was_there: bool, is_late: bool) -> str {
+    match error {
+        .Server(e) => match e.code {
+            "28P01" => "The database refuses this user or password."
+            "28000" => "The database doesn't let this user in. The role needs LOGIN, and pg_hba.conf has to allow this host, with or without encryption."
+            "3D000" => "There is no database of this name."
+            code => "The database refuses with the code $code."
+        }
+        .Tls("server refused SSL/TLS connection") => "The database there has no encryption."
+        .Io(_) | .Tls(_) | .Closed if is_late => "There was no answer in time."
+        .Io(_) if !was_there => "Nobody answers at its host and port, or nobody knows the name of the host."
+        .Tls(_) => "The encryption failed. The certificate has to fit the host and the trusted authorities."
+        .Protocol(_) | .Codec(_) => "Its host and port answer, but not as PostgreSQL does."
+        .Io(_) | .Closed => "The connection broke during the sign-in."
+        .Auth(what) | .Unsupported(what) | .Config(what) => "The sign-in failed: $what."
+    }
+}
+
+fn dial(place: pg.Config, roots: tls.TrustStore) -> Result<pg.Conn, pg.Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, realm.names.Names, crypto.Crypto, tls.Tls } {
+    provide { realm.names.Known(std.sys.Clock.now() + place.connect_timeout_ms * MS) } {
+        try pg.connect_with_roots(place, roots.clone())
+    }
+}
+
+fn connect(source: Source, end: Option<u64>) -> Link
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, realm.names.Names, crypto.Crypto, tls.Tls } fails { Trouble } {
+    let place = source.place.clone()
+    let full = source.limits.wait()
+    let timeout = full
+    if end is .Some(end) {
+        let left = end.saturating_sub(std.sys.Clock.now())
+        // Zero would mean that there is no limit.
+        if left < 3 * MS { fail .Refused("57014") }
+        place.connect_timeout_ms = std.num.min(place.connect_timeout_ms, left / 3 / MS)
+        timeout = std.num.min(timeout, left / 2)
+    }
+    let line = match move dial(place, source.roots) {
+        .Ok(line) => line
+        .Err(error) => fail trouble(error)
+    }
+    ready(Link { line: move line, timeout, end: end ?? std.u64.MAX, lasting: timeout == full, said: "" }, source.limits)?
+}
+
+/// Tells the database the limits of this session.
+fn ready(move link: Link, limits: Limits) -> Link
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Trouble } {
+    let Limits { statement, lock, idle } = limits
+    let ready = try say(mut link, SETTINGS, [.Some("$statement"), .Some("$lock"), .Some("$idle")])
+    if ready is .Err(e) {
+        let why = e.clone()
+        let Link { line, .. } = move link
+        line.close()
+        fail why
+    }
+    link
+}
+
+fn say(mut link: Link, statement: str, values: [Option<str>]) -> Rows
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Trouble } {
+    link.said = statement.clone()
+    // Reserve the whole wait before each statement, even COMMIT. If there is no time for ROLLBACK the caller closes
+    // the connection.
+    let now = std.sys.Clock.now()
+    if link.end.saturating_sub(now) < link.timeout { fail .Refused("57014") }
+    let open = link.is_open()
+    // Without a transaction the answer is COMMIT too, whatever has become of the changes.
+    if statement == COMMIT && !open { fail .Lost }
+    let params: Vec<pg.Param> = Vec.with_capacity(values.len())
+    for value in values {
+        params.push(match value {
+            .Some(text) => pg.Param.text(text)
+            .None => pg.Param.null()
+        })
+    }
+    let result = provide { Until(now + link.timeout), Bounded } {
+        try { link.line.query(statement, params, std.hash.wyhash(statement, 0) | 1, .Auto)? } catch { e => fail trouble(e) }
+    }
+    let rows = read(move result)?
+    // Nothing else begins or ends a transaction.
+    let expected = if statement == BEGIN || statement == SNAPSHOT { true } else if statement == COMMIT || statement == ROLLBACK {
+        false
+    } else { open }
+    if link.is_open() != expected { fail .Lost }
+    // The database says ROLLBACK to a COMMIT after a refused statement.
+    if statement == COMMIT && rows.tag != COMMIT { fail .Refused("") }
+    rows
+}
+
+fn read(move result: pg.QueryResult) -> Rows fails { Trouble } {
+    if result.rows.len() > MOST_ROWS { fail .Lost }
+    let list: Vec<Row> = Vec.with_capacity(result.rows.len())
+    for values in move result.rows {
+        let cells: Vec<Option<str>> = Vec.with_capacity(values.len())
+        for value in move values {
+            cells.push(match move value {
+                .Some(bytes) => .Some(bytes.into_str() ?? fail .Lost)
+                .None => .None
+            })
+        }
+        list.push(Row { cells: move cells })
+    }
+    Rows { list: move list, tag: result.command_tag.clone() }
+}

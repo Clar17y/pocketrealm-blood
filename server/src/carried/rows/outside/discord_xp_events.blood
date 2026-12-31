@@ -1,0 +1,85 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.outside.discord_xp_events
+
+const COLUMNS: str = "id,discord_user_id,discord_guild_id,channel_id,message_id,message_fingerprint,xp,reason,(extract(epoch from created_at)*1000)::bigint AS rattle_created_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "discord_xp_events", projection: COLUMNS.clone(), unique: ["discord_guild_id+message_id"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "discord_user_id", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "discord_guild_id", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "channel_id", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "message_id", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "message_fingerprint", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(64) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "xp", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "reason", cast: "text", key: 0, fill: .Required, definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "created_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+    ],
+}
+
+@derive(Default)
+struct DiscordXpEvent {
+    id: str,
+    discord_user_id: str,
+    discord_guild_id: str,
+    channel_id: str,
+    message_id: str,
+    message_fingerprint: str,
+    xp: i32,
+    reason: str,
+    created_at: i64,
+}
+
+impl realm.rows.common.Record for DiscordXpEvent {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> DiscordXpEvent fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        DiscordXpEvent {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            discord_user_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            discord_guild_id: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            channel_id: realm.rows.common.text(row, 3)? ?? fail .BadRow,
+            message_id: realm.rows.common.text(row, 4)? ?? fail .BadRow,
+            message_fingerprint: realm.rows.common.text(row, 5)? ?? fail .BadRow,
+            xp: realm.rows.common.int(row, 6)? ?? fail .BadRow,
+            reason: realm.rows.common.text(row, 7)? ?? fail .BadRow,
+            created_at: realm.rows.common.ms(row, 8)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: DiscordXpEvent) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.discord_user_id.clone()))
+        values.push(.Some(me.discord_guild_id.clone()))
+        values.push(.Some(me.channel_id.clone()))
+        values.push(.Some(me.message_id.clone()))
+        values.push(.Some(me.message_fingerprint.clone()))
+        values.push(.Some("${me.xp}"))
+        values.push(.Some(me.reason.clone()))
+        values.push(.Some("${me.created_at}"))
+        values
+    }
+}

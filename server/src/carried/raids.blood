@@ -1,0 +1,158 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.raids
+
+const RECRUITING: u32 = 1
+const RUNNING: u32 = 2
+const COMPLETED: u32 = 3
+const FAILED: u32 = 4
+const TURNS: u32 = 300
+const PAUSE: u64 = 64_800_000
+const LOCKOUT: u64 = 604_800_000
+const ROOM_EXPERIENCE: u32 = 25
+const VICTORY_EXPERIENCE: u32 = 100
+
+/// Percent of the maximum that a cleared room gives back: health, stamina and mana.
+const REST: [u32; 3] = [20, 30, 30]
+
+/// Where an expedition stands after its window, a room or a wipe. No deadline
+/// is left once it has ended.
+@derive(Copy, Eq)
+struct Step { status: u32, room: u32, wipes: u32, next: u64 }
+
+/// The names behind the numbers of all refusals.
+fn reason(code: u32) -> str {
+    match code {
+        1 => "INVALID_TIER"
+        2 => "NOT_IN_GUILD"
+        3 => "INSUFFICIENT_ROLE"
+        4 => "ACTIVE_EXPEDITION_EXISTS"
+        5 => "WEEKLY_COOLDOWN"
+        6 => "BETWEEN_COOLDOWN"
+        7 => "INSUFFICIENT_TREASURY"
+        8 => "NO_THEMES"
+        9 => "NOT_FOUND"
+        10 => "NOT_RECRUITING"
+        11 => "WRONG_GUILD"
+        12 => "LEVEL_TOO_LOW"
+        13 => "ALREADY_SIGNED_UP"
+        14 => "IS_RECOVERING"
+        15 => "INSUFFICIENT_TURNS"
+        16 => "NO_PARTICIPANTS"
+        17 => "NOT_ACTIVE"
+        18 => "ROUND_IN_PROGRESS"
+        19 => "NOT_IN_PROGRESS"
+        21 => "NOT_A_MEMBER"
+        23 => "KNOCKED_OUT"
+        24 => "INVALID_TARGET"
+        25 => "INVALID_HEAL_TARGET"
+        26 => "TARGET_KNOCKED_OUT"
+        27 => "INVALID_ITEM"
+        28 => "INSUFFICIENT_TOKENS"
+        29 => "NOT_IN_TOWN"
+        30 => "INVENTORY_FULL"
+        31 => "TEMPLATE_NOT_FOUND"
+        _ => ""
+    }
+}
+
+fn cost(tier: u32) -> u32 {
+    if tier == 1 { 50_000 } else if tier == 2 { 125_000 } else if tier == 3 { 250_000 } else { 0 }
+}
+
+fn least_level(tier: u32) -> u32 { if tier == 1 { 10 } else if tier == 2 { 16 } else { 23 } }
+
+/// Every theme of the original belongs to the first tier.
+fn themes(tier: u32) -> u32 { if tier == 1 { 4 } else { 0 } }
+
+/// `until` ends the caller's own lockout, `last` is when the guild's latest
+/// expedition ended. Zero stands for neither.
+fn launch(
+    tier: u32, member: bool, officer: bool, active: bool, until: u64, last: u64, now: u64, treasury: u64,
+) -> u32 {
+    if tier < 1 || tier > 3 { return 1 }
+    if !member { return 2 }
+    if !officer { return 3 }
+    if active { return 4 }
+    if now < until { return 5 }
+    if now.saturating_sub(PAUSE) < last { return 6 }
+    if treasury < cost(tier).to_u64() { return 7 }
+    if themes(tier) == 0 { 8 } else { 0 }
+}
+
+fn interval(kind: u32) -> u64 { if kind == 2 || kind == 4 { 180_000 } else { 120_000 } }
+
+/// The sign-up window has closed. `kind` is the first room's.
+fn window(count: u32, kind: u32, wipes: u32, now: u64) -> Step {
+    if count < 5 {
+        Step { status: FAILED, room: 0, wipes, next: 0 }
+    } else {
+        Step { status: RUNNING, room: 0, wipes, next: now + interval(kind) }
+    }
+}
+
+fn cleared(room: u32, rooms: u32, wipes: u32, now: u64) -> Step {
+    if room + 1 < rooms {
+        Step { status: RUNNING, room: room + 1, wipes, next: now + 300_000 }
+    } else {
+        Step { status: COMPLETED, room, wipes, next: 0 }
+    }
+}
+
+fn wiped(room: u32, wipes: u32, now: u64) -> Step {
+    if wipes + 1 < 3 {
+        Step { status: RECRUITING, room: 0, wipes: wipes + 1, next: now + 600_000 }
+    } else {
+        Step { status: FAILED, room, wipes: wipes + 1, next: 0 }
+    }
+}
+
+fn fp(n: u32) -> f64 { n.to_f64() }
+
+fn portion(cap: u32, percent: u32) -> u32 { (fp(cap) * (fp(percent) / fp(100))).to_u32() }
+
+/// One pool after the rest between two rooms.
+fn rest(pool: u32, cap: u32, percent: u32) -> u32 { std.num.min(pool.to_u64() + portion(cap, percent).to_u64(), cap.to_u64()).to_u32() }
+
+/// What a cleared room pays every member of the party.
+fn tokens(kind: u32, tier: u32) -> u32 {
+    let base: u32 = if kind == 0 { 5 } else if kind == 2 { 12 } else if kind == 4 { 20 } else { 8 }
+    let scale: u32 = if tier == 3 { 4 } else if tier == 2 { 2 } else { 1 }
+    base * scale
+}
+
+/// The last room pays all rooms once more.
+fn completion(kinds: [u32], tier: u32) -> u32 {
+    if kinds.len() == 0 { 0 } else {
+        let kind = kinds[0]
+        let rest = kinds[1..]
+        tokens(kind, tier) + completion(rest, tier)
+    }
+}
+
+/// The extra for a room that was resolved at once.
+fn bonus(tokens: u32) -> u32 { tokens / 4 }
+
+fn price(slot: u32) -> u32 { if slot == 0 { 80 } else if slot == 1 { 120 } else if slot == 3 { 100 } else { 60 } }
+
+/// The theme of a launch takes the first draw, before the rooms.
+fn theme(word: u32) -> u32 { realm.expedition.index(3, realm.wilds.draw(word)) }
+
+fn fill(seed: u32, mut out: [f64]) -> u32 {
+    if out.len() == 0 { seed } else {
+        let word = realm.wilds.next(seed)
+        out[0] = realm.wilds.draw(word)
+        fill(word, mut out[1..])
+    }
+}
+
+/// Rooms with the codes of their enemies, and the seed after their draws.
+fn generate(
+    tier: u32, seed: u32,
+    mut out: [(u32, u32, u32, (u32, u32, u32), (u32, u32, u32), (u32, u32, u32), (u32, u32, u32), (u32, u32, u32))],
+) -> (u32, u32) {
+    let tape: [f64; 36] = [0.0; 36]
+    let need: u64 = if tier == 1 { 18 } else if tier == 2 { 26 } else { 36 }
+    let last = fill(seed, mut tape[..need])
+    let (count, _) = realm.rooms.generate(tier - 1, tape[..need], [(0, 0); 8], mut out)
+    (count, last)
+}

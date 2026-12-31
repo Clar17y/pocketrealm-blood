@@ -1,0 +1,49 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.attributes
+
+@derive(Copy, Eq)
+struct Stats {
+    vitality: u32,
+    strength: u32,
+    dexterity: u32,
+    intelligence: u32,
+    luck: u32,
+    evasion: u32,
+}
+
+// Widen before summing even for malformed saves with several u32::MAX fields.
+fn allocated(s: Stats) -> u64 {
+    s.vitality.to_u64() + s.strength.to_u64() + s.dexterity.to_u64() + s.intelligence.to_u64() + s.luck.to_u64() + s.evasion.to_u64()
+}
+
+// Include unspent points in the same ceiling as all six allocated fields.
+fn funded(s: Stats, balance: u32, named: bool, earned: u32) -> bool {
+    earned <= 56 && (named || s.vitality >= 5) && allocated(s) + balance.to_u64() <= 104 + earned.to_u64()
+}
+
+/// Check a snapshot against the achievement points already claimed by this character.
+fn extended(s: Stats, named: bool, earned: u32) -> bool { funded(s, 0, named, earned) }
+
+fn spend(s: Stats, balance: u32, attr: u32, quantity: u32) -> (Stats, u32) {
+    let next = s
+    match attr {
+        0 => { next.vitality += quantity }
+        1 => { next.strength += quantity }
+        2 => { next.dexterity += quantity }
+        3 => { next.intelligence += quantity }
+        4 => { next.luck += quantity }
+        _ => { next.evasion += quantity }
+    }
+    (next, balance - quantity)
+}
+
+/// Claimed points raise the ceiling only. The caller has already credited the balance.
+fn rewarded(
+    s: Stats, balance: u32, attr: u32, quantity: u32, named: bool, earned: u32,
+) -> (Stats, u32) fails { realm.carry.Why } {
+    if quantity == 0 { fail realm.carry.Why { text: "INVALID_POINTS" } }
+    if attr > 5 { fail realm.carry.Why { text: "INVALID_ATTRIBUTE" } }
+    if !funded(s, balance, named, earned) { fail realm.carry.Why { text: "INVALID_STATE" } }
+    if quantity > balance { fail realm.carry.Why { text: "INSUFFICIENT_ATTRIBUTE_POINTS" } }
+    spend(s, balance, attr, quantity)
+}

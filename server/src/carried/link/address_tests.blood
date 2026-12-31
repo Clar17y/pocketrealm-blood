@@ -1,0 +1,30 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.link.address
+
+fn parts(text: str) -> Option<(str, u16, str, bool)> {
+    match Address.read(text) {
+        .Some(a) => .Some((move a.host, a.port, move a.password, a.secure))
+        .None => .None
+    }
+}
+
+fn found(host: str, port: u16, password: str, secure: bool) -> Option<(str, u16, str, bool)> { .Some((host.clone(), port, password.clone(), secure)) }
+
+test "addresses of hosting services are understood" {
+    assert parts("redis://localhost:6379") == found("localhost", 6379, "", false)
+    assert parts("redis://10.0.0.7") == found("10.0.0.7", 6379, "", false)
+    assert parts("rediss://:pw@cache-1.example.org:6380/0") == found("cache-1.example.org", 6380, "pw", true)
+    assert parts("rediss://default:a%40b%3A%2f%25%C3%A9@cache.example.org/") == found("cache.example.org", 6379, "a@b:/%é", true)
+    assert parts("redis://default@redis") == found("redis", 6379, "", false)
+}
+
+test "nothing is guessed" {
+    for text in [
+        "", "redis", "localhost:6379", "http://localhost", "REDIS://localhost", "redis://", "redis://:pw@",
+        "redis://:pw@:6379", "redis://pw@localhost", "redis://game:pw@localhost", "redis://localhost/1",
+        "redis://localhost/0/", "redis://localhost?db=1", "redis://localhost/0?family=6",
+        "redis://:p?w@localhost", "redis://:p#w@localhost", "redis://:p/w@localhost", "redis://localhost:",
+        "redis://localhost:0", "redis://localhost:65536", "redis://localhost:x", "redis://[::1]:6379",
+        "redis://my_redis", "redis://:%4@localhost", "redis://:%zz@localhost", "redis://:%ff@localhost",
+    ] { assert Address.read(text).is_none() }
+}

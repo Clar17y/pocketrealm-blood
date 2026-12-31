@@ -1,0 +1,23 @@
+namespace realm.shared.bag
+
+/// Writes the name of its template into every drop that has none.
+fn names(mut tx: realm.works.Tx, mut drops: [realm.json.Json])
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let ids: Vec<str> = []
+    let missing: Vec<u64> = []
+    for i in 0..drops.len() {
+        if drops[i].get("itemName") is .Some(.Text(name)) && !name.is_empty() { continue }
+        let .Some(.Text(id)) = drops[i].get("itemTemplateId") else { fail .BadRow }
+        ids.push(id.clone())
+        missing.push(i)
+    }
+    if ids.is_empty() { return }
+    let names = template_names(mut tx, ids)?
+    for k in 0..missing.len() {
+        let name: realm.json.Json = match names.get(ids[k]) {
+            .Some(name) => .Text(name.to_owned())
+            .None => .Null
+        }
+        set_field(mut drops[missing[k]], "itemName", move name)?
+    }
+}

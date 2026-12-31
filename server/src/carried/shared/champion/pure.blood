@@ -1,0 +1,104 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.champion.pure
+
+fn days_ms(days: u32) -> u64 { days.to_u64() * 86_400_000 }
+
+fn start(now: u64, expiry: u64) -> u64 { if expiry > now { expiry } else { now } }
+
+fn window(now: u64, expiry: Option<i64>, days: i32) -> Option<(i64, i64)> {
+    if days <= 0 { return .None }
+    let expiry: u64 = match expiry {
+        .Some(n) => match (try realm.carry.i64_to_u64(n)).ok() {
+            .Some(x) => x
+            .None => 0
+        }
+        .None => 0
+    }
+    let r#from = start(now, expiry)
+    let until = (try r#from.checked_add(days_ms((try realm.carry.i32_to_u32(days)).ok()?))).ok()?
+    .Some(((try realm.carry.u64_to_i64(r#from)).ok()?, (try realm.carry.u64_to_i64(until)).ok()?))
+}
+
+fn fresh(now: u64, stamp: u64) -> bool { now.saturating_sub(stamp) <= 300 }
+
+fn signature(secret: [u8], raw: [u8], header: str, now: u64) -> Option<str> {
+    let stamp: Option<u64> = .None
+    for part in std.text.split(header, ",") {
+        if (try part.strip_prefix("t=")).ok() is .Some(value) {
+            stamp = (try realm.carry.parse_u64(value)).ok()
+        }
+    }
+    let stamp = stamp?
+    if !fresh(now, stamp) || raw.is_empty() || secret.is_empty() { return .None }
+    let message = std.bytes.of_str("${stamp}.")
+    realm.carry.extend(mut message, raw)
+    if secret.len() >= 1_048_576 || message.len() >= 1_048_576 { return .None }
+    .Some(realm.jwt.names.hex(realm.digest.hmac(secret, message)))
+}
+
+fn text(value: realm.json.Json, name: str) -> Option<str> {
+    match value.get(name) {
+        .Some(.Text(s)) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+fn owner(session: realm.json.Json) -> Option<str> {
+    match text(session.get("metadata")?, "playerId") {
+        .Some(s) => if !s.is_empty() { .Some(s.clone()) } else { .None }
+        .None => .None
+    }
+}
+
+fn intent(session: realm.json.Json) -> Option<str> {
+    match session.get("payment_intent")? {
+        .Text(s) => .Some(s.clone())
+        value => text(value, "id")
+    }
+}
+
+fn eligible(kind: Option<str>) -> bool { kind is .Some("checkout.session.completed" | "checkout.session.async_payment_succeeded") }
+
+/// None denotes a provider value on which lowercasing would fail.
+fn paid(session: realm.json.Json) -> Option<bool> {
+    if (text(session, "payment_status") != .Some("paid") || (match session.get("metadata") {
+        .Some(m) => match text(m, "productType") {
+            .Some(x) => Option<str>.Some(x.clone())
+            .None => Option<str>.None
+        }
+        .None => Option<str>.None
+    }) != .Some("support_pocketrealm") || !(match session.get("amount_total") { .Some(.Number(n)) if n == 499.0 => true, _ => false })) { return .Some(false) }
+    match session.get("currency") {
+        .None | .Some(.Null) => .Some(false)
+        .Some(.Text(currency)) => .Some(currency.eq_ignore_ascii_case("gbp"))
+        _ => .None
+    }
+}
+
+fn retry(status: u16, tries: u8) -> bool { tries < 2 && (status == 0 || status == 409 || status >= 500 && status < 600) }
+
+fn component(text: str) -> str {
+    let out: str = ""
+    for byte in realm.carry.bytes(text) {
+        if std.text.is_ascii_alnum(byte) || realm.carry.contains(b"-_.!~*'()", byte) { out.push_char(realm.carry.char(byte)) } else {
+            out.push("%")
+            for n in [byte / 16, byte % 16] {
+                let digit: u8 = if n < 10 {
+                    realm.carry.saturating_add_u8(realm.carry.u8('0'), n)
+                } else {
+                    realm.carry.saturating_add_u8(realm.carry.u8('A'), realm.carry.saturating_sub_u8(n, 10))
+                }
+                out.push_char(realm.carry.char(digit))
+            }
+        }
+    }
+    out
+}
+
+fn checkout(app: str, player: str, email: str) -> Vec<u8> {
+    let success = component("$app/game?screen=settings&support=success&session_id={CHECKOUT_SESSION_ID}")
+    let cancel = component("$app/game?screen=settings&support=cancelled")
+    let customer: str = if email.is_empty() { "" } else { "&customer_email=${component(email)}" }
+    let who = component(player)
+    std.bytes.of_str("mode=payment&success_url=$success&cancel_url=$cancel$customer&submit_type=donate&metadata[playerId]=$who&metadata[source]=support_pocketrealm_api&metadata[productType]=support_pocketrealm&line_items[0][quantity]=1&line_items[0][price_data][currency]=gbp&line_items[0][price_data][unit_amount]=499&line_items[0][price_data][product_data][name]=Support%20Pocketrealm&line_items[0][price_data][product_data][description]=30%20Champion%20days")
+}

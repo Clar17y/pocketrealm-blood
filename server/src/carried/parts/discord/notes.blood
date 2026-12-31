@@ -1,0 +1,151 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.discord.notes
+
+fn route(
+    route: realm.api.routes.Route, input: realm.api.input.Input, id: str, seed: u32,
+) -> Option<realm.acts.Act> {
+    .Some(match (route.path.clone(), input.clone()) {
+        ("/api/v1/discord/notifications/preferences", .DiscordUser { guild_id, discord_user_id }) => {
+            let guild = guild_id.clone()
+            let user = discord_user_id.clone()
+            realm.parts.discord.desk.job(id, seed, .Snapshot, .NotesPreferences { user: move user, guild: move guild })
+        }
+        (_, .DiscordPreference { discord_guild_id, discord_user_id, kind, enabled }) => {
+            let guild = discord_guild_id.clone()
+            let user = discord_user_id.clone()
+            let kind = kind.clone()
+            realm.parts.discord.desk.job(
+                id, seed, .Write,
+                .NotesPreferencesAgain { enabled, kind: move kind, user: move user, guild: move guild },
+            )
+        }
+        ("/api/v1/discord/notifications/pending", .DiscordLimit { limit }) => {
+            let limit = (limit ?? 50.0).to_i32()
+            realm.parts.discord.desk.job(id, seed, .One, .NotesPending { limit })
+        }
+        (_, .DiscordAck { delivered_ids, failed_ids }) => {
+            let sent = delivered_ids.clone()
+            let failed = failed_ids.clone()
+            realm.parts.discord.desk.job(id, seed, .Write, .NotesAck { failed: move failed, sent: move sent })
+        }
+        _ => return .None
+    })
+}
+
+fn errand_preferences(
+    mut tx: realm.works.Tx, req: str, user: str, guild: str,
+) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } { preferences(mut tx, req, guild, user, .None)? }
+
+fn errand_preferences_again(
+    mut tx: realm.works.Tx, req: str, enabled: bool, kind: str, user: str, guild: str,
+) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } { preferences(mut tx, req, guild, user, .Some((kind.clone(), enabled)))? }
+
+fn errand_pending(
+    mut tx: realm.works.Tx, req: str, limit: i32,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } { pending(mut tx, limit)? }
+
+fn errand_ack(
+    mut tx: realm.works.Tx, req: str, failed: Vec<str>, sent: Vec<str>,
+) -> realm.works.Done
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.sql.Database, realm.works.Log, std.sys.Stdio } fails { realm.works.Fault } { ack(mut tx, req, sent, failed)? }
+
+fn preferences(
+    mut tx: realm.works.Tx, req: str, guild: str, user: str, change: Option<(str, bool)>,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let links = tx.ask(
+        "SELECT 1 FROM discord_account_links\n        WHERE discord_guild_id=$1::text AND discord_user_id=$2::text AND unlinked_at IS NULL",
+        [.Some(guild.clone()), .Some(user.clone())],
+    )?
+    if links.is_empty() { return realm.parts.discord.member.unlinked(req) }
+    if change is .Some((kind, enabled)) {
+        let now = tx.now
+        let _ = tx.ask(
+            "INSERT INTO discord_notification_preferences AS p(id,discord_guild_id,discord_user_id,type,enabled,created_at,updated_at)\n            SELECT gen_random_uuid()::text,$1::text,$2::text,$3::text,$4::boolean,t,t\n            FROM (SELECT TIMESTAMP 'epoch'+$5::bigint*INTERVAL '1 ms' AS t) clock\n            ON CONFLICT(discord_guild_id,discord_user_id,type) DO UPDATE\n            SET enabled=EXCLUDED.enabled,armed=EXCLUDED.enabled OR p.armed,updated_at=EXCLUDED.updated_at",
+            [
+                .Some(guild.clone()), .Some(user.clone()), .Some(kind.clone()), .Some(if enabled { "t" } else { "f" }),
+                .Some("$now"),
+            ],
+        )?
+        return realm.parts.json(
+            200,
+            .Object([("preference", .Object([("type", .Text(kind.clone())), ("enabled", .Flag(enabled))]))]),
+        )
+    }
+    let rows = tx.ask(
+        "SELECT type FROM discord_notification_preferences\n        WHERE discord_guild_id=$1::text AND discord_user_id=$2::text AND enabled",
+        [.Some(guild.clone()), .Some(user.clone())],
+    )?
+    let enabled: Vec<str> = []
+    for row in rows.list { enabled.push(realm.parts.discord.member.required(row, 0)?) }
+    let list: Vec<realm.json.Json> = []
+    for kind in realm.parts.discord.rules.TYPES {
+        list.push(.Object([("type", .Text(kind.clone())), ("enabled", .Flag(std.slice.any(enabled, { item => item == kind })))]))
+    }
+    realm.parts.json(200, .Object([("preferences", .List(move list))]))
+}
+
+fn pending(mut tx: realm.works.Tx, limit: i32) -> realm.works.Done
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT id,discord_guild_id,discord_user_id,type,payload::text,(extract(epoch FROM created_at)*1000)::bigint\n        FROM discord_notification_events WHERE delivered_at IS NULL AND failed_at IS NULL ORDER BY created_at LIMIT $1::integer",
+        [.Some("$limit")],
+    )?
+    let list = realm.rows.common.map_rows(rows, { row =>
+        try {
+            realm.json.Json.Object([
+                ("id", .Text(realm.parts.discord.member.required(row, 0)?)),
+                ("discordGuildId", .Text(realm.parts.discord.member.required(row, 1)?)),
+                ("discordUserId", match realm.rows.common.text(row, 2)? {
+                    .Some(x) => .Text(move x)
+                    .None => .Null
+                }),
+                ("type", .Text(realm.parts.discord.member.required(row, 3)?)),
+                ("payload", realm.json.read(realm.carry.bytes(realm.parts.discord.member.required(row, 4)?)) ?? fail .BadRow),
+                ("createdAt", .Text(realm.parts.discord.member.date(row, 5)?)),
+            ])
+        }
+    })?
+    realm.parts.json(200, .Object([("events", .List(move list))]))
+}
+
+fn ack(
+    mut tx: realm.works.Tx, req: str, sent: Vec<str>, failed: Vec<str>,
+) -> realm.works.Done
+    needs { realm.parts.office.wheel.Drawn, realm.parts.rounds.orders.Book, realm.sql.Database, realm.works.Log, std.sys.Stdio } fails { realm.works.Fault } {
+    let now = tx.now
+    if !sent.is_empty() || !failed.is_empty() {
+        let _ = tx.ask(
+            "SELECT id FROM discord_notification_events WHERE id=ANY($1::text[]) OR id=ANY($2::text[])\n            ORDER BY id COLLATE \"C\" FOR UPDATE",
+            [.Some(realm.sql.array_of_text(sent)), .Some(realm.sql.array_of_text(failed))],
+        )?
+    }
+    let delivered: u64 = if sent.is_empty() { 0 } else {
+        (tx.ask(
+            "UPDATE discord_notification_events SET delivered_at=TIMESTAMP 'epoch'+$2::bigint*INTERVAL '1 ms'\n            WHERE id=ANY($1::text[]) AND delivered_at IS NULL",
+            [.Some(realm.sql.array_of_text(sent)), .Some("$now")],
+        )?).rows_affected() ?? fail .BadRow
+    }
+    // The original already saved deliveries if a permanent refusal rolls back the failed group.
+    let count: Option<u64> = if failed.is_empty() { .Some(0) } else {
+        tx.aside({ mut tx =>
+            try {
+                let changed = tx.ask(
+                    "UPDATE discord_notification_events SET attempts=attempts+1\n                WHERE id=ANY($1::text[]) AND delivered_at IS NULL AND failed_at IS NULL",
+                    [.Some(realm.sql.array_of_text(failed))],
+                )?
+                let _ = tx.ask(
+                    "UPDATE discord_notification_events SET failed_at=TIMESTAMP 'epoch'+$2::bigint*INTERVAL '1 ms'\n                WHERE id=ANY($1::text[]) AND attempts>=$3::integer AND failed_at IS NULL",
+                    [.Some(realm.sql.array_of_text(failed)), .Some("$now"), .Some("${realm.parts.discord.rules.ATTEMPTS}")],
+                )?
+                changed.rows_affected() ?? fail .BadRow
+            }
+        })?
+    }
+    let .Some(count) = count else { return realm.parts.discord.desk.internal(req) }
+    realm.parts.json(
+        200,
+        .Object([("result", .Object([("delivered", .Number(delivered.to_f64())), ("failed", .Number(count.to_f64()))]))]),
+    )
+}

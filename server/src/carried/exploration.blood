@@ -1,0 +1,123 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.exploration
+
+struct Rates {
+    ambush: f64,
+    site: f64,
+    resource: f64,
+    cache: f64,
+    exit: f64,
+    expected_ambush: f64,
+    expected_site: f64,
+    active: u32,
+}
+
+struct Step {
+    ambush: u32,
+    site: u32,
+    resource: u32,
+    cache: u32,
+    exit: u32,
+    event: u32,
+    mask: u32,
+    next_exit: u32,
+    next_event: u32,
+    used: u32,
+}
+
+struct Preview { kind: u32, base: f64, exponent: f64 }
+
+fn fp_u32(n: u32) -> f64 { n.to_f64() }
+
+fn frac_u32(n: u32, d: u32) -> f64 { fp_u32(n) / fp_u32(d) }
+
+fn compute_ambush(spawn: f64) -> f64 { frac_u32(1, 200) * spawn }
+
+fn compute_site(spawn: f64, factor: f64) -> f64 {
+    let base: f64 = frac_u32(3, 2000) * spawn
+    base * factor
+}
+
+fn compute_resource(factor: f64) -> f64 { frac_u32(1, 2000) * factor }
+
+fn compute_cache(present: u32, value: f64) -> f64 { if 0 < present { value } else { frac_u32(1, 5000) } }
+
+fn compute_scaled_exit(base: f64, percent: f64) -> f64 {
+    if fp_u32(0) < base {
+        if fp_u32(50) < percent {
+            let x: f64 = ((percent - fp_u32(50)) / fp_u32(50)).min(fp_u32(1))
+            let bonus: f64 = fp_u32(19) * x * x
+            base * (fp_u32(1) + bonus)
+        } else { base }
+    } else { fp_u32(0) }
+}
+
+fn compute_expected(turns: u32, rate: f64) -> f64 { fp_u32(turns) * rate }
+
+fn compute_enabled(chance: f64) -> u32 { if fp_u32(0) < chance { 1 } else { 0 } }
+
+fn compute_hit(chance: f64, draw: f64) -> u32 { if draw < chance { 1 } else { 0 } }
+
+fn compute_optional_hit(active: u32, chance: f64, draw: f64) -> u32 { if 0 < active { compute_hit(chance, draw) } else { 0 } }
+
+fn compute_event(exit_active: u32, event_active: u32, fifth: f64, sixth: f64) -> u32 {
+    let draw: f64 = if 0 < exit_active { sixth } else { fifth }
+    compute_optional_hit(event_active, frac_u32(1, 10000), draw)
+}
+
+fn compute_branch(turns: u32, p: f64) -> u32 {
+    if turns == 0 { 0 } else if fp_u32(0) < p { if p < fp_u32(1) { 2 } else { 1 } } else { 0 }
+}
+
+fn compute_complement(p: f64) -> f64 { fp_u32(1) - p }
+
+fn rates(
+    turns: u32, spawn: f64, site_factor: f64, resource_factor: f64, present: u32, override_value: f64,
+    exit_base: f64, percent: f64,
+) -> Rates {
+    let ambush = compute_ambush(spawn)
+    let site = compute_site(spawn, site_factor)
+    let resource = compute_resource(resource_factor)
+    let cache = compute_cache(present, override_value)
+    let exit = compute_scaled_exit(exit_base, percent)
+    let expected_ambush = compute_expected(turns, ambush)
+    let expected_site = compute_expected(turns, site)
+    let active = compute_enabled(exit)
+
+    Rates { ambush, site, resource, cache, exit, expected_ambush, expected_site, active }
+}
+
+fn step(
+    ambush: f64, site: f64, resource: f64, cache: f64, exit: f64, exit_active: u32, event_active: u32,
+    a: f64, b: f64, c: f64, d: f64, e: f64, f: f64,
+) -> Step {
+    let ambush_hit = compute_hit(ambush, a)
+    let site_hit = compute_hit(site, b)
+    let resource_hit = compute_hit(resource, c)
+    let cache_hit = compute_hit(cache, d)
+    let exit_hit = compute_optional_hit(exit_active, exit, e)
+    let event_hit = compute_event(exit_active, event_active, e, f)
+    let mask = ambush_hit + 2 * site_hit + 4 * resource_hit + 8 * cache_hit + 16 * exit_hit + 32 * event_hit
+    let next_exit = exit_active - exit_hit
+    let next_event = event_active - event_hit
+    let used = 4 + exit_active + event_active
+
+    Step {
+        ambush: ambush_hit, site: site_hit, resource: resource_hit, cache: cache_hit, exit: exit_hit,
+        event: event_hit, mask, next_exit, next_event, used,
+    }
+}
+
+fn preview(turns: u32, p: f64) -> Preview {
+    let kind = compute_branch(turns, p)
+    let base = compute_complement(p)
+    let exponent = fp_u32(turns)
+
+    Preview { kind, base, exponent }
+}
+
+fn probability(kind: u32, power: f64) -> f64 {
+    if kind == 0 { fp_u32(0) } else if kind == 1 { fp_u32(1) } else { compute_complement(power) }
+}
+
+fn native_power(base: f64, exponent: f64) -> f64 { base.pow(exponent) }

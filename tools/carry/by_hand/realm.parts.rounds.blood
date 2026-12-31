@@ -1,0 +1,17 @@
+namespace realm.parts.rounds
+
+fn Rounds.enter(mut me: Rounds, mut _base: realm.works.Tx) -> Option<realm.works.Done>
+    needs { realm.parts.rounds.turn.Refused, realm.link.Redis, std.sys.Clock } fails { realm.works.Failure } {
+    let .Some(store) = realm.link.shared() else { return .None }
+    if me.action is .RaidClock(_) | .RaidPage(_) | .Force(_) { me.rest.enter() }
+    if me.may_go(store) { .None } else { .Some(empty()) }
+}
+
+/// Orders leave the book with their action, also if it was never tried.
+fn Rounds.over(me: Rounds) needs { realm.parts.rounds.orders.Book } {
+    match me.action {
+        .BossSignup(_, _, order) => order.over()
+        .Force(attempt) => attempt.order.over()
+        _ => ()
+    }
+}

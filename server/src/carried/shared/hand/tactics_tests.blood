@@ -1,0 +1,657 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.hand.tactics.tests
+
+// Unit tests supply all definitions independently of the simulated levels.
+// The integration grid checks the skill gates on each supplied allocation.
+const ALL: [u32; 4] = [0x3ffff, 0x3ffff, 0x3ffff, 0x3fff]
+
+const NONE: [u32; 17] = [0; 17]
+
+fn run(
+    mob: u32, seed: u32, slots: [realm.rotations.Slot], hp: u32, stamina: u32, mana: u32, level: u32,
+    stock: [u32; 17],
+) -> realm.shared.hand.tactics.Battle {
+    let form = realm.styles.Form { ranged: level, magic: level, broken: 0 }
+    realm.carry.sure((try realm.shared.hand.tactics.hunt(
+        realm.attributes.starter(), hp, stamina, mana, level, 0, [0; 12], form, mob, 0, 0, seed, slots, ALL,
+        stock, realm.shared.hand.tactics.alone(),
+    )).ok())
+}
+
+fn actions(indices: [u32]) -> Vec<realm.rotations.Slot> {
+    let out: Vec<realm.rotations.Slot> = [realm.rotations.plain(i) for i in indices]
+    out
+}
+
+// Expected cursor, pools, hit counts and awards below come from isolated
+// runTemplateCombat cases at 49b2bb4, with the LCG starting before initiative.
+test "both lethal orders and a lethal tick" {
+    let stock = NONE
+    stock[1] = 1
+    let loss = run(0, 1, [realm.rotations.plain(7)], 1, 0, 0, 1, stock)
+    assert (loss.fight.first, loss.fight.outcome, loss.fight.stamina) == (0, 2, 0)
+    assert (loss.fight.used, loss.fight.seed) == (6, 1_587_069_247)
+    assert (loss.steps[0].action, loss.steps[0].executed, loss.steps[0].potion) == (7, false, 14)
+    assert realm.carry.same(loss.consumed, NONE)
+    assert realm.carry.same(loss.cost, [0; 3])
+    let interrupted = run(0, 1, [realm.rotations.plain(15)], 1, 30, 20, 1, NONE)
+    assert (interrupted.fight.stamina, interrupted.fight.mana) == (5, 10)
+    assert realm.carry.same(interrupted.cost, [0; 3])
+    let win = run(0, 44, [realm.rotations.plain(2)], 125, 100, 50, 20, NONE)
+    assert (win.fight.first, win.fight.used, win.fight.seed) == (1, 6, 2_238_045_778)
+    assert realm.carry.same(win.damage, [23, 0, 0])
+    assert !win.steps[0].mob_executed
+    let tick = run(0, 44, [realm.rotations.plain(24)], 125, 100, 50, 20, NONE)
+    assert (tick.fight.rounds, tick.fight.outcome, tick.fight.player_hits) == (1, 1, 2)
+    assert (tick.fight.log[0].player, tick.steps[0].enemy_tick) == (9, 4)
+    assert realm.carry.same(tick.damage, [0, 13, 0])
+    assert realm.carry.same(tick.cost, [0, 20, 0])
+    assert (tick.fight.used, tick.fight.seed) == (8, 4_083_508_564)
+}
+
+test "miss applies burn refresh changes skill and heal channels" {
+    let b = run(25, 1, actions([30, 21, 43, 44]), 50, 100, 100, 20, NONE)
+    assert (b.fight.rounds, b.fight.used, b.fight.seed) == (3, 17, 3_697_481_916)
+    assert (b.fight.log[0].player, b.steps[0].enemy_tick) == (0, 5)
+    assert b.steps[0].effects[0].name == "Burn"
+    assert b.steps[0].effects[0].enemy
+    assert (b.fight.log[1].player, b.steps[1].enemy_tick) == (8, 5)
+    assert (b.steps[2].enemy_healed, b.fight.log[2].player, b.steps[2].enemy_tick) == (8, 38, 0)
+    assert realm.carry.same(b.damage, [13, 5, 38])
+    assert realm.carry.same(b.cost, [40, 35, 40])
+    assert (b.fight.stamina, b.fight.mana) == (80, 46)
+}
+
+test "pin immunity keeps the original rotation and block skips rolls" {
+    let pin = run(3, 0, [realm.rotations.plain(26)], 125, 100, 50, 40, NONE)
+    assert (pin.fight.rounds, pin.fight.used, pin.fight.seed) == (4, 27, 4_224_358_465)
+    assert pin.steps[0].effects[0].name == "Pinned"
+    assert pin.steps[1].mob_action == "Defend"
+    assert pin.steps[2].mob_action == "Frenzy"
+    assert pin.steps[3].mob_action == "Normal Attack"
+    assert std.slice.all(pin.steps[1..], { s => s.effects[0].name.is_empty() })
+    assert realm.carry.same(pin.damage, [0, 40, 0])
+    let b = run(3, 44, actions([4, 4, 5, 2, 34, 13]), 125, 100, 50, 20, NONE)
+    assert (b.fight.rounds, b.fight.used, b.fight.seed) == (10, 30, 1_268_429_578)
+    assert (b.fight.hp, b.fight.stamina, b.fight.mana) == (113, 13, 47)
+    assert realm.carry.same(b.cost, [260, 0, 15])
+    assert realm.carry.same(b.damage, [31, 0, 14])
+}
+
+test "multiple ticks solo heals and fractional carry" {
+    let b = run(106, 4, actions([13, 24, 30, 42, 15, 45, 32]), 80, 135, 110, 20, NONE)
+    assert (b.fight.rounds, b.fight.used, b.fight.seed) == (16, 86, 1_662_110_586)
+    assert (b.fight.enemy, b.fight.stamina, b.fight.mana) == (37, 83, 39)
+    assert (b.fight.player_hits, b.fight.mob_hits) == (22, 13)
+    assert (b.steps[2].enemy_tick, b.steps[3].healed, b.steps[5].healed) == (8, 37, 8)
+    assert realm.carry.same(b.damage, [55, 48, 0])
+    assert realm.carry.same(b.cost, [145, 150, 100])
+    let b = run(34, 44, actions([35, 19, 21, 43, 33, 31, 44]), 50, 160, 160, 40, NONE)
+    assert (b.fight.rounds, b.fight.used, b.fight.seed) == (10, 48, 333_351_452)
+    assert (b.fight.log[2].player, b.fight.log[2].mob, b.fight.hp) == (25, 4, 14)
+    assert realm.carry.same(b.damage, [75, 0, 21])
+}
+
+test "resist hits buff cap and sickness does not take a slot" {
+    let stock = NONE
+    stock[4] = 1
+    stock[5] = 1
+    let b = run(106, 10, actions([16, 45, 10, 11, 49, 48, 27, 19, 32, 44]), 100, 180, 175, 50, stock)
+    assert (b.fight.rounds, b.fight.used, b.fight.seed) == (18, 61, 2_717_189_021)
+    assert (b.steps[2].effects[0].name.clone(), b.steps[2].effects[1].name.clone()) == ("Resist Potion", "Potion Sickness")
+    assert (b.steps[3].action, b.steps[3].reason) == (3, 6)
+    assert b.steps[4].effects[0].name == "Rally"
+    assert b.steps[6].effects[0].name.is_empty()
+    assert b.steps[8].healed == 4
+    assert b.consumed[4] == 1
+    // Round four was sick. The elixir is still available on round fourteen.
+    assert (b.steps[13].action, b.steps[13].potion) == (11, 5)
+    assert b.consumed[5] == 1
+    assert realm.carry.same(b.cost, [240, 70, 95])
+}
+
+test "stamina exception draw strongest stock and single fallback" {
+    let stock = NONE
+    stock[1] = 1
+    let b = run(0, 44, [realm.rotations.plain(7)], 125, 0, 0, 1, stock)
+    assert (b.fight.rounds, b.fight.outcome, b.fight.hp) == (100, 3, 28)
+    assert (b.fight.used, b.fight.seed) == (355, 2_082_395_877)
+    assert b.fight.log[0].stamina == 70
+    assert realm.carry.same(b.consumed, stock)
+    assert realm.carry.same(b.cost, [5, 0, 0])
+    let (draw, s, m) = realm.carry.sure((try realm.shared.hand.tactics.ambush(
+        realm.attributes.starter(), 125, 0.0, 0.0, 1, 0, [0; 12], realm.styles.PLAIN, 0, 0, 0, 44,
+        [realm.rotations.plain(7)], ALL, stock, realm.shared.hand.tactics.alone(),
+    )).ok())
+    assert draw == b
+    assert (s.to_bits(), m.to_bits()) == (103.0f64.to_bits(), 53.0f64.to_bits())
+    let items: Vec<(u32, Vec<u32>)> = [(6u32, [3, 2, 0]), (7, [11, 10, 1]), (8, [13, 8, 7, 6, 12])]
+    for (id, order) in move items {
+        let b = run(0, 44, [realm.rotations.plain(id)], 125, 100, 0, 20, [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0])
+        assert b.fight.outcome == 3
+        for i in 0..order.len() {
+            let index = order[i]
+            assert b.steps[4 * i].potion == index
+            assert b.consumed[index.to_u64()] == 1
+            assert std.slice.all(b.steps[4 * i + 1..4 * i + 4], { s => s.reason == 6 && s.potion == 14 })
+        }
+        assert b.steps[4 * order.len()].action == 3
+    }
+    let slot = realm.rotations.Slot { condition: 2, then: 9, ..realm.rotations.plain(7) }
+    let b = run(3, 44, [move slot, realm.rotations.plain(3), realm.rotations.plain(0)], 125, 0, 0, 1, NONE)
+    assert (b.steps[0].reason, b.steps[0].action) == (1, 3)
+    assert (b.steps[3].intended, b.steps[3].action, b.steps[3].potion) == (9, 7, 14)
+    assert (b.fight.rounds, b.fight.used, b.fight.seed) == (36, 157, 1_284_269_847)
+    assert realm.carry.same(b.cost, [175, 0, 0])
+}
+
+test "artisan restores pay costs respect caps and require execution" {
+    for (index, amount) in [(10u64, 95u32), (11, 145), (12, 25), (13, 100)] {
+        let stock = NONE
+        stock[index] = 1
+        let (id, stamina): (u32, u32) = if index < 12 { (7, 0) } else { (8, 5) }
+        let b = run(0, 44, actions([id, 0, 0, 0]), 125, stamina, 0, 40, stock)
+        let first = b.fight.log[0]
+        assert b.steps[0].potion == index.to_u32()
+        assert (if id == 7 { first.stamina } else { first.mana }) == amount
+        assert realm.carry.same(b.consumed, stock)
+    }
+    let stock = NONE
+    stock[11] = 1
+    stock[13] = 1
+    let b = run(0, 44, actions([7, 8, 8, 8, 8]), 125, 0, 0, 1, stock)
+    assert (b.fight.log[0].stamina, b.fight.log[4].mana) == (103, 53)
+    assert realm.carry.same(b.consumed, stock)
+    let lost = run(0, 1, [realm.rotations.plain(7)], 1, 0, 0, 1, stock)
+    assert !lost.steps[0].executed
+    assert realm.carry.same(lost.consumed, NONE)
+}
+
+test "cleanse needs a player target and rechecks an alternate at execution" {
+    let stock = NONE
+    stock[9] = 2
+    let no_target = run(0, 44, [realm.rotations.plain(9)], 125, 100, 0, 20, stock)
+    assert std.slice.all(no_target.steps, { s => s.action == 3 && s.reason == 6 && s.potion == 14 })
+    assert realm.carry.same(no_target.consumed, NONE)
+
+    // Pixie Swarm casts Confusion on even rounds. Round five has another
+    // eligible debuff, but the previous potion is still on cooldown.
+    let b = run(31, 44, [realm.rotations.plain(9)], 125, 100, 0, 20, stock)
+    assert b.steps[1].effects[0].name == "Confusion"
+    assert (b.steps[2].potion, b.steps[4].potion, b.steps[6].potion) == (9, 14, 9)
+    assert b.steps[2].effects[0].name == "Potion Sickness"
+    assert realm.carry.same(b.consumed, stock)
+    for (seed, expected) in [(1u32, 9u32), (44, 14)] {
+        let slot = realm.rotations.Slot { condition: 2, then: 6, ..realm.rotations.plain(9) }
+        let b = run(
+            31, seed,
+            [realm.rotations.plain(3), move slot, realm.rotations.plain(3), realm.rotations.plain(0)],
+            125, 100, 0, 20, stock,
+        )
+        let s = b.steps[1].clone()
+        assert (s.intended, s.action, s.reason, s.potion) == (6, 9, 6, expected)
+    }
+    // Madness Aura would still affect the next selection without a cleanse.
+    let slots: [realm.rotations.Slot; 5] = [
+        realm.rotations.plain(3), realm.rotations.plain(3), realm.rotations.plain(9),
+        realm.rotations.Slot { condition: 7, then: 0, ..realm.rotations.plain(3) }, realm.rotations.plain(0),
+    ]
+    for (held, expected) in [(stock, 3u32), (NONE, 0)] {
+        let b = run(106, 44, slots, 125, 100, 0, 20, held)
+        assert b.steps[3].action == expected
+    }
+}
+
+test "cleanse spares other targets physical damage and weaker magic" {
+    // The direct roster supplies stat debuffs only. Exercise the effect
+    // filter separately with player definitions on both sides.
+    let active: Vec<realm.shared.hand.tactics.Active> = [
+        {
+            let id: u32 = 35
+            let enemy = false
+            let damage: u32 = 0
+            realm.shared.hand.tactics.Active {
+                effect: realm.carry.sure(realm.shared.hand.tactics.data.effect(id)), enemy, damage, left: 2, skill: 0,
+            }
+        },
+        {
+            let id: u32 = 25
+            let enemy = false
+            let damage: u32 = 0
+            realm.shared.hand.tactics.Active {
+                effect: realm.carry.sure(realm.shared.hand.tactics.data.effect(id)), enemy, damage, left: 2, skill: 0,
+            }
+        },
+        {
+            let id: u32 = 35
+            let enemy = true
+            let damage: u32 = 0
+            realm.shared.hand.tactics.Active {
+                effect: realm.carry.sure(realm.shared.hand.tactics.data.effect(id)), enemy, damage, left: 2, skill: 0,
+            }
+        },
+        {
+            let id: u32 = 33
+            let enemy = false
+            let damage: u32 = 5
+            realm.shared.hand.tactics.Active {
+                effect: realm.carry.sure(realm.shared.hand.tactics.data.effect(id)), enemy, damage, left: 2, skill: 0,
+            }
+        },
+        {
+            let id: u32 = 13
+            let enemy = false
+            let damage: u32 = 12
+            realm.shared.hand.tactics.Active {
+                effect: realm.carry.sure(realm.shared.hand.tactics.data.effect(id)), enemy, damage, left: 2, skill: 0,
+            }
+        },
+        {
+            let id: u32 = 30
+            let enemy = false
+            let damage: u32 = 8
+            realm.shared.hand.tactics.Active {
+                effect: realm.carry.sure(realm.shared.hand.tactics.data.effect(id)), enemy, damage, left: 2, skill: 0,
+            }
+        },
+        {
+            let id: u32 = 30
+            let enemy = true
+            let damage: u32 = 9
+            realm.shared.hand.tactics.Active {
+                effect: realm.carry.sure(realm.shared.hand.tactics.data.effect(id)), enemy, damage, left: 2, skill: 0,
+            }
+        },
+    ]
+    let removed: [str; 4] = ["", "", "", ""]
+    realm.shared.hand.tactics.cleanse(mut active, mut removed)
+    assert realm.carry.same(removed, ["Enfeeble", "Suppressed", "Burn", ""])
+    let out: Vec<(str, bool)> = [(a.effect.name.clone(), a.enemy) for a in active]
+    assert realm.carry.same(out, [("Enfeeble", true), ("Death Mark", false), ("Bleed", false), ("Burn", true)])
+}
+
+test "strict conditions live unlocks and named effects" {
+    assert realm.shared.hand.tactics.threshold(1, 29.0, 100, 29) == 1
+    assert realm.shared.hand.tactics.threshold(2, 25.0, 50, 50) == 0
+    let slot = realm.rotations.Slot { condition: 2, resource: 2, threshold: 34, then: 4, ..realm.rotations.plain(3) }
+    // Round two has 18.15/53 mana. Using 18 instead would select Defend.
+    let b = run(0, 44, [realm.rotations.plain(3), move slot], 125, 100, 13, 1, NONE)
+    assert b.steps[1].action == 4
+    let slot = realm.rotations.Slot { condition: 2, resource: 1, threshold: 34, then: 0, ..realm.rotations.plain(3) }
+    // 35.2/103 exceeds 34%, while 35/103 does not.
+    let b = run(0, 44, [realm.rotations.plain(3), move slot], 125, 25, 0, 1, NONE)
+    assert b.steps[1].action == 0
+    let slots: [realm.rotations.Slot; 5] = [
+        realm.rotations.plain(16),
+        realm.rotations.Slot { condition: 4, effect: "Battle Cry", then: 47, ..realm.rotations.plain(3) },
+        realm.rotations.Slot { condition: 7, then: 49, ..realm.rotations.plain(3) },
+        realm.rotations.Slot { condition: 3, effect: "Battle Cry", then: 29, ..realm.rotations.plain(3) },
+        realm.rotations.Slot { condition: 5, effect: "Battle Cry", then: 36, ..realm.rotations.plain(3) },
+    ]
+    let b = run(31, 4, slots, 125, 100, 50, 20, NONE)
+    let out: Vec<u32> = [s.action for s in b.steps[..5]]
+    assert realm.carry.same(out, [16, 47, 49, 29, 36])
+    let slot = realm.rotations.Slot { condition: 2, then: 9, ..realm.rotations.plain(12) }
+    let locked = realm.carry.sure((try realm.shared.hand.tactics.hunt(
+        realm.attributes.starter(), 125, 100, 50, 1, 0, [0; 12], realm.styles.PLAIN, 0, 0, 0, 44,
+        [realm.rotations.plain(12), move slot], realm.talents.EMPTY, NONE, realm.shared.hand.tactics.alone(),
+    )).ok())
+    assert (locked.steps[0].intended, locked.steps[0].reason) == (12, 4)
+    assert (locked.steps[1].action, locked.steps[1].reason) == (3, 6)
+}
+
+test "all ids and named extreme build" {
+    let s = realm.attributes.starter()
+    s.vitality = 0
+    s.evasion = 104
+    let form = realm.styles.Form { ranged: 40, magic: 60, broken: 42 }
+    for id in 0u32..50 {
+        let b = realm.carry.sure((try realm.shared.hand.tactics.hunt(
+            s, 100, 100, 100, 40, 0, [0; 12], form, 0, 0, 1, 44, [realm.rotations.plain(id)], ALL,
+            [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0], realm.shared.hand.tactics.alone(),
+        )).ok())
+        let step = b.steps[0].clone()
+        assert step.intended == id
+        assert step.action == (if id == 9 { 3 } else { id })
+        assert step.executed
+        assert b.steps.len() == b.fight.log.len()
+        assert b.fight.log.len() == b.fight.rounds.to_u64()
+        if id == 2 { assert realm.carry.same(b.cost, [0, 35, 0]) }
+    }
+}
+
+test "consecutive ambushes restart slots and sickness but carry pools and stock" {
+    // Three pinned engine runs. Victory on step three leaves sickness active
+    // and a fourth slot unused. Only two minor stamina potions are carried.
+    let slots = actions([7, 2, 2, 3])
+    let form = realm.styles.Form { ranged: 20, magic: 20, broken: 0 }
+    let stock = NONE
+    stock[1] = 2
+    let hp: u32 = 125
+    let stamina: f64 = 0.25
+    let mana: f64 = 9.375
+    let seed: u32 = 44
+    for (potion, rounds, used, end, health, damage, cost, energy, magic) in [
+        (1u32, 3u32, 16u32, 98_529_148u32, 115u32, 14u32, 75u32, 0x4039_7333_3333_3332u64, 25.375f64),
+        (1, 3, 20, 971_762_880, 108, 28, 75, 0x4049_5333_3333_3330, 41.375),
+        (14, 2, 14, 419_128_750, 103, 17, 35, 0x403c_3fff_ffff_fffa, 49.375),
+    ] {
+        let (b, s, m) = realm.carry.sure((try realm.shared.hand.tactics.ambush(
+            realm.attributes.starter(), hp, stamina, mana, 20, 0, [0; 12], form, 0, 0, 0, seed, slots,
+            realm.talents.EMPTY, stock, realm.shared.hand.tactics.alone(),
+        )).ok())
+        let f = b.fight
+        assert f.outcome == 1 && f.rounds == rounds && f.used == used && f.seed == end && f.hp == health
+        assert (b.steps[0].intended, b.steps[0].potion) == (7, potion)
+        if potion == 14 { assert (b.steps[0].action, b.steps[0].reason) == (3, 6) }
+        assert b.consumed[1] == (if potion == 14 { 0 } else { 1 })
+        assert (b.damage, b.cost) == ([damage, 0, 0], [cost, 0, 0])
+        assert (s.to_bits(), m.to_bits()) == (energy, magic.to_bits())
+        stock[1] -= b.consumed[1]
+        let next: (u32, f64, f64, u32) = (f.hp, s, m, f.seed)
+        hp = next.0
+        stamina = next.1
+        mana = next.2
+        seed = next.3
+    }
+    assert realm.carry.same(stock, NONE)
+}
+
+test "elite after prefix uses promoted hp xp and original rotation" {
+    let form = realm.styles.Form { ranged: 100, magic: 100, broken: 0 }
+    let (b, s, m) = realm.carry.sure((try realm.shared.hand.tactics.ambush(
+        realm.attributes.starter(), 125, 100.25, 100.375, 100, 0, [0; 12], form, 7, 8, 1, 44,
+        actions([30, 21, 43, 44]), ALL, NONE, realm.shared.hand.tactics.alone(),
+    )).ok())
+    let f = b.fight
+    assert (f.maximum, f.xp, f.outcome, f.rounds) == (78, 63, 1, 2)
+    assert (f.used, f.seed) == (12, 3_733_619_656)
+    assert b.steps[1].mob_action == "Venom Spit"
+    assert !b.steps[1].mob_executed
+    assert (b.damage, b.cost) == ([54, 59, 0], [40, 35, 0])
+    assert (s.to_bits(), m.to_bits()) == (0x4053_a999_9999_999a, 90.375f64.to_bits())
+}
+
+test "fractional first slot and interrupted costs" {
+    for resource in [1u32, 2] {
+        // Both exact percentages exceed 34%. Neither floored pool does.
+        let slot = realm.rotations.Slot { condition: 2, resource, threshold: 34, then: 2, ..realm.rotations.plain(3) }
+        let (b, s, m): (realm.shared.hand.tactics.Battle, f64, f64) = {
+            let stamina: f64 = 35.25
+            let mana: f64 = 18.125
+            realm.carry.sure((try realm.shared.hand.tactics.ambush(
+                realm.attributes.starter(), 1, stamina, mana, 1, 0, [0; 12], realm.styles.PLAIN, 0, 0, 0, 1,
+                [move slot], realm.talents.EMPTY, NONE, realm.shared.hand.tactics.alone(),
+            )).ok())
+        }
+        assert (b.steps[0].action, b.steps[0].executed) == (2, false)
+        assert realm.carry.same(b.cost, [0; 3])
+        assert (s.to_bits(), m.to_bits()) == (0.25f64.to_bits(), 18.125f64.to_bits())
+    }
+    let short = 35.0f64.to_bits() - 1
+    let (b, s, _): (realm.shared.hand.tactics.Battle, f64, f64) = {
+        let stamina = std.f64.from_bits(short)
+        let mana: f64 = 18.125
+        let slot = realm.rotations.plain(2)
+        realm.carry.sure((try realm.shared.hand.tactics.ambush(
+            realm.attributes.starter(), 1, stamina, mana, 1, 0, [0; 12], realm.styles.PLAIN, 0, 0, 0, 1,
+            [move slot], realm.talents.EMPTY, NONE, realm.shared.hand.tactics.alone(),
+        )).ok())
+    }
+    assert (b.steps[0].action, b.steps[0].reason, s.to_bits()) == (3, 1, short)
+    let (locked, s, m): (realm.shared.hand.tactics.Battle, f64, f64) = {
+        let stamina: f64 = -0.0
+        let mana: f64 = -0.0
+        let slot = realm.rotations.plain(12)
+        realm.carry.sure((try realm.shared.hand.tactics.ambush(
+            realm.attributes.starter(), 1, stamina, mana, 1, 0, [0; 12], realm.styles.PLAIN, 0, 0, 0, 1,
+            [move slot], realm.talents.EMPTY, NONE, realm.shared.hand.tactics.alone(),
+        )).ok())
+    }
+    assert (locked.steps[0].reason, s.to_bits(), m.to_bits()) == (4, 0, 0)
+    let stock = NONE
+    stock[1] = 1
+    let (b, s, _): (realm.shared.hand.tactics.Battle, f64, f64) = {
+        let stamina: f64 = 0.25
+        let mana: f64 = 9.375
+        let slot = realm.rotations.plain(7)
+        realm.carry.sure((try realm.shared.hand.tactics.ambush(
+            realm.attributes.starter(), 1, stamina, mana, 1, 0, [0; 12], realm.styles.PLAIN, 0, 0, 0, 1,
+            [move slot], realm.talents.EMPTY, stock, realm.shared.hand.tactics.alone(),
+        )).ok())
+    }
+    // The potion exception permits a negative debit. Death prevents restoration.
+    assert (b.fight.outcome, b.fight.stamina, s.to_bits()) == (2, 0, (-4.75f64).to_bits())
+    assert realm.carry.same(b.consumed, NONE)
+}
+
+test "reject corrupt pools encounters slots and old injuries" {
+    let s = realm.attributes.starter()
+    for bad in [std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY, -0.125] {
+        assert ({
+            let mp: f64 = 0.0
+            let mob: u32 = 0
+            let prefix: u32 = 0
+            let elite: u32 = 0
+            let action: u32 = 0
+            (try realm.shared.hand.tactics.ambush(
+                s, 125, bad, mp, 1, 0, [0; 12], realm.styles.PLAIN, mob, prefix, elite, 44,
+                [realm.rotations.plain(action)], realm.talents.EMPTY, NONE, realm.shared.hand.tactics.alone(),
+            )).is_err()
+        })
+        assert ({
+            let st: f64 = 0.0
+            let mob: u32 = 0
+            let prefix: u32 = 0
+            let elite: u32 = 1
+            let action: u32 = 0
+            (try realm.shared.hand.tactics.ambush(
+                s, 125, st, bad, 1, 0, [0; 12], realm.styles.PLAIN, mob, prefix, elite, 44,
+                [realm.rotations.plain(action)], realm.talents.EMPTY, NONE, realm.shared.hand.tactics.alone(),
+            )).is_err()
+        })
+    }
+    assert ({
+        let st: f64 = 103.125
+        let mp: f64 = 53.0
+        let mob: u32 = 0
+        let prefix: u32 = 0
+        let elite: u32 = 0
+        let action: u32 = 0
+        (try realm.shared.hand.tactics.ambush(
+            s, 125, st, mp, 1, 0, [0; 12], realm.styles.PLAIN, mob, prefix, elite, 44,
+            [realm.rotations.plain(action)], realm.talents.EMPTY, NONE, realm.shared.hand.tactics.alone(),
+        )).is_err()
+    })
+    assert ({
+        let st: f64 = 103.0
+        let mp: f64 = 53.125
+        let mob: u32 = 0
+        let prefix: u32 = 0
+        let elite: u32 = 0
+        let action: u32 = 0
+        (try realm.shared.hand.tactics.ambush(
+            s, 125, st, mp, 1, 0, [0; 12], realm.styles.PLAIN, mob, prefix, elite, 44,
+            [realm.rotations.plain(action)], realm.talents.EMPTY, NONE, realm.shared.hand.tactics.alone(),
+        )).is_err()
+    })
+    for (mob, prefix, elite, action) in [(107u32, 0u32, 0u32, 0u32), (0, 11, 0, 0), (0, 0, 2, 0), (0, 0, 1, 50)] {
+        assert ({
+            let st: f64 = 103.0
+            let mp: f64 = 53.0
+            (try realm.shared.hand.tactics.ambush(
+                s, 125, st, mp, 1, 0, [0; 12], realm.styles.PLAIN, mob, prefix, elite, 44,
+                [realm.rotations.plain(action)], realm.talents.EMPTY, NONE, realm.shared.hand.tactics.alone(),
+            )).is_err()
+        })
+    }
+    let old = realm.carry.sure((try {
+        let enemy: u32 = 160
+        realm.shared.hand.tactics.hunt(
+            s, 1, 103, 53, 1, 0, [0; 12], realm.styles.PLAIN, 0, 0, enemy, 1, [realm.rotations.plain(0)],
+            realm.talents.EMPTY, NONE, realm.shared.hand.tactics.alone(),
+        )?
+    }).ok())
+    assert (old.fight.maximum, old.fight.enemy) == (12, 160)
+    assert (try {
+        let enemy: u32 = 161
+        realm.shared.hand.tactics.hunt(
+            s, 1, 103, 53, 1, 0, [0; 12], realm.styles.PLAIN, 0, 0, enemy, 1, [realm.rotations.plain(0)],
+            realm.talents.EMPTY, NONE, realm.shared.hand.tactics.alone(),
+        )?
+    }).is_err()
+    // An event can leave a stronger one.
+    assert realm.carry.sure((try {
+        let enemy: u32 = 160
+        realm.shared.hand.tactics.hunt_changed(
+            s, 1, 103, 53, 1, 0, [0; 12], realm.styles.PLAIN, realm.carry.sure(realm.roster.data.mob(0)), 0, enemy,
+            1, [realm.rotations.plain(0)], realm.talents.EMPTY, NONE, realm.shared.hand.tactics.alone(),
+        )?
+    }).ok()) == old
+    assert realm.carry.sure((try {
+        let enemy: u32 = 787
+        realm.shared.hand.tactics.hunt_changed(
+            s, 1, 103, 53, 1, 0, [0; 12], realm.styles.PLAIN, realm.carry.sure(realm.roster.data.mob(0)), 0, enemy,
+            1, [realm.rotations.plain(0)], realm.talents.EMPTY, NONE, realm.shared.hand.tactics.alone(),
+        )?
+    }).ok()).fight.enemy == 787
+    assert (try {
+        let enemy: u32 = 788
+        realm.shared.hand.tactics.hunt_changed(
+            s, 1, 103, 53, 1, 0, [0; 12], realm.styles.PLAIN, realm.carry.sure(realm.roster.data.mob(0)), 0, enemy,
+            1, [realm.rotations.plain(0)], realm.talents.EMPTY, NONE, realm.shared.hand.tactics.alone(),
+        )?
+    }).is_err()
+}
+
+test "rewarded actions use their own attribute even with a broken bow" {
+    let zero = realm.attributes.Stats { vitality: 0, ..realm.attributes.starter() }
+    let form = realm.styles.Form { ranged: 40, magic: 40, broken: 42 }
+    for (skill, action, s) in [
+        (0u64, 12u32, realm.attributes.Stats { strength: 160, ..zero }),
+        (1, 23, realm.attributes.Stats { dexterity: 160, ..zero }),
+        (2, 34, realm.attributes.Stats { intelligence: 160, ..zero }),
+    ] {
+        let b = realm.carry.sure((try realm.shared.hand.tactics.hunt(
+            s, 1, 15, 15, 40, 0, [0; 12], form, 0, 0, 1, 44, [realm.rotations.plain(action)], ALL, NONE,
+            realm.shared.hand.tactics.alone(),
+        )).ok())
+        assert (b.fight.first, b.fight.rounds, b.fight.hp, b.fight.enemy) == (1, 1, 1, 0)
+        assert (b.steps[0].action, b.cost[skill]) == (action, 15)
+        assert b.damage[skill] > 40
+        assert !b.steps[0].mob_executed
+    }
+}
+
+test "rewarded hp threshold is strict and healing uses departure vitality" {
+    let s = realm.attributes.Stats { vitality: 160, ..realm.attributes.starter() }
+    let form = realm.styles.Form { ranged: 40, magic: 40, broken: 0 }
+    let slots: [realm.rotations.Slot; 2] = [
+        realm.rotations.Slot { condition: 1, threshold: 50, then: 36, ..realm.rotations.plain(2) },
+        realm.rotations.plain(2),
+    ]
+    for (hp, action, healed) in [(449u32, 36u32, 180u32), (450, 2, 0), (900, 2, 0)] {
+        let b = realm.carry.sure((try realm.shared.hand.tactics.hunt(
+            s, hp, 100, 100, 40, 0, [0; 12], form, 0, 0, 1, 44, slots, ALL, NONE, realm.shared.hand.tactics.alone(),
+        )).ok())
+        assert (b.steps[0].action, b.steps[0].healed) == (action, healed)
+    }
+    let (b, _, _) = realm.carry.sure((try realm.shared.hand.tactics.ambush(
+        s, 449, 0.0, 19.875, 40, 0, [0; 12], form, 0, 0, 1, 44, slots, ALL, NONE,
+        realm.shared.hand.tactics.alone(),
+    )).ok())
+    assert (b.steps[0].intended, b.steps[0].action, b.steps[0].healed) == (36, 3, 0)
+    for bad in [realm.attributes.Stats { luck: 1, ..s }, realm.attributes.Stats { strength: std.u32.MAX, ..s }] {
+        assert (try realm.shared.hand.tactics.hunt(
+            bad, 1, 100, 100, 40, 0, [0; 12], form, 0, 0, 1, 44, slots, ALL, NONE,
+            realm.shared.hand.tactics.alone(),
+        )).is_err()
+        assert (try realm.shared.hand.tactics.ambush(
+            bad, 1, 0.0, 0.0, 40, 0, [0; 12], form, 0, 0, 1, 44, slots, ALL, NONE,
+            realm.shared.hand.tactics.alone(),
+        )).is_err()
+    }
+}
+
+test "iron skin never hurts and shows under heavy armour" {
+    let s = realm.attributes.Stats { vitality: 40, ..realm.attributes.starter() }
+    let worn: [u32; 12] = [0; 12]
+    let longer: i32 = 0
+    // No armour, the Ethereal Robes, a Spectral Robe and a Mithril Warplate.
+    for chest in [0u32, 36, 0xff00 | 116, 0xff00 | 104] {
+        worn[3] = chest
+        let hero = realm.carry.sure((try realm.shared.hand.rewarded(s, 300, 1, 0, worn, realm.styles.PLAIN, false)).ok())
+        for mob in [0u32, 3, 14, 78, 82, 101] {
+            let m = realm.carry.sure(realm.roster.data.mob(mob))
+            let usual: realm.shared.hand.tactics.Battle = {
+                let iron = false
+                realm.carry.sure((try realm.shared.hand.tactics.hunt_changed(
+                    s, 300, 103, 53, 1, 0, worn, realm.styles.PLAIN, m, 0, 0, 90 + mob, [realm.rotations.plain(0)],
+                    realm.talents.EMPTY, NONE,
+                    realm.shared.hand.tactics.Might { iron, ..realm.shared.hand.tactics.alone() },
+                )).ok())
+            }
+            let iron: realm.shared.hand.tactics.Battle = {
+                let iron = true
+                realm.carry.sure((try realm.shared.hand.tactics.hunt_changed(
+                    s, 300, 103, 53, 1, 0, worn, realm.styles.PLAIN, m, 0, 0, 90 + mob, [realm.rotations.plain(0)],
+                    realm.talents.EMPTY, NONE,
+                    realm.shared.hand.tactics.Might { iron, ..realm.shared.hand.tactics.alone() },
+                )).ok())
+            }
+            assert iron.fight.hp >= usual.fight.hp && iron.fight.rounds >= usual.fight.rounds
+            // Ten percent of less than ten points round down to nothing.
+            if hero.defence < 10 { assert usual == iron }
+            if iron.fight.rounds > usual.fight.rounds { longer += 1 }
+        }
+    }
+    // The difference is small. Only the warplate survives more rounds.
+    assert longer == 3
+}
+
+test "snapshots precede interrupted payment and separate each tick" {
+    let b = run(0, 1, [realm.rotations.plain(15)], 1, 30, 20, 1, NONE)
+    assert b.events.len() == 2
+    let list: [realm.shared.hand.tactics.journal.Event; 2] = [b.events[0].clone(), b.events[1].clone()]
+    let hit = list[0].clone()
+    let fall = list[1].clone()
+    assert (hit.kind, fall.kind, hit.enemy, fall.enemy) == (.Hit, .Fall, true, true)
+    assert realm.carry.same(hit.hp, fall.hp)
+    assert (fall.stamina, fall.mana) == (30.0f64.to_bits(), 20.0f64.to_bits())
+    assert (b.fight.stamina, b.fight.mana) == (5, 10)
+    assert hit.check.is_some() && fall.check.is_none()
+    let b = run(0, 44, [realm.rotations.plain(24)], 125, 100, 50, 20, NONE)
+    let tick = realm.carry.sure(realm.carry.last(b.events).cloned())
+    assert (tick.kind, tick.tick.clone(), tick.damage, tick.hp[1]) == (.Harm, "Bleed", 4, 0)
+    let b = run(25, 1, actions([30, 21, 43, 44]), 50, 100, 100, 20, NONE)
+    assert std.slice.any(b.events, { e => e.kind == .Miss && !e.enemy && e.check.is_some() })
+    assert std.slice.any(b.events, { e => e.kind == .Recovery && e.round == 2 })
+    assert std.slice.any(b.events, { e => e.kind == .Spell && e.enemy && e.gain == 8 })
+    assert b.steps[0].effects[0].duration == 2
+}
+
+test "capped dose uses post cost fraction and recording is observational" {
+    let (b, s, m): (realm.shared.hand.tactics.Battle, f64, f64) = {
+        let record = true
+        realm.carry.sure((try realm.shared.hand.tactics.ambush_detail(
+            realm.attributes.starter(), 125, 97.5, 9.0, 1, 0, [0; 12], realm.styles.PLAIN,
+            realm.carry.sure(realm.roster.data.mob(0)), 0, 0, 44, [realm.rotations.plain(7)], ALL,
+            [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0], realm.shared.hand.tactics.alone(), record,
+        )).ok())
+    }
+    let (quiet, qs, qm): (realm.shared.hand.tactics.Battle, f64, f64) = {
+        let record = false
+        realm.carry.sure((try realm.shared.hand.tactics.ambush_detail(
+            realm.attributes.starter(), 125, 97.5, 9.0, 1, 0, [0; 12], realm.styles.PLAIN,
+            realm.carry.sure(realm.roster.data.mob(0)), 0, 0, 44, [realm.rotations.plain(7)], ALL,
+            [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0], realm.shared.hand.tactics.alone(), record,
+        )).ok())
+    }
+    assert b.events[0].gain == 11
+    assert b.events[0].stamina == 103.0f64.to_bits()
+    assert b.events.len() <= realm.shared.hand.tactics.journal.MAX_EVENTS && quiet.events.is_empty()
+    b.events.clear()
+    assert b == quiet
+    assert (s.to_bits(), m.to_bits()) == (qs.to_bits(), qm.to_bits())
+    assert realm.shared.hand.tactics.absorbed(5, 1.5, 70) == 3
+}

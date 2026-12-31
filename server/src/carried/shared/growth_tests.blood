@@ -1,0 +1,24 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.growth.tests
+
+test "stored rank is not a grant" {
+    let s = realm.rows.items.player_skills.PlayerSkill {
+        skill_type: "melee", level: 20, daily_xp_gained: 7000,
+        ..realm.rows.items.player_skills.PlayerSkill.default(),
+    }
+    let p = realm.shared.growth.Progression {
+        character_xp: 0, character_level: 20, attribute_points: 5,
+        attributes: realm.carry.sure((try realm.shared.growth.normalize(.Null)).ok()),
+    }
+    let (first, reset) = realm.carry.sure((try realm.shared.growth.award(s, p, 80, 0.0, 43_200_000)).ok())
+    assert reset && first.new_level == 2 && first.character_level_after == 1
+    assert first.attribute_points_after == 5
+    assert first.skill_points_gained == 0
+    s.xp = first.new_total_xp
+    s.level = first.new_level.to_i32()
+    let (second, _) = realm.carry.sure((try realm.shared.growth.award(s, p, 152, 0.25, 43_200_000)).ok())
+    assert second.new_total_xp == 270
+    assert second.skill_points_gained == 1
+    assert second.new_daily_xp_gained == 152
+    assert realm.carry.sure((try realm.shared.growth.award(s, p, 152, 0.25, 43_199_999)).ok()).0.at_daily_cap
+}

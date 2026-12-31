@@ -1,0 +1,69 @@
+/// The tables that this server has beside those of the game. They are Rattle's, in its schema `rattle`: a manual fight, loot
+/// that waits for space and the ranks at the end of a season have to be the same on every website of this kind. A start
+/// creates what is missing.
+namespace realm.app.tables
+
+/// Statements that the database refuses if a table lacks a column or a key which this program needs, each behind the
+/// name of what is wrong then.
+const CHECKS: Vec<(str, str)> = [
+    ("rattle.week_jobs", "week_jobs (monday, realm, category, earned) VALUES (0, '', '', NULL) ON CONFLICT (monday, realm, category) DO NOTHING RETURNING job"),
+    ("the job key of rattle.week_jobs", "week_jobs (monday, realm, category) VALUES (0, '', '') ON CONFLICT (job) DO NOTHING"),
+    ("rattle.week_scores", "week_scores (monday, realm, category, id, points, bot) VALUES (0, '', '', '', 0, false) ON CONFLICT (monday, realm, category, id) DO NOTHING"),
+    ("rattle.pending_loot", "pending_loot (player_id, session_id, items, expires_at) VALUES ('', '', '[]'::jsonb, 0) ON CONFLICT (player_id, session_id) DO NOTHING"),
+    ("rattle.attempts", "attempts (subject, until_ms, tries) VALUES ('', 0, 0) ON CONFLICT (subject) DO NOTHING"),
+    ("rattle.cooldowns", "cooldowns (subject, until_ms) VALUES ('', 0) ON CONFLICT (subject) DO NOTHING"),
+    ("rattle.room_fights", "room_fights (player_id, site_id, expires_ms, state) VALUES ('', '', 0, '{}'::jsonb) ON CONFLICT (player_id, site_id) DO NOTHING"),
+    ("rattle.expedition_fights", "expedition_fights (expedition_id, player_id, room, expires_ms, state) VALUES ('', '', 0, 0, '{}'::jsonb) ON CONFLICT (expedition_id, player_id) DO NOTHING"),
+    ("rattle.roulette_phase", "roulette_phase (round_id, phase) VALUES ('', '') ON CONFLICT (singleton) DO NOTHING"),
+    ("rattle.season_board", "season_board (season_id, category, place, player_id, account_id, username, score) VALUES ('', '', 1, '', '', '', 0) ON CONFLICT (season_id, player_id, category) DO NOTHING"),
+    ("the place key of rattle.season_board", "season_board (season_id, category, place, player_id, account_id, username, score) VALUES ('', '', 1, '', '', '', 0) ON CONFLICT (season_id, category, place) DO NOTHING"),
+    ("rattle.merge_failures", "merge_failures (season_id, player_id, failed_at) VALUES ('', '', now()) ON CONFLICT (season_id, player_id) DO NOTHING"),
+    ("rattle.receipts, its action UUID primary key and made column", "receipts (action) VALUES (gen_random_uuid()) ON CONFLICT (action) DO NOTHING RETURNING action, made"),
+]
+
+// Indexes that are missing on tables of the game, if this role cannot act for their owner.
+const UNBUILT: str = """
+    SELECT i.name FROM (VALUES
+        ('rattle_encounter_sites_source_log_id', 'encounter_sites'),
+        ('rattle_player_equipment_item_id', 'player_equipment')) AS i(name, place)
+        JOIN pg_catalog.pg_class t ON t.oid = to_regclass(i.place)
+        WHERE to_regclass(i.name) IS NULL AND NOT pg_has_role(t.relowner, 'USAGE')
+    """
+
+/// Creates what is missing, and makes sure that the tables of the game are those of the original.
+fn schema() needs { realm.sql.Database, std.sys.Clock, std.sys.Stdio } fails { realm.carry.Why } {
+    let base = realm.works.Tx.new()
+    base.end = std.sys.Clock.now().saturating_add(60_000_000_000)
+    let result = try checked(mut base)
+    base.close()
+    result?
+}
+
+fn checked(mut base: realm.works.Tx) needs { realm.sql.Database, std.sys.Stdio } fails { realm.carry.Why } {
+    base.first() catch { why => fail realm.carry.Why { text: "Cannot connect to DATABASE_URL for the schema check. ${why.text}" } }
+    // One round trip and one implicit transaction, including the lock, even on a remote database. Rattle takes the same lock.
+    let install = "DO $$install$$ BEGIN PERFORM pg_advisory_xact_lock(73829104::bigint);\n${realm.app.statements.RECEIPTS}\nEND; $$install$$"
+    if (try base.ask(install, [])).is_err() {
+        fail realm.carry.Why {
+            text: unbuilt(mut base) ?? "Cannot install missing private tables. Their statements are in server/src/carried/app/statements.blood."
+        }
+    }
+    for (what, rest) in CHECKS {
+        if (try base.ask("EXPLAIN INSERT INTO rattle.$rest", [])).is_err() {
+            fail realm.carry.Why { text: "Check $what. The right form is in server/src/carried/app/statements.blood." }
+        }
+    }
+    let differences = realm.rows.catalog.check(mut base) ?? fail realm.carry.Why { text: "Cannot check the game tables." }
+    if !differences.is_empty() {
+        realm.app.log.say(differences[0])
+        fail realm.carry.Why { text: "Game tables differ. Apply the original migrations." }
+    }
+}
+
+/// The refusal of the database has only a code. Say which index it was about.
+fn unbuilt(mut base: realm.works.Tx) -> Option<str> needs { realm.sql.Database, std.sys.Stdio } {
+    let missing = (try base.ask(UNBUILT, [])).ok()?
+    if missing.is_empty() { return .None }
+    for row in missing.list { realm.app.log.say("Missing index ${((try row.get_text(0)).ok() ?? .None)?}.") }
+    .Some("Only the owner of a table can build its index. Have the owner of the game tables build these two, as in server/src/carried/app/statements.blood.")
+}

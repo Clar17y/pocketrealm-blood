@@ -1,0 +1,505 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.rounds.boss
+
+const BOSS_SIGNUP_TURN_COST: u32 = 200
+
+fn iso_opt(ms: Option<i64>) -> realm.json.Json fails { realm.works.Fault } {
+    match ms {
+        .Some(v) => .Text(realm.online.turns.iso(realm.carry.i64_to_u64(v) ?? fail .BadRow))
+        .None => .Null
+    }
+}
+
+fn encounter_to_json(
+    e: realm.rows.events.boss_encounters.BossEncounter,
+) -> realm.json.Json needs { realm.works.Log, std.sys.Stdio } fails { realm.works.Fault } {
+    let fields = encounter_public_fields(e, e.killed_by)?
+    fields.push(("rewardsByPlayer", realm.parts.rounds.boss_json.rewards(e.rewards_by_player)))
+    .Object(move fields)
+}
+
+fn encounter_public_fields(
+    e: realm.rows.events.boss_encounters.BossEncounter, killed_by: Option<str>,
+) -> Vec<(str, realm.json.Json)> needs { realm.works.Log, std.sys.Stdio } fails { realm.works.Fault } {
+    let fields = encounter_header(e)?
+    fields.push(("killedBy", match killed_by {
+        .Some(id) => .Text(id.clone())
+        .None => .Null
+    }))
+    fields.push(("roundSummaries", realm.parts.rounds.boss_json.summaries(e.round_summaries)))
+    fields
+}
+
+fn encounter_header(
+    e: realm.rows.events.boss_encounters.BossEncounter,
+) -> Vec<(str, realm.json.Json)> needs { realm.works.Log, std.sys.Stdio } fails { realm.works.Fault } {
+    let effects = realm.parts.rounds.boss_json.effects(e.boss_effects)
+    let status: str = match e.status {
+        "waiting" | "in_progress" | "defeated" | "expired" => e.status.clone()
+        _ => "waiting"
+    }
+    let obj: realm.json.Json = .Object([
+        ("id", .Text(e.id.clone())), ("eventId", .Text(e.event_id.clone())),
+        ("mobTemplateId", .Text(e.mob_template_id.clone())), ("currentHp", .Number(e.current_hp.to_f64())),
+        ("maxHp", .Number(e.max_hp.to_f64())), ("baseHp", .Number(e.base_hp.to_f64())),
+        ("bossEffects", effects), ("roundNumber", .Number(e.round_number.to_f64())),
+        ("nextRoundAt", iso_opt(e.next_round_at)?), ("status", .Text(status.clone())),
+    ])
+    let .Object(fields) = move obj else { fail .BadRow }
+    fields
+}
+
+fn resolve_username(
+    mut tx: realm.works.Tx, player_id: Option<str>,
+) -> Option<str> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some(pid) = player_id else { return .None }
+    let rows_out = tx.ask("SELECT username FROM players WHERE id=$1::text", [.Some(pid.clone())])?
+    match (match rows_out.get(0) {
+        .Some(r) => Option<Option<str>>.Some(realm.rows.common.text(r, 0)?)
+        .None => Option<Option<str>>.None
+    }) {
+        .Some(x) => x
+        .None => .None
+    }
+}
+
+/// GET /api/v1/boss/history
+fn history(
+    mut tx: realm.works.Tx, player_id: str, page: f64, page_size: u32,
+) -> realm.works.Done
+    needs { realm.sql.Database, realm.works.Log, std.sys.Stdio } fails { realm.works.Fault } {
+    let distinct = tx.ask(
+        "SELECT DISTINCT encounter_id FROM boss_participants WHERE player_id=$1::text ORDER BY encounter_id DESC",
+        [.Some(player_id.clone())],
+    )?
+    let total = distinct.len().to_u32()
+    let skip = ((page - 1.0) * page_size.to_f64()).to_u64()
+    let some: u64 = page_size.to_u64()
+    let page_ids: Vec<str> = []
+    for r in realm.carry.part(realm.carry.rest(distinct.list, skip), some) { page_ids.push(realm.rows.common.text(r, 0)? ?? fail .BadRow) }
+
+    if page_ids.is_empty() {
+        return realm.parts.json(
+            200,
+            .Object([("entries", .List([])), ("pagination", realm.parts.rounds.expedition.pagination(page, page_size, total))]),
+        )
+    }
+
+    let enc_sql = "${realm.rows.events.boss_encounters.TABLE.select()} WHERE id = ANY($1::text[])"
+    let enc_rows = tx.ask(enc_sql, [.Some(realm.sql.array_of_text(page_ids))])?
+    let enc_map: realm.carry.TreeMap<str, realm.rows.events.boss_encounters.BossEncounter> = realm.carry.TreeMap.new()
+    for r in enc_rows.list {
+        let e = realm.rows.events.boss_encounters.BossEncounter.read(r)?
+        let _ = enc_map.insert(e.id.clone(), move e)
+    }
+
+    let part_rows = tx.ask(
+        "SELECT encounter_id, total_damage, total_healing, attacks, hits, crits FROM boss_participants WHERE player_id=$1::text AND encounter_id = ANY($2::text[])",
+        [.Some(player_id.clone()), .Some(realm.sql.array_of_text(page_ids))],
+    )?
+    let stats_map: realm.carry.TreeMap<str, [i32; 6]> = realm.carry.TreeMap.new()
+    for r in part_rows.list {
+        let eid = realm.rows.common.text(r, 0)? ?? fail .BadRow
+        let at = stats_map.slot(move eid, [0; 6])
+        stats_map.vals[at][0] = stats_map.vals[at][0].saturating_add(realm.rows.common.int(r, 1)? ?? 0)
+        stats_map.vals[at][1] = stats_map.vals[at][1].saturating_add(realm.rows.common.int(r, 2)? ?? 0)
+        stats_map.vals[at][2] = stats_map.vals[at][2].saturating_add(realm.rows.common.int(r, 3)? ?? 0)
+        stats_map.vals[at][3] = stats_map.vals[at][3].saturating_add(realm.rows.common.int(r, 4)? ?? 0)
+        stats_map.vals[at][4] = stats_map.vals[at][4].saturating_add(realm.rows.common.int(r, 5)? ?? 0)
+        stats_map.vals[at][5] = stats_map.vals[at][5].saturating_add(1)
+    }
+
+    let entries: Vec<realm.json.Json> = []
+    for eid in page_ids {
+        let .Some(e) = enc_map.get(eid) else { continue }
+        let meta_rows = tx.ask(
+            "SELECT m.name, m.level, z.name FROM mob_templates m, world_events w LEFT JOIN zones z ON z.id=w.zone_id WHERE m.id=$1::text AND w.id=$2::text",
+            [.Some(e.mob_template_id.clone()), .Some(e.event_id.clone())],
+        )?
+        let (mob_name, mob_level, zone_name): (str, i32, str) = match meta_rows.get(0) {
+            .Some(mr) => {
+                (realm.rows.common.text(mr, 0)? ?? "Unknown", realm.rows.common.int(mr, 1)? ?? 1, realm.rows.common.text(mr, 2)? ?? "Unknown")
+            }
+            .None => ("Unknown", 1, "Unknown")
+        }
+        let killer_name = resolve_username(mut tx, e.killed_by)?
+        let my_rewards = realm.parts.rounds.boss_json.rewards(e.rewards_by_player).get(player_id).cloned() ?? realm.json.Json.Null
+        let enc_fields = encounter_public_fields(e, e.killed_by)?
+        let st = stats_map.get(eid).cloned() ?? [0; 6]
+        entries.push(.Object([
+            ("encounter", .Object(move enc_fields)), ("mobName", .Text(move mob_name)),
+            ("mobLevel", .Number(mob_level.to_f64())), ("zoneName", .Text(move zone_name)),
+            ("killedByUsername", match killer_name {
+                .Some(x) => .Text(x.clone())
+                .None => .Null
+            }),
+            ("playerStats", .Object([
+                ("totalDamage", .Number(st[0].to_f64())), ("totalHealing", .Number(st[1].to_f64())),
+                ("attacks", .Number(st[2].to_f64())), ("hits", .Number(st[3].to_f64())),
+                ("crits", .Number(st[4].to_f64())), ("roundsParticipated", .Number(st[5].to_f64())),
+            ])),
+            ("myRewards", my_rewards),
+        ]))
+    }
+
+    realm.parts.json(
+        200,
+        .Object([
+            ("entries", .List(move entries)),
+            ("pagination", realm.parts.rounds.expedition.pagination(page, page_size, total)),
+        ]),
+    )
+}
+
+fn participant_json(
+    p: realm.rows.events.boss_participants.BossParticipant, alias: Option<str>,
+) -> realm.json.Json {
+    let status: str = if p.status == "knocked_out" { "knocked_out" } else { "alive" }
+    .Object([
+        ("id", .Text(alias.clone() ?? p.id.clone())), ("encounterId", .Text(p.encounter_id.clone())),
+        ("playerId", .Text(alias.clone() ?? p.player_id.clone())),
+        ("roundNumber", .Number(p.round_number.to_f64())),
+        ("turnsCommitted", .Number({
+            let n = p.turns_committed
+            if alias.is_some() { 0.0 } else { n.to_f64() }
+        })),
+        ("totalDamage", .Number(p.total_damage.to_f64())), ("totalHealing", .Number(p.total_healing.to_f64())),
+        ("attacks", .Number(p.attacks.to_f64())), ("hits", .Number(p.hits.to_f64())),
+        ("crits", .Number(p.crits.to_f64())), ("autoSignUp", .Flag(alias.is_none() && p.auto_sign_up)),
+        ("currentHp", .Number({
+            let n = p.current_hp
+            if alias.is_some() { 0.0 } else { n.to_f64() }
+        })),
+        ("currentStamina", .Number({
+            let n = p.current_stamina
+            if alias.is_some() { 0.0 } else { n.to_f64() }
+        })),
+        ("currentMana", .Number({
+            let n = p.current_mana
+            if alias.is_some() { 0.0 } else { n.to_f64() }
+        })),
+        ("threat", .Number({
+            let n = p.threat
+            if alias.is_some() { 0.0 } else { n.to_f64() }
+        })),
+        ("damageAbsorbed", .Number(p.damage_absorbed.to_f64())),
+        ("templateRound", .Number({
+            let n = p.template_round
+            if alias.is_some() { 0.0 } else { n.to_f64() }
+        })),
+        ("status", .Text(status.clone())),
+    ])
+}
+
+fn build_public_ids(
+    participants: [realm.rows.events.boss_participants.BossParticipant],
+) -> realm.carry.TreeMap<str, str> {
+    let map: realm.carry.TreeMap<str, str> = realm.carry.TreeMap.new()
+    let next: u64 = 1
+    for p in participants {
+        if !map.has(p.player_id) {
+            let _ = map.insert(p.player_id.clone(), "participant-$next")
+            next = next.saturating_add(1)
+        }
+    }
+    map
+}
+
+fn participants(
+    parts: [realm.rows.events.boss_participants.BossParticipant], private: bool,
+    names: Option<realm.carry.TreeMap<str, str>>,
+) -> realm.json.Json fails { realm.works.Fault } {
+    let public = build_public_ids(parts)
+    let values: Vec<realm.json.Json> = []
+    for p in parts {
+        let alias: Option<str> = if private { .None } else {
+            .Some((public.get(p.player_id) ?? fail .BadRow).to_owned())
+        }
+        let .Object(fields) = participant_json(p, alias) else { fail .BadRow }
+        let fields = move fields
+        if names is .Some(users) {
+            fields.push(("username", match users.get(p.player_id) {
+                .Some(x) => .Text(x.to_owned())
+                .None => .Null
+            }))
+        } else {
+            fields.retain({ it => it.0 != "encounterId" && it.0 != "roundNumber" })
+        }
+        values.push(.Object(move fields))
+    }
+    .List(move values)
+}
+
+/// GET /api/v1/boss/active
+fn active(mut tx: realm.works.Tx) -> realm.works.Done
+    needs { realm.sql.Database, realm.works.Log, std.sys.Stdio } fails { realm.works.Fault } {
+    let now = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
+    let sql = "${realm.rows.events.boss_encounters.TABLE.select()} WHERE status IN ('waiting', 'in_progress') OR (status='defeated' AND next_round_at > (TIMESTAMP 'epoch' + ($1::bigint / 86400000) * INTERVAL '1 day' + ($1::bigint % 86400000) * INTERVAL '1 ms')) ORDER BY boss_encounters.next_round_at ASC"
+    let enc_rows = tx.ask(sql, [.Some("$now")])?
+    let out: Vec<realm.json.Json> = []
+    for r in enc_rows.list {
+        let e = realm.rows.events.boss_encounters.BossEncounter.read(r)?
+        let mob_rows = tx.ask("SELECT name, level FROM mob_templates WHERE id=$1::text", [.Some(e.mob_template_id.clone())])?
+        let (mob_name, mob_level): (str, i32) = match mob_rows.get(0) {
+            .Some(mr) => (realm.rows.common.text(mr, 0)? ?? "Unknown", realm.rows.common.int(mr, 1)? ?? 1)
+            .None => ("Unknown", 1)
+        }
+        let ev_rows = tx.ask(
+            "SELECT e.zone_id, e.title, z.name FROM world_events e LEFT JOIN zones z ON z.id=e.zone_id WHERE e.id=$1::text",
+            [.Some(e.event_id.clone())],
+        )?
+        let (zone_id, event_title, zone_name): (str, str, str) = match ev_rows.get(0) {
+            .Some(er) => {
+                (realm.rows.common.text(er, 0)? ?? "", realm.rows.common.text(er, 1)? ?? "", realm.rows.common.text(er, 2)? ?? "Unknown")
+            }
+            .None => ("", "", "Unknown")
+        }
+        let killer_name = resolve_username(mut tx, e.killed_by)?
+        // The active list validates the same columns but never exposes anyone's rewards.
+        let _ = realm.parts.rounds.boss_json.rewards(e.rewards_by_player)
+        let fields = encounter_header(e)?
+        fields.push(("roundSummaries", realm.parts.rounds.boss_json.summaries(e.round_summaries)))
+        fields.push(("killedBy", .Null))
+        fields.push(("mobName", .Text(move mob_name)))
+        fields.push(("mobLevel", .Number(mob_level.to_f64())))
+        fields.push(("zoneId", .Text(move zone_id)))
+        fields.push(("zoneName", .Text(move zone_name)))
+        fields.push(("eventTitle", .Text(move event_title)))
+        fields.push(("killedByUsername", match move killer_name {
+            .Some(s) => .Text(move s)
+            .None => .Null
+        }))
+        out.push(.Object(move fields))
+    }
+    realm.parts.json(200, .Object([("encounters", .List(move out))]))
+}
+
+fn private(
+    mut tx: realm.works.Tx, viewer: str, parts: [realm.rows.events.boss_participants.BossParticipant],
+) -> bool needs { realm.sql.Database } fails { realm.works.Fault } {
+    if (std.slice.any(parts, { p => p.player_id == viewer })) { return true }
+    let roles = tx.ask(
+        "SELECT 1 FROM accounts a JOIN players p ON p.account_id=a.id\n        WHERE p.id=$1::text AND a.role='admin'",
+        [.Some(viewer.clone())],
+    )?
+    !roles.is_empty()
+}
+
+/// GET /api/v1/boss/:id
+fn detail(
+    mut tx: realm.works.Tx, id: str, viewer_id: str, request_id: str,
+) -> realm.works.Done
+    needs { realm.sql.Database, realm.works.Log, std.sys.Stdio } fails { realm.works.Fault } {
+    let enc_sql = "${realm.rows.events.boss_encounters.TABLE.select()} WHERE id=$1::text"
+    let enc_rows = tx.ask(enc_sql, [.Some(id.clone())])?
+    let .Some(enc_row) = enc_rows.get(0) else {
+        let done = realm.parts.refused(realm.api.refusal(404, "NOT_FOUND", "Boss encounter not found"), request_id)
+        return done
+    }
+    let e = realm.rows.events.boss_encounters.BossEncounter.read(enc_row)?
+
+    let part_sql = "${realm.rows.events.boss_participants.TABLE.select()} WHERE encounter_id=$1::text ORDER BY round_number ASC, total_damage DESC"
+    let part_rows = tx.ask(part_sql, [.Some(id.clone())])?
+    let parts: Vec<realm.rows.events.boss_participants.BossParticipant> = []
+    let pids: Vec<str> = []
+    for r in part_rows.list {
+        let p = realm.rows.events.boss_participants.BossParticipant.read(r)?
+        if !pids.contains(p.player_id) { pids.push(p.player_id.clone()) }
+        parts.push(move p)
+    }
+
+    let mob_rows = tx.ask("SELECT name, level FROM mob_templates WHERE id=$1::text", [.Some(e.mob_template_id.clone())])?
+    let (mob_name, mob_level): (str, i32) = match mob_rows.get(0) {
+        .Some(mr) => (realm.rows.common.text(mr, 0)? ?? "Unknown", realm.rows.common.int(mr, 1)? ?? 1)
+        .None => ("Unknown", 1)
+    }
+    let killer_name = resolve_username(mut tx, e.killed_by)?
+
+    let usernames = realm.parts.rounds.usernames(mut tx, move pids)?
+    let can_view = private(mut tx, viewer_id, parts)?
+    let my_rewards = realm.parts.rounds.boss_json.rewards(e.rewards_by_player).get(viewer_id).cloned() ?? realm.json.Json.Null
+
+    let shown_killed_by: Option<str> = if can_view || e.killed_by == .Some(viewer_id.clone()) { e.killed_by.clone() } else { .None }
+    let enc_fields = encounter_public_fields(e, shown_killed_by)?
+    enc_fields.push(("mobName", .Text(move mob_name)))
+    enc_fields.push(("mobLevel", .Number(mob_level.to_f64())))
+    enc_fields.push(("killedByUsername", match move killer_name {
+        .Some(s) => .Text(move s)
+        .None => .Null
+    }))
+
+    realm.parts.json(
+        200,
+        .Object([
+            ("encounter", .Object(move enc_fields)),
+            ("participants", participants(parts, can_view, .Some(usernames.clone()))?), ("myRewards", my_rewards),
+        ]),
+    )
+}
+
+/// GET /api/v1/boss/:id/round/:num
+fn round_detail(
+    mut tx: realm.works.Tx, id: str, num: f64, viewer_id: str, request_id: str,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let sql = "${realm.rows.events.boss_participants.TABLE.select()} WHERE encounter_id=$1::text AND round_number::double precision=$2::double precision ORDER BY total_damage DESC"
+    let part_rows = tx.ask(sql, [.Some(id.clone()), .Some(realm.sql.real(num))])?
+    if part_rows.is_empty() {
+        return realm.parts.refused(realm.api.refusal(404, "NOT_FOUND", "Round not found"), request_id)
+    }
+    let parts: Vec<realm.rows.events.boss_participants.BossParticipant> = []
+    for r in part_rows.list { parts.push(realm.rows.events.boss_participants.BossParticipant.read(r)?) }
+
+    let can_view = private(mut tx, viewer_id, parts)?
+    realm.parts.json(
+        200,
+        .Object([("round", .Number(num)), ("participants", participants(parts, can_view, .None)?)]),
+    )
+}
+
+/// POST /api/v1/boss/:id/signup
+/// The second click of a pair keeps the place that the first one `bought` in this round, even if it was played in between.
+fn signup(
+    mut tx: realm.works.Tx, encounter_id: str, player_id: str, auto_sign_up: bool, bought: Option<i32>,
+    turn: realm.parts.rounds.turn.Turn, request_id: str,
+) -> realm.works.Done
+    needs { realm.parts.rounds.orders.Book, realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let enc_sql = "${realm.rows.events.boss_encounters.TABLE.select()} WHERE id=$1::text"
+    let enc_rows = tx.ask(enc_sql, [.Some(encounter_id.clone())])?
+    let .Some(enc_row) = enc_rows.get(0) else {
+        return {
+            let status: u16 = 404
+            let code = "NOT_FOUND"
+            let msg = "Boss encounter not found"
+            realm.parts.refused(realm.api.refusal(status, code, msg), request_id)
+        }
+    }
+    let enc = realm.rows.events.boss_encounters.BossEncounter.read(enc_row)?
+
+    let ev_rows = tx.ask("SELECT zone_id FROM world_events WHERE id=$1::text", [.Some(enc.event_id.clone())])?
+    let event_zone: Option<str> = match (match ev_rows.get(0) {
+        .Some(r) => Option<Option<str>>.Some(realm.rows.common.text(r, 0)?)
+        .None => Option<Option<str>>.None
+    }) {
+        .Some(x) => x
+        .None => .None
+    }
+    let pl_rows = tx.ask("SELECT current_zone_id FROM players WHERE id=$1::text", [.Some(player_id.clone())])?
+    let player_zone: Option<str> = match (match pl_rows.get(0) {
+        .Some(r) => Option<Option<str>>.Some(realm.rows.common.text(r, 0)?)
+        .None => Option<Option<str>>.None
+    }) {
+        .Some(it) => it
+        .None => .None
+    }
+    if event_zone.is_none() || player_zone != event_zone {
+        return {
+            let status: u16 = 400
+            let code = "WRONG_ZONE"
+            let msg = "You must be in the boss zone to sign up"
+            realm.parts.refused(realm.api.refusal(status, code, msg), request_id)
+        }
+    }
+
+    let .Some(hp_state) = realm.shared.pools.hp(mut tx, player_id)? else {
+        return {
+            let status: u16 = 404
+            let code = "NOT_FOUND"
+            let msg = "Player not found"
+            realm.parts.refused(realm.api.refusal(status, code, msg), request_id)
+        }
+    }
+    if hp_state.recovering {
+        return {
+            let status: u16 = 400
+            let code = "IS_RECOVERING"
+            let msg = "Cannot perform action while recovering"
+            realm.parts.refused(realm.api.refusal(status, code, msg), request_id)
+        }
+    }
+
+    if enc.status == "defeated" || enc.status == "expired" {
+        return {
+            let status: u16 = 410
+            let code = "ENCOUNTER_ENDED"
+            let msg = "Boss encounter is already over"
+            realm.parts.refused(realm.api.refusal(status, code, msg), request_id)
+        }
+    }
+
+    let next_round = enc.round_number.checked_add(1) ?? fail .BadRow
+    let oldest = bought ?? next_round
+    let existing_sql = "${realm.rows.events.boss_participants.TABLE.select()} WHERE encounter_id=$1::text AND player_id=$2::text AND round_number>=$3::integer ORDER BY round_number DESC LIMIT 1"
+    let existing_rows = tx.ask(existing_sql, [.Some(encounter_id.clone()), .Some(player_id.clone()), .Some("$oldest")])?
+
+    let participant: realm.rows.events.boss_participants.BossParticipant = if existing_rows.get(0) is .Some(row) {
+        let p = realm.rows.events.boss_participants.BossParticipant.read(row)?
+        let _ = tx.ask(
+            "UPDATE boss_participants SET auto_sign_up=$2::boolean WHERE id=$1::text",
+            [.Some(p.id.clone()), .Some(if auto_sign_up { "t" } else { "f" })],
+        )?
+        p.auto_sign_up = auto_sign_up
+        p
+    } else {
+        let count_rows = tx.ask(
+            "SELECT count(*) FROM boss_participants WHERE encounter_id=$1::text AND round_number=$2::integer",
+            [.Some(encounter_id.clone()), .Some("$next_round")],
+        )?
+        let count: i64 = match count_rows.get(0) {
+            .Some(r) => match (match (try r.get_i64(0)).ok() {
+                .Some(item) => item
+                .None => Option<i64>.None
+            }) {
+                .Some(x2) => x2
+                .None => fail .BadRow
+            }
+            .None => fail .BadRow
+        }
+        let count = realm.carry.i64_to_u64(count) ?? fail .BadRow
+        if realm.parts.rounds.rules.vacancies(realm.bossfight.ROSTER, count) == 0 {
+            return {
+                let status: u16 = 409
+                let code = "ROUND_FULL"
+                let msg = "Boss round is full"
+                realm.parts.refused(realm.api.refusal(status, code, msg), request_id)
+            }
+        }
+
+        // An original reads the names of its fighters without a lock. Whoever comes later would pay for a round without a fight.
+        if enc.status == "in_progress" && turn.elsewhere(enc.next_round_at, tx.now) {
+            return {
+                let status: u16 = 409
+                let code = "ROUND_STARTED"
+                let msg = "This round is being fought right now. Try again in a moment."
+                realm.parts.refused(realm.api.refusal(status, code, msg), request_id)
+            }
+        }
+
+        let (max_stamina, max_mana) = realm.parts.rounds.expedition.pools(mut tx, player_id)?
+        if realm.shared.pools.debit(mut tx, player_id, BOSS_SIGNUP_TURN_COST)? is .Err(err) {
+            return realm.parts.refused(err, request_id)
+        }
+
+        realm.rows.common.create(
+            realm.rows.events.boss_participants.BossParticipant {
+                encounter_id: encounter_id.clone(), player_id: player_id.clone(), round_number: next_round,
+                turns_committed: BOSS_SIGNUP_TURN_COST.to_i32(), current_hp: hp_state.current.to_i32(),
+                current_stamina: max_stamina, current_mana: max_mana, status: "alive", auto_sign_up,
+                ..realm.rows.events.boss_participants.BossParticipant.default(),
+            },
+            mut tx, ["current_stamina", "current_mana", "status", "auto_sign_up"],
+        )?
+    }
+
+    // A late order can find its place in a round that has been played and left nobody standing.
+    // Such a place is no news for the orders behind it.
+    if participant.round_number == next_round {
+        realm.parts.rounds.orders.step(mut tx, realm.parts.rounds.orders.seat(encounter_id, player_id), next_round)?
+        if enc.status == "waiting" {
+            let _ = tx.ask("UPDATE boss_encounters SET status='in_progress' WHERE id=$1::text", [.Some(encounter_id.clone())])?
+        }
+    }
+
+    let _ = realm.shared.progress.track(mut tx, player_id, "boss_rounds", 1, realm.shared.progress.Metadata.default())?
+
+    realm.parts.json(200, .Object([("participant", participant_json(participant, .None))]))
+}

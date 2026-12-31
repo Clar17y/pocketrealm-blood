@@ -1,0 +1,41 @@
+/// What the rules want from cryptography: random bytes of the system and hashes.
+namespace realm.crypto
+
+/// The system has no random bytes.
+struct Unavailable {}
+
+fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Unavailable } {
+    std.sys.Random.bytes(n) ?? fail Unavailable {}
+}
+
+fn array_4() -> [u8; 4] needs { std.sys.Random } fails { Unavailable } {
+    let bytes = random(4)?
+    [bytes[0], bytes[1], bytes[2], bytes[3]]
+}
+
+fn array_8() -> [u8; 8] needs { std.sys.Random } fails { Unavailable } {
+    let out = [0u8; 8]
+    let bytes = random(8)?
+    for i in 0u64..8 { out[i] = bytes[i] }
+    out
+}
+
+fn array_16() -> [u8; 16] needs { std.sys.Random } fails { Unavailable } {
+    let out = [0u8; 16]
+    let bytes = random(16)?
+    for i in 0u64..16 { out[i] = bytes[i] }
+    out
+}
+
+fn array_32() -> [u8; 32] needs { std.sys.Random } fails { Unavailable } {
+    let out = [0u8; 32]
+    let bytes = random(32)?
+    for i in 0u64..32 { out[i] = bytes[i] }
+    out
+}
+
+fn sha1(data: [u8]) -> [u8; 20] { std.crypto.sha1(data) }
+
+fn sha256(data: [u8]) -> [u8; 32] { std.crypto.sha256(data) }
+
+fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] { std.crypto.hmac_sha256(key, data) }

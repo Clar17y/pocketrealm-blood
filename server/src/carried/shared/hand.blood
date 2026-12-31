@@ -1,0 +1,96 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.hand
+
+const MARK: u32 = 16
+
+/// The weapon is 0, 1 or 2 for melee, ranged or magic, also when it is broken, and 3 for an empty hand. The sums are attack,
+/// ranged and magic power, accuracy, armour, magic defence, health and dodge. The last two add to critical chance and damage.
+fn packed(weapon: u32, sums: [u32; 8], critical: [f64; 2]) -> (u32, [u32; 12]) {
+    let attack = sums[0]
+    let ranged = sums[1]
+    let magic = sums[2]
+    let accuracy = sums[3]
+    let armour = sums[4]
+    let ward = sums[5]
+    let health = sums[6]
+    let dodge = sums[7]
+    let chance = critical[0]
+    let damage = critical[1]
+    let (a, b) = halves(chance.to_bits())
+    let (c, d) = halves(damage.to_bits())
+    (MARK + std.num.min(weapon, 3), [attack, ranged, magic, accuracy, armour, ward, health, dodge, a, b, c, d])
+}
+
+fn unpacked(mask: u32, worn: [u32; 12]) -> Option<(u32, realm.outfit.Stats)> {
+    if mask < MARK || mask > MARK + 3 { return .None }
+    let attack = worn[0]
+    let ranged_power = worn[1]
+    let magic_power = worn[2]
+    let accuracy = worn[3]
+    let armour = worn[4]
+    let magic_defence = worn[5]
+    let health = worn[6]
+    let dodge = worn[7]
+    let a = worn[8]
+    let b = worn[9]
+    let c = worn[10]
+    let d = worn[11]
+    .Some((mask - MARK, realm.outfit.Stats {
+        attack, ranged_power, magic_power, accuracy, armour, magic_defence, health, dodge, luck: 0,
+        inventory_slots: 0, crit_chance: std.f64.from_bits(joined(a, b)),
+        crit_damage: std.f64.from_bits(joined(c, d)),
+    }))
+}
+
+fn halves(n: u64) -> (u32, u32) { ((n / 4_294_967_296).to_u32(), (n % 4_294_967_296).to_u32()) }
+
+fn joined(high: u32, low: u32) -> u64 { high.to_u64() * 4_294_967_296 + low.to_u64() }
+
+/// As [`styles::chosen`].
+fn chosen(
+    melee: u32, form: realm.styles.Form, mask: u32, worn: [u32; 12], room: bool,
+) -> u32 fails { realm.carry.Why } {
+    match unpacked(mask, worn) {
+        .Some((weapon, _)) => realm.styles.scaling(weapon, melee, form.ranged, form.magic, room)
+        .None => realm.styles.chosen(melee, form, mask, worn, room)?
+    }
+}
+
+/// As [`outfit::awarded`].
+fn awarded(mask: u32, worn: [u32; 12]) -> realm.outfit.Stats fails { realm.carry.Why } {
+    match unpacked(mask, worn) {
+        .Some((_, gear)) => gear
+        .None => realm.outfit.awarded(mask, worn)?
+    }
+}
+
+/// As [`outfit::rewarded_maximum`].
+fn rewarded_maximum(s: realm.attributes.Stats, mask: u32, worn: [u32; 12]) -> u32 {
+    match unpacked(mask, worn) {
+        .Some((_, gear)) => s.vitality.saturating_mul(5).saturating_add(100).saturating_add(gear.health)
+        .None => realm.outfit.rewarded_maximum(s, mask, worn)
+    }
+}
+
+/// As [`styles::rewarded`]. The sums can be as large as the rule of the damage takes them.
+fn rewarded(
+    s: realm.attributes.Stats, hp: u32, melee: u32, mask: u32, worn: [u32; 12], form: realm.styles.Form,
+    room: bool,
+) -> realm.damage.Player fails { realm.carry.Why } {
+    let .Some((weapon, g)) = unpacked(mask, worn) else { return realm.styles.rewarded(s, hp, melee, mask, worn, form, room)? }
+    let cap = rewarded_maximum(s, mask, worn)
+    if !realm.attributes.extended(s, true, 56) || !trained(melee) || !trained(form.ranged) || !trained(form.magic) || hp == 0 || hp > cap {
+        fail realm.carry.Why { text: "invalid combat stats" }
+    }
+    let style = realm.styles.scaling(weapon, melee, form.ranged, form.magic, room)
+    realm.damage.player(
+        style, 3, bounded(melee), bounded(form.ranged), bounded(form.magic), bounded(g.attack),
+        bounded(g.ranged_power), bounded(g.magic_power), bounded(s.strength), bounded(s.dexterity),
+        bounded(s.intelligence), bounded(g.accuracy), bounded(hp), bounded(cap), bounded(g.armour),
+        bounded(g.magic_defence), bounded(g.dodge), bounded(s.evasion), g.crit_chance, g.crit_damage,
+    )
+}
+
+fn trained(level: u32) -> bool { level > 0 && level <= 100 }
+
+fn bounded(n: u32) -> u32 { std.num.min(n, 1_000_000) }

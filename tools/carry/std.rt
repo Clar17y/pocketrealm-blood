@@ -1,0 +1,788 @@
+// The part of Rust's library that the Rattle server uses, as declarations only. `Int` stands for every whole number
+// type, `Float` for both kinds of floats, `Str` for str, `Slice` for slices and arrays, `Iter` for every iterator.
+
+pub mod prelude {
+    pub enum Option<T> { None, Some(T) }
+    pub enum Result<T, E> { Ok(T), Err(E) }
+    pub enum Ordering { Less, Equal, Greater }
+    pub struct String;
+    pub struct Vec<T>;
+    pub struct Box<T>;
+    pub struct Int;
+    pub struct Float;
+    pub struct Bool;
+    pub struct Char;
+    pub struct Str;
+    pub struct Slice<T>;
+    pub struct Iter<T>;
+    pub struct Any;
+    pub struct Range<T>;
+    impl<T> Range<T> {
+        fn contains(&self, x: &T) -> bool;
+        fn is_empty(&self) -> bool;
+        fn start(&self) -> &T;
+        fn end(&self) -> &T;
+    }
+
+    pub trait Clone {}
+    pub trait Copy {}
+    pub trait Send {}
+    pub trait Sync {}
+    pub trait Sized {}
+    pub trait Drop {}
+    pub trait Default { fn default() -> Self; }
+    pub trait PartialEq {}
+    pub trait Eq {}
+    pub trait PartialOrd {}
+    pub trait Ord {}
+    pub trait Debug {}
+    pub trait Hash {}
+    pub trait Into<T> {}
+    pub trait From<T> {}
+    pub trait TryFrom<T> {}
+    pub trait TryInto<T> {}
+    pub trait AsRef<T> {}
+    pub trait ToString {}
+    pub trait ToOwned {}
+    pub trait Iterator {}
+    pub trait IntoIterator {}
+    pub trait DoubleEndedIterator {}
+    pub trait ExactSizeIterator {}
+    pub trait Unconditional {}
+    pub fn drop<T>(x: T);
+
+    impl<T> Option<T> {
+        fn is_some(&self) -> bool;
+        fn is_none(&self) -> bool;
+        fn is_some_and(self, f: impl FnOnce(T) -> bool) -> bool;
+        fn is_none_or(self, f: impl FnOnce(T) -> bool) -> bool;
+        fn as_ref(&self) -> Option<&T>;
+        fn as_mut(&mut self) -> Option<&mut T>;
+        fn as_deref(&self) -> Option<&T::Target>;
+        fn as_deref_mut(&mut self) -> Option<&mut T::Target>;
+        fn unwrap(self) -> T;
+        fn expect(self, m: &str) -> T;
+        fn unwrap_or(self, d: T) -> T;
+        fn unwrap_or_else(self, f: impl FnOnce() -> T) -> T;
+        fn unwrap_or_default(self) -> T;
+        fn map<U>(self, f: impl FnOnce(T) -> U) -> Option<U>;
+        fn map_or<U>(self, d: U, f: impl FnOnce(T) -> U) -> U;
+        fn map_or_else<U>(self, d: impl FnOnce() -> U, f: impl FnOnce(T) -> U) -> U;
+        fn ok_or<E>(self, e: E) -> Result<T, E>;
+        fn ok_or_else<E>(self, f: impl FnOnce() -> E) -> Result<T, E>;
+        fn and_then<U>(self, f: impl FnOnce(T) -> Option<U>) -> Option<U>;
+        fn and<U>(self, o: Option<U>) -> Option<U>;
+        fn or(self, o: Option<T>) -> Option<T>;
+        fn or_else(self, f: impl FnOnce() -> Option<T>) -> Option<T>;
+        fn xor(self, o: Option<T>) -> Option<T>;
+        fn filter(self, f: impl FnOnce(&T) -> bool) -> Option<T>;
+        fn take(&mut self) -> Option<T>;
+        fn replace(&mut self, v: T) -> Option<T>;
+        fn insert(&mut self, v: T) -> &mut T;
+        fn get_or_insert_with(&mut self, f: impl FnOnce() -> T) -> &mut T;
+        fn zip<U>(self, o: Option<U>) -> Option<(T, U)>;
+        fn iter(&self) -> Iter<&T>;
+        fn iter_mut(&mut self) -> Iter<&mut T>;
+        fn into_iter(self) -> Iter<T>;
+    }
+    impl<T> Option<&T> { fn copied(self) -> Option<T>; fn cloned(self) -> Option<T>; }
+    impl<T> Option<&mut T> { fn copied(self) -> Option<T>; fn cloned(self) -> Option<T>; }
+    impl<T> Option<Option<T>> { fn flatten(self) -> Option<T>; }
+    impl<T, E> Option<Result<T, E>> { fn transpose(self) -> Result<Option<T>, E>; }
+
+    impl<T, E> Result<T, E> {
+        fn is_ok(&self) -> bool;
+        fn is_err(&self) -> bool;
+        fn is_ok_and(self, f: impl FnOnce(T) -> bool) -> bool;
+        fn is_err_and(self, f: impl FnOnce(E) -> bool) -> bool;
+        fn ok(self) -> Option<T>;
+        fn err(self) -> Option<E>;
+        fn unwrap(self) -> T;
+        fn expect(self, m: &str) -> T;
+        fn unwrap_err(self) -> E;
+        fn unwrap_or(self, d: T) -> T;
+        fn unwrap_or_else(self, f: impl FnOnce(E) -> T) -> T;
+        fn unwrap_or_default(self) -> T;
+        fn map<U>(self, f: impl FnOnce(T) -> U) -> Result<U, E>;
+        fn map_err<F>(self, f: impl FnOnce(E) -> F) -> Result<T, F>;
+        fn map_or<U>(self, d: U, f: impl FnOnce(T) -> U) -> U;
+        fn map_or_else<U>(self, d: impl FnOnce(E) -> U, f: impl FnOnce(T) -> U) -> U;
+        fn and_then<U>(self, f: impl FnOnce(T) -> Result<U, E>) -> Result<U, E>;
+        fn or_else<F>(self, f: impl FnOnce(E) -> Result<T, F>) -> Result<T, F>;
+        fn as_ref(&self) -> Result<&T, &E>;
+        fn as_mut(&mut self) -> Result<&mut T, &mut E>;
+    }
+    impl<T, E> Result<&T, E> { fn copied(self) -> Result<T, E>; fn cloned(self) -> Result<T, E>; }
+    impl<T, E> Result<Option<T>, E> { fn transpose(self) -> Option<Result<T, E>>; }
+
+    impl Ordering {
+        fn then(self, o: Ordering) -> Ordering;
+        fn then_with(self, f: impl FnOnce() -> Ordering) -> Ordering;
+        fn reverse(self) -> Ordering;
+        fn is_lt(self) -> bool;
+        fn is_gt(self) -> bool;
+        fn is_eq(self) -> bool;
+        fn is_ne(self) -> bool;
+        fn is_le(self) -> bool;
+        fn is_ge(self) -> bool;
+    }
+
+    impl Int {
+        const MAX: Self = 0;
+        const MIN: Self = 0;
+        const BITS: u32 = 0;
+        fn checked_add(self, o: Self) -> Option<Self>;
+        fn checked_sub(self, o: Self) -> Option<Self>;
+        fn checked_mul(self, o: Self) -> Option<Self>;
+        fn checked_div(self, o: Self) -> Option<Self>;
+        fn checked_rem(self, o: Self) -> Option<Self>;
+        fn checked_neg(self) -> Option<Self>;
+        fn checked_pow(self, o: u32) -> Option<Self>;
+        fn saturating_add(self, o: Self) -> Self;
+        fn saturating_sub(self, o: Self) -> Self;
+        fn saturating_mul(self, o: Self) -> Self;
+        fn saturating_neg(self) -> Self;
+        fn wrapping_add(self, o: Self) -> Self;
+        fn wrapping_sub(self, o: Self) -> Self;
+        fn wrapping_mul(self, o: Self) -> Self;
+        fn wrapping_neg(self) -> Self;
+        fn wrapping_shl(self, o: u32) -> Self;
+        fn wrapping_shr(self, o: u32) -> Self;
+        fn pow(self, n: u32) -> Self;
+        fn abs(self) -> Self;
+        fn signum(self) -> Self;
+        fn unsigned_abs(self) -> Self::Unsigned;
+        fn abs_diff(self, o: Self) -> Self::Unsigned;
+        fn div_euclid(self, o: Self) -> Self;
+        fn rem_euclid(self, o: Self) -> Self;
+        fn div_ceil(self, o: Self) -> Self;
+        fn next_multiple_of(self, o: Self) -> Self;
+        fn is_multiple_of(self, o: Self) -> bool;
+        fn is_power_of_two(self) -> bool;
+        fn count_ones(self) -> u32;
+        fn leading_zeros(self) -> u32;
+        fn trailing_zeros(self) -> u32;
+        fn rotate_left(self, n: u32) -> Self;
+        fn rotate_right(self, n: u32) -> Self;
+        fn swap_bytes(self) -> Self;
+        fn to_be_bytes(self) -> Self::Bytes;
+        fn to_le_bytes(self) -> Self::Bytes;
+        fn from_be_bytes(b: Self::Bytes) -> Self;
+        fn from_le_bytes(b: Self::Bytes) -> Self;
+        fn from_str_radix(s: &str, r: u32) -> Result<Self, ParseError>;
+        fn is_negative(self) -> bool;
+        fn is_positive(self) -> bool;
+        fn is_ascii_digit(&self) -> bool;
+        fn is_ascii_hexdigit(&self) -> bool;
+        fn is_ascii_alphabetic(&self) -> bool;
+        fn is_ascii_alphanumeric(&self) -> bool;
+        fn is_ascii_uppercase(&self) -> bool;
+        fn is_ascii_lowercase(&self) -> bool;
+        fn is_ascii_whitespace(&self) -> bool;
+        fn is_ascii_punctuation(&self) -> bool;
+        fn is_ascii_graphic(&self) -> bool;
+        fn is_ascii_control(&self) -> bool;
+        fn is_ascii(&self) -> bool;
+        fn to_ascii_lowercase(&self) -> Self;
+        fn to_ascii_uppercase(&self) -> Self;
+        fn eq_ignore_ascii_case(&self, o: &Self) -> bool;
+        fn is_zero(self) -> bool;
+    }
+
+    impl Float {
+        fn new(x: Self) -> Self;
+        fn get(self) -> Option<Self>;
+        const MAX: Self = 0.0;
+        const MIN: Self = 0.0;
+        const NAN: Self = 0.0;
+        const INFINITY: Self = 0.0;
+        const NEG_INFINITY: Self = 0.0;
+        const EPSILON: Self = 0.0;
+        fn floor(self) -> Self;
+        fn ceil(self) -> Self;
+        fn round(self) -> Self;
+        fn trunc(self) -> Self;
+        fn fract(self) -> Self;
+        fn abs(self) -> Self;
+        fn sqrt(self) -> Self;
+        fn powf(self, e: Self) -> Self;
+        fn powi(self, e: i32) -> Self;
+        fn exp(self) -> Self;
+        fn ln(self) -> Self;
+        fn log10(self) -> Self;
+        fn log2(self) -> Self;
+        fn sin(self) -> Self;
+        fn cos(self) -> Self;
+        fn mul_add(self, a: Self, b: Self) -> Self;
+        fn is_nan(self) -> bool;
+        fn is_finite(self) -> bool;
+        fn is_infinite(self) -> bool;
+        fn is_sign_negative(self) -> bool;
+        fn is_sign_positive(self) -> bool;
+        fn to_bits(self) -> Self::Bits;
+        fn from_bits(b: Self::Bits) -> Self;
+        fn total_cmp(&self, o: &Self) -> Ordering;
+        fn copysign(self, o: Self) -> Self;
+        fn signum(self) -> Self;
+        fn rem_euclid(self, o: Self) -> Self;
+        fn div_euclid(self, o: Self) -> Self;
+        fn to_be_bytes(self) -> [u8; 8];
+        fn is_zero(self) -> bool;
+        fn to_int_unchecked<I>(self) -> I;
+    }
+
+    impl Bool {
+        fn then<T>(self, f: impl FnOnce() -> T) -> Option<T>;
+        fn then_some<T>(self, v: T) -> Option<T>;
+        fn not(self) -> bool;
+    }
+
+    impl Char {
+        fn is_ascii_digit(&self) -> bool;
+        fn is_ascii_hexdigit(&self) -> bool;
+        fn is_ascii_alphabetic(&self) -> bool;
+        fn is_ascii_alphanumeric(&self) -> bool;
+        fn is_ascii_uppercase(&self) -> bool;
+        fn is_ascii_lowercase(&self) -> bool;
+        fn is_ascii_whitespace(&self) -> bool;
+        fn is_ascii_punctuation(&self) -> bool;
+        fn is_ascii_graphic(&self) -> bool;
+        fn is_ascii_control(&self) -> bool;
+        fn is_ascii(&self) -> bool;
+        fn to_ascii_lowercase(&self) -> char;
+        fn to_ascii_uppercase(&self) -> char;
+        fn is_alphanumeric(self) -> bool;
+        fn is_alphabetic(self) -> bool;
+        fn is_numeric(self) -> bool;
+        fn is_whitespace(self) -> bool;
+        fn is_control(self) -> bool;
+        fn is_uppercase(self) -> bool;
+        fn is_lowercase(self) -> bool;
+        fn to_digit(self, r: u32) -> Option<u32>;
+        fn to_lowercase(self) -> Iter<char>;
+        fn to_uppercase(self) -> Iter<char>;
+        fn len_utf8(self) -> usize;
+        fn len_utf16(self) -> usize;
+        fn encode_utf8(self, b: &mut [u8]) -> &mut str;
+        fn encode_utf16(self, b: &mut [u16]) -> &mut [u16];
+        fn from_u32(n: u32) -> Option<char>;
+        fn from_digit(n: u32, r: u32) -> Option<char>;
+    }
+
+    impl Str {
+        fn get<I>(&self, i: I) -> Option<&str>;
+        fn len(&self) -> usize;
+        fn is_empty(&self) -> bool;
+        fn as_bytes(&self) -> &[u8];
+        fn as_str(&self) -> &str;
+        fn bytes(&self) -> Iter<u8>;
+        fn chars(&self) -> Iter<char>;
+        fn char_indices(&self) -> Iter<(usize, char)>;
+        fn lines(&self) -> Iter<&str>;
+        fn encode_utf16(&self) -> Iter<u16>;
+        fn trim(&self) -> &str;
+        fn trim_start(&self) -> &str;
+        fn trim_end(&self) -> &str;
+        fn trim_matches<P>(&self, p: P) -> &str;
+        fn trim_start_matches<P>(&self, p: P) -> &str;
+        fn trim_end_matches<P>(&self, p: P) -> &str;
+        fn strip_prefix<P>(&self, p: P) -> Option<&str>;
+        fn strip_suffix<P>(&self, p: P) -> Option<&str>;
+        fn starts_with<P>(&self, p: P) -> bool;
+        fn ends_with<P>(&self, p: P) -> bool;
+        fn contains<P>(&self, p: P) -> bool;
+        fn find<P>(&self, p: P) -> Option<usize>;
+        fn rfind<P>(&self, p: P) -> Option<usize>;
+        fn split<P>(&self, p: P) -> Iter<&str>;
+        fn rsplit<P>(&self, p: P) -> Iter<&str>;
+        fn splitn<P>(&self, n: usize, p: P) -> Iter<&str>;
+        fn rsplitn<P>(&self, n: usize, p: P) -> Iter<&str>;
+        fn split_terminator<P>(&self, p: P) -> Iter<&str>;
+        fn split_whitespace(&self) -> Iter<&str>;
+        fn split_ascii_whitespace(&self) -> Iter<&str>;
+        fn split_once<P>(&self, p: P) -> Option<(&str, &str)>;
+        fn rsplit_once<P>(&self, p: P) -> Option<(&str, &str)>;
+        fn split_at(&self, n: usize) -> (&str, &str);
+        fn matches<P>(&self, p: P) -> Iter<&str>;
+        fn replace<P>(&self, p: P, w: &str) -> String;
+        fn replacen<P>(&self, p: P, w: &str, n: usize) -> String;
+        fn repeat(&self, n: usize) -> String;
+        fn to_lowercase(&self) -> String;
+        fn to_uppercase(&self) -> String;
+        fn to_ascii_lowercase(&self) -> String;
+        fn to_ascii_uppercase(&self) -> String;
+        fn eq_ignore_ascii_case(&self, o: &str) -> bool;
+        fn is_ascii(&self) -> bool;
+        fn is_char_boundary(&self, n: usize) -> bool;
+        fn parse<T>(&self) -> Result<T, ParseError>;
+        fn into_string(self) -> String;
+    }
+
+    impl String {
+        fn new() -> String;
+        fn with_capacity(n: usize) -> String;
+        fn from_utf8(v: Vec<u8>) -> Result<String, Utf8Error>;
+        fn from_utf8_lossy(v: &[u8]) -> String;
+        fn push(&mut self, c: char);
+        fn push_str(&mut self, s: &str);
+        fn pop(&mut self) -> Option<char>;
+        fn insert(&mut self, i: usize, c: char);
+        fn insert_str(&mut self, i: usize, s: &str);
+        fn remove(&mut self, i: usize) -> char;
+        fn clear(&mut self);
+        fn truncate(&mut self, n: usize);
+        fn into_bytes(self) -> Vec<u8>;
+        fn into_owned(self) -> String;
+        fn capacity(&self) -> usize;
+        fn reserve(&mut self, n: usize);
+        fn write_str(&mut self, s: &str) -> Result<(), FmtError>;
+        fn extend<I>(&mut self, i: I);
+        fn drain<R>(&mut self, r: R) -> Iter<char>;
+    }
+
+    impl<T> Slice<T> {
+        fn len(&self) -> usize;
+        fn is_empty(&self) -> bool;
+        fn get<I>(&self, i: I) -> Option<&I::Of>;
+        fn get_mut<I>(&mut self, i: I) -> Option<&mut I::Of>;
+        fn first(&self) -> Option<&T>;
+        fn last(&self) -> Option<&T>;
+        fn first_mut(&mut self) -> Option<&mut T>;
+        fn last_mut(&mut self) -> Option<&mut T>;
+        fn split_first(&self) -> Option<(&T, &[T])>;
+        fn split_last(&self) -> Option<(&T, &[T])>;
+        fn split_at(&self, n: usize) -> (&[T], &[T]);
+        fn split_at_mut(&mut self, n: usize) -> (&mut [T], &mut [T]);
+        fn iter(&self) -> Iter<&T>;
+        fn iter_mut(&mut self) -> Iter<&mut T>;
+        fn into_iter(self) -> Iter<T>;
+        fn contains(&self, x: &T) -> bool;
+        fn starts_with(&self, x: &[T]) -> bool;
+        fn ends_with(&self, x: &[T]) -> bool;
+        fn strip_prefix(&self, x: &[T]) -> Option<&[T]>;
+        fn strip_suffix(&self, x: &[T]) -> Option<&[T]>;
+        fn to_vec(&self) -> Vec<T>;
+        fn repeat(&self, n: usize) -> Vec<T>;
+        fn into_vec(self) -> Vec<T>;
+        fn as_slice(&self) -> &[T];
+        fn as_mut_slice(&mut self) -> &mut [T];
+        fn swap(&mut self, a: usize, b: usize);
+        fn reverse(&mut self);
+        fn fill(&mut self, v: T);
+        fn copy_from_slice(&mut self, v: &[T]);
+        fn clone_from_slice(&mut self, v: &[T]);
+        fn sort(&mut self);
+        fn sort_unstable(&mut self);
+        fn sort_by(&mut self, f: impl FnMut(&T, &T) -> Ordering);
+        fn sort_unstable_by(&mut self, f: impl FnMut(&T, &T) -> Ordering);
+        fn sort_by_key<K>(&mut self, f: impl FnMut(&T) -> K);
+        fn sort_unstable_by_key<K>(&mut self, f: impl FnMut(&T) -> K);
+        fn is_sorted(&self) -> bool;
+        fn binary_search(&self, x: &T) -> Result<usize, usize>;
+        fn binary_search_by(&self, f: impl FnMut(&T) -> Ordering) -> Result<usize, usize>;
+        fn binary_search_by_key<K>(&self, k: &K, f: impl FnMut(&T) -> K) -> Result<usize, usize>;
+        fn partition_point(&self, f: impl FnMut(&T) -> bool) -> usize;
+        fn windows(&self, n: usize) -> Iter<&[T]>;
+        fn chunks(&self, n: usize) -> Iter<&[T]>;
+        fn chunks_exact(&self, n: usize) -> Iter<&[T]>;
+        fn split(&self, f: impl FnMut(&T) -> bool) -> Iter<&[T]>;
+        fn concat(&self) -> T;
+        fn join(&self, s: &str) -> String;
+        fn map<U>(self, f: impl FnMut(T) -> U) -> [U; 0];
+        fn eq_ignore_ascii_case(&self, o: &[T]) -> bool;
+        fn is_ascii(&self) -> bool;
+        fn to_ascii_lowercase(&self) -> Vec<T>;
+        fn trim_ascii(&self) -> &[T];
+        fn rotate_left(&mut self, n: usize);
+        fn rotate_right(&mut self, n: usize);
+    }
+
+    impl<T> Vec<T> {
+        fn new() -> Vec<T>;
+        fn with_capacity(n: usize) -> Vec<T>;
+        fn push(&mut self, x: T);
+        fn pop(&mut self) -> Option<T>;
+        fn insert(&mut self, i: usize, x: T);
+        fn remove(&mut self, i: usize) -> T;
+        fn swap_remove(&mut self, i: usize) -> T;
+        fn clear(&mut self);
+        fn truncate(&mut self, n: usize);
+        fn resize(&mut self, n: usize, x: T);
+        fn resize_with_copies(&mut self, n: usize, x: T);
+        fn extend<I>(&mut self, i: I);
+        fn extend_from_slice(&mut self, s: &[T]);
+        fn append(&mut self, o: &mut Vec<T>);
+        fn retain(&mut self, f: impl FnMut(&T) -> bool);
+        fn retain_mut(&mut self, f: impl FnMut(&mut T) -> bool);
+        fn drain<R>(&mut self, r: R) -> Iter<T>;
+        fn dedup(&mut self);
+        fn dedup_by_key<K>(&mut self, f: impl FnMut(&mut T) -> K);
+        fn split_off(&mut self, n: usize) -> Vec<T>;
+        fn capacity(&self) -> usize;
+        fn reserve(&mut self, n: usize);
+        fn into_boxed_slice(self) -> Box<[T]>;
+        fn write_all(&mut self, b: &[u8]) -> Result<(), IoError>;
+    }
+
+    impl<T> Box<T> { fn new(x: T) -> Box<T>; }
+
+    impl<T> Iter<T> {
+        fn iter(self) -> Iter<T>;
+        fn into_iter(self) -> Iter<T>;
+        fn by_ref(&mut self) -> Iter<T>;
+        fn next(&mut self) -> Option<T>;
+        fn next_back(&mut self) -> Option<T>;
+        fn next_if(&mut self, f: impl FnOnce(&T) -> bool) -> Option<T>;
+        fn peek(&mut self) -> Option<&T>;
+        fn peekable(self) -> Iter<T>;
+        fn fuse(self) -> Iter<T>;
+        fn nth(&mut self, n: usize) -> Option<T>;
+        fn last(self) -> Option<T>;
+        fn map<U>(self, f: impl FnMut(T) -> U) -> Iter<U>;
+        fn filter(self, f: impl FnMut(&T) -> bool) -> Iter<T>;
+        fn filter_map<U>(self, f: impl FnMut(T) -> Option<U>) -> Iter<U>;
+        fn flat_map<U>(self, f: impl FnMut(T) -> U) -> Iter<U::Item>;
+        fn flatten(self) -> Iter<T::Item>;
+        fn enumerate(self) -> Iter<(usize, T)>;
+        fn zip<I>(self, o: I) -> Iter<(T, I::Item)>;
+        fn chain<I>(self, o: I) -> Iter<T>;
+        fn rev(self) -> Iter<T>;
+        fn skip(self, n: usize) -> Iter<T>;
+        fn take(self, n: usize) -> Iter<T>;
+        fn step_by(self, n: usize) -> Iter<T>;
+        fn skip_while(self, f: impl FnMut(&T) -> bool) -> Iter<T>;
+        fn take_while(self, f: impl FnMut(&T) -> bool) -> Iter<T>;
+        fn map_while<U>(self, f: impl FnMut(T) -> Option<U>) -> Iter<U>;
+        fn scan<S, U>(self, s: S, f: impl FnMut(&mut S, T) -> Option<U>) -> Iter<U>;
+        fn inspect(self, f: impl FnMut(&T)) -> Iter<T>;
+        fn cycle(self) -> Iter<T>;
+        fn count(self) -> usize;
+        fn len(&self) -> usize;
+        fn sum<S>(self) -> S;
+        fn product<S>(self) -> S;
+        fn min(self) -> Option<T>;
+        fn max(self) -> Option<T>;
+        fn min_by(self, f: impl FnMut(&T, &T) -> Ordering) -> Option<T>;
+        fn max_by(self, f: impl FnMut(&T, &T) -> Ordering) -> Option<T>;
+        fn min_by_key<K>(self, f: impl FnMut(&T) -> K) -> Option<T>;
+        fn max_by_key<K>(self, f: impl FnMut(&T) -> K) -> Option<T>;
+        fn any(&mut self, f: impl FnMut(T) -> bool) -> bool;
+        fn all(&mut self, f: impl FnMut(T) -> bool) -> bool;
+        fn find(&mut self, f: impl FnMut(&T) -> bool) -> Option<T>;
+        fn find_map<U>(&mut self, f: impl FnMut(T) -> Option<U>) -> Option<U>;
+        fn position(&mut self, f: impl FnMut(T) -> bool) -> Option<usize>;
+        fn rposition(&mut self, f: impl FnMut(T) -> bool) -> Option<usize>;
+        fn rfind(&mut self, f: impl FnMut(&T) -> bool) -> Option<T>;
+        fn ne<J>(self, other: J) -> bool;
+        fn eq<J>(self, other: J) -> bool;
+        fn fold<A>(self, a: A, f: impl FnMut(A, T) -> A) -> A;
+        fn try_fold<A, R>(&mut self, a: A, f: impl FnMut(A, T) -> R) -> R;
+        fn try_for_each<R>(&mut self, f: impl FnMut(T) -> R) -> R;
+        fn reduce(self, f: impl FnMut(T, T) -> T) -> Option<T>;
+        fn for_each(self, f: impl FnMut(T));
+        fn partition<B>(self, f: impl FnMut(&T) -> bool) -> (B, B);
+        fn unzip<A, B>(self) -> (A, B);
+        fn collect<B>(self) -> B;
+        fn eq<I>(self, o: I) -> bool;
+        fn as_str(&self) -> &str;
+        fn as_slice(&self) -> &[T];
+    }
+    impl<T> Iter<&T> { fn copied(self) -> Iter<T>; fn cloned(self) -> Iter<T>; }
+
+    pub struct ParseError;
+    pub struct Utf8Error;
+    pub struct FmtError;
+    pub struct IoError;
+}
+
+pub mod mem {
+    pub fn take<T>(x: &mut T) -> T;
+    pub fn replace<T>(x: &mut T, y: T) -> T;
+    pub fn swap<T>(x: &mut T, y: &mut T);
+    pub fn drop<T>(x: T);
+}
+
+pub mod cmp {
+    pub use super::prelude::Ordering;
+    pub struct Reverse<T>(pub T);
+    pub fn max<T>(a: T, b: T) -> T;
+    pub fn min<T>(a: T, b: T) -> T;
+}
+
+pub mod iter {
+    use super::prelude::*;
+    pub use super::prelude::Iterator;
+    pub struct Peekable<T>;
+    impl<T> Peekable<T> {
+        fn next_if(&mut self, f: impl FnOnce(&T) -> bool) -> Option<T>;
+        fn peek(&mut self) -> Option<&T>;
+    }
+    pub fn once<T>(x: T) -> Iter<T>;
+    pub fn repeat<T>(x: T) -> Iter<T>;
+    pub fn repeat_n<T>(x: T, n: usize) -> Iter<T>;
+    pub fn from_fn<T>(f: impl FnMut() -> Option<T>) -> Iter<T>;
+    pub fn successors<T>(x: Option<T>, f: impl FnMut(&T) -> Option<T>) -> Iter<T>;
+    pub fn empty<T>() -> Iter<T>;
+    pub fn zip<A, B>(a: A, b: B) -> Iter<(A::Item, B::Item)>;
+}
+
+pub mod array { pub fn from_fn<T>(f: impl FnMut(usize) -> T) -> [T; 0]; }
+pub mod slice { pub fn from_ref<T>(x: &T) -> &[T]; }
+pub mod str { use super::prelude::*; pub fn from_utf8(b: &[u8]) -> Result<&str, Utf8Error>; }
+pub mod char { pub fn from_u32(n: u32) -> Option<char>; pub fn from_digit(n: u32, r: u32) -> Option<char>; }
+pub mod convert { pub use super::prelude::{From, Into, TryFrom, TryInto, AsRef}; pub fn identity<T>(x: T) -> T; }
+pub mod string { pub use super::prelude::String; }
+pub mod vec { pub use super::prelude::Vec; }
+pub mod option { pub use super::prelude::Option; }
+pub mod result { pub use super::prelude::Result; }
+pub mod boxed { pub use super::prelude::Box; }
+pub mod borrow { pub use super::prelude::ToOwned; pub struct Cow<T>; }
+pub mod fmt { pub use super::prelude::{Debug, FmtError}; pub trait Write {} pub trait Display {} pub struct Formatter; pub struct Error; }
+pub mod ops { pub trait Deref {} pub trait DerefMut {} pub trait Fn {} pub trait FnMut {} pub trait FnOnce {} pub enum ControlFlow<B, C> { Continue(C), Break(B) } }
+pub mod marker { pub use super::prelude::{Send, Sync, Copy, Sized}; pub trait Unconditional {} pub struct PhantomData<T>; }
+pub mod process { pub fn exit(n: i32) -> !; pub fn abort() -> !; pub struct ExitCode; impl ExitCode { const SUCCESS: ExitCode = 0; const FAILURE: ExitCode = 0; } }
+pub mod env { use super::prelude::*; pub struct VarError; pub fn var(n: &str) -> Result<String, VarError>; pub fn args() -> Iter<String>; }
+pub mod fs { use super::prelude::*; pub fn read_to_string(p: &str) -> Result<String, IoError>; }
+
+pub mod num {
+    pub struct ParseIntError;
+    pub struct ParseFloatError;
+    pub struct NonZero<T>;
+    pub type NonZeroU32 = u32;
+    pub mod casts { pub trait FloatCast { fn cast<A, B>(a: A) -> B; } }
+    pub struct MaybeNan<T>;
+    impl<T> MaybeNan<T> {
+        fn new(x: T) -> MaybeNan<T>;
+        fn to_bits(self) -> u64;
+        fn from_bits(b: u64) -> MaybeNan<T>;
+        fn is_nan(self) -> bool;
+        fn get(self) -> Option<T>;
+    }
+}
+
+pub mod collections {
+    use super::prelude::*;
+    pub struct BTreeMap<K, V>;
+    pub struct HashMap<K, V>;
+    pub struct BTreeSet<T>;
+    pub struct HashSet<T>;
+    pub struct VecDeque<T>;
+    pub struct Entry<K, V>;
+    pub mod btree_map { pub use super::Entry; }
+    pub mod hash_map { pub use super::Entry; }
+
+    impl<K, V> BTreeMap<K, V> {
+        fn new() -> BTreeMap<K, V>;
+        fn get<Q>(&self, k: &Q) -> Option<&V>;
+        fn get_mut<Q>(&mut self, k: &Q) -> Option<&mut V>;
+        fn get_key_value<Q>(&self, k: &Q) -> Option<(&K, &V)>;
+        fn contains_key<Q>(&self, k: &Q) -> bool;
+        fn insert(&mut self, k: K, v: V) -> Option<V>;
+        fn remove<Q>(&mut self, k: &Q) -> Option<V>;
+        fn entry(&mut self, k: K) -> Entry<K, V>;
+        fn len(&self) -> usize;
+        fn is_empty(&self) -> bool;
+        fn clear(&mut self);
+        fn keys(&self) -> Iter<&K>;
+        fn values(&self) -> Iter<&V>;
+        fn values_mut(&mut self) -> Iter<&mut V>;
+        fn into_keys(self) -> Iter<K>;
+        fn into_values(self) -> Iter<V>;
+        fn iter(&self) -> Iter<(&K, &V)>;
+        fn iter_mut(&mut self) -> Iter<(&K, &mut V)>;
+        fn into_iter(self) -> Iter<(K, V)>;
+        fn retain(&mut self, f: impl FnMut(&K, &mut V) -> bool);
+        fn extend<I>(&mut self, i: I);
+        fn first_key_value(&self) -> Option<(&K, &V)>;
+        fn last_key_value(&self) -> Option<(&K, &V)>;
+        fn pop_first(&mut self) -> Option<(K, V)>;
+        fn pop_last(&mut self) -> Option<(K, V)>;
+        fn range<R>(&self, r: R) -> Iter<(&K, &V)>;
+    }
+    impl<K, V> HashMap<K, V> {
+        fn new() -> HashMap<K, V>;
+        fn with_capacity(n: usize) -> HashMap<K, V>;
+        fn get<Q>(&self, k: &Q) -> Option<&V>;
+        fn get_mut<Q>(&mut self, k: &Q) -> Option<&mut V>;
+        fn contains_key<Q>(&self, k: &Q) -> bool;
+        fn insert(&mut self, k: K, v: V) -> Option<V>;
+        fn remove<Q>(&mut self, k: &Q) -> Option<V>;
+        fn entry(&mut self, k: K) -> Entry<K, V>;
+        fn len(&self) -> usize;
+        fn is_empty(&self) -> bool;
+        fn clear(&mut self);
+        fn keys(&self) -> Iter<&K>;
+        fn values(&self) -> Iter<&V>;
+        fn values_mut(&mut self) -> Iter<&mut V>;
+        fn into_values(self) -> Iter<V>;
+        fn iter(&self) -> Iter<(&K, &V)>;
+        fn iter_mut(&mut self) -> Iter<(&K, &mut V)>;
+        fn into_iter(self) -> Iter<(K, V)>;
+        fn retain(&mut self, f: impl FnMut(&K, &mut V) -> bool);
+        fn extend<I>(&mut self, i: I);
+        fn drain(&mut self) -> Iter<(K, V)>;
+    }
+    impl<K, V> Entry<K, V> {
+        fn or_default(self) -> &mut V;
+        fn or_insert(self, v: V) -> &mut V;
+        fn or_insert_with(self, f: impl FnOnce() -> V) -> &mut V;
+        fn and_modify(self, f: impl FnOnce(&mut V)) -> Entry<K, V>;
+    }
+    impl<T> BTreeSet<T> {
+        fn new() -> BTreeSet<T>;
+        fn contains<Q>(&self, x: &Q) -> bool;
+        fn insert(&mut self, x: T) -> bool;
+        fn remove<Q>(&mut self, x: &Q) -> bool;
+        fn len(&self) -> usize;
+        fn is_empty(&self) -> bool;
+        fn clear(&mut self);
+        fn iter(&self) -> Iter<&T>;
+        fn into_iter(self) -> Iter<T>;
+        fn retain(&mut self, f: impl FnMut(&T) -> bool);
+        fn extend<I>(&mut self, i: I);
+        fn first(&self) -> Option<&T>;
+        fn last(&self) -> Option<&T>;
+        fn pop_first(&mut self) -> Option<T>;
+    }
+    impl<T> HashSet<T> {
+        fn new() -> HashSet<T>;
+        fn with_capacity(n: usize) -> HashSet<T>;
+        fn contains<Q>(&self, x: &Q) -> bool;
+        fn insert(&mut self, x: T) -> bool;
+        fn remove<Q>(&mut self, x: &Q) -> bool;
+        fn len(&self) -> usize;
+        fn is_empty(&self) -> bool;
+        fn clear(&mut self);
+        fn iter(&self) -> Iter<&T>;
+        fn into_iter(self) -> Iter<T>;
+        fn retain(&mut self, f: impl FnMut(&T) -> bool);
+        fn extend<I>(&mut self, i: I);
+    }
+    impl<T> VecDeque<T> {
+        fn new() -> VecDeque<T>;
+        fn with_capacity(n: usize) -> VecDeque<T>;
+        fn push_back(&mut self, x: T);
+        fn push_front(&mut self, x: T);
+        fn pop_front(&mut self) -> Option<T>;
+        fn pop_back(&mut self) -> Option<T>;
+        fn front(&self) -> Option<&T>;
+        fn front_mut(&mut self) -> Option<&mut T>;
+        fn back(&self) -> Option<&T>;
+        fn get(&self, i: usize) -> Option<&T>;
+        fn len(&self) -> usize;
+        fn is_empty(&self) -> bool;
+        fn clear(&mut self);
+        fn iter(&self) -> Iter<&T>;
+        fn iter_mut(&mut self) -> Iter<&mut T>;
+        fn into_iter(self) -> Iter<T>;
+        fn extend<I>(&mut self, i: I);
+        fn retain(&mut self, f: impl FnMut(&T) -> bool);
+        fn drain<R>(&mut self, r: R) -> Iter<T>;
+        fn remove(&mut self, i: usize) -> Option<T>;
+        fn truncate(&mut self, n: usize);
+    }
+}
+
+pub mod time {
+    use super::prelude::*;
+    pub struct Duration;
+    pub struct Instant;
+    pub struct SystemTime;
+    pub struct SystemTimeError;
+    pub const UNIX_EPOCH: SystemTime = 0;
+    impl Duration {
+        const ZERO: Duration = 0;
+        const MAX: Duration = 0;
+        fn from_secs(n: u64) -> Duration;
+        fn from_millis(n: u64) -> Duration;
+        fn from_micros(n: u64) -> Duration;
+        fn from_nanos(n: u64) -> Duration;
+        fn from_secs_f64(n: f64) -> Duration;
+        fn as_secs(&self) -> u64;
+        fn as_millis(&self) -> u128;
+        fn as_micros(&self) -> u128;
+        fn as_nanos(&self) -> u128;
+        fn as_secs_f64(&self) -> f64;
+        fn subsec_nanos(&self) -> u32;
+        fn subsec_millis(&self) -> u32;
+        fn is_zero(&self) -> bool;
+        fn saturating_sub(self, o: Duration) -> Duration;
+        fn saturating_add(self, o: Duration) -> Duration;
+        fn saturating_mul(self, o: u32) -> Duration;
+        fn checked_sub(self, o: Duration) -> Option<Duration>;
+        fn checked_add(self, o: Duration) -> Option<Duration>;
+    }
+    impl Instant {
+        fn now() -> Instant;
+        fn elapsed(&self) -> Duration;
+        fn duration_since(&self, o: Instant) -> Duration;
+        fn saturating_duration_since(&self, o: Instant) -> Duration;
+        fn checked_duration_since(&self, o: Instant) -> Option<Duration>;
+        fn checked_add(&self, o: Duration) -> Option<Instant>;
+        fn checked_sub(&self, o: Duration) -> Option<Instant>;
+    }
+    impl SystemTime {
+        const UNIX_EPOCH: SystemTime = 0;
+        fn now() -> SystemTime;
+        fn duration_since(&self, o: SystemTime) -> Result<Duration, SystemTimeError>;
+        fn elapsed(&self) -> Result<Duration, SystemTimeError>;
+        fn checked_add(&self, o: Duration) -> Option<SystemTime>;
+    }
+}
+
+pub mod sync {
+    use super::prelude::*;
+    pub struct Arc<T>;
+    pub struct Weak<T>;
+    pub struct Mutex<T>;
+    pub struct MutexGuard<T>;
+    pub struct RwLock<T>;
+    pub struct RwLockReadGuard<T>;
+    pub struct RwLockWriteGuard<T>;
+    pub struct Condvar;
+    pub struct OnceLock<T>;
+    pub struct LazyLock<T>;
+    pub struct Barrier;
+    pub struct PoisonError<T>;
+    pub struct WaitTimeoutResult;
+    pub enum TryLockError<T> { Poisoned(PoisonError<T>), WouldBlock }
+    impl<T> Arc<T> { fn new(x: T) -> Arc<T>; fn ptr_eq(a: &Arc<T>, b: &Arc<T>) -> bool; fn strong_count(a: &Arc<T>) -> usize; fn downgrade(a: &Arc<T>) -> Weak<T>; }
+    impl<T> Weak<T> { fn upgrade(&self) -> Option<Arc<T>>; }
+    impl<T> Mutex<T> { fn new(x: T) -> Mutex<T>; fn lock(&self) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>>; fn try_lock(&self) -> Result<MutexGuard<T>, TryLockError<MutexGuard<T>>>; fn get_mut(&mut self) -> Result<&mut T, PoisonError<&mut T>>; fn into_inner(self) -> Result<T, PoisonError<T>>; }
+    impl<T> RwLock<T> { fn new(x: T) -> RwLock<T>; fn read(&self) -> Result<RwLockReadGuard<T>, PoisonError<RwLockReadGuard<T>>>; fn write(&self) -> Result<RwLockWriteGuard<T>, PoisonError<RwLockWriteGuard<T>>>; }
+    impl<T> PoisonError<T> { fn into_inner(self) -> T; }
+    impl Condvar { fn new() -> Condvar; fn wait<T>(&self, g: MutexGuard<T>) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>>; fn wait_timeout<T>(&self, g: MutexGuard<T>, d: super::time::Duration) -> Result<(MutexGuard<T>, WaitTimeoutResult), PoisonError<(MutexGuard<T>, WaitTimeoutResult)>>; fn notify_one(&self); fn notify_all(&self); }
+    impl WaitTimeoutResult { fn timed_out(&self) -> bool; }
+    impl<T> OnceLock<T> { fn new() -> OnceLock<T>; fn get(&self) -> Option<&T>; fn set(&self, x: T) -> Result<(), T>; fn get_or_init(&self, f: impl FnOnce() -> T) -> &T; }
+    impl<T> LazyLock<T> { fn new(f: impl FnOnce() -> T) -> LazyLock<T>; }
+    pub mod atomic {
+        pub enum Ordering { Relaxed, Release, Acquire, AcqRel, SeqCst }
+        pub struct AtomicU64; pub struct AtomicU32; pub struct AtomicUsize; pub struct AtomicI64; pub struct AtomicBool;
+        impl AtomicU64 { fn new(x: u64) -> AtomicU64; fn load(&self, o: Ordering) -> u64; fn store(&self, x: u64, o: Ordering); fn fetch_add(&self, x: u64, o: Ordering) -> u64; fn fetch_sub(&self, x: u64, o: Ordering) -> u64; fn fetch_max(&self, x: u64, o: Ordering) -> u64; fn swap(&self, x: u64, o: Ordering) -> u64; fn compare_exchange(&self, a: u64, b: u64, o: Ordering, p: Ordering) -> Result<u64, u64>; fn fetch_update(&self, o: Ordering, p: Ordering, f: impl FnMut(u64) -> Option<u64>) -> Result<u64, u64>; }
+        impl AtomicU32 { fn new(x: u32) -> AtomicU32; fn load(&self, o: Ordering) -> u32; fn store(&self, x: u32, o: Ordering); fn fetch_add(&self, x: u32, o: Ordering) -> u32; fn fetch_sub(&self, x: u32, o: Ordering) -> u32; fn swap(&self, x: u32, o: Ordering) -> u32; fn compare_exchange(&self, a: u32, b: u32, o: Ordering, p: Ordering) -> Result<u32, u32>; }
+        impl AtomicUsize { fn new(x: usize) -> AtomicUsize; fn load(&self, o: Ordering) -> usize; fn store(&self, x: usize, o: Ordering); fn fetch_add(&self, x: usize, o: Ordering) -> usize; fn fetch_sub(&self, x: usize, o: Ordering) -> usize; fn fetch_max(&self, x: usize, o: Ordering) -> usize; fn swap(&self, x: usize, o: Ordering) -> usize; fn compare_exchange(&self, a: usize, b: usize, o: Ordering, p: Ordering) -> Result<usize, usize>; fn fetch_update(&self, o: Ordering, p: Ordering, f: impl FnMut(usize) -> Option<usize>) -> Result<usize, usize>; }
+        impl AtomicI64 { fn new(x: i64) -> AtomicI64; fn load(&self, o: Ordering) -> i64; fn store(&self, x: i64, o: Ordering); fn fetch_add(&self, x: i64, o: Ordering) -> i64; }
+        impl AtomicBool { fn new(x: bool) -> AtomicBool; fn load(&self, o: Ordering) -> bool; fn store(&self, x: bool, o: Ordering); fn swap(&self, x: bool, o: Ordering) -> bool; fn compare_exchange(&self, a: bool, b: bool, o: Ordering, p: Ordering) -> Result<bool, bool>; }
+    }
+    pub mod mpsc {
+        use super::super::prelude::*;
+        pub struct Sender<T>; pub struct SyncSender<T>; pub struct Receiver<T>; pub struct SendError<T>; pub struct RecvError; pub enum RecvTimeoutError { Timeout, Disconnected } pub enum TryRecvError { Empty, Disconnected } pub enum TrySendError<T> { Full(T), Disconnected(T) }
+        pub fn channel<T>() -> (Sender<T>, Receiver<T>);
+        pub fn sync_channel<T>(n: usize) -> (SyncSender<T>, Receiver<T>);
+        impl<T> Sender<T> { fn send(&self, x: T) -> Result<(), SendError<T>>; }
+        impl<T> SyncSender<T> { fn send(&self, x: T) -> Result<(), SendError<T>>; fn try_send(&self, x: T) -> Result<(), TrySendError<T>>; }
+        impl<T> Receiver<T> { fn recv(&self) -> Result<T, RecvError>; fn try_recv(&self) -> Result<T, TryRecvError>; fn recv_timeout(&self, d: super::super::time::Duration) -> Result<T, RecvTimeoutError>; }
+    }
+}
+
+pub mod cell {
+    pub struct Cell<T>; pub struct RefCell<T>; pub struct Ref<T>; pub struct RefMut<T>; pub struct OnceCell<T>; pub struct BorrowError; pub struct BorrowMutError;
+    impl<T> Cell<T> { fn new(x: T) -> Cell<T>; fn get(&self) -> T; fn set(&self, x: T); fn take(&self) -> T; fn replace(&self, x: T) -> T; }
+    impl<T> RefCell<T> { fn new(x: T) -> RefCell<T>; fn borrow(&self) -> Ref<T>; fn borrow_mut(&self) -> RefMut<T>; fn try_borrow(&self) -> Result<Ref<T>, BorrowError>; fn try_borrow_mut(&self) -> Result<RefMut<T>, BorrowMutError>; fn into_inner(self) -> T; }
+    impl<T> OnceCell<T> { fn new() -> OnceCell<T>; fn get(&self) -> Option<&T>; fn set(&self, x: T) -> Result<(), T>; fn get_or_init(&self, f: impl FnOnce() -> T) -> &T; }
+}
+
+pub mod rc { pub struct Rc<T>; impl<T> Rc<T> { fn new(x: T) -> Rc<T>; } }
+pub mod thread { use super::prelude::*; pub struct JoinHandle<T>; pub fn sleep(d: super::time::Duration); pub fn spawn<T>(f: impl FnOnce() -> T) -> JoinHandle<T>; impl<T> JoinHandle<T> { fn join(self) -> Result<T, IoError>; fn is_finished(&self) -> bool; } }
+pub mod net { pub enum IpAddr { V4(Ipv4Addr), V6(Ipv6Addr) } pub struct Ipv4Addr; pub struct Ipv6Addr; pub struct SocketAddr; pub struct TcpStream; pub struct TcpListener; }
+pub mod io { pub struct Stderr; pub fn stderr() -> Stderr; pub use super::prelude::IoError; pub struct Error; pub enum ErrorKind { NotFound } pub trait Read {} pub trait Write {} pub type Result<T> = super::prelude::Result<T, super::prelude::IoError>; }

@@ -1,0 +1,52 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.guildworks.tests
+
+test "thresholds match known levels" {
+    // Level 32 is an exact power, 100 * 2^9.
+    assert realm.carry.same([
+        realm.guildworks.threshold(0), realm.guildworks.threshold(1), realm.guildworks.threshold(2),
+        realm.guildworks.threshold(10),
+    ], [0, 100, 348, 6309])
+    assert realm.carry.same([
+        realm.guildworks.threshold(32), realm.guildworks.threshold(100),
+        realm.guildworks.threshold(realm.guildworks.TOP),
+    ], [51_200, 398_107, 25_118_864])
+}
+
+test "one award can pass several levels" {
+    assert realm.guildworks.gain(1, 0, 99) == (1, 99)
+    assert realm.guildworks.gain(1, 0, 100) == (2, 0)
+    assert realm.guildworks.gain(1, 99, 1) == (2, 0)
+    assert realm.guildworks.gain(1, 0, 448) == (3, 0)
+    assert realm.guildworks.gain(1, 0, 447) == (2, 347)
+    assert realm.guildworks.gain(realm.guildworks.TOP, 7, 1) == (realm.guildworks.TOP, 8)
+    assert realm.guildworks.gain(realm.guildworks.TOP - 1, 0, std.u32.MAX).0 == realm.guildworks.TOP
+    assert realm.guildworks.gain(realm.guildworks.TOP, std.u64.MAX, 1) == (realm.guildworks.TOP, std.u64.MAX)
+}
+
+test "tax and raised costs" {
+    assert realm.carry.same([
+        realm.guildworks.tax(1000, 5), realm.guildworks.tax(19, 5), realm.guildworks.tax(20, 5),
+        realm.guildworks.tax(0, 20), realm.guildworks.tax(100, 0),
+    ], [50, 0, 1, 0, 0])
+    assert realm.carry.same([
+        realm.guildworks.raised(100, 0), realm.guildworks.raised(100, 5), realm.guildworks.raised(90, 10),
+        realm.guildworks.raised(1, 20),
+    ], [100, 106, 100, 2])
+    assert realm.carry.same([
+        realm.guildworks.lowered(100, 0), realm.guildworks.lowered(100, 5), realm.guildworks.lowered(1, 5),
+        realm.guildworks.lowered(4050, 6),
+    ], [100, 95, 0, 3807])
+    // Binary64 charges one turn more than was offered.
+    assert realm.guildworks.raised(realm.guildworks.lowered(4050, 6), 6) == 4051
+}
+
+test "a full treasury receives nothing" {
+    assert realm.carry.same([realm.guildworks.vault(1), realm.guildworks.vault(20)], [215_000, 500_000])
+    assert realm.guildworks.received(50, 1, 214_960) == 40
+    assert realm.guildworks.received(50, 1, 214_950) == 50
+    assert realm.guildworks.received(50, 1, 215_000) == 0
+    // Contract rewards can lift the treasury above its limit.
+    assert realm.guildworks.received(50, 1, 230_000) == 0
+    assert realm.guildworks.received(50, 1, std.u64.MAX) == 0
+}

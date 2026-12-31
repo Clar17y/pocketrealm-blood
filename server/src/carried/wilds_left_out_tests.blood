@@ -1,0 +1,33 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.wilds
+
+// The server leaves this out, but tests need it.
+
+@derive(Copy)
+struct Rotation { base: [u32; 2], first: u32, gap: u32, length: u32 }
+
+fn rotation(mob: u32, prefix: u32) -> Rotation {
+    // A zero placeholder never matches a one-based slot.
+    let base: [u32; 2] = match mob {
+        3 => [3, 0]
+        6 => [4, 0]
+        7 => [3, 6]
+        10 => [4, 0]
+        _ => [0, 0]
+    }
+    let schedule = realm.prefixes.schedule(prefix)
+    let first = schedule.first
+    let gap = schedule.gap
+    // The converter cycles the combined list through its last spell. A
+    // generated series extends it to round 99, 98 or 100 respectively.
+    let length: u32 = if first > 0 && first <= 100 && gap > 0 { 100 - (100 - first) % gap } else {
+        std.num.max(std.num.max(base[0], base[1]), 1)
+    }
+    Rotation { base, first, gap, length }
+}
+
+fn spell_at(pattern: Rotation, turn: u32) -> u32 {
+    let slot = realm.templates.slot(pattern.length, turn)
+    let choice = realm.prefixes.choose(pattern.first, pattern.gap, slot, pattern.base)
+    if choice.generated == 1 || choice.index > 0 { 1 } else { 0 }
+}

@@ -1,0 +1,50 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.styles.vex_tests
+
+test "a shield reaches both combat paths but no earlier history" {
+    let hero = realm.attributes.Stats { vitality: 160, ..realm.attributes.starter() }
+    let worn: [u32; 12] = [0; 12]
+    for (kind, accuracy, armour, health) in [(137u32, 10u32, 4u32, 8u32), (138, 14, 5, 12)] {
+        worn[1] = 0
+        let form = realm.carry.sure((try realm.styles.award_snapshot(0, worn, 1, 1, 0)).ok())
+        let without = realm.carry.sure((try realm.styles.rewarded(hero, 900, 1, 0, worn, form, true)).ok())
+        worn[1] = kind
+        for room in [false, true] {
+            let p = realm.carry.sure((try realm.styles.rewarded(hero, 900 + health, 1, 0, worn, form, room)).ok())
+            assert (p.accuracy, p.defence, p.cap) == (without.accuracy + accuracy, without.defence + armour, 900 + health)
+            assert (try realm.styles.rewarded(hero, 901 + health, 1, 0, worn, form, room)).is_err()
+            assert (try realm.styles.prepare(realm.attributes.starter(), 125, 1, 0, worn, form, room)).is_err()
+        }
+    }
+}
+
+// More health than any equipment gave before Vex came.
+test "the healthiest equipment reaches both combat paths" {
+    let worn: [u32; 12] = [0; 12]
+    for kind in [35u32, 138, 28, 36, 155, 158, 134, 9] {
+        let slot = (realm.wardrobe.data.slot(kind) - 1).to_u64()
+        let codes: Vec<u32> = [kind]
+        for n in 1u32..=50 {
+            if (realm.forge.encode(realm.forge.Details { kind, rarity: 5, picks: [(5, n); 4] })) is .Some(x) { codes.push(x) }
+        }
+        let most: u32 = 0
+        for code in codes {
+            let alone: [u32; 12] = [0; 12]
+            alone[slot] = realm.vex.set(code)
+            let .Ok(stats) = try realm.outfit.awarded(0, alone) else { continue }
+            if stats.health > most {
+                most = stats.health
+                worn[slot] = alone[slot]
+            }
+        }
+    }
+    let kit: u32 = 1 << 2
+    let hero = realm.attributes.Stats { vitality: 160, ..realm.attributes.starter() }
+    assert realm.outfit.rewarded_maximum(hero, kit, worn) == 1037
+    let form = realm.carry.sure((try realm.styles.award_snapshot(kit, worn, 1, 100, 35)).ok())
+    for room in [false, true] {
+        let p = realm.carry.sure((try realm.styles.rewarded(hero, 1037, 1, kit, worn, form, room)).ok())
+        assert (p.hp, p.cap, p.skill) == (1037, 1037, 2)
+        assert (try realm.styles.rewarded(hero, 1038, 1, kit, worn, form, room)).is_err()
+    }
+}

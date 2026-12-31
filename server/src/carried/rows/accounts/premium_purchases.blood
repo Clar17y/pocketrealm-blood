@@ -1,0 +1,114 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.accounts.premium_purchases
+
+const COLUMNS: str = "id,player_id,provider,provider_session_id,provider_payment_intent_id,product_type,status,amount,currency,champion_days_granted,(extract(epoch from granted_from)*1000)::bigint AS rattle_granted_from,(extract(epoch from granted_until)*1000)::bigint AS rattle_granted_until,metadata::text AS metadata,(extract(epoch from created_at)*1000)::bigint AS rattle_created_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "premium_purchases", projection: COLUMNS.clone(),
+    unique: ["provider_session_id", "provider_payment_intent_id"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "player_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "provider", cast: "text", key: 0, fill: .Required, definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "provider_session_id", cast: "text", key: 0, fill: .Required, definition: "text NULL -",
+        },
+        realm.rows.common.Column {
+            name: "provider_payment_intent_id", cast: "text", key: 0, fill: .Required, definition: "text NULL -",
+        },
+        realm.rows.common.Column {
+            name: "product_type", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "status", cast: "text", key: 0, fill: .Required, definition: "character varying(16) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "amount", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "currency", cast: "text", key: 0, fill: .Required, definition: "character varying(8) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "champion_days_granted", cast: "integer", key: 0, fill: .Required,
+            definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "granted_from", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "granted_until", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "metadata", cast: "jsonb", key: 0, fill: .Required, definition: "jsonb NULL -",
+        },
+        realm.rows.common.Column {
+            name: "created_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+    ],
+}
+
+@derive(Default)
+struct PremiumPurchase {
+    id: str,
+    player_id: str,
+    provider: str,
+    provider_session_id: Option<str>,
+    provider_payment_intent_id: Option<str>,
+    product_type: str,
+    status: str,
+    amount: i32,
+    currency: str,
+    champion_days_granted: i32,
+    granted_from: i64,
+    granted_until: i64,
+    metadata: Option<str>,
+    created_at: i64,
+}
+
+impl realm.rows.common.Record for PremiumPurchase {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> PremiumPurchase fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        PremiumPurchase {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            player_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            provider: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            provider_session_id: realm.rows.common.text(row, 3)?,
+            provider_payment_intent_id: realm.rows.common.text(row, 4)?,
+            product_type: realm.rows.common.text(row, 5)? ?? fail .BadRow,
+            status: realm.rows.common.text(row, 6)? ?? fail .BadRow,
+            amount: realm.rows.common.int(row, 7)? ?? fail .BadRow,
+            currency: realm.rows.common.text(row, 8)? ?? fail .BadRow,
+            champion_days_granted: realm.rows.common.int(row, 9)? ?? fail .BadRow,
+            granted_from: realm.rows.common.ms(row, 10)? ?? fail .BadRow,
+            granted_until: realm.rows.common.ms(row, 11)? ?? fail .BadRow,
+            metadata: realm.rows.common.text(row, 12)?, created_at: realm.rows.common.ms(row, 13)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: PremiumPurchase) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.player_id.clone()))
+        values.push(.Some(me.provider.clone()))
+        values.push(me.provider_session_id.clone())
+        values.push(me.provider_payment_intent_id.clone())
+        values.push(.Some(me.product_type.clone()))
+        values.push(.Some(me.status.clone()))
+        values.push(.Some("${me.amount}"))
+        values.push(.Some(me.currency.clone()))
+        values.push(.Some("${me.champion_days_granted}"))
+        values.push(.Some("${me.granted_from}"))
+        values.push(.Some("${me.granted_until}"))
+        values.push(me.metadata.clone())
+        values.push(.Some("${me.created_at}"))
+        values
+    }
+}

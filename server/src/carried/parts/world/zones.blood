@@ -1,0 +1,209 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.world.zones
+
+fn gathering_skill(skill: str) -> str {
+    match skill {
+        "woodcutting" | "foraging" => skill.clone()
+        _ => "mining"
+    }
+}
+
+fn prospects(
+    mut tx: realm.works.Tx, ids: Vec<str>,
+) -> realm.carry.TreeMap<str, Vec<realm.json.Json>> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let result: realm.carry.TreeMap<str, Vec<realm.json.Json>> = realm.carry.TreeMap.new()
+    if ids.is_empty() { return result }
+    let nodes = tx.ask(
+        "SELECT zone_id,id,resource_type,skill_required,level_required FROM resource_nodes\n        WHERE zone_id=ANY($1::text[]) ORDER BY level_required,resource_type",
+        [.Some(realm.sql.array_of_text(ids))],
+    )?
+    for row in nodes.list {
+        let skill = realm.parts.world.string(row, 3)?
+        let at = result.slot(realm.parts.world.string(row, 0)?, [])
+        result.vals[at].push(.Object([
+            ("resourceNodeId", .Text(realm.parts.world.string(row, 1)?)),
+            ("resourceType", .Text(realm.parts.world.string(row, 2)?)),
+            ("skillRequired", .Text(gathering_skill(skill))),
+            ("levelRequired", .Number((realm.parts.world.integer(row, 4)?).to_f64())),
+        ]))
+    }
+    result
+}
+
+fn tracks(
+    mut tx: realm.works.Tx, player: str, ids: Vec<str>,
+) -> realm.carry.TreeMap<str, Vec<realm.json.Json>> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let result: realm.carry.TreeMap<str, Vec<realm.json.Json>> = realm.carry.TreeMap.new()
+    if ids.is_empty() { return result }
+    // A kill unlocks the pair. The lowest tier includes members the player has never met.
+    let families = tx.ask(
+        "SELECT m.zone_id,f.id,f.name,min(m.exploration_tier)\n        FROM mob_family_members fm JOIN mob_templates m ON m.id=fm.mob_template_id JOIN mob_families f ON f.id=fm.mob_family_id\n        LEFT JOIN player_bestiary b ON b.mob_template_id=m.id AND b.player_id=$1::text\n        WHERE m.zone_id=ANY($2::text[]) GROUP BY m.zone_id,f.id,f.name HAVING bool_or(b.kills>0) ORDER BY f.name",
+        [.Some(player.clone()), .Some(realm.sql.array_of_text(ids))],
+    )?
+    for row in families.list {
+        let at = result.slot(realm.parts.world.string(row, 0)?, [])
+        result.vals[at].push(.Object([
+            ("mobFamilyId", .Text(realm.parts.world.string(row, 1)?)),
+            ("name", .Text(realm.parts.world.string(row, 2)?)),
+            ("minTier", .Number((realm.parts.world.integer(row, 3)?).to_f64())),
+        ]))
+    }
+    result
+}
+
+fn links(
+    connections: [realm.rows.items.zone_connections.ZoneConnection], known: realm.carry.TreeSet<str>,
+) -> (Vec<realm.json.Json>, Vec<realm.json.Json>) {
+    let paths: Vec<realm.json.Json> = []
+    let hints: Vec<realm.json.Json> = []
+    let seen: realm.carry.TreeSet<str> = realm.carry.TreeSet.new()
+    for c in connections {
+        if !known.has(c.from_zone_id) { continue }
+        let r#from = c.from_zone_id
+        let to = c.to_zone_id
+        if known.has(to) {
+            paths.push(.Object([
+                ("fromId", .Text(r#from.clone())), ("toId", .Text(to.clone())),
+                ("explorationThreshold", .Number(c.exploration_threshold)),
+            ]))
+        } else if seen.insert(to.clone()) {
+            hints.push(.Object([
+                ("id", .Text(to.clone())), ("name", .Text("???")),
+                ("explorationThreshold", .Number(c.exploration_threshold)), ("fromZoneId", .Text(r#from.clone())),
+                ("discovered", .Flag(false)),
+            ]))
+        }
+    }
+    (move paths, move hints)
+}
+
+fn summary(z: realm.rows.items.zones.Zone, known: bool) -> realm.json.Json fails { realm.works.Fault } {
+    let result: realm.json.Json = .Object([
+        ("id", .Text(z.id.clone())), ("name", .Text(if known { z.name.clone() } else { "???" })),
+        ("description", match (if known { z.description.clone() } else { Option<str>.None }) {
+            .Some(x) => .Text(move x)
+            .None => .Null
+        }),
+        ("difficulty", .Number(if known { z.difficulty.to_f64() } else { 0.0 })),
+        ("travelCost", .Number(if known { z.travel_cost.to_f64() } else { 0.0 })),
+        ("isStarter", .Flag(z.is_starter)), ("discovered", .Flag(known)),
+        ("zoneType", .Text(z.zone_type.clone())),
+        ("zoneExitChance", match z.zone_exit_chance {
+            .Some(it) => if known { .Number(it) } else { .Null }
+            .None => .Null
+        }),
+        ("maxCraftingLevel", match z.max_crafting_level {
+            .Some(item) => if known { .Number(item.to_f64()) } else { .Null }
+            .None => .Null
+        }),
+        ("arrivalText", match (if known { z.arrival_text.clone() } else { Option<str>.None }) {
+            .Some(x2) => .Text(move x2)
+            .None => .Null
+        }),
+        ("ambientTexts", realm.parts.world.raw(if known { z.ambient_texts.clone() } else { .None })?),
+        ("environmentalTexts", realm.parts.world.raw(if known { z.environmental_texts.clone() } else { .None })?),
+    ])
+    result
+}
+
+fn realm.parts.world.World.discover_town(
+    me: realm.parts.world.World, mut tx: realm.works.Tx, town: str,
+) -> Vec<str> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let ids: Vec<str> = [town.clone()]
+    for row in (tx.ask("SELECT to_zone_id FROM zone_connections WHERE from_zone_id=$1::text", [.Some(town.clone())])?).list {
+        let id = realm.parts.world.string(row, 0)?
+        if !ids.contains(id) { ids.push(move id) }
+    }
+    let known = tx.ask(
+        "SELECT zone_id FROM player_zone_discoveries WHERE player_id=$1::text AND zone_id=ANY($2::text[])",
+        [.Some(me.player.clone()), .Some(realm.sql.array_of_text(ids))],
+    )?
+    // The map is a page. It begins without the right to write, even to write nothing.
+    if known.len() < ids.len() {
+        let _ = tx.ask(
+            "INSERT INTO player_zone_discoveries(id,player_id,zone_id,discovered_at)\n                SELECT gen_random_uuid()::text,$1::text,id,timestamp 'epoch'+$3::bigint*interval '1 ms' FROM unnest($2::text[]) AS u(id)\n                ON CONFLICT DO NOTHING",
+            [.Some(me.player.clone()), .Some(realm.sql.array_of_text(ids)), .Some("${tx.now}")],
+        )?
+    }
+    ids
+}
+
+fn realm.parts.world.World.zones(
+    me: realm.parts.world.World, mut tx: realm.works.Tx,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let player = tx.ask(
+        "SELECT current_zone_id,\n            COALESCE((SELECT id FROM zones WHERE id=p.home_town_id AND is_starter AND season_id IS NOT DISTINCT FROM p.season_id),\n                     (SELECT id FROM zones WHERE is_starter AND season_id IS NOT DISTINCT FROM p.season_id LIMIT 1))\n            FROM players p WHERE id=$1::text",
+        [.Some(me.player.clone())],
+    )?
+    let row = player.get(0) ?? fail .BadRow
+    let current = realm.rows.common.text(row, 0)?
+    if realm.rows.common.text(row, 1)? is .Some(starter) { let _ = me.discover_town(mut tx, starter)? }
+    let sql = "${realm.rows.items.zones.TABLE.select()} ORDER BY is_starter DESC,difficulty,name"
+    let r#all: Vec<realm.rows.items.zones.Zone> = []
+    for x in (tx.ask(sql, [])?).list { r#all.push(realm.rows.items.zones.Zone.read(x)?) }
+    if r#all.is_empty() {
+        return me.error(500, "NO_ZONES_CONFIGURED", "No zones configured. Run database seed.")
+    }
+    let known: realm.carry.TreeSet<str> = realm.carry.TreeSet.new()
+    for row in (tx.ask("SELECT zone_id FROM player_zone_discoveries WHERE player_id=$1::text", [.Some(me.player.clone())])?).list { let _ = known.insert(realm.parts.world.string(row, 0)?) }
+    let explored: realm.carry.TreeMap<str, i32> = realm.carry.TreeMap.new()
+    for row in (tx.ask(
+        "SELECT zone_id,turns_explored FROM player_zone_explorations WHERE player_id=$1::text",
+        [.Some(me.player.clone())],
+    )?).list {
+        let _ = explored.insert(realm.parts.world.string(row, 0)?, realm.parts.world.integer(row, 1)?)
+    }
+    let wild: Vec<str> = [z.id.clone() for z in r#all if z.zone_type == "wild" && known.has(z.id)]
+    let families = tracks(mut tx, me.player, wild)?
+    let nodes = prospects(mut tx, wild)?
+    if (current.clone() ?? "").is_empty() {
+        let starters = tx.ask("SELECT id FROM zones WHERE is_starter LIMIT 1", [])?
+        if starters.get(0) is .Some(first) {
+            current = .Some(realm.parts.world.string(first, 0)?)
+            let _ = tx.ask(
+                "UPDATE players SET current_zone_id=$2::text,home_town_id=$2::text WHERE id=$1::text",
+                [.Some(me.player.clone()), current.clone()],
+            )?
+        }
+    }
+    let rows = tx.ask(realm.rows.items.zone_connections.TABLE.select(), [])?
+    let connections: Vec<realm.rows.items.zone_connections.ZoneConnection> = []
+    for it in rows.list { connections.push(realm.rows.items.zone_connections.ZoneConnection.read(it)?) }
+    let (paths, hints) = links(connections, known)
+    let zones: Vec<realm.json.Json> = []
+    for z in move r#all {
+        let discovered = known.has(z.id)
+        let data = summary(z, discovered)?
+        if discovered && z.zone_type == "wild" {
+            realm.shared.foes.put(mut data, "trackableMobFamilies", .List(families.remove(z.id) ?? []))
+            realm.shared.foes.put(mut data, "prospectableResourceNodes", .List(nodes.remove(z.id) ?? []))
+        }
+        let turns = explored.get(z.id).cloned() ?? 0
+        let exploration: realm.json.Json = if z.zone_type == "town" { .Null } else {
+            .Object([
+                ("turnsExplored", .Number(turns.to_f64())),
+                ("turnsToExplore", match z.turns_to_explore {
+                    .Some(item) => .Number(item.to_f64())
+                    .None => .Null
+                }),
+                ("percent", .Number(realm.shared.ground.percent(turns, z.turns_to_explore))),
+                ("tiers", realm.parts.world.raw(z.exploration_tiers)?),
+            ])
+        }
+        realm.shared.foes.put(mut data, "exploration", move exploration)
+        zones.push(move data)
+    }
+    let done = realm.parts.json(
+        200,
+        .Object([
+            ("zones", .List(move zones)), ("connections", .List(move paths)),
+            ("undiscoveredZones", .List(move hints)),
+            ("currentZoneId", match move current {
+                .Some(x2) => .Text(move x2)
+                .None => .Null
+            }),
+        ]),
+    )
+    done.headers.push(("Cache-Control", "private, max-age=60"))
+    done
+}

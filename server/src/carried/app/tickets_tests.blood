@@ -1,0 +1,13 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.app.tickets
+
+test "filters and offsets" {
+    assert (try options(["--limit=a", "--limit=900", "--status= new,, closed"])) is .Ok((_, .Tickets { limit: .Some(n), status: .Some(names), .. })) && n == 500.0 && realm.carry.same(names, ["new", "closed"])
+    for bad in [
+        "--format=", "--status=,", "--status=a", "--limit=0", "--limit=+1", "--limit=2.0",
+        "--createdAfter=2025-01-01T00:00+24:00", "--createdAfter=x",
+    ] { assert (try options([bad.clone()])).is_err() }
+    assert utc("2024-03-01T01:15:02.123+02:30") == .Some("2024-02-29T22:45:02.123Z")
+    assert utc("2025-12-31T23:00-0100") == .Some("2026-01-01T00:00Z")
+    assert utc("2026-01-01") == .Some("2026-01-01T00:00:00Z")
+}

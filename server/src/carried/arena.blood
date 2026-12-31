@@ -1,0 +1,62 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.arena
+
+fn fp(n: u32) -> f64 { n.to_f64() }
+
+// Event-free loadRoomMobsAsRaidState floors prefix values first, then rounds
+// role multipliers. The rolled slot role overrides the mob's family-list role.
+fn promote(move base: realm.prefixes.Stats, role: u32) -> realm.prefixes.Stats {
+    if role == 0 { return base }
+    let mini = role == 2
+    let low: u32 = if mini { realm.wilds.promoted(base.low, 130, 1) } else { realm.wilds.promoted(base.low, 115, 1) }
+    realm.prefixes.Stats {
+        hp: if mini { realm.wilds.promoted(base.hp, 240, 1) } else { realm.wilds.promoted(base.hp, 160, 1) },
+        accuracy: if mini {
+            realm.wilds.promoted(base.accuracy, 112, 0)
+        } else {
+            realm.wilds.promoted(base.accuracy, 108, 0)
+        },
+        defence: if mini {
+            realm.wilds.promoted(base.defence, 112, 0)
+        } else {
+            realm.wilds.promoted(base.defence, 108, 0)
+        },
+        magic_defence: if mini {
+            realm.wilds.promoted(base.magic_defence, 112, 0)
+        } else {
+            realm.wilds.promoted(base.magic_defence, 108, 0)
+        },
+        evasion: if mini {
+            realm.wilds.promoted(base.evasion, 105, 0)
+        } else { base.evasion },
+        low,
+        high: if mini {
+            realm.wilds.promoted(base.high, 130, low)
+        } else {
+            realm.wilds.promoted(base.high, 115, low)
+        },
+        xp: if mini { realm.wilds.promoted(base.xp, 200, 1) } else { realm.wilds.promoted(base.xp, 140, 1) },
+        magic: base.magic, drop_rate: base.drop_rate,
+    }
+}
+
+/// The room preview and the resolver must use the same rounding order.
+fn opponent(m: realm.roster.Mob, prefix: u32, role: u32) -> realm.prefixes.Stats { opponent_under([], m, prefix, role) }
+
+/// In a room zone events come between the prefix and the role.
+fn opponent_under(
+    marks: [(u32, u32)], m: realm.roster.Mob, prefix: u32, role: u32,
+) -> realm.prefixes.Stats {
+    let base = realm.prefixes.apply(
+        prefix, m.hp, m.accuracy, m.defence, m.magic_defence, m.evasion, m.low, m.high, m.xp,
+        if m.magic { 1 } else { 0 },
+    )
+    let (health, damage) = realm.worldevents.strength(marks, m.family)
+    let e = realm.events.mob(base.hp, base.low, base.high, health, damage)
+    promote(realm.prefixes.Stats { hp: e.hp, low: e.low, high: e.high, ..base }, role)
+}
+
+fn spike(raw: u32, percent: u32, scale: u32) -> u32 {
+    let factor = fp(percent) / fp(100) * (fp(scale) / fp(100))
+    (fp(raw) * factor).to_u32()
+}

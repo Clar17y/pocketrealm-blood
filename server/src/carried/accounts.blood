@@ -1,0 +1,23 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.accounts
+
+/// Attempts since the first one of the current window.
+@derive(Copy, Eq, Default)
+struct Window { count: u32, since: u64 }
+
+@derive(Copy, Eq)
+struct Limit { most: u32, span: u64 }
+
+fn recent(window: Window, now: u64, span: u64) -> u32 { if now.saturating_sub(window.since) < span { window.count } else { 0 } }
+
+/// Later attempts count without moving the start of the window.
+fn attempt(window: Window, now: u64, span: u64) -> Window {
+    let before = recent(window, now, span)
+    Window { count: before.saturating_add(1), since: if before > 0 { window.since } else { now } }
+}
+
+/// Count this attempt first, then say whether it may continue.
+fn admit(window: Window, now: u64, limit: Limit) -> (Window, bool) {
+    let next = attempt(window, now, limit.span)
+    (next, next.count <= limit.most)
+}

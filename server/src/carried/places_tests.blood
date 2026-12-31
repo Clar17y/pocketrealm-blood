@@ -1,0 +1,33 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.places.tests
+
+const ZONES: [u32; 9] = [1, 2, 3, 4, 5, 6, 8, 9, 10]
+
+test "a boss lives only with its own family" {
+    for zone in 0u32..12 {
+        let expected: Option<u32> = match zone {
+            2 | 6 => .Some(14)
+            4 => .Some(26)
+            _ => .None
+        }
+        assert realm.places.boss(zone) == expected
+    }
+}
+
+test "boss threshold global availability and cross zone family" {
+    // Adjacent first words 214748364 and 214748365 straddle the strict cut.
+    for zone in ZONES {
+        let hit: u32 = match zone {
+            2 | 6 => 24
+            4 => 36
+            _ => 4
+        }
+        assert (try realm.places.event(zone, true, 5_621_985)) == .Ok((hit, 2_086_314_427))
+        assert (try realm.places.event(zone, false, 5_621_985)) == .Ok((4, 2_086_314_427))
+        assert (try realm.places.event(zone, true, 4_281_737_638)) == .Ok((4, 2_087_978_952))
+        for seed in [0u32, 1, 42, 2000, std.u32.MAX] {
+            let (code, end) = realm.finds.event(seed)
+            assert (try realm.places.event(zone, false, seed)) == .Ok((code - 1, end))
+        }
+    }
+}

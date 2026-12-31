@@ -1,0 +1,149 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.events
+
+struct Event { row: realm.rows.events.world_events.WorldEvent, zone_name: Option<str> }
+
+struct Modifiers {
+    mob_damage: f64,
+    mob_hp: f64,
+    mob_spawn_rate: f64,
+    resource_drop_rate: f64,
+    resource_yield: f64,
+}
+
+struct Effects { multipliers: Modifiers, badges: Vec<realm.json.Json> }
+
+struct Lockout { cleared_stale_site: bool, refusal: Option<realm.api.Refusal> }
+
+/// worldEventService.ts:61,71. Expiry is settled by the scheduler, never by these reads.
+fn active(mut tx: realm.works.Tx, zone: Option<str>) -> Vec<Event>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let select = "${realm.rows.events.world_events.TABLE.select()} WHERE status='active' AND zone_id IS NOT DISTINCT FROM $1::text ORDER BY world_events.started_at DESC"
+    let events = tx.ask(select, [zone.clone()])?
+    let zone_name: Option<str> = match zone {
+        .Some(id) if events.len() > 0 => {
+            let zones = tx.ask("SELECT name FROM zones WHERE id=$1::text", [.Some(id.clone())])?
+            match (match zones.get(0) {
+                .Some(row) => Option<Option<str>>.Some(realm.rows.common.text(row, 0)?)
+                .None => Option<Option<str>>.None
+            }) {
+                .Some(x) => x
+                .None => .None
+            }
+        }
+        _ => .None
+    }
+    let out: Vec<Event> = []
+    for row in events.list {
+        out.push(Event { row: realm.rows.events.world_events.WorldEvent.read(row)?, zone_name: zone_name.clone() })
+    }
+    out
+}
+
+fn applies(
+    row: realm.rows.events.world_events.WorldEvent, family: Option<str>, resource: Option<str>,
+) -> bool {
+    let target: Option<str> = match row.target_family {
+        .Some(s) => if !s.is_empty() { .Some(s.clone()) } else { .None }
+        .None => .None
+    }
+    let item: Option<str> = match row.target_resource {
+        .Some(s) => if !s.is_empty() { .Some(s.clone()) } else { .None }
+        .None => .None
+    }
+    if target.is_none() && item.is_none() { return true }
+    if target is .Some(a) && family is .Some(b) { return a == b }
+    item.is_some() && item == resource
+}
+
+fn Modifiers.apply(
+    mut me: Modifiers, row: realm.rows.events.world_events.WorldEvent,
+) fails { realm.works.Fault } {
+    let .Some((kind, direction)) = realm.carry.rsplit_once(row.effect_type, "_") else { return }
+    let multiplier: f64 = match direction {
+        "up" => 1.0 + row.effect_value
+        "down" => (1.0 - row.effect_value).max(0.1)
+        _ => return
+    }
+    let (which, field): (u64, f64) = match kind {
+        "damage" => (0, me.mob_damage)
+        "hp" => (1, me.mob_hp)
+        "spawn_rate" => (2, me.mob_spawn_rate)
+        "drop_rate" => (3, me.resource_drop_rate)
+        "yield" => (4, me.resource_yield)
+        _ => return
+    }
+    field *= multiplier
+    if field.is_finite() {} else { fail .BadRow }
+    match which {
+        0 => { me.mob_damage = field }
+        1 => { me.mob_hp = field }
+        2 => { me.mob_spawn_rate = field }
+        3 => { me.resource_drop_rate = field }
+        _ => { me.resource_yield = field }
+    }
+}
+
+/// worldEventService.ts:114,171. Badge exclusions do not change the applied multipliers.
+fn effects(
+    zone: [Event], world: [Event], family: Option<str>, resource: Option<str>,
+) -> Effects fails { realm.works.Fault } {
+    let family: Option<str> = match family {
+        .Some(s) => if !s.is_empty() { .Some(s.clone()) } else { .None }
+        .None => .None
+    }
+    let resource: Option<str> = match resource {
+        .Some(s) => if !s.is_empty() { .Some(s.clone()) } else { .None }
+        .None => .None
+    }
+    let multipliers = Modifiers { mob_damage: 1.0, mob_hp: 1.0, mob_spawn_rate: 1.0, resource_drop_rate: 1.0, resource_yield: 1.0 }
+    let badges: Vec<realm.json.Json> = []
+    for (global, group) in [(false, realm.carry.list(zone)), (true, realm.carry.list(world))] {
+        for event in group {
+            let row = event.row
+            if !applies(row, family, resource) { continue }
+            multipliers.apply(row)?
+            if family.is_some() && row.kind == "resource" || resource.is_some() && row.kind == "mob" {
+                continue
+            }
+            badges.push(.Object([
+                ("title", .Text(row.title.clone())), ("effectType", .Text(row.effect_type.clone())),
+                ("effectValue", .Number(row.effect_value)), ("isGlobal", .Flag(global)),
+            ]))
+        }
+    }
+    Effects { multipliers: move multipliers, badges: move badges }
+}
+
+/// expeditionLockoutService.ts:75. The caller holds the player and must preserve cleanup on a later refusal.
+fn check_activity(mut tx: realm.works.Tx, player: str) -> Lockout
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let data = tx.ask(
+        "SELECT p.active_encounter_site_id,\n            EXISTS(SELECT 1 FROM encounter_sites s WHERE s.id=p.active_encounter_site_id\n                AND s.player_id=p.id AND s.zone_id=p.current_zone_id),\n            EXISTS(SELECT 1 FROM guild_expedition_members m JOIN guild_expeditions e ON e.id=m.expedition_id\n                WHERE m.player_id=p.id AND e.status='in_progress')\n        FROM players p WHERE p.id=$1::text",
+        [.Some(player.clone())],
+    )?
+    let result = Lockout { cleared_stale_site: false, refusal: .None }
+    let .Some(row) = data.get(0) else { return result }
+    if (match realm.rows.common.text(row, 0)? {
+        .Some(s) => if !s.is_empty() { Option<str>.Some(move s) } else { Option<str>.None }
+        .None => Option<str>.None
+    }) is .Some(site) {
+        if realm.rows.common.flag(row, 1)? == .Some(false) {
+            let cleared = tx.ask(
+                "UPDATE players SET active_encounter_site_id=NULL\n                WHERE id=$1::text AND active_encounter_site_id=$2::text RETURNING id",
+                [.Some(player.clone()), .Some(site.clone())],
+            )?
+            result.cleared_stale_site = cleared.len() > 0
+        }
+        if !result.cleared_stale_site {
+            result.refusal = .Some(
+                realm.api.refusal(400, "ENCOUNTER_SITE_LOCKED", "Cannot perform this action while in an active encounter site"),
+            )
+            return result
+        }
+    }
+    if realm.rows.common.flag(row, 2)? == .Some(true) {
+        result.refusal = .Some(realm.api.refusal(400, "EXPEDITION_LOCKED", "Cannot perform this action while on an active expedition"))
+    }
+    result
+}

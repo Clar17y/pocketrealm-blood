@@ -1,0 +1,70 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.quests.roulette_bets
+
+const COLUMNS: str = "id,round_id,player_id,bet_type,bet_value,amount,payout"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "roulette_bets", projection: COLUMNS.clone(), unique: [],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "round_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "player_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "bet_type", cast: "text", key: 0, fill: .Required, definition: "character varying(16) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "bet_value", cast: "text", key: 0, fill: .Required,
+            definition: "character varying(32) NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "amount", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "payout", cast: "integer", key: 0, fill: .Required, definition: "integer NULL -",
+        },
+    ],
+}
+
+@derive(Default)
+struct RouletteBet {
+    id: str,
+    round_id: str,
+    player_id: str,
+    bet_type: str,
+    bet_value: str,
+    amount: i32,
+    payout: Option<i32>,
+}
+
+impl realm.rows.common.Record for RouletteBet {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> RouletteBet fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        RouletteBet {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            round_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            player_id: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            bet_type: realm.rows.common.text(row, 3)? ?? fail .BadRow,
+            bet_value: realm.rows.common.text(row, 4)? ?? fail .BadRow,
+            amount: realm.rows.common.int(row, 5)? ?? fail .BadRow, payout: realm.rows.common.int(row, 6)?,
+        }
+    }
+    fn values(me: RouletteBet) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.round_id.clone()))
+        values.push(.Some(me.player_id.clone()))
+        values.push(.Some(me.bet_type.clone()))
+        values.push(.Some(me.bet_value.clone()))
+        values.push(.Some("${me.amount}"))
+        values.push(match me.payout {
+            .Some(x) => .Some("$x")
+            .None => .None
+        })
+        values
+    }
+}

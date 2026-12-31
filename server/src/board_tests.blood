@@ -1,0 +1,436 @@
+/// The cases of the Rattle server for its job board (`realm/online/works/src/board/tests.rt`). The clock stands still
+/// until a test moves it.
+namespace realm.board
+
+const SECOND: u64 = 1_000_000_000
+
+/// What a board and its answers need. Nobody gets an answer here, but it is written down who should.
+layer Around = {
+    realm.memory.Memory,
+    realm.link.Redis.Absent,
+    realm.app.schedule.Notes.Live,
+    realm.app.entry.Visits.Live,
+    Heard,
+    std.sys.Clock.Test,
+    std.sys.Random.Live,
+    std.sys.Stdio.Null,
+}
+
+/// The place that a player takes in the book of orders with a signup.
+const SEAT: str = "boss/a/x"
+
+/// Notes the number of the client, the status, and whether the player's order was over by then.
+shareable service Notebook {
+    fn read() -> Vec<(u64, u16, bool)>;
+}
+
+layer Heard: realm.door.Bell, Notebook needs { realm.parts.rounds.orders.Book } {
+    let kept: std.sync.Shared<std.sync.Mutex<Vec<(u64, u16, bool)>>> = no_notes()
+
+    fn answer(ticket: realm.door.Ticket, move answer: realm.door.Answer) {
+        // The book remembers a saved step only as long as somebody has an order.
+        realm.parts.rounds.orders.Book.begin(SEAT, 1)
+        realm.parts.rounds.orders.Book.done(SEAT, 1, false)
+        let over = realm.parts.rounds.orders.Book.look(SEAT).0 == 0
+        let status = answer.status
+        kept.with_mutex({ mut list => list.push((ticket.turn, status, over)) })
+    }
+    fn ring() {}
+    fn take() -> Vec<(realm.door.Ticket, realm.door.Answer)> { [] }
+    fn number() -> i32 { 0 }
+    fn read() -> Vec<(u64, u16, bool)> { kept.with_mutex({ mut list => std.mem.take(mut list) }) }
+}
+
+fn no_notes() -> std.sync.Shared<std.sync.Mutex<Vec<(u64, u16, bool)>>> { std.sync.Shared.new_mutex([]) }
+
+/// An action of these players. Nobody runs it here.
+fn named(players: [str]) -> realm.acts.Act { errand("", players) }
+
+fn errand(account: str, players: [str]) -> realm.acts.Act {
+    .EntryRequest(realm.parts.entry.Request {
+        mail: .None, path: "", input: .Empty, id: "", seed: 0, key: [],
+        ttl: realm.parts.entry.identity.Lifetimes { access: 0, refresh: 0 }, account: account.clone(),
+        players: players.to_vec(), previous: .None, valid: true, replacement: .None, counted: false,
+    })
+}
+
+/// What a player does at the boss that everybody meets.
+fn at_boss(player: str, move action: realm.parts.rounds.Action) -> realm.acts.Act {
+    .Rounds(realm.parts.rounds.Rounds {
+        player: player.clone(), request: "", seed: 0, action: move action, saved: false,
+        turn: realm.parts.rounds.turn.Turn.default(), rest: realm.parts.rounds.rest.Rest.default(),
+    })
+}
+
+/// The client with this number waits for the answer.
+fn to(number: u64) -> realm.app.tell.Tell { .Reply { ticket: ticket(number), trace: trace() } }
+
+fn ticket(number: u64) -> realm.door.Ticket {
+    realm.door.Ticket { place: 0, turn: number, ip: realm.carry.Wide { hi: 0, lo: 0 } }
+}
+
+fn trace() -> realm.app.log.Trace { realm.app.log.Trace.background("", "test") }
+
+fn next() -> Job needs { Board } {
+    let job = Board.take() ?? { assert false }
+    std.Box.into_inner(move job)
+}
+
+fn Job.names(me: Job) -> Vec<str> { me.act.players() }
+
+/// Lets the other tasks run for a while. The clock of the board stands still meanwhile.
+fn rest(millis: i64) needs { std.sys.Clock } { provide { std.sys.Clock.Live } { std.sys.Clock.sleep(std.time.millis(millis)) } }
+
+test "nobody is overtaken by the same player" {
+    provide { Around, realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("test"), Board.Live(Settings {}) } {
+        assert put(named(["a"]), to(1))
+        let first = next()
+        assert put(named(["a", "b"]), to(2)) && put(named(["b"]), to(3)) && put(named(["c"]), to(4))
+        // One waits for a, and the next one for its turn with b.
+        assert next().names() == ["c"]
+        Board.done(first.keys)
+        let both = next()
+        assert both.names() == ["a", "b"]
+        Board.done(both.keys)
+        assert next().names() == ["b"]
+    }
+}
+
+test "nobody sleeps through the end" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, Around, realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("test"), Board.Live(Settings { workers: 3 }) } {
+        assert put(named(["a"]), to(1))
+        let first = next()
+        assert put(named(["a"]), to(2))
+        scope {
+            let others = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0u64..3 {
+                let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    while Board.take() is .Some(job) { Board.done(std.Box.view(job).keys) }
+                    Board.gone()
+                }
+                others.push_linear(move task)
+            }
+            rest(50)
+            Board.close()
+            rest(50)
+            assert !Board.finished()
+            Board.done(first.keys)
+            for task in move others { std.tasks.Task.join_ok<()>(move task) }
+            assert Board.finished()
+        }
+    }
+}
+
+test "whoever was behind a late action can go" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, Around, realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("test"), Board.Live(Settings { patience: 2 * SECOND }) } {
+        assert put(named(["a"]), to(1))
+        let _ = next()
+        assert put(named(["a", "b"]), to(2))
+        std.sys.Clock.Test.advance(std.time.millis(1_500))
+        assert put(named(["b"]), to(3))
+        scope {
+            let other: std.tasks.Task<(), std.tasks.NoError> = fork {
+                assert next().names() == ["b"]
+                Board.gone()
+            }
+            std.sys.Clock.Test.advance(std.time.millis(499))
+            sweep()
+            rest(50)
+            assert Notebook.read().is_empty() && Board.late().is_empty()
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            sweep()
+            other.join_ok()
+        }
+        assert Notebook.read() == [(2, 503, true)]
+    }
+}
+
+test "a claim ends before its answer" {
+    provide { Around, realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("test"), Board.Live(Settings { patience: 0 }) } {
+        let order = realm.parts.rounds.orders.Order.admit(SEAT.clone())
+        assert put(at_boss("x", .BossSignup("a", false, move order)), to(1))
+        sweep()
+        assert Notebook.read() == [(1, 503, true)]
+        // The same without a place on the board. Nobody hears of it.
+        Board.close()
+        let order = realm.parts.rounds.orders.Order.admit(SEAT.clone())
+        assert !put(at_boss("x", .BossSignup("a", false, move order)), to(2))
+        assert Notebook.read().is_empty()
+        realm.door.Bell.answer(ticket(3), realm.door.Answer.default())
+        assert Notebook.read() == [(3, 0, true)]
+        // Now the due rounds have no place, and the signup still waits for them.
+        let order = realm.parts.rounds.orders.Order.admit(SEAT.clone())
+        let page: realm.app.tell.Tell = .Rounds {
+            ticket: ticket(2), trace: trace(), since: realm.carry.Instant.now(), act: at_boss("x", .BossSignup("a", false, move order)),
+            scan: realm.parts.rounds.clock.CatchUp { scan: realm.parts.rounds.clock.Scan { bosses: true, check: .None, ids: realm.carry.TreeSet.new() }, seed: 0 },
+        }
+        assert !put(named([]), move page)
+        realm.door.Bell.answer(ticket(3), realm.door.Answer.default())
+        assert Notebook.read() == [(3, 0, true)]
+        // This is how it looks as long as an order counts.
+        let _ = realm.parts.rounds.orders.Order.admit(SEAT.clone())
+        realm.door.Bell.answer(ticket(4), realm.door.Answer.default())
+        assert Notebook.read() == [(4, 0, false)]
+    }
+}
+
+test "a full or closed board takes nothing" {
+    provide { Around, realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("test"), Board.Live(Settings { places: 1 }) } {
+        assert put(named(["a"]), to(1))
+        assert !put(named(["b"]), to(2))
+        let _ = next()
+        assert Board.is_open()
+        Board.close()
+        assert !Board.is_open() && !put(named(["b"]), to(3))
+        assert Board.take().is_none()
+        assert Notebook.read().is_empty()
+    }
+}
+
+test "one player cannot fill the board" {
+    provide { Around, realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("test"), Board.Live(Settings { each: 2 }) } {
+        assert ask(["a"]) && ask(["a", "b"]) && !ask(["a"]) && !ask(["c", "a"])
+        assert ask(["b"]) && !ask(["b"]) && ask(["c"])
+        // Whoever has a worker doesn't wait any more.
+        let _ = next()
+        assert ask(["a"]) && !ask(["a"])
+        assert put_since(0, errand("x", []), to(1)) && put_since(0, errand("x", ["d"]), to(1)) && !put_since(0, errand("x", ["e"]), to(1))
+        // The server's own actions and a boss for many players have only the common limit.
+        assert put(named(["a"]), to(1))
+        for _ in 0..3 { assert put(at_boss("f", .BossDetail("a")), to(1)) }
+        assert put_since(0, at_boss("g", .BossDetail("a")), to(1))
+    }
+}
+
+fn ask(players: [str]) -> bool needs { Board, realm.memory.Memory } { put_since(0, named(players), to(1)) }
+
+// In place of Rattle's realm.board.tests.external_preparation_leaves_only_the_remaining_request_budget.
+test "a preparation outside leaves only the rest of the time" {
+    provide { Around, realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("test"), Board.Live(Settings {}) } {
+        assert put_after(0, 17 * SECOND / 2, named([]), to(1))
+        let job = next()
+        assert !job.expired(17 * SECOND / 2, 8 * SECOND)
+        assert !job.expired(15 * SECOND - 1, 8 * SECOND)
+        assert job.expired(15 * SECOND, 8 * SECOND)
+    }
+}
+
+// In place of Rattle's realm.board.tests.grant_and_status_share_patience_from_preparation.
+test "a grant and its status share the patience from the preparation" {
+    provide { Around, realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("test"), Board.Live(Settings {}) } {
+        let status = realm.shared.champion.Status { player: "a", request: "r" }
+        assert put_after(
+            1, SECOND, named([]), .Confirm { ticket: ticket(1), trace: trace(), since: 1, ready: SECOND, status: move status },
+        )
+        for last in [false, true] {
+            let job = next()
+            assert job.since == 1 && job.ready == SECOND
+            assert !job.expired(9 * SECOND - 1, Board.settings().patience)
+            assert job.expired(9 * SECOND, Board.settings().patience)
+            assert (job.act is .Status(_)) == last
+            let Job { act, keys, tell, .. } = move job
+            realm.app.tell.told(move tell, move act, .Ok(realm.works.Done { status: 200, ..realm.works.Done.default() }))
+            Board.done(keys)
+        }
+        // Only the second one is the answer.
+        assert Notebook.read() == [(1, 200, true)]
+        // A grant that failed is the answer itself.
+        let status = realm.shared.champion.Status { player: "a", request: "r" }
+        realm.app.tell.told(
+            .Confirm { ticket: ticket(2), trace: trace(), since: 1, ready: SECOND, status: move status }, named([]),
+            .Err(realm.app.late()),
+        )
+        assert Notebook.read() == [(2, 503, true)] && Board.late().is_empty()
+        Board.close()
+        assert Board.take().is_none()
+    }
+}
+
+test "a resumed request cannot start a fresh wait" {
+    provide { Around, realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("test"), Board.Live(Settings { patience: SECOND }) } {
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        assert put(named(["new"]), to(1))
+        assert put_since(SECOND, named(["old"]), to(2))
+        sweep()
+        assert Notebook.read() == [(2, 503, true)]
+        Board.close()
+        assert next().names() == ["new"]
+        assert Board.take().is_none()
+    }
+}
+
+// In place of Rattle's realm.board.tests.sweeping_interleaved_deadlines_keeps_jobs_and_keys_together.
+test "sweeping keeps the others and their keys together" {
+    provide { Around, realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("test"), Board.Live(Settings { patience: 60 * SECOND }) } {
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+        let old = 39 * SECOND
+        for (since, name, number) in [(100 * SECOND, "a", 1u64), (old, "old", 2), (100 * SECOND, "b", 3), (old, "older", 4), (100 * SECOND, "c", 5)] {
+            assert put_since(since, named([name.clone()]), to(number))
+        }
+        sweep()
+        sweep()
+        assert Notebook.read() == [(2, 503, true), (4, 503, true)]
+        Board.close()
+        for name in ["a", "b", "c"] {
+            let job = next()
+            assert job.keys == [number("p/$name")] && job.names() == [name.clone()]
+            Board.done(job.keys)
+        }
+        assert Board.take().is_none()
+    }
+}
+
+// In place of Rattle's realm.board.tests.players_and_early_roots_have_distinct_keys.
+test "players and early roots have different keys" {
+    provide { Around, realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("test"), Board.Live(Settings {}) } {
+        assert put(at_boss("alice", .BossDetail("a")), to(1))
+        let first = next()
+        assert first.keys.contains(number("p/alice")) && first.keys.contains(number("boss/a"))
+        assert put(at_boss("bob", .BossDetail("a")), to(2)) && put(named(["boss/a"]), to(3))
+        assert next().names() == ["boss/a"]
+        Board.done(first.keys)
+        assert next().names() == ["bob"]
+    }
+}
+
+/// What a worker needs besides the board.
+layer Working = {
+    Around, realm.pretend.Diary.Live, realm.post.Post.Live, realm.names.Names.Direct, crypto.Unaudited, tls.Disabled, std.sys.Dns.Live,
+    std.sys.Net.Live, std.sys.Poll.Live,
+}
+
+/// Waits until this holds, and at most ten seconds.
+fn wait(is_done: () -> bool) needs { std.sys.Clock } {
+    for _ in 0..5_000 {
+        if is_done() { return }
+        rest(2)
+    }
+    assert false
+}
+
+test "whoever still waits when the server stops gets an answer as soon as the database is back" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, Working, realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("test"),
+        Board.Live(Settings { workers: 1 }),
+    } {
+        let listener = realm.pretend.port()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { realm.sql.Database.Live(realm.pretend.way(listener)?) } {
+            scope {
+                // The first two connections break at once.
+                let database: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    realm.pretend.serve(listener, [
+                        realm.pretend.Rule { begins: realm.sql.SETTINGS.clone(), reply: .Cut, times: 2 },
+                        realm.works.rule(realm.works.HOLD, realm.pretend.one("receipt")),
+                    ])
+                }
+                assert put(realm.works.unsubscribe(), to(1))
+                Board.close()
+                work()
+                assert Notebook.read() == [(1, 200, true)]
+                assert Board.finished()
+                database.cancel()
+            }
+        }
+    }
+}
+
+/// Notes each try to get a connection.
+layer Tries: realm.sql.Database needs { realm.sql.Database, realm.pretend.Diary } {
+    fn open(end: Option<u64>) -> realm.sql.Link fails { realm.sql.Trouble } {
+        realm.pretend.Diary.note("try")
+        realm.sql.Database.open(end)?
+    }
+    ..
+}
+
+/// The main loop sweeps while a worker rests.
+layer Meanwhile: std.sys.Clock needs { std.sys.Clock, Board } {
+    fn sleep(d: std.time.Duration) {
+        std.sys.Clock.sleep(d)
+        let _ = Board.late()
+    }
+    ..
+}
+
+test "without a connection the end waits only for what somebody would miss" {
+    for (connected, left) in [(false, "mail"), (true, "clock mail page")] {
+        provide { Around, realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("test"), Board.Live(Settings {}) } {
+            assert put(named(["clock"]), .Job(trace())) && put(named(["mail"]), .Later(trace()))
+            assert put(named(["page"]), .Members { room: "", players: [] })
+            if connected { Board.joined() }
+            // As long as the server runs all of them wait.
+            assert Board.late().is_empty()
+            Board.close()
+            sweep()
+            let names: Vec<str> = []
+            while Board.take() is .Some(job) { names.append_move(std.Box.view(job).names()) }
+            assert std.text.join(names, " ") == left
+        }
+    }
+    // A worker looks once more before its next try.
+    provide { Working, realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("test"), Board.Live(Settings { workers: 1 }) } {
+        let nobody = realm.pretend.port()?
+        let nowhere = realm.pretend.way(nobody) ?? { assert false }
+        std.sys.Net.close_quiet(move nobody)
+        assert put(named([]), .Job(trace()))
+        Board.close()
+        provide { realm.sql.Database.Live(nowhere) } { provide { Tries, Meanwhile } { work() } }
+        assert Board.finished() && realm.pretend.told() == "try"
+        let rested = std.sys.Clock.now()
+        // Nothing waits any more, so this one doesn't even rest.
+        provide { realm.sql.Database.Live(nowhere) } { provide { Tries, Meanwhile } { work() } }
+        assert realm.pretend.told() == "try" && std.sys.Clock.now() == rested
+    }
+}
+
+test "only an answer shows that the database is there" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, Working, realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("test"),
+        Board.Live(Settings { workers: 1 }),
+    } {
+        let listener = realm.pretend.port()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { realm.sql.Database.Live(realm.pretend.way(listener)?) } {
+            scope {
+                let database: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    realm.pretend.serve(listener, [realm.works.rule(realm.works.HOLD, realm.pretend.one("receipt"))])
+                }
+                let worker: std.tasks.Task<(), std.tasks.NoError> = fork { work() }
+                wait({ => Board.beat().is_some() })
+                std.sys.Clock.Test.advance(std.time.seconds(20))
+                // This one is too late, so the worker refuses it without a question to the database.
+                assert put_since(0, realm.works.unsubscribe(), to(1))
+                let answers: Vec<(u64, u16, bool)> = []
+                wait({ => {
+                    answers.append_move(Notebook.read())
+                    !answers.is_empty()
+                } })
+                assert answers == [(1, 503, true)] && Board.beat() == .Some(20 * SECOND)
+                assert put(realm.works.unsubscribe(), to(2))
+                Board.close()
+                worker.join_ok()
+                assert Notebook.read() == [(2, 200, true)] && Board.beat() == .Some(0)
+                database.cancel()
+            }
+        }
+    }
+}
+
+test "the board knows its workers and the last answer of the database" {
+    provide { Around, realm.push.Push.Live(.None), realm.app.inbox.Inbox.Live("test"), Board.Live(Settings { workers: 2 }) } {
+        assert Board.connected() == 0 && Board.beat().is_none() && !Board.finished()
+        Board.joined()
+        Board.joined()
+        Board.left()
+        assert Board.connected() == 1
+        Board.alive()
+        assert Board.beat() == .Some(0)
+        std.sys.Clock.Test.advance(std.time.nanos(5))
+        assert Board.beat() == .Some(5)
+        Board.gone()
+        assert !Board.finished()
+        Board.gone()
+        assert Board.finished()
+    }
+}

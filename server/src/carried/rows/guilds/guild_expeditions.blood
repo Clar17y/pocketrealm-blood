@@ -1,0 +1,135 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.guilds.guild_expeditions
+
+const COLUMNS: str = "id,guild_id,tier,theme_id,status,current_room,total_rooms,room_definitions::text AS room_definitions,room_start_snapshot::text AS room_start_snapshot,round_number,round_summaries::text AS round_summaries,(extract(epoch from next_round_at)*1000)::bigint AS rattle_next_round_at,(extract(epoch from started_at)*1000)::bigint AS rattle_started_at,(extract(epoch from completed_at)*1000)::bigint AS rattle_completed_at,launched_by,wipe_count,expedition_attempt_logs::text AS expedition_attempt_logs"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "guild_expeditions", projection: COLUMNS.clone(), unique: [],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "guild_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "tier", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "theme_id", cast: "text", key: 0, fill: .Required, definition: "character varying(64) NULL -",
+        },
+        realm.rows.common.Column {
+            name: "status", cast: "text", key: 0, fill: .Database,
+            definition: "character varying(16) NOT NULL 'recruiting'::character varying",
+        },
+        realm.rows.common.Column {
+            name: "current_room", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "total_rooms", cast: "integer", key: 0, fill: .Required, definition: "integer NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "room_definitions", cast: "jsonb", key: 0, fill: .Required, definition: "jsonb NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "room_start_snapshot", cast: "jsonb", key: 0, fill: .Required, definition: "jsonb NULL -",
+        },
+        realm.rows.common.Column {
+            name: "round_number", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "round_summaries", cast: "jsonb", key: 0, fill: .Required, definition: "jsonb NULL -",
+        },
+        realm.rows.common.Column {
+            name: "next_round_at", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NULL -",
+        },
+        realm.rows.common.Column {
+            name: "started_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+        realm.rows.common.Column {
+            name: "completed_at", cast: "ms", key: 0, fill: .Required,
+            definition: "timestamp(3) without time zone NULL -",
+        },
+        realm.rows.common.Column {
+            name: "launched_by", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "wipe_count", cast: "integer", key: 0, fill: .Database, definition: "integer NOT NULL 0",
+        },
+        realm.rows.common.Column {
+            name: "expedition_attempt_logs", cast: "jsonb", key: 0, fill: .Required, definition: "jsonb NULL -",
+        },
+    ],
+}
+
+@derive(Default)
+struct GuildExpedition {
+    id: str,
+    guild_id: str,
+    tier: i32,
+    theme_id: Option<str>,
+    status: str,
+    current_room: i32,
+    total_rooms: i32,
+    room_definitions: str,
+    room_start_snapshot: Option<str>,
+    round_number: i32,
+    round_summaries: Option<str>,
+    next_round_at: Option<i64>,
+    started_at: i64,
+    completed_at: Option<i64>,
+    launched_by: str,
+    wipe_count: i32,
+    expedition_attempt_logs: Option<str>,
+}
+
+impl realm.rows.common.Record for GuildExpedition {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> GuildExpedition fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        GuildExpedition {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            guild_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            tier: realm.rows.common.int(row, 2)? ?? fail .BadRow, theme_id: realm.rows.common.text(row, 3)?,
+            status: realm.rows.common.text(row, 4)? ?? fail .BadRow,
+            current_room: realm.rows.common.int(row, 5)? ?? fail .BadRow,
+            total_rooms: realm.rows.common.int(row, 6)? ?? fail .BadRow,
+            room_definitions: realm.rows.common.text(row, 7)? ?? fail .BadRow,
+            room_start_snapshot: realm.rows.common.text(row, 8)?,
+            round_number: realm.rows.common.int(row, 9)? ?? fail .BadRow,
+            round_summaries: realm.rows.common.text(row, 10)?, next_round_at: realm.rows.common.ms(row, 11)?,
+            started_at: realm.rows.common.ms(row, 12)? ?? fail .BadRow,
+            completed_at: realm.rows.common.ms(row, 13)?,
+            launched_by: realm.rows.common.text(row, 14)? ?? fail .BadRow,
+            wipe_count: realm.rows.common.int(row, 15)? ?? fail .BadRow,
+            expedition_attempt_logs: realm.rows.common.text(row, 16)?,
+        }
+    }
+    fn values(me: GuildExpedition) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.guild_id.clone()))
+        values.push(.Some("${me.tier}"))
+        values.push(me.theme_id.clone())
+        values.push(.Some(me.status.clone()))
+        values.push(.Some("${me.current_room}"))
+        values.push(.Some("${me.total_rooms}"))
+        values.push(.Some(me.room_definitions.clone()))
+        values.push(me.room_start_snapshot.clone())
+        values.push(.Some("${me.round_number}"))
+        values.push(me.round_summaries.clone())
+        values.push(match me.next_round_at {
+            .Some(x) => .Some("$x")
+            .None => .None
+        })
+        values.push(.Some("${me.started_at}"))
+        values.push(match me.completed_at {
+            .Some(it) => .Some("$it")
+            .None => .None
+        })
+        values.push(.Some(me.launched_by.clone()))
+        values.push(.Some("${me.wipe_count}"))
+        values.push(me.expedition_attempt_logs.clone())
+        values
+    }
+}

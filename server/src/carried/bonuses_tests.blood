@@ -1,0 +1,390 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.bonuses.tests
+
+fn f(bits: u64) -> f64 { std.f64.from_bits(bits) }
+
+test "pool empty fixed slots subsets and unusual combinations" {
+    // Non-equipment (kind = 0) yields empty pool (0) for every slot regardless of bases.
+    for slot in 0u32..=12 {
+        let code = realm.bonuses.pool(0, slot, 100, 200, 300, 400, 500)
+        assert code == 0
+        assert realm.bonuses.width(code) == 0
+    }
+
+    // Every fixed slot 2..=12 with exact packed codes and widths, for both weapon (1) and armor (2),
+    // including unusual kind/slot combinations (e.g. weapon in chest/boots/backpack, armor in gloves).
+    let fixed_cases: [(u32, u32, u32); 11] = [
+        (2, 546_452, 5), (3, 554_388, 5), (4, 34_196, 4), (5, 550_292, 5), (6, 35_142, 4), (7, 531_322, 5),
+        (8, 1_925, 3), (9, 820_628, 5), (10, 440_952, 5), (11, 6_006_392, 6), (12, 140, 2),
+    ]
+    for (slot, expected_code, expected_width) in fixed_cases {
+        let w_code = realm.bonuses.pool(1, slot, 1_000_000, 0, 0, 0, 0)
+        let a_code = realm.bonuses.pool(2, slot, 0, 0, 0, 1_000_000, 1_000_000)
+        assert w_code == expected_code
+        assert a_code == expected_code
+        assert realm.bonuses.width(w_code) == expected_width
+    }
+
+    // Offensive subset for weapon fallback (slot = 0, kind = 1, tail = 6,7,8 = 0x876 = 2166).
+    let off_fallback: [(u32, u32, u32, u32, u32); 8] = [
+        (0, 0, 0, 0x0087_6321, 6), (1, 0, 0, 0x0000_8761, 4), (0, 1, 0, 0x0000_8762, 4),
+        (0, 0, 1, 0x0000_8763, 4), (1, 1, 0, 0x0008_7621, 5), (1, 0, 1, 0x0008_7631, 5),
+        (0, 1, 1, 0x0008_7632, 5), (1_000_000, 50, 9, 0x0087_6321, 6),
+    ]
+    for (a, m, r, expected_code, expected_width) in off_fallback {
+        let code = realm.bonuses.pool(1, 0, a, m, r, 999, 999)
+        assert code == expected_code
+        assert realm.bonuses.width(code) == expected_width
+    }
+
+    // Offensive subset for main_hand (slot = 1, tail = 10,11,7,8 = 0x87ba = 34746),
+    // tested for both weapon (kind = 1) and unusual armor-in-main_hand (kind = 2).
+    let off_main_hand: [(u32, u32, u32, u32, u32); 8] = [
+        (0, 0, 0, 0x087b_a321, 7), (5, 0, 0, 0x0008_7ba1, 5), (0, 5, 0, 0x0008_7ba2, 5),
+        (0, 0, 5, 0x0008_7ba3, 5), (5, 5, 0, 0x0087_ba21, 6), (5, 0, 5, 0x0087_ba31, 6),
+        (0, 5, 5, 0x0087_ba32, 6), (1_000_000, 1_000_000, 1_000_000, 0x087b_a321, 7),
+    ]
+    for (a, m, r, expected_code, expected_width) in off_main_hand {
+        let w_code = realm.bonuses.pool(1, 1, a, m, r, 0, 0)
+        let unusual_armor_code = realm.bonuses.pool(2, 1, a, m, r, 100, 100)
+        assert w_code == expected_code
+        assert unusual_armor_code == expected_code
+        assert realm.bonuses.width(w_code) == expected_width
+    }
+
+    // Defensive subset for armor fallback (slot = 0, kind = 2, tail = 6,7,8 = 0x876 = 2166).
+    assert realm.bonuses.pool(2, 0, 500, 500, 500, 0, 0) == 0x0008_7654
+    // no positives -> [4,5,6,7,8]
+    assert realm.bonuses.width(realm.bonuses.pool(2, 0, 0, 0, 0, 0, 0)) == 5
+    assert realm.bonuses.pool(2, 0, 0, 0, 0, 10, 0) == 0x0000_8764
+    // [4,6,7,8]
+    assert realm.bonuses.width(realm.bonuses.pool(2, 0, 0, 0, 0, 10, 0)) == 4
+    assert realm.bonuses.pool(2, 0, 0, 0, 0, 0, 20) == 0x0000_8765
+    // [5,6,7,8]
+    assert realm.bonuses.width(realm.bonuses.pool(2, 0, 0, 0, 0, 0, 20)) == 4
+    assert realm.bonuses.pool(2, 0, 0, 0, 0, 1_000_000, 1_000_000) == 0x0008_7654
+
+    // [4,5,6,7,8]
+
+    // Width boundaries up to maximum 7-nibble code 268_435_455 (0x0fff_ffff).
+    assert realm.bonuses.width(0) == 0
+    assert realm.bonuses.width(1) == 1
+    assert realm.bonuses.width(15) == 1
+    assert realm.bonuses.width(16) == 2
+    assert realm.bonuses.width(255) == 2
+    assert realm.bonuses.width(256) == 3
+    assert realm.bonuses.width(4_095) == 3
+    assert realm.bonuses.width(4_096) == 4
+    assert realm.bonuses.width(65_535) == 4
+    assert realm.bonuses.width(65_536) == 5
+    assert realm.bonuses.width(1_048_575) == 5
+    assert realm.bonuses.width(1_048_576) == 6
+    assert realm.bonuses.width(16_777_215) == 6
+    assert realm.bonuses.width(16_777_216) == 7
+    assert realm.bonuses.width(268_435_455) == 7
+}
+
+fn assert_tier_counts(code: u32, tier: u32) {
+    assert realm.bonuses.count(0, tier) == 0
+    let n = realm.bonuses.count(code, tier)
+    assert n == tier
+    assert realm.bonuses.used(n, 0) == 2 * tier
+    assert realm.bonuses.used(n, 1) == 0
+}
+
+test "count used and padding behavior" {
+    let code = realm.bonuses.pool(1, 1, 10, 0, 0, 0, 0)
+    // 0x87ba1
+    assert code == 0x0008_7ba1
+
+    // Empty pool always yields 0 picks regardless of tier 0..=4;
+    // nonempty pool yields tier picks, generated consumes 2 * tier, supplied consumes 0.
+    assert_tier_counts(code, 0)
+    assert_tier_counts(code, 1)
+    assert_tier_counts(code, 2)
+    assert_tier_counts(code, 3)
+    assert_tier_counts(code, 4)
+
+    // Unused pick positions (position >= n) pad with key 0 and amount 0.0.
+    let d0: f64 = 0.0
+    assert realm.bonuses.selected(code, 0, 0, 0, d0) == 0
+    assert realm.bonuses.selected(code, 2, 0, 0, d0) == 1
+    assert realm.bonuses.selected(code, 2, 1, 0, d0) == 1
+    assert realm.bonuses.selected(code, 2, 2, 0, d0) == 0
+    assert realm.bonuses.selected(code, 2, 3, 0, d0) == 0
+    assert realm.bonuses.amount(0, 100, 0, 0.5).to_bits() == 0x0000_0000_0000_0000
+    assert realm.bonuses.amount(0, 100, 1, 0.5).to_bits() == 0x0000_0000_0000_0000
+}
+
+test "selected boundary draws and supplied clamping" {
+    // 7-element main_hand pool: [1, 2, 3, 10, 11, 7, 8] -> 0x087b_a321.
+    let code = realm.bonuses.pool(1, 1, 0, 0, 0, 0, 0)
+    assert code == 0x087b_a321
+    assert realm.bonuses.width(code) == 7
+
+    // Zero and smallest positive subnormal select index 0 (key 1).
+    assert realm.bonuses.selected(code, 4, 0, 0, 0.0) == 1
+    assert realm.bonuses.selected(code, 4, 0, 0, f(1)) == 1
+    assert realm.bonuses.selected(code, 4, 0, 1, f(1)) == 1
+
+    // Exact ULP thresholds k/7 for k = 1..=6.
+    let thresholds: [(u64, u64, u32, u32); 6] = [
+        (0x3fc2_4924_9249_2491, 0x3fc2_4924_9249_2492, 1, 2),
+        (0x3fd2_4924_9249_2491, 0x3fd2_4924_9249_2492, 2, 3),
+        (0x3fdb_6db6_db6d_b6da, 0x3fdb_6db6_db6d_b6db, 3, 10),
+        (0x3fe2_4924_9249_2491, 0x3fe2_4924_9249_2492, 10, 11),
+        (0x3fe6_db6d_b6db_6db6, 0x3fe6_db6d_b6db_6db7, 11, 7),
+        (0x3feb_6db6_db6d_b6da, 0x3feb_6db6_db6d_b6db, 7, 8),
+    ]
+    for (below_bits, at_bits, below_key, at_key) in thresholds {
+        assert realm.bonuses.selected(code, 4, 0, 0, f(below_bits)) == below_key
+        assert realm.bonuses.selected(code, 4, 0, 0, f(at_bits)) == at_key
+        assert realm.bonuses.selected(code, 4, 0, 1, f(below_bits)) == below_key
+        assert realm.bonuses.selected(code, 4, 0, 1, f(at_bits)) == at_key
+    }
+
+    // Near 1 (0x3fef_ffff_ffff_ffff) and 0.999999999 select last element (idx 6 -> key 8).
+    let near1 = f(0x3fef_ffff_ffff_ffff)
+    let clamp = f(0x3fef_ffff_ff76_8fa1)
+    // 0.999999999
+    assert realm.bonuses.selected(code, 4, 3, 0, near1) == 8
+    assert realm.bonuses.selected(code, 4, 3, 1, near1) == 8
+    assert realm.bonuses.selected(code, 4, 3, 0, clamp) == 8
+    assert realm.bonuses.selected(code, 4, 3, 1, clamp) == 8
+
+    // At draw = 1.0 on a 5-element pool (off_hand = 0x85694):
+    // generated leaves draw unclamped (index 5 -> nibble 5 = 0),
+    // whereas supplied clamps to 0.999999999 (index 4 -> last key 8).
+    let off_hand = realm.bonuses.pool(2, 2, 0, 0, 0, 0, 0)
+    assert realm.bonuses.selected(off_hand, 4, 0, 0, 1.0) == 0
+    assert realm.bonuses.selected(off_hand, 4, 0, 1, 1.0) == 8
+}
+
+test "base and amount ordinary fixed and half ties" {
+    // base dispatch across keys 0..=15.
+    assert realm.bonuses.base(0, 11, 22, 33, 44, 55, 66, 77, 88, 99, 1_000_000) == 0
+    assert realm.bonuses.base(1, 11, 22, 33, 44, 55, 66, 77, 88, 99, 1_000_000) == 11
+    assert realm.bonuses.base(2, 11, 22, 33, 44, 55, 66, 77, 88, 99, 1_000_000) == 22
+    assert realm.bonuses.base(3, 11, 22, 33, 44, 55, 66, 77, 88, 99, 1_000_000) == 33
+    assert realm.bonuses.base(4, 11, 22, 33, 44, 55, 66, 77, 88, 99, 1_000_000) == 44
+    assert realm.bonuses.base(5, 11, 22, 33, 44, 55, 66, 77, 88, 99, 1_000_000) == 55
+    assert realm.bonuses.base(6, 11, 22, 33, 44, 55, 66, 77, 88, 99, 1_000_000) == 66
+    assert realm.bonuses.base(7, 11, 22, 33, 44, 55, 66, 77, 88, 99, 1_000_000) == 77
+    assert realm.bonuses.base(8, 11, 22, 33, 44, 55, 66, 77, 88, 99, 1_000_000) == 88
+    assert realm.bonuses.base(9, 11, 22, 33, 44, 55, 66, 77, 88, 99, 1_000_000) == 99
+    assert realm.bonuses.base(10, 11, 22, 33, 44, 55, 66, 77, 88, 99, 1_000_000) == 0
+    assert realm.bonuses.base(11, 11, 22, 33, 44, 55, 66, 77, 88, 99, 1_000_000) == 0
+    assert realm.bonuses.base(12, 11, 22, 33, 44, 55, 66, 77, 88, 99, 1_000_000) == 1_000_000
+    assert realm.bonuses.base(15, 11, 22, 33, 44, 55, 66, 77, 88, 99, 1_000_000) == 1_000_000
+
+    let d0: f64 = 0.0
+    let sub = f(1)
+    let near1 = f(0x3fef_ffff_ffff_ffff)
+    let clamp = f(0x3fef_ffff_ff76_8fa1)
+
+    // Ordinary minimum of 1.0 even at base 0 or tiny bases, for both keys 1..=9 and key 12.
+    assert realm.bonuses.amount(1, 0, 0, d0).to_bits() == 0x3ff0_0000_0000_0000
+    assert realm.bonuses.amount(8, 0, 0, near1).to_bits() == 0x3ff0_0000_0000_0000
+    assert realm.bonuses.amount(12, 0, 1, d0).to_bits() == 0x3ff0_0000_0000_0000
+    assert realm.bonuses.amount(4, 1, 0, d0).to_bits() == 0x3ff0_0000_0000_0000
+    assert realm.bonuses.amount(5, 2, 0, sub).to_bits() == 0x3ff0_0000_0000_0000
+
+    // Ordinary half-ties round up (ties_away): 0.5 -> 1.0, 1.5 -> 2.0, 2.5 -> 3.0.
+    assert realm.bonuses.amount(1, 5, 0, d0).to_bits() == 0x3ff0_0000_0000_0000
+    assert realm.bonuses.amount(1, 15, 0, d0).to_bits() == 0x4000_0000_0000_0000
+    assert realm.bonuses.amount(1, 25, 0, d0).to_bits() == 0x4008_0000_0000_0000
+    assert realm.bonuses.amount(12, 10, 0, 0.25).to_bits() == 0x4000_0000_0000_0000
+    assert realm.bonuses.amount(12, 10, 0, 0.75).to_bits() == 0x4008_0000_0000_0000
+
+    // Ordinary maximum base 1_000_000 at low and high draws.
+    assert realm.bonuses.amount(1, 1_000_000, 0, d0).to_bits() == 0x40f8_6a00_0000_0000
+    // 100_000.0
+    assert realm.bonuses.amount(1, 1_000_000, 0, near1).to_bits() == 0x4112_4f80_0000_0000
+    // 300_000.0
+    assert realm.bonuses.amount(1, 1_000_000, 1, near1).to_bits() == 0x4112_4f80_0000_0000
+
+    // 300_000.0
+
+    // Probe 1.0 outside the generator's half-open range. Without clipping,
+    // 5 * (0.1 + (0.3 - 0.1)) rounds to exactly 1.5 and the tie gives 2.
+    // The supplied path clips the draw to 0.999999999 and gives 1.
+    assert realm.bonuses.amount(1, 5, 0, 1.0).to_bits() == 0x4000_0000_0000_0000
+    assert realm.bonuses.amount(1, 5, 1, 1.0).to_bits() == 0x3ff0_0000_0000_0000
+
+    // Fixed range: critChance (key 10, 0.03..0.05), ignores base value.
+    assert realm.bonuses.amount(10, 0, 0, d0).to_bits() == 0x3f9e_b851_eb85_1eb8
+    // 0.03
+    assert realm.bonuses.amount(10, 999_999, 0, sub).to_bits() == 0x3f9e_b851_eb85_1eb8
+    // 0.03
+    assert realm.bonuses.amount(10, 0, 0, 0.25).to_bits() == 0x3fa4_7ae1_47ae_147b
+    // 0.04
+    assert realm.bonuses.amount(10, 0, 0, 0.5).to_bits() == 0x3fa4_7ae1_47ae_147b
+    // 0.04
+    assert realm.bonuses.amount(10, 0, 0, 0.75).to_bits() == 0x3fa9_9999_9999_999a
+    // exact 4.5 -> 0.05
+    assert realm.bonuses.amount(10, 0, 1, clamp).to_bits() == 0x3fa9_9999_9999_999a
+    // 0.05
+    assert realm.bonuses.amount(10, 0, 0, near1).to_bits() == 0x3fa9_9999_9999_999a
+
+    // 0.05
+
+    // Fixed range: critDamage (key 11, 0.10..0.20), ignores base value; exact half ties round up.
+    assert realm.bonuses.amount(11, 0, 0, d0).to_bits() == 0x3fb9_9999_9999_999a
+    // 0.10
+    assert realm.bonuses.amount(11, 500, 0, 0.15).to_bits() == 0x3fbe_b851_eb85_1eb8
+    // 11.5 -> 0.12
+    assert realm.bonuses.amount(11, 0, 0, 0.25).to_bits() == 0x3fc0_a3d7_0a3d_70a4
+    // 12.5 -> 0.13
+    assert realm.bonuses.amount(11, 0, 0, 0.75).to_bits() == 0x3fc7_0a3d_70a3_d70a
+    // 17.5 -> 0.18
+    assert realm.bonuses.amount(11, 0, 0, 0.95).to_bits() == 0x3fc9_9999_9999_999a
+    // 19.5 -> 0.20
+    assert realm.bonuses.amount(11, 0, 1, near1).to_bits() == 0x3fc9_9999_9999_999a
+    // 0.20
+}
+
+test "total duplicate picks and left to right order" {
+    let v03 = realm.bonuses.amount(10, 0, 0, 0.0)
+    // 0.03
+    let v04 = realm.bonuses.amount(10, 0, 0, 0.5)
+    // 0.04
+    let v05 = realm.bonuses.amount(10, 0, 0, 0.75)
+
+    // 0.05
+
+    // Left-to-right binary64 sum is order-sensitive and is NOT rounded to hundredths:
+    // (((0 + 0.03) + 0.03) + 0.04) + 0.05 = 0.15000000000000002 (0x3fc3_3333_3333_3334)
+    // (((0 + 0.05) + 0.04) + 0.03) + 0.03 = 0.15                (0x3fc3_3333_3333_3333)
+    let fwd_cc = realm.bonuses.total(10, 10, v03, 10, v03, 10, v04, 10, v05)
+    let rev_cc = realm.bonuses.total(10, 10, v05, 10, v04, 10, v03, 10, v03)
+    assert fwd_cc.to_bits() == 0x3fc3_3333_3333_3334
+    assert rev_cc.to_bits() == 0x3fc3_3333_3333_3333
+    assert fwd_cc.to_bits() != rev_cc.to_bits()
+
+    // Same order-sensitivity check for critDamage (key 11):
+    // (((0 + 0.10) + 0.10) + 0.10) + 0.15 vs reversed.
+    let d10 = realm.bonuses.amount(11, 0, 0, 0.0)
+    // 0.10
+    let d15 = realm.bonuses.amount(11, 0, 0, 0.5)
+    // 0.15
+    let fwd_cd = realm.bonuses.total(11, 11, d10, 11, d10, 11, d10, 11, d15)
+    let rev_cd = realm.bonuses.total(11, 11, d15, 11, d10, 11, d10, 11, d10)
+    assert fwd_cd.to_bits() == 0x3fdc_cccc_cccc_ccce
+    assert rev_cd.to_bits() == 0x3fdc_cccc_cccc_cccc
+    assert fwd_cd.to_bits() != rev_cd.to_bits()
+
+    // Absent keys return exact +0.0 bits.
+    for key in 1u32..=12 {
+        if key != 10 {
+            assert realm.bonuses.total(key, 10, v03, 10, v03, 10, v04, 10, v05).to_bits() == 0x0000_0000_0000_0000
+        }
+    }
+}
+
+test "linked four pick and coupled craft with discarded first bonus" {
+    // 1. Linked native four-pick legendary weapon (main_hand, attack=100, ranged=40, accuracy=25).
+    // Eligible pool: [1, 3, 10, 11, 7, 8] -> 0x0087_ba31 (width = 6).
+    let code = realm.bonuses.pool(1, 1, 100, 0, 40, 0, 0)
+    assert code == 0x0087_ba31
+    assert realm.bonuses.width(code) == 6
+
+    let n = realm.bonuses.count(code, 4)
+    assert n == 4
+    assert realm.bonuses.used(n, 0) == 8
+    assert realm.bonuses.used(n, 1) == 0
+
+    let stat_draws: [f64; 4] = [0.35, 0.05, 0.85, 0.40]
+    let amt_draws: [f64; 4] = [0.75, 0.25, 0.50, 0.00]
+
+    let s0 = realm.bonuses.selected(code, n, 0, 0, stat_draws[0])
+    let s1 = realm.bonuses.selected(code, n, 1, 0, stat_draws[1])
+    let s2 = realm.bonuses.selected(code, n, 2, 0, stat_draws[2])
+    let s3 = realm.bonuses.selected(code, n, 3, 0, stat_draws[3])
+    assert (s0, s1, s2, s3) == (10, 1, 8, 10)
+
+    let v0 = realm.bonuses.amount(s0, realm.bonuses.base(s0, 100, 0, 40, 0, 0, 0, 25, 0, 0, 0), 0, amt_draws[0])
+    let v1 = realm.bonuses.amount(s1, realm.bonuses.base(s1, 100, 0, 40, 0, 0, 0, 25, 0, 0, 0), 0, amt_draws[1])
+    let v2 = realm.bonuses.amount(s2, realm.bonuses.base(s2, 100, 0, 40, 0, 0, 0, 25, 0, 0, 0), 0, amt_draws[2])
+    let v3 = realm.bonuses.amount(s3, realm.bonuses.base(s3, 100, 0, 40, 0, 0, 0, 25, 0, 0, 0), 0, amt_draws[3])
+    assert v0.to_bits() == 0x3fa9_9999_9999_999a
+    // 0.05
+    assert v1.to_bits() == 0x402e_0000_0000_0000
+    // 15.0
+    assert v2.to_bits() == 0x3ff0_0000_0000_0000
+    // 1.0
+    assert v3.to_bits() == 0x3f9e_b851_eb85_1eb8
+
+    // 0.03
+    let expected_totals: [u64; 12] = [
+        0x402e_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000,
+        0x0000_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000, 0x3ff0_0000_0000_0000,
+        0x0000_0000_0000_0000, 0x3fb4_7ae1_47ae_147b, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000,
+    ]
+    for idx in 0u64..12 {
+        let key = idx.to_u32() + 1
+        assert realm.bonuses.total(key, s0, v0, s1, v1, s2, v2, s3, v3).to_bits() == expected_totals[idx]
+    }
+
+    // 2. Coupled craft transition following rolls/CONTRACT.md:
+    // Same eligible pool for initial discarded bonus (draws 1..2) and kept epic picks (draws 3..8).
+    // main_hand weapon with attack=55, accuracy=15 -> [1, 10, 11, 7, 8] -> 0x0008_7ba1 (width = 5).
+    let craft_code = realm.bonuses.pool(1, 1, 55, 0, 0, 0, 0)
+    assert craft_code == 0x0008_7ba1
+    assert realm.bonuses.width(craft_code) == 5
+
+    let tape: [f64; 9] = [0.0001, 0.40, 0.25, 0.00, 0.50, 0.20, 0.25, 0.00, 0.00]
+
+    // Step A: Non-equipment item before the craft consumes 0 bonus draws.
+    let non_eq_code = realm.bonuses.pool(0, 1, 55, 0, 0, 0, 0)
+    assert realm.bonuses.used(realm.bonuses.count(non_eq_code, 3), 0) == 0
+
+    // Step B: Common roll (tier = 0) on eligible weapon consumes 0 bonus draws.
+    assert realm.bonuses.used(realm.bonuses.count(craft_code, 0), 0) == 0
+
+    // Step C: Epic roll (tier = 3) consumes draw 0 for tier, draws 1..2 for discarded initial bonus,
+    // then used(3, 0) = 6 draws (draws 3..8) for the three kept bonuses (total 9 draws).
+    let cursor: u64 = 1
+    // after draw 0 (tier roll)
+    let discarded_key = realm.bonuses.selected(craft_code, 1, 0, 0, tape[cursor])
+    let discarded_amt = realm.bonuses.amount(
+        discarded_key, realm.bonuses.base(discarded_key, 55, 0, 0, 0, 0, 0, 15, 0, 0, 0), 0, tape[cursor + 1],
+    )
+    assert discarded_key == 11
+    assert discarded_amt.to_bits() == 0x3fc0_a3d7_0a3d_70a4
+    // 0.13 (observed and discarded)
+    cursor += realm.bonuses.used(1, 0).to_u64()
+    assert cursor == 3
+
+    let kept_n = realm.bonuses.count(craft_code, 3)
+    assert kept_n == 3
+    let k0 = realm.bonuses.selected(craft_code, kept_n, 0, 0, tape[cursor])
+    let a0 = realm.bonuses.amount(k0, realm.bonuses.base(k0, 55, 0, 0, 0, 0, 0, 15, 0, 0, 0), 0, tape[cursor + 1])
+    let k1 = realm.bonuses.selected(craft_code, kept_n, 1, 0, tape[cursor + 2])
+    let a1 = realm.bonuses.amount(k1, realm.bonuses.base(k1, 55, 0, 0, 0, 0, 0, 15, 0, 0, 0), 0, tape[cursor + 3])
+    let k2 = realm.bonuses.selected(craft_code, kept_n, 2, 0, tape[cursor + 4])
+    let a2 = realm.bonuses.amount(k2, realm.bonuses.base(k2, 55, 0, 0, 0, 0, 0, 15, 0, 0, 0), 0, tape[cursor + 5])
+    // Padded 4th pick (position = 3 >= kept_n = 3)
+    let k3 = realm.bonuses.selected(craft_code, kept_n, 3, 0, 0.0)
+    let a3 = realm.bonuses.amount(k3, 0, 0, 0.0)
+    cursor += realm.bonuses.used(kept_n, 0).to_u64()
+    assert cursor == 9
+
+    assert (k0, k1, k2, k3) == (1, 10, 1, 0)
+    assert a0.to_bits() == 0x4026_0000_0000_0000
+    // 11.0
+    assert a1.to_bits() == 0x3fa4_7ae1_47ae_147b
+    // 0.04
+    assert a2.to_bits() == 0x4018_0000_0000_0000
+    // 6.0
+    assert a3.to_bits() == 0x0000_0000_0000_0000
+
+    // 0.0
+
+    // Final totals accumulate kept picks only; discarded critDamage (key 11) is absent (0.0).
+    assert realm.bonuses.total(1, k0, a0, k1, a1, k2, a2, k3, a3).to_bits() == 0x4031_0000_0000_0000
+    // 17.0
+    assert realm.bonuses.total(10, k0, a0, k1, a1, k2, a2, k3, a3).to_bits() == 0x3fa4_7ae1_47ae_147b
+    // 0.04
+    assert realm.bonuses.total(11, k0, a0, k1, a1, k2, a2, k3, a3).to_bits() == 0x0000_0000_0000_0000
+    // discarded!
+}

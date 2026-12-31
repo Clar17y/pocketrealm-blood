@@ -1,0 +1,57 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rows.quests.skill_point_allocations
+
+const COLUMNS: str = "id,player_id,allocations::text AS allocations,(extract(epoch from created_at)*1000)::bigint AS rattle_created_at,(extract(epoch from updated_at)*1000)::bigint AS rattle_updated_at"
+
+const TABLE: realm.rows.common.Table = realm.rows.common.Table {
+    name: "skill_point_allocations", projection: COLUMNS.clone(), unique: ["player_id"],
+    columns: [
+        realm.rows.common.Column { name: "id", cast: "text", key: 1, fill: .Uuid, definition: "text NOT NULL -" },
+        realm.rows.common.Column {
+            name: "player_id", cast: "text", key: 0, fill: .Required, definition: "text NOT NULL -",
+        },
+        realm.rows.common.Column {
+            name: "allocations", cast: "jsonb", key: 0, fill: .Database, definition: "jsonb NOT NULL '{}'::jsonb",
+        },
+        realm.rows.common.Column {
+            name: "created_at", cast: "ms", key: 0, fill: .Now,
+            definition: "timestamp(3) without time zone NOT NULL CURRENT_TIMESTAMP",
+        },
+        realm.rows.common.Column {
+            name: "updated_at", cast: "ms", key: 0, fill: .Updated,
+            definition: "timestamp(3) without time zone NOT NULL -",
+        },
+    ],
+}
+
+@derive(Default)
+struct SkillPointAllocation {
+    id: str,
+    player_id: str,
+    allocations: str,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl realm.rows.common.Record for SkillPointAllocation {
+    fn table() -> realm.rows.common.Table { TABLE.clone() }
+    fn read(row: realm.sql.Row) -> SkillPointAllocation fails { realm.works.Fault } {
+        if row.len() != TABLE.columns.len() { fail .BadRow }
+        SkillPointAllocation {
+            id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+            player_id: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+            allocations: realm.rows.common.text(row, 2)? ?? fail .BadRow,
+            created_at: realm.rows.common.ms(row, 3)? ?? fail .BadRow,
+            updated_at: realm.rows.common.ms(row, 4)? ?? fail .BadRow,
+        }
+    }
+    fn values(me: SkillPointAllocation) -> Vec<Option<str>> {
+        let values: Vec<Option<str>> = []
+        values.push(.Some(me.id.clone()))
+        values.push(.Some(me.player_id.clone()))
+        values.push(.Some(me.allocations.clone()))
+        values.push(.Some("${me.created_at}"))
+        values.push(.Some("${me.updated_at}"))
+        values
+    }
+}

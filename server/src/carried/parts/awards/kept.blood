@@ -1,0 +1,102 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.awards.kept
+
+/// Two realms have 114 boards. Beyond this bound each new page takes the place of the oldest one.
+const PAGES: u64 = 256
+
+struct Kept {
+    board: realm.parts.awards.leaderboard.Board,
+    week: u64,
+    began: realm.carry.Instant,
+    page: realm.json.Json,
+}
+
+struct Shelf { stay: realm.carry.Span, round: u64, pages: Vec<Kept> }
+
+fn Kept.serves(me: Kept, week: u64) -> bool { me.week == week || !me.board.weekly() }
+
+fn Shelf.last(me: Shelf, board: realm.parts.awards.leaderboard.Board) -> Option<Kept> {
+    if me.stay.is_zero() { return .None }
+    let found: Option<view Kept> = for kept in me.pages { if kept.board == board { break .Some(kept) } } else { .None }
+    found.cloned()
+}
+
+fn Shelf.find(
+    me: Shelf, board: realm.parts.awards.leaderboard.Board, now: realm.carry.Instant,
+) -> Option<realm.json.Json> {
+    let kept = me.last(board)?
+    if now.saturating_duration_since(kept.began) < me.stay { .Some(kept.page.clone()) } else { .None }
+}
+
+fn Shelf.put(mut me: Shelf, round: u64, move new: Kept) {
+    if round != me.round || me.stay.is_zero() { return }
+    me.pages.retain({ kept => kept.board != new.board })
+    if me.pages.len() >= PAGES { let _ = realm.carry.remove(mut me.pages, 0) }
+    me.pages.push(move new)
+}
+
+fn Shelf.forget(mut me: Shelf) {
+    me.round = me.round.wrapping_add(1)
+    me.pages.clear()
+}
+
+// By hand, from tools/carry/by_hand.
+
+// In place of Rattle's SHELF, shelf.
+
+/// The pages of this process. Nobody holds the lock during a calculation.
+shareable service Pages {
+    fn stay(time: realm.carry.Span);
+    fn forget();
+    fn round() -> u64;
+    fn find(board: realm.parts.awards.leaderboard.Board, now: realm.carry.Instant) -> Option<realm.json.Json>;
+    fn last(board: realm.parts.awards.leaderboard.Board) -> Option<Kept>;
+    fn put(round: u64, new: Kept);
+}
+
+layer Pages.Live: Pages {
+    let shelf: std.sync.Shared<std.sync.Mutex<Shelf>> =
+        std.sync.Shared.new_mutex(Shelf { stay: realm.carry.Span { ns: 0 }, round: 0, pages: [] })
+
+    fn stay(time: realm.carry.Span) { shelf.with_mutex({ mut s => s.stay = time }) }
+    fn forget() { shelf.with_mutex({ mut s => s.forget() }) }
+    fn round() -> u64 { shelf.with_mutex({ mut s => s.round }) }
+    fn find(board: realm.parts.awards.leaderboard.Board, now: realm.carry.Instant) -> Option<realm.json.Json> {
+        shelf.with_mutex({ mut s => s.find(board, now) })
+    }
+    fn last(board: realm.parts.awards.leaderboard.Board) -> Option<Kept> { shelf.with_mutex({ mut s => s.last(board) }) }
+    fn put(round: u64, new: Kept) { shelf.with_mutex({ mut s => s.put(round, new.clone()) }) }
+}
+
+/// How many seconds a page stays fresh. Without this call or with 0 every question is calculated.
+fn keep(seconds: u64) needs { Pages } { Pages.stay(realm.carry.Span.from_secs(seconds)) }
+
+/// Crowns were paid or a season has changed. A calculation that is still running comes too late to stay.
+fn forget() needs { Pages } { Pages.forget() }
+
+fn find(board: realm.parts.awards.leaderboard.Board) -> Option<realm.json.Json> needs { Pages, std.sys.Clock } {
+    Pages.find(board, realm.carry.Instant.now())
+}
+
+/// Look again after a refusal. A season step or payout may have removed the page during the read.
+/// Scores of an earlier week never stand for those of the current one.
+fn last(board: realm.parts.awards.leaderboard.Board, week: u64) -> Option<realm.json.Json> needs { Pages } {
+    let kept = Pages.last(board)?
+    if kept.serves(week) { .Some(move kept.page) } else { .None }
+}
+
+/// The kept page or a new one. The answer of `make` tells whether it may stay.
+fn page(
+    board: realm.parts.awards.leaderboard.Board, week: u64,
+    make: () -> Result<(realm.json.Json, bool), realm.works.Fault>,
+) -> realm.json.Json needs { Pages, std.sys.Clock } fails { realm.works.Fault } {
+    match find(board) {
+        .Some(page) => return move page
+        .None => ()
+    }
+    // The age counts from before the first statement.
+    let (round, began) = (Pages.round(), realm.carry.Instant.now())
+    let (page, stays) = make()?
+    if stays { Pages.put(round, Kept { board: board.clone(), week, began, page: page.clone() }) }
+    page
+}

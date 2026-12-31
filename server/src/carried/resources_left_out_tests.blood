@@ -1,0 +1,30 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.resources
+
+// The server leaves this out, but tests need it.
+
+fn rest(kind: u32, level: u32, maximum: u32, current: u32, turns: u32) -> Rest { rest_at_level(kind, level, maximum, current, turns) }
+
+fn tax_factor(rate: u32) -> f64 { fp_u32(1) - frac_u32(rate, 100) }
+
+fn compute_effective(turns: u32, rate: u32, factor: f64) -> u32 {
+    if 0 < rate {
+        let product: f64 = fp_u32(turns) * factor
+        product.to_u32()
+    } else { turns }
+}
+
+fn compute_inflated(turns: u32, rate: u32, factor: f64) -> u32 {
+    if 0 < rate {
+        let quotient: f64 = fp_u32(turns) / factor
+        let ceiled: f64 = quotient.ceil()
+        ceiled.to_u32()
+    } else { turns }
+}
+
+fn tax(turns: u32, rate: u32) -> (u32, u32) {
+    let factor = tax_factor(rate)
+    let eff = compute_effective(turns, rate, factor)
+    let inf = compute_inflated(turns, rate, factor)
+    (eff, inf)
+}

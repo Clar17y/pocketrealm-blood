@@ -1,0 +1,66 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shop.tests
+
+test "purchase order lists each active effect once" {
+    let active = (1u32 << realm.shop.XP) | (1u32 << realm.shop.SHIELD) | (1u32 << realm.tokens.LUCK)
+    assert realm.shop.ordered([10, 3, 5], active)
+    assert realm.shop.ordered([], 0)
+    for wrong in [
+        realm.carry.list<u32>([10, 3]), realm.carry.list<u32>([10, 3, 5, 5]), realm.carry.list<u32>([10, 3, 3]),
+        realm.carry.list<u32>([10, 3, 5, 4]), realm.carry.list<u32>([10, 3, 37]),
+        realm.carry.list<u32>([10, 3, std.u32.MAX]),
+    ] { assert !realm.shop.ordered(wrong, active) }
+}
+
+test "raised grants can be recovered" {
+    for (xp, paid) in [(0u32, 0u32), (1, 1), (9, 9), (10, 11), (19, 20), (20, 22), (99, 108), (100, 110), (1005, 1105)] {
+        assert realm.shop.raised(xp) == paid
+        assert realm.shop.unraised(paid) == .Some(xp)
+    }
+    for paid in [10u32, 21, 109, 1_000_009] { assert realm.shop.unraised(paid) == .None }
+    for (defence, more) in [(0u32, 0u32), (9, 9), (10, 11), (30, 33), (55, 60), (999, 1098)] { assert realm.shop.guarded(defence) == more }
+}
+
+test "a tome only adds and a reset keeps every point" {
+    for (kills, least, more) in [(0u32, 1u32, 1u32), (1, 1, 0), (0, 10, 10), (9, 10, 1), (10, 10, 0), (std.u32.MAX, 10, 0)] { assert realm.shop.missing(kills, least) == more }
+    let s = realm.attributes.Stats { vitality: 5, strength: 7, dexterity: 1, intelligence: 2, luck: 3, evasion: 4 }
+    let none = realm.attributes.Stats { vitality: 0, strength: 0, dexterity: 0, intelligence: 0, luck: 0, evasion: 0 }
+    assert (try realm.shop.refund(s, 6)) == .Ok((none, 28))
+    assert (try realm.shop.refund(none, 0)) == .Ok((none, 0))
+    assert (try realm.shop.refund(s, 138)) == .Ok((none, 160))
+    assert (try realm.shop.refund(s, 139)) == .Err(realm.carry.Why { text: "INVALID_STATE" })
+    assert (try realm.shop.refund(realm.attributes.Stats { luck: std.u32.MAX, evasion: std.u32.MAX, ..s }, std.u32.MAX)) == .Err(realm.carry.Why { text: "INVALID_STATE" })
+}
+
+test "a recipe scroll teaches an unknown recipe within reach" {
+    let first: [u32; 9] = [1; 9]
+    let taught: Vec<u32> = []
+    let learned: u64 = 0
+    for step in 0u32..40 {
+        match try realm.shop.lesson(first, learned, step.wrapping_mul(0x9E37_79B9)) {
+            .Ok(id) => {
+                let r = realm.carry.sure(realm.artisan.data.recipe(id))
+                assert r.advanced
+                assert r.required == 1
+                assert learned & (1u64 << (r.equipment - 1)) == 0
+                learned = learned | 1u64 << (r.equipment - 1)
+                taught.push(id)
+            }
+            .Err(code) => {
+                assert code.text == "NO_ELIGIBLE_RECIPES"
+                break
+            }
+        }
+    }
+    let open: u64 = 0
+    for id in 0..realm.artisan.data.COUNT {
+        if realm.artisan.data.recipe(id) is .Some(r) && r.advanced && r.required == 1 { open += 1 }
+    }
+    assert taught.len() == open
+    assert open > 1
+    // The first and the last word of the range reach both ends of the list.
+    assert (try realm.shop.lesson([100; 9], 0, 0)) == .Ok(155)
+    assert (try realm.shop.lesson([100; 9], 0, std.u32.MAX)) == .Ok(190)
+    assert (try realm.shop.lesson([100; 9], (1 << 36) - 1, 0)) == .Err(realm.carry.Why { text: "NO_ELIGIBLE_RECIPES" })
+    assert (try realm.shop.lesson([0; 9], 0, 0)) == .Err(realm.carry.Why { text: "NO_ELIGIBLE_RECIPES" })
+}

@@ -1,0 +1,133 @@
+/// The connections to Redis alone: says to Redis what standard input says. It stands in for the program that Rattle has for
+/// this (realm/online/link/trials).
+namespace realm.trial.link
+
+/// What others say comes in lines that begin with `>`.
+layer Ear: realm.link.live.Listener needs { std.sys.Stdio } {
+    fn joined() { realm.carry.print("> joined") }
+    fn heard(channel: str, body: [u8]) { realm.carry.print("> $channel ${std.text.from_utf8_lossy(body.to_vec())}") }
+}
+
+layer Wire = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live }
+
+/// The server greets Redis with a connection of its own. The trial counts connections and expects that the greeting goes
+/// through the first of these.
+fn run(redis: redis.Config)
+    needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls, realm.works.Log, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let secret = realm.crypto.array_32() ?? { assert false }
+    provide { realm.link.live.Live(redis, secret) } {
+        let _ = try realm.link.Redis.ask(realm.link.command(["PING"]), 5_000_000_000)
+        talk(redis)
+    }
+}
+
+/// Each line gets one line as its answer, after its milliseconds.
+fn talk(redis: redis.Config)
+    needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls, realm.link.Redis, realm.works.Log, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    realm.carry.print("started")
+    let held: Vec<realm.link.Lock> = []
+    let read: Vec<u8> = []
+    let names: std.sync.Channel<Vec<str>> = std.sync.Channel.new<Vec<str>>(1)
+    defer std.sync.Channel.release(move names)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0u64..2 {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { if i == 0 { realm.link.Redis.deliver("") } else { hear(redis, names) } }
+            tasks.push_linear(move task)
+        }
+        while next(mut read) is .Some(line) {
+            let since = std.sys.Clock.now()
+            let words = std.text.split(line, " ")
+            let answer = if words[0] == "listen" {
+                let _ = names.try_send(move words)
+                "listening"
+            } else { said(words, mut held) }
+            realm.carry.print("${(std.sys.Clock.now() - since) / 1_000_000} $answer")
+        }
+        // The other tasks end with the program.
+        std.sys.Process.exit(0)
+        for task in move tasks { task.join_ok() }
+    }
+}
+
+/// Begins to listen as soon as somebody has said to what.
+fn hear(redis: redis.Config, names: std.sync.Channel<Vec<str>>)
+    needs { Wire, realm.https.Trust, realm.names.Names, tls.Tls, realm.link.Redis, realm.works.Log, std.sys.Stdio } {
+    if (try names.recv()) is .Ok(words) {
+        provide { Ear } { realm.link.live.listen(redis, words[1], std.text.split(words[2], ",")) }
+    }
+}
+
+/// The next line of standard input.
+fn next(mut read: Vec<u8>) -> Option<str> needs { std.sys.Stdio } {
+    loop {
+        if (read.find_index({ byte => byte == 10 })) is .Some(end) {
+            let line = std.text.from_utf8_lossy(read[..end].to_vec())
+            read.drop_front(end + 1)
+            return .Some(move line)
+        }
+        let more = std.bytes.Bytes.new()
+        if ((try std.sys.Stdio.read_in(mut more)).ok() ?? 0) == 0 { return .None }
+        read.push_bytes(more.view_of())
+    }
+}
+
+fn said(words: [str], mut held: Vec<realm.link.Lock>) -> str needs { realm.link.Redis, std.tasks.Tasks } {
+    match words[0] {
+        "ask" => ask(words[1..])
+        "together" => {
+            scope {
+                let tasks: Vec<std.tasks.Task<str, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+                for _ in 0..number(words[1]) {
+                    let task: std.tasks.Task<str, std.tasks.NoError> = fork { ask(words[2..]) }
+                    tasks.push_linear(move task)
+                }
+                let all: Vec<str> = []
+                for task in move tasks { all.push(task.join_ok()) }
+                std.text.join(all, " ")
+            }
+        }
+        "send" => {
+            realm.link.Redis.send(realm.link.command(words[1..]))
+            "sent"
+        }
+        "lock" => match move try realm.link.lock(realm.link.Store {}, words[1].clone(), number(words[2]).to_u32()) {
+            .Ok(.Some(lock)) => {
+                held.push(move lock)
+                "held"
+            }
+            .Ok(.None) => "taken"
+            .Err(_) => "away"
+        }
+        "unlock" => {
+            let .Some(lock) = held.try_pop() else { assert false }
+            realm.link.unlock(realm.link.Store {}, lock)
+            "free"
+        }
+        "token" => realm.link.Redis.token()
+        "stop" => {
+            realm.link.Redis.stop()
+            "stopped"
+        }
+        _ => assert false
+    }
+}
+
+fn number(word: str) -> u64 { (try realm.carry.parse_u64(word)).ok() ?? { assert false } }
+
+/// The first word is the time that this may take, in milliseconds.
+fn ask(words: [str]) -> str needs { realm.link.Redis } {
+    match move try realm.link.Redis.ask(realm.link.command(words[1..]), number(words[0]) * 1_000_000) {
+        .Ok(answer) => show(answer)
+        .Err(_) => "away"
+    }
+}
+
+fn show(answer: realm.link.Answer) -> str {
+    match answer {
+        .Nothing => "nothing"
+        .Number(number) => "$number"
+        .Text(bytes) => "'${std.text.from_utf8_lossy(bytes)}'"
+        .List(all) => "[${std.text.join([show(one) for one in all], ", ")}]"
+    }
+}

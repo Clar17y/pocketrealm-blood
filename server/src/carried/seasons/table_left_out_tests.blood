@@ -1,0 +1,61 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.seasons.table
+
+// The server leaves this out, but tests need it.
+
+const PREPARE: u64 = 0
+const ACTIVATE: u64 = 1
+const FINISH: u64 = 2
+const SETTLE: u64 = 3
+const JOIN: u64 = 4
+const GUARD: u64 = 5
+const SWITCH: u64 = 6
+
+/// The code of a decision that returned `position`.
+fn refusal(decision: u64, position: u32) fails { realm.carry.Why } {
+    fail realm.carry.Why { text: match (decision, position) {
+        (_, 0) => return
+        (PREPARE, 1) | (ACTIVATE, 1) => "SEASON_NOT_UPCOMING"
+        (PREPARE, 2) => "SEASON_ALREADY_BOOTSTRAPPED"
+        (ACTIVATE, 2) => "SEASON_NOT_BOOTSTRAPPED"
+        (ACTIVATE, 3) => "ACTIVE_SEASON_EXISTS"
+        (FINISH, 1) => "SEASON_NOT_ACTIVE"
+        (SETTLE, 1) => "SEASON_NOT_ENDED"
+        (JOIN, 1) => "NO_ACTIVE_SEASON"
+        (JOIN, 2) => "SEASON_CHARACTER_EXISTS"
+        (JOIN, 3) => "USERNAME_TAKEN"
+        (GUARD, 1) => "SEASON_STATE_UNAVAILABLE"
+        (GUARD, 2) => "SEASON_ENDED"
+        (SWITCH, 1) => "SEASON_CHARACTER_UNPLAYABLE"
+        _ => "INVALID_STATE"
+    } }
+}
+
+fn monday(now: u64) -> u64 { realm.quests.week(now) }
+
+/// Milliseconds until the original would try the weekly job.
+fn wait(now: u64, include: bool) -> u64 {
+    let week = monday(now)
+    if include && week < 4_102_444_800_000 && realm.seasons.window(now, week) { 0 } else {
+        (week + realm.seasons.WEEK).saturating_sub(now)
+    }
+}
+
+/// Places for `(member, gain)` rows of one category. Larger members come
+/// first among equal gains.
+fn winners(rows: [(u32, u64)]) -> Vec<(u32, u32)> {
+    let eligible: Vec<(u32, u64)> = [row for row in rows if row.1 >= 1]
+    eligible.sort_by({ a, b => b.1.cmp(a.1).then(b.0.cmp(a.0)) })
+    let out: Vec<(u32, u32)> = []
+    let place: u32 = 0
+    let last: u64 = 0
+    for (member, gain) in eligible {
+        // A place is never above three. Saying so here spares a loop invariant.
+        if place > 3 { break }
+        place = realm.seasons.step(out.len().to_u32(), place, !out.is_empty() && gain == last)
+        if place == 0 { break }
+        out.push((member, place))
+        last = gain
+    }
+    out
+}

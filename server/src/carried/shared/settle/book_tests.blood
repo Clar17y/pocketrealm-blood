@@ -1,0 +1,81 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.settle.book.tests
+
+fn book(level: u32, xp: u64, treasury: i64) -> realm.shared.settle.book.Book {
+    realm.shared.settle.book.Book.new("g", realm.shared.settle.book.Sums { level, xp, treasury, renown: 0 })
+}
+
+fn contract(key: str, current: i32, target: i32, xp: i32) -> realm.shared.settle.book.Contract {
+    realm.shared.settle.book.Contract {
+        id: key.clone(), key: key.clone(), target, current, xp, treasury: 125, renown: 7, completed: false,
+    }
+}
+
+fn lines(book: realm.shared.settle.book.Book) -> Vec<str> {
+    let out: Vec<str> = [line.text.clone() for line in book.log]
+    out
+}
+
+test "the treasury takes what fits" {
+    // Level 1 has room for 215,000 turns, level 10 for 350,000.
+    let guild = book(1, 0, 214_998)
+    assert (guild.collect(5), guild.collect(5)) == (2, 0)
+    assert guild.sums.treasury == 215_000
+    let scratch = book(10, 0, 349_998)
+    assert scratch.collect(10) == 2
+    let it = book(1, 0, 400_000)
+    assert it.collect(10) == 0
+    let scratch2 = book(1, 0, -5)
+    assert scratch2.collect(10) == 10
+}
+
+test "one award can pass several levels" {
+    // Level 1 needs 100 and level 2 needs floor(100 * 2^1.8) = 348.
+    let guild = book(1, 0, 0)
+    realm.carry.sure((try guild.award(50)).ok())
+    assert (guild.sums.level, guild.sums.xp, guild.risen, guild.log.len()) == (1, 50, false, 0)
+    realm.carry.sure((try guild.award(450)).ok())
+    assert (guild.sums.level, guild.sums.xp, guild.risen) == (3, 52, true)
+    assert realm.carry.same(lines(guild), ["Guild reached level 3"])
+}
+
+test "levels go on above the proved ones" {
+    // Level 1,000 needs 25,118,864 and level 1,001 needs 25,164,096.
+    assert realm.carry.sure((try realm.shared.settle.book.rise(1_000, 25_118_863, 1)).ok()) == (1_001, 0)
+    assert realm.carry.sure((try realm.shared.settle.book.rise(999, 25_100_000, 30_000_000)).ok()).0 == 1_001
+    assert realm.carry.sure((try realm.shared.settle.book.rise(1_000, 0, 5)).ok()) == (1_000, 5)
+}
+
+test "a contract stops at the call that finishes it" {
+    let guild = book(1, 0, 215_000)
+    guild.contracts.push(contract("kill_family", 0, 1_000, 50))
+    guild.contracts.push(contract("kill_count", 0, 2, 50))
+    for x in 0i32..3 {
+        realm.carry.sure((try guild.count("kill_count", 1)).ok())
+        realm.carry.sure((try guild.count("kill_family", 1)).ok())
+    }
+    let out: Vec<(i32, bool)> = [(c.current, c.completed) for c in guild.contracts]
+    assert realm.carry.same(out, [(3, false), (2, true)])
+    assert realm.carry.same(guild.changed, [1, 0])
+    assert guild.sums == realm.shared.settle.book.Sums { level: 1, xp: 50, treasury: 215_125, renown: 7 }
+    assert realm.carry.same(lines(guild), ["Contract \"Mob Slayer\" completed! +50 Guild XP, +125 treasury turns, +7 renown"])
+    assert realm.carry.same(guild.stats(false), ["guildContractsCompleted"])
+}
+
+test "a reward can raise the guild" {
+    let guild = book(1, 0, 0)
+    guild.contracts.push(contract("gather_actions", 90, 100, 500))
+    realm.carry.sure((try guild.count("gather_actions", 25)).ok())
+    assert guild.contracts[0].current == 115
+    assert (guild.sums.level, guild.sums.xp) == (3, 52)
+    let out: Vec<str> = [line.event.clone() for line in guild.log]
+    assert realm.carry.same(out, ["contract_completed", "guild_level_up"])
+    assert realm.carry.same(guild.stats(true), ["guildLevel", "guildTurnsContributed", "guildContractsCompleted", "guildMemberCount"])
+}
+
+test "other kinds are a mistake and missing contracts are not" {
+    let guild = book(1, 0, 0)
+    assert (try guild.count("zone_travel", 1)).is_err()
+    realm.carry.sure((try guild.count("pvp_wins", 1)).ok())
+    assert guild.changed.is_empty() && guild.stats(false).is_empty()
+}

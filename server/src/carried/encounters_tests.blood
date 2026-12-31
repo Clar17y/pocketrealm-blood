@@ -1,0 +1,101 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.encounters.tests
+
+test "round clock" {
+    let at = realm.encounters.deadline(1_700_000_000_000, true)
+    assert at == 1_700_000_900_000
+    assert !realm.encounters.due(true, at, at - 1)
+    assert realm.encounters.due(true, at, at)
+    assert realm.encounters.due(true, at, at + 1)
+    assert !realm.encounters.due(false, at, at)
+    assert !realm.encounters.due(false, at, std.u64.MAX)
+    assert realm.encounters.deadline(at + 1, false) == 1_700_001_200_001
+    assert realm.encounters.deadline(std.u64.MAX - 900_000, true) == std.u64.MAX
+    assert realm.encounters.deadline(std.u64.MAX - 300_000, false) == std.u64.MAX
+}
+
+test "attempt expires at twelve hours but start still blocks" {
+    assert !realm.encounters.scheduled(false, 43_199_999, false, 0)
+    assert realm.encounters.scheduled(false, 43_200_000, false, 0)
+    assert !realm.encounters.scheduled(false, 43_199_999, true, std.u64.MAX)
+    assert !realm.encounters.scheduled(false, std.u64.MAX, true, 43_199_999)
+    assert !realm.encounters.scheduled(false, 43_200_001, true, 43_200_000)
+    assert realm.encounters.scheduled(false, 43_200_000, true, 43_200_001)
+    for present in [false, true] { assert !realm.encounters.scheduled(true, std.u64.MAX, present, std.u64.MAX) }
+}
+
+test "manual disposition and balance" {
+    for (turns, expected) in [(0u32, (5u32, 0u32)), (199, (5, 199)), (200, (0, 0)), (201, (0, 1)), (std.u32.MAX, (0, 4_294_967_095))] {
+        let code = realm.encounters.registration(true, false, false, false, turns)
+        assert (code, realm.encounters.remaining(code, turns)) == expected
+        for (zone, recovering, ended, existing, status) in [
+            (false, true, true, true, 2u32), (false, false, false, false, 2), (true, true, true, true, 3),
+            (true, true, false, false, 3), (true, false, true, true, 4), (true, false, true, false, 4),
+            (true, false, false, true, 1),
+        ] {
+            let code = realm.encounters.registration(zone, recovering, ended, existing, turns)
+            assert (code, realm.encounters.remaining(code, turns)) == (status, turns)
+        }
+    }
+    assert realm.encounters.remaining(0, 199) == 0
+    assert realm.encounters.remaining(std.u32.MAX, 201) == 201
+}
+
+test "only living opted in members pay for continuation" {
+    for (turns, expected) in [
+        (0u32, (false, 0u32)), (199, (false, 199)), (200, (true, 0)), (201, (true, 1)),
+        (std.u32.MAX, (true, 4_294_967_095)),
+    ] {
+        let accepted = realm.encounters.renew(true, true, true, turns)
+        let left: u32 = if accepted { realm.encounters.remaining(0, turns) } else { turns }
+        assert (accepted, left) == expected
+        assert !realm.encounters.renew(true, false, true, turns)
+        assert !realm.encounters.renew(true, true, false, turns)
+        assert !realm.encounters.renew(false, true, true, turns)
+    }
+}
+
+test "round disposition controls renewal and trophies" {
+    for (defeated, wiped, status) in [(false, false, 1u32), (false, true, 2), (true, false, 3), (true, true, 2)] {
+        assert realm.encounters.outcome(0, defeated, wiped) == 0
+        assert realm.encounters.outcome(1, defeated, wiped) == status
+        assert realm.encounters.outcome(8, defeated, wiped) == status
+        let end = realm.encounters.outcome(64, defeated, wiped)
+        assert end == status
+        assert realm.encounters.renew(end == 1, true, true, 200) == (status == 1)
+        let won = end == 3
+        assert realm.encounters.trophies(won, true, 0) == (if status == 3 { 2 } else { 0 })
+        assert realm.encounters.trophies(won, true, 1) == (if status == 3 { 3 } else { 0 })
+        assert realm.encounters.trophies(won, true, 2) == (if status == 3 { 4 } else { 0 })
+        assert realm.encounters.trophies(won, false, 0) == 0
+        assert realm.encounters.trophies(won, false, 2) == 0
+    }
+}
+
+test "scaled maximum clamps both tier extremes" {
+    for (tier, single, eight, full) in [
+        (0u32, 150u32, 1200u32, 9600u32), (1, 150, 1200, 9600), (2, 300, 2400, 19200), (3, 600, 4800, 38400),
+        (4, 1000, 8000, 64000), (5, 1500, 12000, 96000), (std.u32.MAX, 1500, 12000, 96000),
+    ] {
+        assert realm.encounters.health(tier, 1) == single
+        assert realm.encounters.health(tier, 8) == eight
+        assert realm.encounters.health(tier, 64) == full
+    }
+}
+
+test "rescaling keeps the share and can round a boss down to zero" {
+    for (hp, cap, scaled, expected) in [
+        (650u32, 650u32, 300u32, 300u32), (325, 650, 1200, 600), (1400, 1400, 38_400, 38_400),
+        (1, 1400, 38_400, 27), (0, 600, 38_400, 0), (0, 0, 600, 600), (1, 2400, 600, 0), (2, 2400, 600, 1),
+        (55, 300, 150, 27), (574, 1400, 150, 61), (165, 300, 150, 83),
+    ] { assert realm.encounters.rescaled(hp, cap, scaled) == expected }
+    for cap in [650u32, 1400, 2400, 96_000] {
+        let before: u32 = 0
+        for hp in 0..cap + 1 {
+            let now = realm.encounters.rescaled(hp, cap, 600)
+            assert before <= now && now <= 600
+            before = now
+        }
+        assert before == 600
+    }
+}

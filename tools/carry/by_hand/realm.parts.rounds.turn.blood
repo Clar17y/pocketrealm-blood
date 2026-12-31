@@ -1,0 +1,43 @@
+namespace realm.parts.rounds.turn
+
+// In place of Rattle's REFUSED.
+
+/// The bosses whose lock we did not get lately.
+shareable service Refused {
+    fn lately(id: str, now: realm.carry.Instant) -> bool;
+    fn note(id: str, now: realm.carry.Instant);
+}
+
+layer Refused.Live: Refused {
+    let bosses: std.sync.Shared<std.sync.Mutex<realm.carry.TreeMap<str, realm.carry.Instant>>> =
+        std.sync.Shared.new_mutex(realm.carry.TreeMap.new())
+
+    fn lately(id: str, now: realm.carry.Instant) -> bool {
+        bosses.with_mutex({ mut all => all.get(id) is .Some(at) && fresh(at, now) })
+    }
+    fn note(id: str, now: realm.carry.Instant) {
+        bosses.with_mutex({ mut all =>
+            let k: u64 = 0
+            while k < all.keys.len() {
+                if fresh(all.vals[k], now) { k += 1 } else {
+                    let _ = realm.carry.remove(mut all.keys, k)
+                    let _ = realm.carry.remove(mut all.vals, k)
+                }
+            }
+            all.put(id.clone(), now)
+        })
+    }
+}
+
+fn fresh(at: realm.carry.Instant, now: realm.carry.Instant) -> bool { now.saturating_duration_since(at) < PAUSE }
+
+/// Call this before the first read of the round. If it is false, somebody else plays it or Redis is away, and the
+/// round waits for the next tick.
+fn Turn.take(mut me: Turn, store: realm.link.Store, id: str, now: realm.carry.Instant) -> bool
+    needs { Refused, realm.link.Redis } {
+    if Refused.lately(id, now) { return false }
+    me.lock = realm.link.lock(store, key(id), LIFE) ?? .None
+    let mine = me.lock.is_some()
+    if !mine { Refused.note(id, now) }
+    mine
+}

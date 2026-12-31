@@ -1,0 +1,579 @@
+/// The server: one task for all clients, several workers for the database, and a few for services outside.
+namespace realm.app
+
+/// How long everybody gets to finish after the signal to stop, in nanoseconds.
+const FAREWELL: u64 = 20_000_000_000
+
+/// The only database on which the clock may stand still.
+const LAB: str = "pocketrealm_parity"
+
+/// Where a Linux system keeps the certificates that it trusts.
+const AUTHORITIES: str = "/etc/ssl/certs/ca-certificates.crt"
+
+/// What the program itself remembers from its beginning to its end.
+layer Program = { realm.memory.Memory, realm.app.entry.Visits.Live, realm.app.schedule.Notes.Live }
+
+/// Runs until somebody asks it to stop, and gives the exit code. With `fixed` all random numbers follow from the
+/// requests, and it refuses every database but the one for comparisons.
+fn run(fixed: bool) -> u8 needs { realm.door.System, realm.https.Calendar, std.sys.Host, std.tasks.Tasks, crypto.Crypto, tls.Tls } {
+    provide { Program } {
+        try {
+            let words = realm.app.command.words()
+            // The program for comparisons has only the command that has a recording.
+            if words.is_empty() || fixed && words[0] != "tickets" { started(fixed)? } else { realm.app.command.run(words, only(fixed))? }
+        } catch {
+            why => {
+                realm.app.log.say(why.text)
+                2
+            }
+        }
+    }
+}
+
+fn only(fixed: bool) -> Option<str> { if fixed { .Some(LAB.clone()) } else { .None } }
+
+fn started(fixed: bool) -> u8
+    needs { Program, realm.door.System, realm.https.Calendar, std.sys.Host, std.tasks.Tasks, crypto.Crypto, tls.Tls }
+    fails { realm.carry.Why } {
+    realm.app.log.configure()?
+    let version = realm.app.settings.version()?
+    if realm.works.enabled(realm.works.INFO) { realm.app.log.say("PocketRealm $version") }
+    if fixed { warn("The clock stands still. This program is only for comparisons.") }
+    // This has to come before the first task. A signal that has its own watcher doesn't end the program by itself. The
+    // first program of a container would never hear of one that comes without a watcher.
+    let signals = std.sys.Signals.open([.Int, .Term]) ?? fail realm.carry.Why { text: "The signals to stop can't be caught." }
+    defer end_watch(move signals)
+    let config = realm.app.settings.load(only(fixed))?
+    let trusted = trusted(config.shared)?
+    let services = services(config.outside, fixed, trusted.is_some())?
+    let lookups = lookups(hosts(config, services))
+    let duties = duties(config, services, lookups, fixed)?
+    let limits = room(config, services, lookups)?
+    provide { realm.https.Trust.Live(trusted.clone() ?? tls.TrustStore.new()), realm.names.Names.Live } {
+        with_lookups(lookups, { => try { prepared(config, services, duties, limits, fixed, signals)? } })?
+    }
+}
+
+/// Does something while so many tasks look up the names in the settings. The system can take its time for a name, longer
+/// than anybody waits. So the program ends without these tasks as soon as it knows its exit code.
+@inline
+fn with_lookups(tasks: u64, act: () -> Result<u8, realm.carry.Why>) -> u8
+    needs { realm.names.Names, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { realm.carry.Why } {
+    // A task without a thread of its own would run right here, and wait for ever for somebody who asks.
+    if tasks >= std.tasks.Tasks.carrier_limit() { fail realm.carry.Why { text: "The system allows too few threads." } }
+    scope {
+        let others: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u64..tasks {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { realm.names.Names.work(.Own) }
+            others.push_linear(move task)
+        }
+        let code: u8 = match act() {
+            .Ok(code) => code
+            .Err(why) => {
+                realm.app.log.say(why.text)
+                2
+            }
+        }
+        std.sys.Process.exit(code)
+        for task in move others { task.join_ok() }
+        code
+    }
+}
+
+fn end_watch(move signals: std.sys.SignalWatcher) needs { std.sys.Signals } { let _ = try std.sys.Signals.close(move signals) }
+
+/// Looks at Redis and at the database first, and then begins to serve.
+fn prepared(
+    config: realm.app.settings.Config, services: Services, duties: [Duty], limits: realm.door.Limits, fixed: bool,
+    signals: std.sys.SignalWatcher,
+) -> u8
+    needs { Program, realm.door.System, realm.https.Trust, realm.names.Names, std.sys.Host, std.tasks.Tasks, crypto.Crypto, tls.Tls }
+    fails { realm.carry.Why } {
+    realm.parts.awards.kept.keep(config.rankings)
+    let source = source(config.address, config.kept)?
+    let shared = realm.link.live.config(config.shared)
+    // Before the first change of the database.
+    let secret = realm.link.live.start(shared)?
+    if realm.works.enabled(realm.works.INFO) { realm.app.log.say("This server shares its world with others.") }
+    provide { realm.sql.Database.Live(source.clone()) } { realm.app.tables.schema()? }
+    // After checking the disposable database, give every worker an unreachable address. So the comparison has the same
+    // health checks as an outage during play.
+    if fixed && realm.app.settings.says("REFERENCE_DEGRADED", "1") {
+        source.place.host = "127.0.0.1"
+        source.place.port = 1
+    }
+    let key: Option<str> = match services.push {
+        .Some(sender) => .Some(sender.public_key.clone())
+        .None => .None
+    }
+    provide { realm.link.live.Live(shared.clone(), secret) } {
+        let name: str = realm.link.Redis.token()[..16].clone()
+        try {
+            provide {
+                realm.sql.Database.Live(source), realm.door.Bell.Live, realm.app.inbox.Inbox.Live(name),
+                realm.board.Board.Live(realm.board.Settings { workers: config.workers, places: config.places }),
+                realm.app.passwords.Passwords.Live(config.hashes), realm.app.payments.Payments.Live, realm.post.Post.Live,
+                realm.push.Push.Live(key),
+            } { serve(config, limits.clone(), duties, shared, services, fixed, signals)? }
+        } catch {
+            std.os.Errno { .. } => fail realm.carry.Why { text: "The door doesn't open." }
+            _ => ?
+        }
+    }
+}
+
+fn warn(text: str) needs { realm.works.Log, std.sys.Stdio } {
+    if realm.works.enabled(realm.works.WARN) { realm.app.log.say(text) }
+}
+
+fn error(text: str) needs { realm.works.Log, std.sys.Stdio } {
+    if realm.works.enabled(realm.works.ERROR) { realm.app.log.say(text) }
+}
+
+/// The services outside that the settings name.
+struct Services {
+    push: Option<realm.push.browser.Sender>,
+    reach: realm.https.Reach,
+    mail: Option<realm.post.Sender>,
+    stripe: Option<realm.app.payments.Client>,
+    /// Where notes for the staff go.
+    notes: Option<(realm.https.Host, str)>,
+}
+
+fn services(outside: realm.app.settings.Outside, fixed: bool, has_trust: bool) -> Services
+    needs { realm.works.Log, std.sys.Env, std.sys.Stdio } fails { realm.carry.Why } {
+    let push: Option<realm.push.browser.Sender> = .None
+    if outside.vapid is .Some(vapid) {
+        if !has_trust { fail realm.carry.Why { text: "Cannot load SSL_CERT_FILE for push." } }
+        push = .Some(realm.push.browser.Sender.new(vapid.0, vapid.1, vapid.2)?)
+    }
+    let key = realm.app.settings.read("RESEND_API_KEY", "")?
+    let mail: Option<realm.post.Sender> = if key.is_empty() { .None } else { realm.post.Sender.load(key, fixed) }
+    if !key.is_empty() && (mail.is_none() || !has_trust) { fail realm.carry.Why { text: "Invalid mail settings or certificate file." } }
+    if key.is_empty() && realm.works.enabled(realm.works.INFO) { realm.app.log.say("This server sends no mail.") }
+    let stripe: Option<realm.app.payments.Client> = .None
+    if outside.key is .Some(key) {
+        if !has_trust { fail realm.carry.Why { text: "Cannot load SSL_CERT_FILE for Stripe." } }
+        stripe = realm.app.payments.Client.new(outside.stripe_url, key, outside.app)
+        if stripe.is_none() { fail realm.carry.Why { text: "Invalid STRIPE_URL." } }
+        if outside.webhook.is_none() {
+            warn("Warning: without STRIPE_WEBHOOK_SECRET a customer who never returns is not credited until someone confirms the session.")
+        }
+    }
+    let notes: Option<(realm.https.Host, str)> = match outside.triage {
+        .Some(url) => realm.https.Host.own(url)
+        .None => .None
+    }
+    Services { push: move push, reach: outside.push_reach, mail: move mail, stripe: move stripe, notes: move notes }
+}
+
+/// All hosts in the settings.
+fn hosts(config: realm.app.settings.Config, services: Services) -> Vec<str> {
+    let hosts: Vec<str> = [config.address.host.clone(), config.shared.host.clone()]
+    if services.mail is .Some(mail) { hosts.push(mail.host.host.clone()) }
+    if services.stripe is .Some(stripe) { hosts.push(stripe.host.host.clone()) }
+    if services.notes is .Some(notes) { hosts.push(notes.0.host.clone()) }
+    hosts
+}
+
+/// How many different names these hosts have. Each gets a task that looks it up, so none waits for another.
+fn lookups(hosts: [str]) -> u64 {
+    let names: Vec<str> = [host.clone() for host in hosts if (try std.sys.IpAddr.parse(host)).is_err()]
+    names.sort()
+    names.dedup()
+    names.len()
+}
+
+/// At its limit of open files the server could not reach the database again. So the door takes fewer connections.
+fn room(config: realm.app.settings.Config, services: Services, lookups: u64) -> realm.door.Limits
+    needs { realm.door.System, realm.works.Log, std.sys.Env, std.sys.Stdio } fails { realm.carry.Why } {
+    // Each of the tasks can have a connection to the database, one to Redis and one to a service outside. A connection has
+    // up to three files: the socket, and two that tell when something arrives. The lookup of a name has up to two sockets.
+    // The rest is for sending and listening.
+    let lookups = lookups + (if services.push.is_some() { realm.names.MOST } else { 0 })
+    let own = (config.workers + config.hashes) * 6 + OUTSIDE * 6 + lookups * 2 + 40
+    let clients = std.num.min(config.connections, realm.door.files().saturating_sub(own))
+    if clients < realm.app.settings.FEWEST_CONNECTIONS {
+        let needed = own + realm.app.settings.FEWEST_CONNECTIONS
+        fail realm.carry.Why { text: "The system allows too few open files. The server needs $needed." }
+    }
+    if clients < config.connections {
+        warn("The system allows too few open files. $clients CONNECTIONS at a time instead of ${config.connections}.")
+    }
+    let openings = realm.app.settings.number("LIVE_OPENINGS", "10", 1, 4_294_967_295)?.to_u32()
+    realm.door.Limits { clients, address: config.each, openings }
+}
+
+/// The certificates of those who may vouch for Redis and for services outside. Whoever needs one can't do without.
+fn trusted(shared: realm.link.address.Address) -> Option<tls.TrustStore>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { realm.carry.Why } {
+    let trusted = realm.https.read_authorities(realm.app.settings.read("SSL_CERT_FILE", AUTHORITIES)?)
+    if trusted.is_none() && shared.secure { fail realm.link.live.cannot("Cannot read the trusted authorities of SSL_CERT_FILE.") }
+    trusted
+}
+
+/// The database of these settings. It has its own list of those who may vouch for it.
+fn source(address: realm.storage.client.address.Address, kept: u64) -> realm.sql.Source
+    needs { std.sys.Env, std.sys.Fs } fails { realm.carry.Why } {
+    if address.bound && !realm.app.settings.says(realm.app.settings.UNBOUND, "1") {
+        fail realm.carry.Why {
+            text: "DATABASE_URL asks for channel_binding=require. The PostgreSQL package of this server can't do that. Leave the option out, or set ${realm.app.settings.UNBOUND}=1. The server checks the certificate and the name of the host in any case."
+        }
+    }
+    let roots = tls.TrustStore.new()
+    if address.secure {
+        roots = realm.https.read_authorities(address.authorities) ??
+            fail realm.carry.Why { text: "Cannot read trusted authorities for DATABASE_URL." }
+    }
+    realm.sql.Source {
+        roots: move roots,
+        place: pg.Config {
+            host: address.host.clone(), port: address.port, user: address.user.clone(), password: address.password.clone(),
+            // This checks the certificate as strictly as `VerifyFull`, which takes no addresses in place of a name.
+            database: address.database.clone(), sslmode: if address.secure { .Require } else { .Disable },
+            connect_timeout_ms: 5_000, max_cached_stmts: kept,
+        },
+        limits: realm.sql.Limits {},
+    }
+}
+
+fn serve(
+    config: realm.app.settings.Config, move limits: realm.door.Limits, duties: [Duty], shared: redis.Config, services: Services, fixed: bool,
+    signals: std.sys.SignalWatcher,
+) -> u8
+    needs { Program, realm.door.System, realm.sql.Database, realm.link.Redis, realm.door.Bell, realm.app.inbox.Inbox, realm.board.Board,
+        realm.app.passwords.Passwords, realm.app.payments.Payments, realm.post.Post, realm.push.Push, realm.https.Trust, realm.names.Names,
+        std.sys.Host, std.tasks.Tasks, tls.Tls }
+    fails { realm.carry.Why } {
+    let streams = limits.streams()
+    let door = open(config, move limits, fixed)?
+    let mails = services.mail.is_some()
+    let game = realm.app.entry.Game {
+        mail: if mails { .Some(realm.post.Mailbox {}) } else { .None }, secret: std.bytes.of_str(config.secret), bot: config.outside.bot,
+        stripe: config.outside.key.is_some() || config.outside.webhook.is_some(), checkout: services.stripe.is_some(),
+        webhook: config.outside.webhook.clone(), ttl: config.ttl,
+        stopping: fixed && realm.app.settings.says("REFERENCE_DRAINING", "1"), fixed, trial: config.trial, visitor: .None,
+    }
+    if game.stripe { door.enable_stripe() }
+    realm.parts.discord.links.configure(
+        config.outside.link_secret, config.outside.web, config.rankings, config.outside.bot.is_some(), config.outside.triage,
+    )
+    let live = realm.online.live.bridge.Bridge.new(streams, std.bytes.of_str(config.secret))
+    let messages = realm.app.messages.Messages.new()
+    messages.join(mut live)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0u64..duties.len() {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { attend(duties[i], shared, services) }
+            tasks.push_linear(move task)
+        }
+        let code = turns(mut game, mut door, mut live, mut messages, signals)
+        realm.link.Redis.stop()
+        if mails { realm.app.error("Mail dropped: ${realm.post.Post.unfinished()}") }
+        let dropped = realm.push.Push.dropped()
+        if dropped > 0 { warn("Push dropped $dropped") }
+        // Tasks that wait for something never come home, so the program ends without them.
+        std.sys.Process.exit(code)
+        for task in move tasks { std.tasks.Task.join_ok<()>(move task) }
+        code
+    }
+}
+
+/// What a task does as long as the program runs.
+@derive(Copy)
+enum Duty {
+    Work, Hash, Watch, Ask, Send, Listen, Tick, Sweep, Letters, Notes, Pay, Push,
+    /// Looks up the names of players, with so many tasks at most.
+    Find(u64),
+}
+
+/// The duties of all tasks. A task keeps its thread while it waits, so with too few threads some would never begin.
+fn duties(config: realm.app.settings.Config, services: Services, lookups: u64, fixed: bool) -> Vec<Duty>
+    needs { std.tasks.Tasks } fails { realm.carry.Why } {
+    let duties: Vec<Duty> = Vec.filled(config.workers, Duty.Work)
+    for _ in 0..config.hashes { duties.push(.Hash) }
+    duties.push(.Watch)
+    duties.push(.Ask)
+    duties.push(.Send)
+    duties.push(.Listen)
+    if !fixed { duties.push(if config.trial { .Sweep } else { .Tick }) }
+    if services.mail.is_some() { duties.push(.Letters) }
+    if services.notes.is_some() { duties.push(.Notes) }
+    if services.stripe.is_some() { for _ in 0..realm.app.payments.TASKS { duties.push(.Pay) } }
+    let senders: u64 = if services.push.is_some() { realm.push.pure.wire.THREADS } else { 0 }
+    for _ in 0..senders { duties.push(.Push) }
+    // Besides these the main loop, the lookups for the settings, and for notifications a task with at least as many lookups as
+    // there are tasks that send them.
+    let needed = duties.len() + 1 + lookups + (if senders > 0 { 1 + senders } else { 0 })
+    let allowed = std.tasks.Tasks.carrier_limit()
+    if needed > allowed {
+        fail realm.carry.Why {
+            text: "The server needs $needed threads, but the system gives it only $allowed. Lower WORKERS or PASSWORD_THREADS."
+        }
+    }
+    if senders > 0 { duties.push(.Find(std.num.min(realm.names.MOST, allowed - needed + senders))) }
+    duties
+}
+
+/// So many tasks speak with services outside at most.
+const OUTSIDE: u64 = 14
+
+fn attend(duty: Duty, shared: redis.Config, services: Services)
+    needs { Program, realm.sql.Database, realm.link.Redis, realm.door.Bell, realm.app.inbox.Inbox, realm.board.Board,
+        realm.app.passwords.Passwords, realm.app.payments.Payments, realm.post.Post, realm.push.Push, realm.https.Trust, realm.names.Names,
+        realm.https.Road, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, tls.Tls } {
+    match duty {
+        .Work => realm.board.work()
+        .Hash => realm.app.passwords.work()
+        .Watch => realm.board.watch()
+        .Ask => realm.app.messages.asking()
+        .Send => realm.link.Redis.deliver(realm.online.link.wire.answers(realm.app.inbox.Inbox.name()))
+        .Listen => {
+            let name = realm.app.inbox.Inbox.name()
+            let (pattern, channels) = realm.online.live.others.channels(name)
+            provide { realm.app.messages.Ear(name) } { realm.link.live.listen(shared, pattern, channels) }
+        }
+        .Tick => tick(true)
+        .Sweep => tick(false)
+        .Find(most) => realm.names.work_for_players(most)
+        .Letters => if services.mail is .Some(mail) { realm.post.letters(mail) }
+        .Notes => if services.notes is .Some(notes) { realm.post.notes(notes.0, notes.1) }
+        .Pay => if services.stripe is .Some(stripe) { realm.app.payments.work(stripe) }
+        .Push => if services.push is .Some(sender) { realm.push.work.work(sender, services.reach) }
+    }
+}
+
+/// Opens the port and says so.
+fn open(config: realm.app.settings.Config, move limits: realm.door.Limits, fixed: bool) -> realm.door.Door
+    needs { Program, realm.door.System, realm.door.Bell, std.sys.Host } fails { realm.carry.Why } {
+    let why = realm.carry.Why { text: "Cannot listen on HOST and PORT." }
+    let place = std.sys.SocketAddr.from_ip(config.host, config.port)
+    let listener = std.os.tcp_listen_with(place, std.sys.ListenOptions { backlog: 4096 }) ?? fail why
+    let port = try std.os.port_of(listener)
+    let raw = std.os.into_raw(move listener)
+    let port = port.ok() ?? fail why
+    let origins = realm.app.settings.read("CORS_ORIGINS", "")?
+    if origins.is_empty() { origins = realm.app.settings.read("CORS_ORIGIN", "http://localhost:3002,http://127.0.0.1:3002")? }
+    let development = !realm.app.settings.says("NODE_ENV", "production")
+    let proxies = (try realm.app.settings.number("TRUST_PROXY", "1", 0, 8)).ok() ?? 1
+    let policy = realm.door.Policy.new(origins, development, proxies, fixed)
+    let door = realm.door.Door.open(raw, move limits, move policy) ?? fail realm.carry.Why { text: "The door doesn't open." }
+    if realm.works.enabled(realm.works.INFO) {
+        let _ = try std.sys.Stdio.write_out("Listening on ${std.sys.SocketAddr.from_ip(config.host, port).text()}.\n")
+    }
+    door
+}
+
+/// The jobs of the server itself, as long as the board is open.
+fn tick(production: bool)
+    needs { Program, realm.board.Board, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let schedule = realm.app.schedule.Schedule.default()
+    while realm.board.Board.is_open() {
+        schedule.tick(realm.works.clock(), production)
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+}
+
+/// A request on its way, and what the last step has found out.
+struct Turn {
+    ticket: realm.door.Ticket,
+    since: realm.carry.Instant,
+    trace: realm.app.log.Trace,
+    result: Result<realm.app.entry.Dispatch, realm.parts.entry.Stop>,
+}
+
+/// What the main loop has done, or still has to do. A request of a live connection is over at once.
+enum Next { Turn(Turn), Live, Nothing }
+
+/// The main loop. It never waits for the database or for Redis.
+fn turns(
+    mut game: realm.app.entry.Game, mut door: realm.door.Door, mut live: realm.online.live.bridge.Bridge,
+    mut messages: realm.app.messages.Messages, signals: std.sys.SignalWatcher,
+) -> u8
+    needs { Program, realm.door.System, realm.link.Redis, realm.door.Bell, realm.app.inbox.Inbox, realm.board.Board,
+        realm.app.passwords.Passwords, realm.app.payments.Payments, realm.post.Post, realm.push.Push, std.sys.Clock, std.sys.Poll,
+        std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+    let swept = std.sys.Clock.now()
+    let end: Option<u64> = .None
+    loop {
+        let requests = realm.carry.queue(door.look(200))
+        for (id, why) in door.faults() { realm.app.log.refused(id, why) }
+        for trace in door.left() { trace.left() }
+        if end.is_none() && ((try std.sys.Signals.try_recv(signals)).ok() ?? .None).is_some() {
+            if realm.works.enabled(realm.works.INFO) { realm.app.log.say("Stopping.") }
+            game.stopping = true
+            realm.push.Push.stop()
+            realm.post.Post.stop()
+            door.shut()
+            // Whoever only listens goes first. Everybody else still gets an answer.
+            live.stop(mut door, mut requests, realm.works.clock())
+            end = .Some(std.sys.Clock.now())
+        }
+        live.pump(mut door, mut requests, realm.works.clock())
+        loop {
+            game.visit(realm.works.clock())
+            messages.drain(mut live, mut door, mut requests)
+            match move next(mut game, mut door, mut live, mut requests) {
+                .Turn(turn) => for more in move serve_one(move turn, mut door) { requests.push_back(move more) }
+                // It can have a question for the workers. That is for the next round.
+                .Live => ()
+                .Nothing => break
+            }
+        }
+        let now = std.sys.Clock.now()
+        if now.saturating_sub(swept) >= 250_000_000 {
+            swept = now
+            realm.board.sweep()
+        }
+        if end is .Some(since) {
+            if !door.under_way() && realm.app.payments.Payments.is_idle() && !messages.pending() { realm.board.Board.close() }
+            // The workers are done, and everybody has the answer.
+            let is_sent = realm.post.Post.is_finished() && realm.push.Push.is_finished()
+            if is_sent && realm.board.Board.finished() && door.clients() == 0 || now.saturating_sub(since) >= FAREWELL { break }
+        }
+    }
+    realm.link.Redis.part()
+    // The last worker may have saved something after the last look, for example a new password that ends sessions elsewhere.
+    // And another server may have asked something, and waits for the answer.
+    let nothing: std.VecDeque<(realm.door.Ticket, realm.online.words.Request)> = std.VecDeque.new()
+    messages.drain(mut live, mut door, mut nothing)
+    if realm.board.Board.finished() { 0 } else { 1 }
+}
+
+/// The oldest step that is ready. A database guard resumes at the next guard here. Workers never wait for workers.
+fn next(
+    mut game: realm.app.entry.Game, mut door: realm.door.Door, mut live: realm.online.live.bridge.Bridge,
+    mut requests: std.VecDeque<(realm.door.Ticket, realm.online.words.Request)>,
+) -> Next
+    needs { Program, realm.door.System, realm.app.inbox.Inbox, realm.board.Board, realm.app.passwords.Passwords,
+        realm.app.payments.Payments, realm.push.Push, std.sys.Clock, std.sys.Random } {
+    let ready = realm.app.passwords.Passwords.next()
+    if ready.is_none() { ready = realm.app.payments.Payments.next() }
+    match move ready {
+        .Some(ready) => {
+            let realm.app.passwords.Ready { ticket, since, trace, result } = move ready
+            return .Turn(Turn { ticket, since, trace: move trace, result: move result })
+        }
+        .None => ()
+    }
+    match move realm.app.inbox.Inbox.next_resumed() {
+        .Some(resumed) => {
+            let realm.app.inbox.Resumed { ticket, admission, result } = move resumed
+            let since = admission.since
+            let trace = admission.trace.clone()
+            let result = try game.resume(move admission, move result, realm.works.clock(), mut door, ticket)
+            return .Turn(Turn { ticket, since, trace: move trace, result: move result })
+        }
+        .None => ()
+    }
+    match move realm.app.inbox.Inbox.next_following() {
+        .Some(following) => {
+            let realm.app.inbox.Following { ticket, since, trace, dispatch } = move following
+            return .Turn(Turn { ticket, since, trace: move trace, result: .Ok(move dispatch) })
+        }
+        .None => ()
+    }
+    let .Some((ticket, request)) = move requests.pop_front() else { return .Nothing }
+    if request.path == "/socket.io/" {
+        live.request(mut door, mut requests, realm.works.clock(), ticket, move request)
+        return .Live
+    }
+    let since = realm.carry.Instant.now()
+    let id = request.id.clone() ?? realm.door.new_id() ?? ""
+    if id.is_empty() {
+        return .Turn(Turn { ticket, since, trace: realm.app.log.Trace.background("", "door"), result: .Ok(.Reply(busy(""))) })
+    }
+    let matched = game.find(request)
+    let route: Option<realm.api.routes.Route> = match matched {
+        .Some(found) => .Some(found.0.clone())
+        .None => .None
+    }
+    let trace = realm.app.log.Trace.new(move id, request.method, route, since)
+    if realm.works.enabled(realm.works.ERROR) && !request.path.starts_with("/health") { door.on_leave(ticket, trace.clone()) }
+    let result = try game.route(request, move matched, trace, realm.works.clock(), mut door, ticket, since)
+    .Turn(Turn { ticket, since, trace: move trace, result: move result })
+}
+
+/// Answers, or hands the request on. Gives the requests that waited behind this one on the same connection.
+fn serve_one(move turn: Turn, mut door: realm.door.Door) -> Vec<(realm.door.Ticket, realm.online.words.Request)>
+    needs { Program, realm.door.System, realm.app.inbox.Inbox, realm.board.Board, realm.app.passwords.Passwords,
+        realm.app.payments.Payments, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let Turn { ticket, since, trace, result } = move turn
+    let failure: Option<realm.works.Failure> = .None
+    let id = trace.id.clone()
+    let reply: Option<realm.door.Answer> = match move result {
+        .Err(stop) => {
+            failure = stop.failure.clone()
+            .Some(answer(realm.parts.refused(stop.error, id), id.clone(), .None))
+        }
+        .Ok(.Reply(reply)) => .Some(move reply)
+        .Ok(.Say(done)) => .Some(answer(move done, id.clone(), .None))
+        .Ok(.Busy(why)) => {
+            failure = .Some(move why)
+            .Some(busy(id.clone()))
+        }
+        .Ok(.Later(act, done)) => {
+            let later = realm.app.log.Trace.background(id, "reset")
+            if !realm.board.put_since(since.ns, move act, .Later(later.clone())) { later.crowded() }
+            .Some(answer(move done, id.clone(), .None))
+        }
+        .Ok(dispatch) => if hand_on(ticket, since, trace, move dispatch) { .None } else {
+            failure = .Some(full())
+            .Some(busy(id.clone()))
+        }
+    }
+    match move reply {
+        .Some(reply) => {
+            trace.answered(reply.status, reply.body, failure)
+            door.reply(ticket, move reply)
+        }
+        .None => []
+    }
+}
+
+/// Gives a request to the tasks that can go on with it. False if they have no place for it.
+fn hand_on(ticket: realm.door.Ticket, since: realm.carry.Instant, trace: realm.app.log.Trace, move dispatch: realm.app.entry.Dispatch) -> bool
+    needs { Program, realm.app.inbox.Inbox, realm.board.Board, realm.app.passwords.Passwords, realm.app.payments.Payments,
+        std.sys.Clock } {
+    let trace = trace.clone()
+    match move dispatch {
+        .Do(act, catch_up) => {
+            let season = act.shared_keys().contains(realm.parts.RANKING_WORK)
+            realm.board.put_since(since.ns, move act, .Do { ticket, trace: move trace, season, catch_up })
+        }
+        .Lookup(lookup, admission) => realm.board.put_since(since.ns, .Lookup(move lookup), .Lookup { ticket, admission: move admission })
+        .Rounds(scan, act) => {
+            // Keep the original admission time. No worker waits for another worker.
+            match move scan.next() {
+                .Some(step) => realm.board.put_since(since.ns, move step, .Rounds { ticket, trace: move trace, since, scan: move scan, act: move act })
+                .None => {
+                    realm.app.inbox.Inbox.follow(realm.app.inbox.Following { ticket, since, trace: move trace, dispatch: .Do(move act, .None) })
+                    true
+                }
+            }
+        }
+        .Password(request) => realm.app.passwords.Passwords.put(realm.app.passwords.Job { ticket, since, trace: move trace, request: move request })
+        .Confirm(delivery, status) => {
+            let ready = std.sys.Clock.now()
+            realm.board.put_after(
+                since.ns, ready, .Delivery(move delivery), .Confirm { ticket, trace: move trace, since: since.ns, ready, status: move status },
+            )
+        }
+        .Payment(payment) => realm.app.payments.Payments.put(realm.app.passwords.Job { ticket, since, trace: move trace, request: move payment })
+        // The others already have their answer.
+        _ => false
+    }
+}
+
+fn full() -> realm.works.Failure { realm.works.Failure.new(.Busy, "full", "") }
+
+fn late() -> realm.works.Failure { realm.works.Failure.new(.Busy, "late", "") }
+
+fn answer(move done: realm.works.Done, move id: str, later: Option<u32>) -> realm.door.Answer {
+    realm.door.Answer { status: done.status, id: move id, later, headers: move done.headers, body: move done.body }
+}
+
+fn busy(move id: str) -> realm.door.Answer {
+    let error = realm.api.refusal(503, "BUSY", "The server is busy")
+    answer(realm.parts.refused(error, id), move id, .Some(1))
+}

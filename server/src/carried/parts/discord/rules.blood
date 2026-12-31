@@ -1,0 +1,59 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.discord.rules
+
+const WINDOW_MS: i64 = 600_000
+const ATTEMPTS: i32 = 5
+const RETENTION_MS: i64 = 30 * 86_400_000
+const INTERVAL_MS: u64 = 300_000
+
+const TYPES: [str; 7] = [
+    "turns_capped", "pvp_attack", "pvp_scout", "boss_appeared", "boss_defeated", "expedition_recruiting",
+    "expedition_finished",
+]
+
+/// The square root of even the largest stored balance divided by 100 fits in 13 bits.
+fn level(xp: i32) -> i32 {
+    let root: i32 = 0
+    let hundreds = xp / 100
+    for bit in [4096i32, 2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1] {
+        let next = root.saturating_add(bit)
+        if next.saturating_mul(next) <= hundreds { root = next }
+    }
+    root.saturating_add(1)
+}
+
+/// The top three bits select one of eight equiprobable amounts.
+fn grant(daily: u32, draw: u32) -> u32 {
+    let rolled = 5 + draw / 536_870_912
+    std.num.min(rolled, 500u32.saturating_sub(daily))
+}
+
+fn adjustment(xp: i32, amount: i64) -> Option<i32> {
+    if amount < 0 {
+        (try xp.checked_add((try realm.carry.i64_to_i32(std.num.max(amount, realm.carry.saturating_neg_i64(std.num.max(xp, 0).to_i64())))).ok()?)).ok()
+    } else {
+        (try xp.checked_add((try realm.carry.i64_to_i32(amount)).ok()?)).ok()
+    }
+}
+
+/// Input already passed the UTC date check. Discard extra decimal places before storage.
+fn role_time(text: str) -> Option<str> {
+    let bare = (try text.strip_suffix("Z")).ok()?
+    let (clock, fraction) = realm.carry.split_once(bare, ".") ?? (bare.clone(), "")
+    let stamp = clock.clone()
+    if clock.len() == 16 { stamp.push(":00") }
+    stamp.push(".")
+    for i in 0u64..3 {
+        stamp.push_char(realm.carry.char(realm.carry.at(realm.carry.bytes(fraction), i).cloned() ?? '0'))
+    }
+    stamp.push("Z")
+    .Some(move stamp)
+}
+
+fn episode(player: str, last: u64, fired: Option<i64>) -> str {
+    let previous: str = match fired {
+        .Some(t) => "$t"
+        .None => "new"
+    }
+    "turns_capped:$player:$last:$previous"
+}

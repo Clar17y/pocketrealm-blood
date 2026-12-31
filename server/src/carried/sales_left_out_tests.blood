@@ -1,0 +1,35 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.sales
+
+// The server leaves this out, but tests need it.
+
+fn scale_base(base: u32, rank: u32) -> u32 {
+    if rank < 1 {
+        base
+    } else if rank < 2 {
+        base * 2
+    } else if rank < 3 {
+        base * 4
+    } else if rank < 4 {
+        base * 8
+    } else {
+        base * 16
+    }
+}
+
+fn damaged_price(scaled: u32, current: u32, maximum: u32) -> u32 {
+    let scaled_f: f64 = scaled.to_f64()
+    let current_f: f64 = current.to_f64()
+    let maximum_f: f64 = maximum.to_f64()
+    let ratio: f64 = current_f / maximum_f
+    let product: f64 = scaled_f * ratio
+    let truncated: u32 = product.to_u32()
+    if truncated < 1 { 1 } else { truncated }
+}
+
+fn r#quote(base: u32, rank: u32, current: u32, maximum: u32) -> u32 {
+    let scaled = scale_base(base, rank)
+    if 0 < scaled {
+        if 2 * current < maximum { damaged_price(scaled, current, maximum) } else { scaled }
+    } else { 0 }
+}

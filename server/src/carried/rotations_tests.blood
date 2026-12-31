@@ -1,0 +1,122 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.rotations.tests
+
+const FULL: [u32; 3] = [100; 3]
+
+fn conditional(normal: u32, condition: u32, then: u32) -> realm.rotations.Slot {
+    let slot = realm.rotations.plain(normal)
+    slot.condition = condition
+    slot.then = then
+    if condition >= 3 && condition <= 6 { slot.effect = "Battle Cry" }
+    slot
+}
+
+fn expect(
+    c: realm.rotations.Choice, index: u32, intended: u32, actual: u32, reason: u32, pinned: bool, alt: u32,
+) {
+    assert c.index == index
+    assert c.intended == intended
+    assert c.actual == actual
+    assert c.reason == reason
+    assert c.pinned == pinned
+    assert c.alternate == alt
+}
+
+test "ownership and creation priority" {
+    assert (try realm.rotations.removal(false, true)) == .Err(realm.carry.Why { text: "NOT_FOUND" })
+    assert (try realm.rotations.removal(false, false)) == .Err(realm.carry.Why { text: "NOT_FOUND" })
+    assert (try realm.rotations.removal(true, true)) == .Err(realm.carry.Why { text: "ACTIVE_TEMPLATE" })
+    assert (try realm.rotations.removal(true, false)) == .Ok(())
+    for (champion, cap) in [(false, 5u32), (true, 20)] {
+        assert realm.rotations.limit(champion) == cap
+        assert (try realm.rotations.create(cap - 1, champion, [realm.rotations.plain(0)], realm.talents.EMPTY)) == .Ok(())
+        assert (try realm.rotations.create(cap - 1, champion, [], realm.talents.EMPTY)) == .Err(realm.carry.Why { text: "EMPTY_TEMPLATE" })
+        for count in [cap, cap + 1, std.u32.MAX] {
+            assert (try realm.rotations.create(count, champion, [], realm.talents.EMPTY)) == .Err(realm.carry.Why { text: "TEMPLATE_LIMIT" })
+            assert (try realm.rotations.create(
+                count, champion, [realm.rotations.plain(realm.rotations.data.COUNT)], realm.talents.EMPTY,
+            )) == .Err(realm.carry.Why { text: "TEMPLATE_LIMIT" })
+        }
+    }
+}
+
+test "only the corresponding talent opens each action" {
+    let next: u32 = 12
+    for i in 0u32..12 {
+        assert realm.rotations.data.lookup(realm.talents.data.base(i)) == i
+        assert realm.rotations.available(i, realm.talents.EMPTY)
+        assert (try realm.rotations.validate([realm.rotations.plain(i)], realm.talents.EMPTY)) == .Ok(())
+    }
+    let book = realm.talents.EMPTY
+    for node in 0..realm.talents.data.COUNT {
+        let id = realm.carry.sure(realm.talents.data.node(node)).action
+        let before = book
+        book = realm.carry.sure((try realm.talents.buy(book, [100; 15], node)).ok())
+        if id.is_empty() { continue }
+        assert realm.rotations.data.lookup(id) == next
+        assert realm.carry.sure(realm.rotations.data.action(next)).unlock == node
+        assert !realm.rotations.available(next, before)
+        assert realm.rotations.available(next, book)
+        assert (try realm.rotations.validate([realm.rotations.plain(next)], book)) == .Ok(())
+        next += 1
+    }
+    assert next == realm.rotations.data.COUNT
+    assert realm.rotations.data.lookup("missing") == realm.rotations.data.COUNT
+    assert !realm.rotations.available(realm.rotations.data.COUNT, book)
+    assert !realm.rotations.available(std.u32.MAX, book)
+}
+
+test "strict resource tests keep division before multiplication" {
+    for (kind, pool, current, cap, threshold, matched) in [
+        (1u32, 0u32, 29u32, 100u32, 29u32, true), (2, 0, 29, 100, 29, false), (1, 1, 25, 50, 50, false),
+        (2, 1, 25, 50, 50, false), (1, 2, 1, 4, 26, true), (2, 1, 26, 50, 50, true), (2, 2, 1, 0, 0, false),
+        (1, 0, 0, 0, 1, true), (1, 2, 100, 100, 100, false), (2, 0, 101, 100, 100, true),
+    ] {
+        let slot = realm.rotations.Slot { resource: pool, threshold, ..conditional(3, kind, 7) }
+        assert realm.rotations.valid(slot)
+        let now = FULL
+        let max = FULL
+        now[pool.to_u64()] = current
+        max[pool.to_u64()] = cap
+        let c = realm.carry.sure((try realm.rotations.choose([move slot], realm.talents.EMPTY, 1, now, max, realm.rotations.Flags.default())).ok())
+        let (id, alt): (u32, u32) = if matched { (7, 3) } else { (3, 7) }
+        expect(c, 0, id, id, 0, false, alt)
+    }
+}
+
+test "costs exhaustion stamina waiver and pin priority" {
+    let none: realm.rotations.Flags = realm.rotations.Flags.default()
+    let strike = realm.rotations.data.lookup("flame_sword")
+    let book = realm.talents.EMPTY
+    for i in [3u32, 7, 11, 13] { book = realm.carry.sure((try realm.talents.buy(book, [100; 15], i)).ok()) }
+    let a = realm.carry.sure(realm.rotations.data.action(strike))
+    assert (a.stamina, a.mana) == (25, 15)
+    let slots: [realm.rotations.Slot; 1] = [conditional(7, 8, strike)]
+    let dot = realm.rotations.Flags { dot: true, ..none }
+    for (s, m, reason) in [(25u32, 15u32, 0u32), (24, 15, 1), (25, 14, 2), (24, 14, 3)] {
+        let now: [u32; 3] = [1, s, m]
+        let alt: u32 = if reason == 0 { 7 } else { realm.rotations.data.COUNT }
+        let actual: u32 = if reason == 0 { strike } else { 3 }
+        expect(
+            realm.carry.sure((try realm.rotations.choose(slots, book, 1, now, FULL, dot)).ok()),
+            0, strike, actual, reason, false, alt,
+        )
+        let other: u32 = if reason == 0 { strike } else { realm.rotations.data.COUNT }
+        expect(
+            realm.carry.sure((try realm.rotations.choose(slots, book, 1, now, FULL, none)).ok()),
+            0, 7, 7, 0, false, other,
+        )
+        let pin = realm.rotations.Flags { pinned: true, ..dot }
+        expect(
+            realm.carry.sure((try realm.rotations.choose(slots, book, 1, now, FULL, pin)).ok()),
+            0, strike, 3, 0, true, realm.rotations.data.COUNT,
+        )
+    }
+    assert realm.carry.sure(realm.rotations.data.action(7)).stamina == 5
+    for (id, actual, reason) in [(6u32, 3u32, 1u32), (7, 7, 0), (8, 3, 1), (5, 3, 2)] {
+        expect(
+            realm.carry.sure((try realm.rotations.choose([realm.rotations.plain(id)], realm.talents.EMPTY, 1, [1, 0, 0], FULL, none)).ok()),
+            0, id, actual, reason, false, realm.rotations.data.COUNT,
+        )
+    }
+}

@@ -1,0 +1,48 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.assignment
+
+fn rolled(chance: f64, draw: f64) -> u32 { if draw < chance { 1 } else { 0 } }
+
+fn gate(chance: f64, draw: f64) -> f64 { if draw < chance { 0.0 } else { 1.0 } }
+
+fn tally(chance: f64, draws: [f64]) -> (u32, u32, u32) {
+    if draws.len() == 0 { (0, 0, 0) } else {
+        let d = draws[0]
+        let rest = draws[1..]
+        let x = rolled(chance, d)
+        let s = tally(chance, rest)
+        if rest.len() == 0 { (x, 0, x) } else { (x + s.0, x + s.1, s.2) }
+    }
+}
+
+fn section(
+    chance: f64, clear: u32, mini: u32, before: u32, after: u32, draws: [f64], mut out: [u32],
+) -> (u32, u32) {
+    if draws.len() >= 1 && out.len() >= 1 {
+        let d = draws[0]
+        let rest_draws = draws[1..]
+        let (later_elites, later_trash) = section(chance, clear, mini, before, after, rest_draws, mut out[1..])
+        let x: u32 = if 0 < clear { 0 } else { rolled(chance, d) }
+        let later: u32 = if 0 < x { later_elites } else { later_trash }
+        let boss: u32 = if rest_draws.len() == 0 { mini } else { 0 }
+        out[0] = realm.roles.place(x, later, before, after, boss)
+        let elite: u32 = if 0 < boss { 0 } else { x }
+        let trash: u32 = if 0 < boss { 0 } else { 1 - x }
+        (later_elites + elite, later_trash + trash)
+    } else { (0, 0) }
+}
+
+fn assign(
+    rooms: u32, chance: f64, boss_chance: f64, draw: f64, early: [f64], final_draws: [f64],
+    mut prefix: [u32], mut suffix: [u32],
+) -> (u32, u32, u32, u32) {
+    let a = early.len().to_u32()
+    let b = final_draws.len().to_u32()
+    let e = tally(chance, early)
+    let f = tally(chance, final_draws)
+    let promo = gate(boss_chance, draw)
+    let p = realm.roles.plan(rooms, a, b, e.0, f.1, f.2, promo)
+    let _ = section(chance, p.clear, 0, p.before_early, p.after_early, early, mut prefix)
+    let _ = section(chance, 0, p.mini, p.before_final, p.after_final, final_draws, mut suffix)
+    (p.used, p.after_early, p.after_final, p.mini)
+}

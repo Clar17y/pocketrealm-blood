@@ -1,0 +1,191 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.api.heads.support
+
+const STATUSES: Vec<str> = ["new", "needs_info", "duplicate", "accepted", "rejected", "security", "known_issue", "closed"]
+const FLAGS: Vec<str> = ["personal_data", "payment", "account", "security", "exploit", "harassment"]
+const CATEGORIES: Vec<str> = ["bug", "suggestion", "balance", "account", "security", "abuse", "other"]
+
+const AREAS: Vec<str> = [
+    "combat", "exploration", "crafting", "inventory", "social", "guild", "casino", "payments", "auth",
+    "mobile", "performance", "other",
+]
+
+fn read_attachment(mut file: realm.api.check.Fields) -> realm.api.input.Attachment {
+    let name = file.at("name").text(mut file).most(mut file, 160).get()
+    let url = file.at("url").text(mut file).url(mut file).get()
+    let content_type: Option<str> = match file.at("contentType").given() {
+        .Some(it) => .Some(it.text(mut file).most(mut file, 120).get())
+        .None => .None
+    }
+    let size_bytes: Option<f64> = match file.at("sizeBytes").given() {
+        .Some(it) => .Some(it.whole(mut file).least(mut file, 0).most(mut file, 10_000_000).get())
+        .None => .None
+    }
+    file.nothing_else()
+    realm.api.input.Attachment { name: move name, url: move url, content_type: move content_type, size_bytes }
+}
+
+fn statuses(mut fields: realm.api.check.Fields, move field: realm.api.check.Field) -> Vec<str> {
+    let value = field.text(mut fields)
+    let listed = value.value()
+    let statuses: Vec<str> = []
+    for s in std.text.split(listed, ",") {
+        let s = realm.api.text.trimmed(s)
+        if !s.is_empty() { statuses.push(realm.api.text.trimmed(s)) }
+    }
+    let unknown: Vec<str> = [s.clone() for s in statuses if !realm.carry.contains(STATUSES, s)]
+    if statuses.is_empty() {
+        value.issue(mut fields, "At least one support ticket status is required")
+    } else if !unknown.is_empty() {
+        let part: str = std.text.join(unknown, ", ")
+        value.issue(mut fields, "Unsupported support ticket status: $part")
+    }
+    statuses
+}
+
+fn tickets(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let query = realm.api.check.Fields.new(call.query)
+    let status: Option<Vec<str>> = match query.at("status").given() {
+        .Some(x) => .Some(statuses(mut query, move x))
+        .None => .None
+    }
+    let limit: Option<f64> = match query.at("limit").given() {
+        .Some(it) => .Some(it.coerced(mut query).least(mut query, 1).most(mut query, 500).get())
+        .None => .None
+    }
+    let created_after: Option<str> = match query.at("createdAfter").given() {
+        .Some(it) => .Some(it.text(mut query).date_time(mut query).get())
+        .None => .None
+    }
+    query.nothing_else()
+    query.end()?
+    .Tickets { status: move status, limit, created_after: move created_after }
+}
+
+fn open_ticket(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } { ticket(call, false)? }
+
+fn report(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } { ticket(call, true)? }
+
+fn ticket(call: realm.api.Call, discord: bool) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let privacy = body.at("privacy").one_of(mut body, ["public_candidate", "private", "not_sure"])
+    let category = body.at("category").one_of(mut body, CATEGORIES)
+    let area = body.at("area").one_of(mut body, AREAS)
+    let title = body.at("title").text(mut body).trim().least(mut body, 5).most(mut body, 120).get()
+    let description = body.at("description").text(mut body).trim().least(mut body, 10).most(mut body, 4000).get()
+    let expected_behavior: Option<str> = match body.at("expectedBehavior").given() {
+        .Some(it) => .Some(it.text(mut body).trim().most(mut body, 2000).get())
+        .None => .None
+    }
+    let actual_behavior: Option<str> = match body.at("actualBehavior").given() {
+        .Some(it) => .Some(it.text(mut body).trim().most(mut body, 2000).get())
+        .None => .None
+    }
+    let reproduction_steps: Option<str> = match body.at("reproductionSteps").given() {
+        .Some(it) => .Some(it.text(mut body).trim().most(mut body, 3000).get())
+        .None => .None
+    }
+    let screen: Option<str> = match body.at("screen").given() {
+        .Some(it) => .Some(it.text(mut body).trim().most(mut body, 80).get())
+        .None => .None
+    }
+    let app_version: Option<str> = match body.at("appVersion").given() {
+        .Some(it) => .Some(it.text(mut body).trim().most(mut body, 80).get())
+        .None => .None
+    }
+    let api_version: Option<str> = match body.at("apiVersion").given() {
+        .Some(it) => .Some(it.text(mut body).trim().most(mut body, 80).get())
+        .None => .None
+    }
+    let browser: Option<str> = match body.at("browser").given() {
+        .Some(it) => .Some(it.text(mut body).trim().most(mut body, 160).get())
+        .None => .None
+    }
+    let device: Option<str> = match body.at("device").given() {
+        .Some(it) => .Some(it.text(mut body).trim().most(mut body, 160).get())
+        .None => .None
+    }
+    let request_id: Option<str> = match body.at("requestId").given() {
+        .Some(it) => .Some(it.text(mut body).trim().most(mut body, 64).get())
+        .None => .None
+    }
+    let sentry_event_id: Option<str> = match body.at("sentryEventId").given() {
+        .Some(it) => .Some(it.text(mut body).trim().most(mut body, 64).get())
+        .None => .None
+    }
+    let attachments: Option<Vec<realm.api.input.Attachment>> = match body.at("attachments").given() {
+        .Some(it) => .Some(it.objects(mut body, 0, 5, read_attachment))
+        .None => .None
+    }
+    if discord {
+        let discord_guild_id = realm.api.heads.discord.snow(mut body, "discordGuildId")
+        let discord_user_id = realm.api.heads.discord.snow(mut body, "discordUserId")
+        body.nothing_else()
+        body.end()?
+        return .DiscordReport {
+            discord_guild_id: move discord_guild_id, discord_user_id: move discord_user_id, privacy: move privacy,
+            category: move category, area: move area, title: move title, description: move description,
+            expected_behavior: move expected_behavior, actual_behavior: move actual_behavior,
+            reproduction_steps: move reproduction_steps, screen: move screen, app_version: move app_version,
+            api_version: move api_version, browser: move browser, device: move device, request_id: move request_id,
+            sentry_event_id: move sentry_event_id, attachments: move attachments,
+        }
+    }
+    body.nothing_else()
+    body.end()?
+    .Ticket {
+        privacy: move privacy, category: move category, area: move area, title: move title,
+        description: move description, expected_behavior: move expected_behavior,
+        actual_behavior: move actual_behavior, reproduction_steps: move reproduction_steps, screen: move screen,
+        app_version: move app_version, api_version: move api_version, browser: move browser,
+        device: move device, request_id: move request_id, sentry_event_id: move sentry_event_id,
+        attachments: move attachments,
+    }
+}
+
+fn public_id(call: realm.api.Call) -> str fails { realm.api.Refusal } {
+    let address = realm.api.check.Fields.new(call.address)
+    let public_id = address.at("publicId").text(mut address).trim().like(mut address, realm.api.text.is_ticket, "Invalid").get()
+    address.nothing_else()
+    address.end()?
+    public_id
+}
+
+fn change_ticket(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let public_id = realm.api.heads.support.public_id(call)?
+    let body = realm.api.check.Fields.new(call.body)
+    let status: Option<str> = match body.at("status").given() {
+        .Some(it) => .Some(it.one_of(mut body, STATUSES))
+        .None => .None
+    }
+    let note: Option<str> = match body.at("note").given() {
+        .Some(it) => .Some(it.text(mut body).trim().most(mut body, 2000).get())
+        .None => .None
+    }
+    let github_issue_url: Option<Option<str>> = match body.at("githubIssueUrl").given() {
+        .Some(it) => .Some(match it.filled() {
+            .Some(it) => .Some(it.text(mut body).url(mut body).most(mut body, 500).get())
+            .None => .None
+        })
+        .None => .None
+    }
+    let duplicate_ticket_ids: Option<Vec<str>> = match body.at("duplicateTicketIds").given() {
+        .Some(it) => {
+            .Some(it.list(mut body, 0, 20, { mut fields, move item => item.text(mut fields).trim().most(mut fields, 24).get() }))
+        }
+        .None => .None
+    }
+    let sensitivity_flags: Option<Vec<str>> = match body.at("sensitivityFlags").given() {
+        .Some(it) => .Some(it.list(mut body, 0, 8, { mut fields2, move item => item.one_of(mut fields2, FLAGS) }))
+        .None => .None
+    }
+    body.nothing_else()
+    let empty = body.is_empty()
+    body.refuse_if(empty, "", "At least one update field is required")
+    body.end()?
+    .UpdateTicket {
+        public_id: move public_id, status: move status, note: move note,
+        github_issue_url: move github_issue_url, duplicate_ticket_ids: move duplicate_ticket_ids,
+        sensitivity_flags: move sensitivity_flags,
+    }
+}

@@ -1,0 +1,350 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.office.pure
+
+/// Statuses that mark a support ticket as closed.
+fn is_closed_status(status: str) -> bool { status is "closed" | "rejected" | "duplicate" }
+
+fn parse_u32(text: str) -> Option<u32> {
+    if (!text.is_empty() && std.slice.all(realm.carry.bytes(text), { b => std.text.is_ascii_digit(b) })) {
+        (try realm.carry.parse_u32(text)).ok()
+    } else {
+        .None
+    }
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y: i64 = if month <= 2 { year.saturating_sub(1) } else { year }
+    let era = realm.carry.div_euclid_i64(y, 400)
+    let yoe = realm.carry.rem_euclid_i64(y, 400)
+    let m_adj: i64 = if month > 2 { month.saturating_sub(3) } else { month.saturating_add(9) }
+    let doy = (153i64.saturating_mul(m_adj).saturating_add(2) / 5).saturating_add(day.saturating_sub(1))
+    let doe = yoe.saturating_mul(365).saturating_add(yoe / 4).saturating_sub(yoe / 100).saturating_add(doy)
+    era.saturating_mul(146_097).saturating_add(doe).saturating_sub(719_468)
+}
+
+/// Both checked inputs (season dates and createdAfter) require a UTC Z suffix.
+fn parse_iso_ms(text: str) -> Option<i64> {
+    let (day_str, time_str) = realm.carry.split_once((try text.strip_suffix("Z")).ok()?, "T")?
+    let dparts = std.text.split(day_str, "-")
+    if dparts.len() != 3 { return .None }
+    let ys = realm.carry.first(dparts)?
+    let ms_s = dparts.get_view(1)?
+    let ds = dparts.get_view(2)?
+    if ys.len() != 4 || ms_s.len() != 2 || ds.len() != 2 { return .None }
+    let year = parse_u32(ys.to_owned())?
+    let month = parse_u32(ms_s.to_owned())?
+    let day = parse_u32(ds.to_owned())?
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let max_day: u32 = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
+        4 | 6 | 9 | 11 => 30
+        2 if leap => 29
+        2 => 28
+        _ => return .None
+    }
+    if day < 1 || day > max_day { return .None }
+
+    let (clock, frac): (str, Option<str>) = match realm.carry.split_once(time_str, ".") {
+        .Some((c, f)) => (c.clone(), .Some(f.clone()))
+        .None => (time_str.clone(), .None)
+    }
+    let tparts = std.text.split(clock, ":")
+    if tparts.len() != 2 && tparts.len() != 3 { return .None }
+    if (!std.slice.all(tparts, { p => p.len() == 2 })) { return .None }
+    let hour = parse_u32(realm.carry.first(tparts)?.to_owned())?
+    let minute = parse_u32(tparts.get_view(1)?.to_owned())?
+    let second: u32 = if tparts.len() == 3 {
+        parse_u32(tparts.get_view(2)?.to_owned())?
+    } else { 0 }
+    if hour >= 24 || minute >= 60 || second >= 60 { return .None }
+
+    let millis: u32 = match frac {
+        .None => 0
+        .Some(f) => {
+            if (f.is_empty() || !std.slice.all(realm.carry.bytes(f), { b => std.text.is_ascii_digit(b) })) {
+                return .None
+            }
+            let val: u32 = 0
+            let mult: u32 = 100
+            let some: u64 = 3
+            for b in realm.carry.part(realm.carry.bytes(f), some) {
+                val = val.saturating_add(realm.carry.saturating_sub_u8(b, '0').to_u32().saturating_mul(mult))
+                mult /= 10
+            }
+            val
+        }
+    }
+
+    let days = days_from_civil(year.to_i64(), month.to_i64(), day.to_i64())
+    let tod = (try (try (try (try hour.to_i64().checked_mul(3_600_000)).ok()?.checked_add((try minute.to_i64().checked_mul(60_000)).ok()?)).ok()?.checked_add((try second.to_i64().checked_mul(1_000)).ok()?)).ok()?.checked_add(millis.to_i64())).ok()?
+    (try (try days.checked_mul(86_400_000)).ok()?.checked_add(tod)).ok()
+}
+
+/// Canonical upper bounds (in ms) for API latency duration histograms; `None` is overflow.
+const HISTOGRAM_BOUNDS: [Option<u32>; 11] = [
+    .Some(25), .Some(50), .Some(100), .Some(200), .Some(400), .Some(800), .Some(1600), .Some(3200),
+    .Some(6400), .Some(12800), .None,
+]
+
+/// Choose the canonical histogram bucket index for a duration in milliseconds.
+fn histogram_bucket(duration_ms: u32) -> u64 {
+    for idx in 0..HISTOGRAM_BOUNDS.len() {
+        let bound = HISTOGRAM_BOUNDS[idx]
+        match bound {
+            .Some(upper) if duration_ms <= upper => return idx
+            .None => return idx
+            _ => ()
+        }
+    }
+    10
+}
+
+/// Classify an API method and normalized route into a bounded latency action label.
+fn classify_latency_action(method: str, route: str) -> Option<str> {
+    if method == "OPTIONS" { return .None }
+    if route is "/health" | "/health/live" | "/health/ready" { return .None }
+    if route.starts_with("/api/v1/admin/analytics/latency") { return .None }
+    match (method.clone(), route.clone()) {
+        ("POST", "/api/v1/exploration/start") => .Some("exploration.start")
+        ("GET", "/api/v1/exploration/estimate") => .Some("exploration.estimate")
+        ("POST", "/api/v1/zones/travel") => .Some("zones.travel")
+        ("POST", "/api/v1/equipment/equip" | "/api/v1/equipment/init" | "/api/v1/equipment/unequip") => { .Some("equipment.change") }
+        ("POST", "/api/v1/combat/start") => .Some("combat.start")
+        ("GET", "/api/v1/combat/sites") => .Some("combat.site")
+        ("POST", "/api/v1/combat/sites/abandon" | "/api/v1/combat/sites/:id/abandon" | "/api/v1/combat/sites/:id/auto-resolve" | "/api/v1/combat/sites/:id/round" | "/api/v1/combat/sites/:id/start-room") => { .Some("combat.site") }
+        ("GET", "/api/v1/pvp/history" | "/api/v1/pvp/history/:id" | "/api/v1/pvp/ladder" | "/api/v1/pvp/notifications" | "/api/v1/pvp/notifications/count" | "/api/v1/pvp/notifications/scouts" | "/api/v1/pvp/notifications/scouts/count" | "/api/v1/pvp/rating") => { .Some("pvp.action") }
+        ("POST", "/api/v1/pvp/challenge" | "/api/v1/pvp/notifications/read" | "/api/v1/pvp/notifications/scouts/read" | "/api/v1/pvp/scout") => { .Some("pvp.action") }
+        ("GET", "/api/v1/gathering/nodes") | ("POST", "/api/v1/gathering/mine") => .Some("gathering.action")
+        ("GET", "/api/v1/crafting/recipes") => .Some("crafting.action")
+        ("POST", "/api/v1/crafting/craft" | "/api/v1/crafting/forge/reroll" | "/api/v1/crafting/forge/upgrade" | "/api/v1/crafting/salvage" | "/api/v1/crafting/salvage/batch") => { .Some("crafting.action") }
+        ("GET", "/api/v1/inventory" | "/api/v1/inventory/loot/:id" | "/api/v1/inventory/stash") => { .Some("inventory.action") }
+        ("DELETE", "/api/v1/inventory/:id") => .Some("inventory.action")
+        ("POST", "/api/v1/inventory/loot/claim" | "/api/v1/inventory/repair" | "/api/v1/inventory/repair-equipped" | "/api/v1/inventory/sell" | "/api/v1/inventory/sell/bulk" | "/api/v1/inventory/stash/deposit" | "/api/v1/inventory/stash/deposit/batch" | "/api/v1/inventory/stash/withdraw" | "/api/v1/inventory/stash/withdraw/batch" | "/api/v1/inventory/use") => { .Some("inventory.action") }
+        _ => .None
+    }
+}
+
+/// Duration in ms for a balance analytics period.
+fn balance_period_ms(period: str) -> Option<i64> {
+    match period {
+        "1h" => .Some(3_600_000)
+        "24h" => .Some(86_400_000)
+        "7d" => .Some(604_800_000)
+        "30d" => .Some(2_592_000_000)
+        _ => .None
+    }
+}
+
+/// Duration in ms and series bucket size in seconds for a latency analytics period.
+fn latency_period(period: str) -> Option<(i64, i64)> {
+    match period {
+        "1h" => .Some((3_600_000, 60))
+        "6h" => .Some((21_600_000, 300))
+        "24h" => .Some((86_400_000, 900))
+        "7d" => .Some((604_800_000, 3_600))
+        "30d" => .Some((2_592_000_000, 21_600))
+        _ => .None
+    }
+}
+
+/// Decoded roulette bet fields ready for `roulette::validate` and `roulette::settle`.
+@derive(Copy, Eq)
+struct ParsedBet { kind: u32, shape: u32, a: u32, b: u32, c: u32, d: u32 }
+
+// Split and corner use Number. NaN means malformed, 37 means numeric but off the wheel.
+fn parse_roulette_num(raw: str) -> Option<u32> {
+    let text = realm.api.text.trimmed(raw)
+    if text.is_empty() { return .Some(0) }
+    if text is "Infinity" | "+Infinity" | "-Infinity" { return .Some(37) }
+    let radix: u32 = match text.get_view(0, 2) {
+        .Some("0x" | "0X") => 16
+        .Some("0o" | "0O") => 8
+        .Some("0b" | "0B") => 2
+        _ => 0
+    }
+    if radix != 0 {
+        if text.len() == 2 { return .None }
+        let value: u32 = 0
+        let items: Vec<std.text.Char> = [x for x in text.chars()]
+        let some: u64 = 2
+        for ch in realm.carry.rest(items, some) {
+            value = std.num.min(value.saturating_mul(radix).saturating_add(realm.carry.digit(ch, radix)?), 37)
+        }
+        return .Some(value)
+    }
+    if (!std.slice.all(realm.carry.bytes(text), { b => (b >= '0' && b <= '9' || b == '.' || b == '+' || b == '-' || b == 'e' || b == 'E') })) {
+        return .None
+    }
+    let value = (try realm.carry.parse_f64(text)).ok()?
+    let n = value.to_u32()
+    .Some(if n <= 36 && value == n.to_f64() { n } else { 37 })
+}
+
+fn parse_straight_js(raw: str) -> Option<u32> {
+    let text = realm.api.text.trimmed(raw)
+    let trimmed = (match (try text.strip_prefix("+")).ok() {
+        .Some(x) => Option<str>.Some(x.clone())
+        .None => (try text.strip_prefix("-")).ok()
+    }) ?? text.clone()
+    let val: u32 = 0
+    let digits: u64 = 0
+    for byte in realm.carry.bytes(trimmed) {
+        if !std.text.is_ascii_digit(byte) { break }
+        val = val.saturating_mul(10).saturating_add(realm.carry.saturating_sub_u8(byte, '0').to_u32())
+        digits = digits.saturating_add(1)
+        if val > 37 { val = 37 }
+    }
+    if digits == 0 || text.starts_with("-") && val != 0 { .None } else { .Some(val) }
+}
+
+/// Parse a roulette bet type + value into the kernel representation.
+fn parse_roulette_bet(bet_type: str, bet_value: str) -> ParsedBet {
+    match bet_type {
+        "straight" => match parse_straight_js(bet_value) {
+            .Some(n) => ParsedBet { kind: 0, shape: 1, a: std.num.min(n, 37), b: 0, c: 0, d: 0 }
+            .None => ParsedBet { kind: 0, shape: 1, a: 37, b: 0, c: 0, d: 0 }
+        }
+        "split" => {
+            let items: Vec<str> = [x.clone() for x in std.text.split(bet_value, ",")]
+            let parts = realm.carry.walk(move items)
+            let (.Some(a), .Some(b), .None) = (match parts.next() {
+                .Some(it) => match parse_roulette_num(it) {
+                    .Some(item) => Option<u32>.Some(item)
+                    .None => Option<u32>.None
+                }
+                .None => Option<u32>.None
+            }, match parts.next() {
+                .Some(x2) => match parse_roulette_num(x2) {
+                    .Some(x3) => Option<u32>.Some(x3)
+                    .None => Option<u32>.None
+                }
+                .None => Option<u32>.None
+            }, parts.next()) else { return ParsedBet { kind: 1, shape: 0, a: 0, b: 0, c: 0, d: 0 } }
+            ParsedBet { kind: 1, shape: 1, a: std.num.min(a, 37), b: std.num.min(b, 37), c: 0, d: 0 }
+        }
+        "red" => ParsedBet { kind: 2, shape: 1, a: 0, b: 0, c: 0, d: 0 }
+        "black" => ParsedBet { kind: 3, shape: 1, a: 0, b: 0, c: 0, d: 0 }
+        "odd" => ParsedBet { kind: 4, shape: 1, a: 0, b: 0, c: 0, d: 0 }
+        "even" => ParsedBet { kind: 5, shape: 1, a: 0, b: 0, c: 0, d: 0 }
+        "dozen" => {
+            let band: u32 = match bet_value {
+                "1-12" => 1
+                "13-24" => 2
+                "25-36" => 3
+                _ => 0
+            }
+            ParsedBet { kind: 6, shape: 1, a: band, b: 0, c: 0, d: 0 }
+        }
+        "column" => {
+            let col: u32 = match bet_value {
+                "col1" => 1
+                "col2" => 2
+                "col3" => 3
+                _ => 0
+            }
+            ParsedBet { kind: 7, shape: 1, a: col, b: 0, c: 0, d: 0 }
+        }
+        "corner" => {
+            let list: Vec<str> = [x4.clone() for x4 in std.text.split(bet_value, ",")]
+            let parts = realm.carry.walk(move list)
+            let (.Some(a), .Some(b), .Some(c), .Some(d), .None) = (match parts.next() {
+                .Some(x5) => match parse_roulette_num(x5) {
+                    .Some(x6) => Option<u32>.Some(x6)
+                    .None => Option<u32>.None
+                }
+                .None => Option<u32>.None
+            }, match parts.next() {
+                .Some(x7) => match parse_roulette_num(x7) {
+                    .Some(x8) => Option<u32>.Some(x8)
+                    .None => Option<u32>.None
+                }
+                .None => Option<u32>.None
+            }, match parts.next() {
+                .Some(x9) => match parse_roulette_num(x9) {
+                    .Some(x10) => Option<u32>.Some(x10)
+                    .None => Option<u32>.None
+                }
+                .None => Option<u32>.None
+            }, match parts.next() {
+                .Some(x11) => match parse_roulette_num(x11) {
+                    .Some(x12) => Option<u32>.Some(x12)
+                    .None => Option<u32>.None
+                }
+                .None => Option<u32>.None
+            }, parts.next()) else { return ParsedBet { kind: 8, shape: 0, a: 0, b: 0, c: 0, d: 0 } }
+            ParsedBet {
+                kind: 8, shape: 1, a: std.num.min(a, 37), b: std.num.min(b, 37), c: std.num.min(c, 37),
+                d: std.num.min(d, 37),
+            }
+        }
+        _ => ParsedBet { kind: 9, shape: 0, a: 0, b: 0, c: 0, d: 0 }
+    }
+}
+
+/// Validate a roulette bet using the proved `roulette::validate` kernel, returning the original message on refusal.
+fn validate_roulette_bet(
+    bet_type: str, bet_value: str, amount: u32,
+) -> ParsedBet fails { realm.carry.Why } {
+    let parsed = parse_roulette_bet(bet_type, bet_value)
+    let capped = std.num.min(amount, 1001)
+    let reason = realm.roulette.validate(parsed.kind, capped, 1, parsed.shape, parsed.a, parsed.b, parsed.c, parsed.d)
+    match reason {
+        0 => parsed
+        1 => fail realm.carry.Why { text: "Minimum bet is 1" }
+        2 => fail realm.carry.Why { text: "Maximum bet is 1000" }
+        3 => fail realm.carry.Why { text: "Number must be 0-36" }
+        4 => fail realm.carry.Why { text: "Split requires two numbers" }
+        5 => fail realm.carry.Why { text: "Numbers must be adjacent" }
+        6 => fail realm.carry.Why { text: "Invalid dozen" }
+        7 => fail realm.carry.Why { text: "Invalid column" }
+        8 => fail realm.carry.Why { text: "Corner bet requires 4 numbers" }
+        9 => fail realm.carry.Why { text: "Invalid corner position" }
+        _ => fail realm.carry.Why { text: "Invalid bet type" }
+    }
+}
+
+/// Settle one roulette bet using the proved `roulette::settle` kernel.
+fn settle_roulette_bet(bet_type: str, bet_value: str, amount: u32, spin_result: u32) -> (bool, u32) {
+    let parsed = parse_roulette_bet(bet_type, bet_value)
+    let settled = realm.roulette.settle(
+        parsed.kind, std.num.min(amount, 1001), 1, parsed.shape, parsed.a, parsed.b, parsed.c, parsed.d,
+        std.num.min(spin_result, 36),
+    )
+    (settled.won == 1, settled.payout)
+}
+
+/// Name of the roulette color using the proved `roulette::color` kernel.
+fn roulette_color_name(n: u32) -> str {
+    match realm.roulette.color(n) {
+        1 => "red"
+        2 => "black"
+        _ => "green"
+    }
+}
+
+/// A late clock still owes one draw. The five seconds of display start at settlement.
+fn wheel_phase(elapsed: u64, paid: bool, since: u64) -> u32 {
+    if paid { return if since < 5_000 { 4 } else { 0 } }
+    if elapsed < 50_000 { 1 } else if elapsed < 60_000 { 2 } else { 3 }
+}
+
+// By hand, from tools/carry/by_hand.
+
+/// Estimate a percentile (e.g. 50, 90, 95, 99) from a canonical 11-bucket histogram.
+fn estimate_percentile(counts: [u64; 11], percentile: u32) -> u32 {
+    let total: u64 = 0
+    for c in counts { total = total.saturating_add(c) }
+    if total == 0 { return 0 }
+    // The hundredth part of the whole times the percentile, rounded up, in numbers that never grow beyond the total.
+    let share = percentile.to_u64()
+    let ceil_rank = (total / 100).saturating_mul(share).saturating_add((total % 100 * share + 99) / 100)
+    let rank = std.num.clamp(ceil_rank, 1, total)
+    let cumulative: u64 = 0
+    let finite: u32 = 0
+    for i in 0u64..11 {
+        cumulative = cumulative.saturating_add(counts[i])
+        if HISTOGRAM_BOUNDS[i] is .Some(bound) { finite = bound }
+        if cumulative >= rank { return finite }
+    }
+    finite
+}

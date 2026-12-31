@@ -1,0 +1,53 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.entry.waits
+
+const LOCKED_SECONDS: u32 = 900
+
+fn lockout(account: str) -> str { "login:lockout:$account" }
+
+/// The answer, if the count of all servers decides it.
+fn realm.parts.entry.Request.ask_all(
+    mut me: realm.parts.entry.Request, store: realm.link.Store, mut desk: realm.works.Tx,
+) -> Option<realm.works.Done> needs { realm.link.Redis, realm.sql.Database } fails { realm.works.Failure } {
+    match me.input {
+        .Credentials { .. } if me.signs_in() => me.sign_in(store)
+        .Email { email } => {
+            // Only a confirmed address counts, as in the original.
+            let confirmed = try desk.ask("SELECT 1 FROM accounts WHERE email = $1 AND email_verified", [.Some(email.clone())])
+            if (realm.waits.said(desk, move confirmed)?).is_empty() { .None } else { me.letter(store, email) }
+        }
+        _ => .None
+    }
+}
+
+fn realm.parts.entry.Request.sign_in(
+    mut me: realm.parts.entry.Request, store: realm.link.Store,
+) -> Option<realm.works.Done> needs { realm.link.Redis } {
+    let key = lockout(me.account)
+    if !me.valid {
+        return match (try realm.waits.count(store, key, LOCKED_SECONDS)).ok() {
+            .Some(x) => .Some(me.error(realm.parts.entry.invalid()))
+            .None => .None
+        }
+    }
+    let failures = (try realm.waits.counted(store, key, LOCKED_SECONDS)).ok()?
+    me.counted = failures > 0
+    if failures >= 5 { .Some(me.error(realm.parts.entry.locked())) } else { .None }
+}
+
+fn realm.parts.entry.Request.letter(
+    mut me: realm.parts.entry.Request, store: realm.link.Store, email: str,
+) -> Option<realm.works.Done> needs { realm.link.Redis } {
+    let letters = (try realm.waits.count(store, "password-reset:email:${realm.carry.lower(email)}", 3600)).ok()?
+    me.counted = true
+    if letters > 3 { me.known() } else { .None }
+}
+
+/// A successful sign-in ends the count.
+fn realm.parts.entry.Request.forgive(
+    me: realm.parts.entry.Request, mut tx: realm.works.Tx,
+) fails { realm.works.Fault } {
+    if !me.counted { return }
+    let key = lockout(me.account)
+    tx.after_commit(.Delete(move key))
+}

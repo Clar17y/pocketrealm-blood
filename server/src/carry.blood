@@ -1,0 +1,751 @@
+/// Small pieces of Rust's library that Blood's own library spells or decides differently. The modules written by
+/// tools/carry call them, so everything here does exactly what its Rust counterpart does.
+namespace realm.carry
+
+// Rattle fails with plain texts, numbers and places. Blood wants a type of its own for each.
+@derive(Eq)
+struct Why { text: str }
+@derive(Copy, Eq)
+struct Code { code: u16 }
+@derive(Copy, Eq)
+struct Reason { reason: u32 }
+@derive(Copy, Eq)
+struct Place { place: u64 }
+
+/// 128 bits, such as the address of a client.
+@derive(Copy, Eq, Ord, Hash)
+struct Wide { hi: u64, lo: u64 }
+@derive(Copy, Eq)
+struct Unreadable {}
+
+// Closures
+
+/// Runs a closure at once, so that `return` and `?` inside it end only the closure.
+fn now<T>(f: () -> T fails E) -> T fails E { f()? }
+
+// Lists
+
+fn at<T>(xs: [T], i: u64) -> Option<view T> { if i < xs.len() { .Some(xs[i]) } else { .None } }
+
+fn first<T>(xs: [T]) -> Option<view T> { if xs.len() > 0 { .Some(xs[0]) } else { .None } }
+
+fn last<T>(xs: [T]) -> Option<view T> { if xs.len() > 0 { .Some(xs[xs.len() - 1]) } else { .None } }
+
+fn part<T>(xs: [T], n: u64) -> [T] { xs[..std.num.min(n, xs.len())] }
+
+fn rest<T>(xs: [T], n: u64) -> [T] { xs[std.num.min(n, xs.len())..] }
+
+/// The items from `lo` up to `hi`, or nothing if the list does not have them.
+fn between<T: std.Clone>(xs: [T], lo: u64, hi: u64) -> Option<Vec<T>> {
+    if lo <= hi && hi <= xs.len() { .Some(xs[lo..hi].to_vec()) } else { .None }
+}
+
+fn list<T: std.Clone>(xs: [T]) -> Vec<T> { xs.to_vec() }
+
+fn same<T: std.Eq>(a: [T], b: [T]) -> bool { a == b }
+
+/// The first item and all others.
+fn split_first<T: std.Clone>(xs: [T]) -> Option<(T, Vec<T>)> {
+    if xs.len() == 0 { .None } else { .Some((xs[0].clone(), xs[1..].to_vec())) }
+}
+
+fn queue<T>(move v: Vec<T>) -> std.VecDeque<T> {
+    let out = std.VecDeque.new<T>()
+    for x in move v { out.push_back(move x) }
+    out
+}
+
+fn contains<T: std.Eq>(xs: [T], x: T) -> bool {
+    for y in xs { if y == x { return true } }
+    false
+}
+
+fn extend<T: std.Clone>(mut v: Vec<T>, xs: [T]) { for x in xs { v.push(x.clone()) } }
+
+/// The item at this place, to keep. For lists of any type, whose items nobody can copy through a view.
+fn pick<T: std.Clone>(xs: [T], i: u64) -> Option<T> { if i < xs.len() { .Some(xs[i].clone()) } else { .None } }
+
+/// A list with exactly so many items.
+fn exactly<T>(move xs: Vec<T>, n: u64) -> Vec<T> fails { Unreadable } {
+    if xs.len() == n { xs } else { fail Unreadable {} }
+}
+
+fn append<T: std.Storable>(mut v: Vec<T>, mut more: Vec<T>) { v.append_move(std.mem.take(mut more)) }
+
+fn insert<T>(mut v: Vec<T>, i: u64, move x: T) {
+    let done = (try v.insert(i, move x)).is_ok()
+    assert done
+}
+
+fn remove<T>(mut v: Vec<T>, i: u64) -> T { v.try_remove(i) ?? { assert false } }
+
+/// The last item takes the free place.
+fn swap_remove<T>(mut v: Vec<T>, i: u64) -> T {
+    v.swap(i, v.len() - 1)
+    v.try_pop() ?? { assert false }
+}
+
+fn resize<T: std.Clone>(mut v: Vec<T>, n: u64, move x: T) {
+    v.truncate(n)
+    while v.len() < n { v.push(x.clone()) }
+}
+
+fn binary_search<T: std.Ord>(xs: [T], x: T) -> u64 fails { Place } {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match xs[mid].cmp(x) {
+            .Less => { lo = mid + 1 }
+            .Equal => { return mid }
+            .Greater => { hi = mid }
+        }
+    }
+    fail Place { place: lo }
+}
+
+fn binary_search_by<T>(xs: [T], order: (T) -> Ordering) -> u64 fails { Place } {
+    let (lo, hi): (u64, u64) = (0, xs.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match order(xs[mid]) {
+            .Equal => return mid
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+        }
+    }
+    fail Place { place: lo }
+}
+
+/// The first of the smallest items.
+fn min_by_key<T, K: std.Ord>(xs: [T], key: (T) -> K) -> Option<view T> {
+    let best: u64 = 0
+    for i in 0..xs.len() { if key(xs[i]).cmp(key(xs[best])) == .Less { best = i } }
+    at(xs, best)
+}
+
+/// The last of the largest items.
+fn max_by_key<T, K: std.Ord>(xs: [T], key: (T) -> K) -> Option<view T> {
+    let best: u64 = 0
+    for i in 0..xs.len() { if key(xs[i]).cmp(key(xs[best])) != .Less { best = i } }
+    at(xs, best)
+}
+
+fn min_by<T>(xs: [T], order: (T, T) -> Ordering) -> Option<view T> {
+    let best: u64 = 0
+    for i in 0..xs.len() { if order(xs[i], xs[best]) == .Less { best = i } }
+    at(xs, best)
+}
+
+/// The last of the largest items.
+fn max_by<T>(xs: [T], order: (T, T) -> Ordering) -> Option<view T> {
+    let best: u64 = 0
+    for i in 0..xs.len() { if order(xs[i], xs[best]) != .Less { best = i } }
+    at(xs, best)
+}
+
+fn list_starts_with<T: std.Eq>(xs: [T], start: [T]) -> bool {
+    xs.len() >= start.len() && same(xs[..start.len()], start)
+}
+
+fn list_strip_prefix<T: std.Eq + std.Clone>(xs: [T], start: [T]) -> Option<Vec<T>> {
+    if list_starts_with(xs, start) { .Some(list(xs[start.len()..])) } else { .None }
+}
+
+fn list_strip_suffix<T: std.Eq + std.Clone>(xs: [T], end: [T]) -> Option<Vec<T>> {
+    if xs.len() < end.len() { return .None }
+    let at = xs.len() - end.len()
+    if same(xs[at..], end) { .Some(list(xs[..at])) } else { .None }
+}
+
+/// A list with a place in it: an iterator that is kept in a name.
+struct Walk<T> { items: Vec<T>, at: u64 }
+
+fn walk<T>(move items: Vec<T>) -> Walk<T> { Walk { items: move items, at: 0 } }
+
+fn Walk.next<T: std.Clone>(mut w: Walk<T>) -> Option<T> {
+    let x = w.items.get_cloned(w.at)
+    if x.is_some() { w.at += 1 }
+    x
+}
+
+fn Walk.peek<T>(w: Walk<T>) -> Option<view T> { w.items.get_view(w.at) }
+
+fn Walk.next_if<T: std.Clone>(mut w: Walk<T>, fits: (T) -> bool) -> Option<T> {
+    let x = w.items.get_cloned(w.at)
+    if x is .Some(v) && fits(v) {
+        w.at += 1
+        x
+    } else { .None }
+}
+
+// Maps and sets, sorted by key. Each new entry moves all that come after it, so what can hold many thousands of them is
+// a `std.BTreeMap` or `std.BTreeSet`.
+
+struct TreeMap<K, V> { keys: Vec<K>, vals: Vec<V> }
+
+fn TreeMap.new<K, V>() -> TreeMap<K, V> { TreeMap { keys: [], vals: [] } }
+
+impl<K, V> std.Default for TreeMap<K, V> { fn default() -> TreeMap<K, V> { TreeMap { keys: [], vals: [] } } }
+
+/// Where a key is.
+fn TreeMap.spot<K: std.Ord, V>(m: TreeMap<K, V>, key: K) -> Option<u64> { (try binary_search(m.keys, key)).ok() }
+
+fn TreeMap.get<K: std.Ord, V>(m: TreeMap<K, V>, key: K) -> Option<view V> from { m } {
+    match m.spot(key) {
+        .Some(i) => .Some(m.vals[i])
+        .None => .None
+    }
+}
+
+fn TreeMap.has<K: std.Ord, V>(m: TreeMap<K, V>, key: K) -> bool { m.spot(key).is_some() }
+
+/// Where a key is, after adding it with a first value if it was missing.
+fn TreeMap.slot<K: std.Ord, V>(mut m: TreeMap<K, V>, move key: K, move start: V) -> u64 {
+    match try binary_search(m.keys, key) {
+        .Ok(i) => i
+        .Err(e) => {
+            let i = e.place
+            insert(mut m.keys, i, move key)
+            insert(mut m.vals, i, move start)
+            i
+        }
+    }
+}
+
+fn TreeMap.put<K: std.Ord, V>(mut m: TreeMap<K, V>, move key: K, move value: V) {
+    match try binary_search(m.keys, key) {
+        .Ok(i) => { m.vals[i] = move value }
+        .Err(e) => {
+            let i = e.place
+            insert(mut m.keys, i, move key)
+            insert(mut m.vals, i, move value)
+        }
+    }
+}
+
+fn TreeMap.insert<K: std.Ord, V: std.Clone>(mut m: TreeMap<K, V>, move key: K, move value: V) -> Option<V> {
+    let old: Option<V> = match m.spot(key) {
+        .Some(i) => .Some(m.vals[i].clone())
+        .None => .None
+    }
+    m.put(move key, move value)
+    old
+}
+
+fn TreeMap.remove<K: std.Ord, V>(mut m: TreeMap<K, V>, key: K) -> Option<V> {
+    match m.spot(key) {
+        .Some(i) => {
+            let _ = m.keys.try_remove(i)
+            m.vals.try_remove(i)
+        }
+        .None => .None
+    }
+}
+
+/// Keeps the entries that pass, in one walk.
+fn TreeMap.retain<K, V>(mut m: TreeMap<K, V>, stays: (K, V) -> bool) {
+    let kept: u64 = 0
+    for i in 0..m.keys.len() {
+        if stays(m.keys[i], m.vals[i]) {
+            if kept < i {
+                m.keys.swap(kept, i)
+                m.vals.swap(kept, i)
+            }
+            kept += 1
+        }
+    }
+    m.keys.truncate(kept)
+    m.vals.truncate(kept)
+}
+
+fn TreeMap.clear<K, V>(mut m: TreeMap<K, V>) {
+    m.keys.clear()
+    m.vals.clear()
+}
+
+/// How often each name is in use.
+@derive(Default)
+struct Tally { counts: std.Map<str, u64> }
+
+fn Tally.new() -> Tally { Tally { counts: std.Map.new() } }
+
+fn Tally.count(me: Tally, name: str) -> u64 { me.counts.get_cloned_str(name) ?? 0 }
+
+/// One more. Gives how many there were before.
+fn Tally.add(mut me: Tally, name: str) -> u64 {
+    let before = me.count(name)
+    me.counts.insert(name.clone(), before + 1)
+    before
+}
+
+/// One less. The last one takes the name along.
+fn Tally.end(mut me: Tally, name: str) {
+    let left = me.count(name).saturating_sub(1)
+    if left == 0 { let _ = me.counts.remove(name) } else { me.counts.insert(name.clone(), left) }
+}
+
+struct TreeSet<T> { items: Vec<T> }
+
+fn TreeSet.new<T>() -> TreeSet<T> { TreeSet { items: [] } }
+
+impl<T> std.Default for TreeSet<T> { fn default() -> TreeSet<T> { TreeSet { items: [] } } }
+
+fn TreeSet.has<T: std.Ord>(s: TreeSet<T>, x: T) -> bool { (try binary_search(s.items, x)).is_ok() }
+
+fn TreeSet.insert<T: std.Ord>(mut s: TreeSet<T>, move x: T) -> bool {
+    match try binary_search(s.items, x) {
+        .Ok(_) => false
+        .Err(e) => {
+            insert(mut s.items, e.place, move x)
+            true
+        }
+    }
+}
+
+fn TreeSet.remove<T: std.Ord>(mut s: TreeSet<T>, x: T) -> bool {
+    match try binary_search(s.items, x) {
+        .Ok(i) => s.items.try_remove(i).is_some()
+        .Err(_) => false
+    }
+}
+
+// Whole numbers
+
+fn u8(x: u8) -> u8 { x }
+fn u16(x: u16) -> u16 { x }
+fn u32(x: u32) -> u32 { x }
+fn u64(x: u64) -> u64 { x }
+fn i32(x: i32) -> i32 { x }
+fn i64(x: i64) -> i64 { x }
+fn f64(x: f64) -> f64 { x }
+
+fn u64_to_u64(x: u64) -> u64 fails { Unreadable } { x }
+fn u64_to_i64(x: u64) -> i64 fails { Unreadable } { if x <= 0x7fff_ffff_ffff_ffff { x.to_i64() } else { fail Unreadable {} } }
+fn u64_to_u32(x: u64) -> u32 fails { Unreadable } { if x <= 0xffff_ffff { x.to_u32() } else { fail Unreadable {} } }
+fn u64_to_i32(x: u64) -> i32 fails { Unreadable } { if x <= 0x7fff_ffff { x.to_i32() } else { fail Unreadable {} } }
+fn u32_to_i32(x: u32) -> i32 fails { Unreadable } { if x <= 0x7fff_ffff { x.to_i32() } else { fail Unreadable {} } }
+fn i32_to_u32(x: i32) -> u32 fails { Unreadable } { if x >= 0 { x.to_u32() } else { fail Unreadable {} } }
+fn i32_to_u64(x: i32) -> u64 fails { Unreadable } { if x >= 0 { x.to_u64() } else { fail Unreadable {} } }
+fn i64_to_u64(x: i64) -> u64 fails { Unreadable } { if x >= 0 { x.to_u64() } else { fail Unreadable {} } }
+fn i64_to_u32(x: i64) -> u32 fails { Unreadable } { if x >= 0 && x <= 0xffff_ffff { x.to_u32() } else { fail Unreadable {} } }
+fn i64_to_i32(x: i64) -> i32 fails { Unreadable } { if x >= -0x8000_0000 && x <= 0x7fff_ffff { x.to_i32() } else { fail Unreadable {} } }
+
+fn saturating_add_u8(a: u8, b: u8) -> u8 { std.num.min(a.to_u32() + b.to_u32(), 255).to_u8() }
+fn saturating_sub_u8(a: u8, b: u8) -> u8 { if a > b { a - b } else { 0 } }
+
+fn saturating_neg_i32(x: i32) -> i32 { if x == std.i32.MIN { std.i32.MAX } else { -x } }
+fn saturating_neg_i64(x: i64) -> i64 { if x == std.i64.MIN { std.i64.MAX } else { -x } }
+
+fn div_ceil_u64(a: u64, b: u64) -> u64 { a / b + if a % b == 0 { 0 } else { 1 } }
+
+/// Rounds so that something from 0 up is left over, as Rust's `div_euclid` does.
+fn div_euclid_i32(a: i32, b: i32) -> i32 { div_euclid_i64(a.to_i64(), b.to_i64()).to_i32() }
+fn rem_euclid_i32(a: i32, b: i32) -> i32 { rem_euclid_i64(a.to_i64(), b.to_i64()).to_i32() }
+
+fn div_euclid_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b >= 0 { q } else if b > 0 { q - 1 } else { q + 1 }
+}
+
+fn rem_euclid_i64(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r >= 0 { r } else if b > 0 { r + b } else { r - b }
+}
+
+fn to_be_bytes_u16(x: u16) -> [u8; 2] { [(x >> 8).to_u8(), x.to_u8()] }
+
+fn to_be_bytes_u32(x: u32) -> [u8; 4] { [(x >> 24).to_u8(), (x >> 16).to_u8(), (x >> 8).to_u8(), x.to_u8()] }
+
+fn to_be_bytes_u64(x: u64) -> [u8; 8] {
+    let a = to_be_bytes_u32((x >> 32).to_u32())
+    let b = to_be_bytes_u32(x.to_u32())
+    [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
+}
+
+fn to_be_bytes_i64(x: i64) -> [u8; 8] { to_be_bytes_u64(x.to_u64()) }
+
+fn to_le_bytes_i32(x: i32) -> [u8; 4] {
+    let u = x.to_u32()
+    [u.to_u8(), (u >> 8).to_u8(), (u >> 16).to_u8(), (u >> 24).to_u8()]
+}
+
+fn from_be_bytes_u16(b: [u8; 2]) -> u16 { b[0].to_u16() << 8 | b[1].to_u16() }
+
+fn from_be_bytes_u64(b: [u8; 8]) -> u64 {
+    from_be_bytes_u32([b[0], b[1], b[2], b[3]]).to_u64() << 32 | from_be_bytes_u32([b[4], b[5], b[6], b[7]]).to_u64()
+}
+
+fn from_be_bytes_i64(b: [u8; 8]) -> i64 { from_be_bytes_u64(b).to_i64() }
+
+fn from_be_bytes_u32(b: [u8; 4]) -> u32 {
+    (b[0].to_u32() << 24) | (b[1].to_u32() << 16) | (b[2].to_u32() << 8) | b[3].to_u32()
+}
+
+fn from_le_bytes_u32(b: [u8; 4]) -> u32 { from_be_bytes_u32([b[3], b[2], b[1], b[0]]) }
+
+fn from_le_bytes_u64(b: [u8; 8]) -> u64 {
+    let x: u64 = 0
+    for i in 0u64..8 { x = x | (b[i].to_u64() << (8 * i)) }
+    x
+}
+
+fn bytes_3(b: [u8]) -> [u8; 3] fails { Unreadable } { if b.len() == 3 { [b[0], b[1], b[2]] } else { fail Unreadable {} } }
+
+fn bytes_16(b: [u8]) -> [u8; 16] fails { Unreadable } {
+    if b.len() != 16 { fail Unreadable {} }
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 { out[i] = b[i] }
+    out
+}
+
+fn parse_u8(s: str) -> u8 fails { Unreadable } { std.num.parse_u8(s) ?? fail Unreadable {} }
+fn parse_u16(s: str) -> u16 fails { Unreadable } { std.num.parse_u16(s) ?? fail Unreadable {} }
+fn parse_u32(s: str) -> u32 fails { Unreadable } { std.num.parse_u32(s) ?? fail Unreadable {} }
+fn parse_u64(s: str) -> u64 fails { Unreadable } { std.num.parse_u64(s) ?? fail Unreadable {} }
+fn parse_i32(s: str) -> i32 fails { Unreadable } { std.num.parse_i32(s) ?? fail Unreadable {} }
+fn parse_i64(s: str) -> i64 fails { Unreadable } { std.num.parse_i64(s) ?? fail Unreadable {} }
+fn parse_f64(s: str) -> f64 fails { Unreadable } { std.num.parse_f64(s) ?? fail Unreadable {} }
+
+fn parse_u8_radix(s: str, radix: u32) -> u8 fails { Unreadable } {
+    let x = parse_u32_radix(s, radix)?
+    if x <= 0xff { x.to_u8() } else { fail Unreadable {} }
+}
+
+fn parse_u32_radix(s: str, radix: u32) -> u32 fails { Unreadable } {
+    let x = std.num.parse_u64_radix(s, radix.to_u8()) ?? fail Unreadable {}
+    u64_to_u32(x)?
+}
+
+fn parse_u64_radix(s: str, radix: u32) -> u64 fails { Unreadable } { std.num.parse_u64_radix(s, radix.to_u8()) ?? fail Unreadable {} }
+
+/// The order of all numbers, also of those that are none.
+fn total_cmp(a: f64, b: f64) -> Ordering {
+    let x = a.to_bits()
+    let y = b.to_bits()
+    // The sign turns the order of the rest around.
+    let half: u64 = 1 << 63
+    let p = if x >= half { ~x } else { x + half }
+    let q = if y >= half { ~y } else { y + half }
+    p.cmp(q)
+}
+
+fn abs_diff_u64(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// What a printer shows, without the space.
+fn is_ascii_graphic(c: u8) -> bool { c > 32 && c < 127 }
+
+/// As in HTML: without the vertical tab.
+fn is_ascii_space(c: u8) -> bool { c == 32 || c == 9 || c == 10 || c == 12 || c == 13 }
+
+/// At least `width` digits, with zeros in front.
+fn padded(x: u64, width: u64) -> str {
+    let s = ""
+    s.push_pad_start("$x", width, std.text.Char('0'))
+    s
+}
+
+// Fractions
+
+/// `{}` in Rust: the shortest digits that read back the same, never with an exponent, whole numbers without a point.
+fn number(x: f64) -> str {
+    let s = ""
+    s.push_f64_shortest_compact(x)
+    let e = s.find("e") ?? return s
+    let negative = s.starts_with("-")
+    let from: u64 = if negative { 1 } else { 0 }
+    let digits = ""
+    for c in s[from..e].chars() { if c != '.' { digits.push_char(c) } }
+    let exponent = std.num.parse_i64(s[e + 1..]) ?? return s
+    let out = if negative { "-" } else { "" }
+    if exponent < 0 {
+        out.push("0.")
+        out.push(std.text.repeat("0", (-exponent).to_u64() - 1))
+        out.push(digits)
+    } else {
+        out.push(digits)
+        out.push(std.text.repeat("0", exponent.to_u64() + 1 - digits.len()))
+    }
+    out
+}
+
+/// `{:.n}` in Rust: exactly so many digits after the point, halves to the even digit.
+fn fixed(x: f64, n: u64) -> str { std.text.fmt_f64_fixed_ties_even(x, n) }
+
+// Characters
+
+fn code(c: std.text.Char) -> u32 { c }
+
+fn char(b: u8) -> std.text.Char { std.text.Char(b.to_u32()) }
+
+fn letter(c: std.text.Char) -> str { std.text.from_scalar(c) }
+
+fn digit(c: std.text.Char, radix: u32) -> Option<u32> {
+    let n: u32 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'z' { c - 'a' + 10 } else if c >= 'A' && c <= 'Z' {
+        c - 'A' + 10
+    } else { return .None }
+    if n < radix { .Some(n) } else { .None }
+}
+
+fn char_is_ascii_digit(c: std.text.Char) -> bool { c >= '0' && c <= '9' }
+
+fn char_is_ascii_alphabetic(c: std.text.Char) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+
+fn char_is_ascii_alphanumeric(c: std.text.Char) -> bool { char_is_ascii_digit(c) || char_is_ascii_alphabetic(c) }
+
+fn char_to_ascii_uppercase(c: std.text.Char) -> std.text.Char { if c >= 'a' && c <= 'z' { std.text.Char(c - 32) } else { c } }
+
+fn char_to_ascii_lowercase(c: std.text.Char) -> std.text.Char { if c >= 'A' && c <= 'Z' { std.text.Char(c + 32) } else { c } }
+
+fn char_is_control(c: std.text.Char) -> bool { c < 0x20 || c >= 0x7f && c < 0xa0 }
+
+fn char_len_utf8(c: std.text.Char) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 } }
+
+fn char_len_utf16(c: std.text.Char) -> u64 { if c < 0x10000 { 1 } else { 2 } }
+
+// Text
+
+/// The bytes of a text, to look at.
+fn bytes(s: str) -> [u8] { s }
+
+fn split_once(s: str, sep: str) -> Option<(str, str)> {
+    let i = s.find(sep) ?? return .None
+    .Some((s[..i].clone(), s[i + sep.len()..].clone()))
+}
+
+fn rsplit_once(s: str, sep: str) -> Option<(str, str)> {
+    let i = s.rfind(sep) ?? return .None
+    .Some((s[..i].clone(), s[i + sep.len()..].clone()))
+}
+
+/// From the end to the beginning, so of overlapping separators the last one counts.
+fn rsplit(s: str, sep: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let to = s.len()
+    while !sep.is_empty() && (try s[..to].rfind(sep)) is .Ok(i) {
+        parts.push(s[i + sep.len()..to].clone())
+        to = i
+    }
+    parts.push(s[..to].clone())
+    parts
+}
+
+fn splitn(s: str, n: u64, sep: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let left = s.clone()
+    while out.len() + 1 < n && split_once(left, sep) is .Some((a, b)) {
+        out.push(a.clone())
+        left = b.clone()
+    }
+    if n > 0 { out.push(move left) }
+    out
+}
+
+fn split_where(s: str, cut: (std.text.Char) -> bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let part = ""
+    for c in s.chars() { if cut(c) { out.push(std.mem.take(mut part)) } else { part.push_char(c) } }
+    out.push(move part)
+    out
+}
+
+fn find_char(s: str, fits: (std.text.Char) -> bool) -> Option<u64> {
+    let i: u64 = 0
+    for c in s.chars() {
+        if fits(c) { return .Some(i) }
+        i += char_len_utf8(c)
+    }
+    .None
+}
+
+fn any_char(s: str, fits: (std.text.Char) -> bool) -> bool { find_char(s, fits).is_some() }
+
+fn first_char(s: str, fits: (std.text.Char) -> bool) -> bool {
+    for c in s.chars() { return fits(c) }
+    false
+}
+
+fn trim_start_matches(s: str, cut: (std.text.Char) -> bool) -> str {
+    let from: u64 = 0
+    for c in s.chars() {
+        if !cut(c) { break }
+        from += char_len_utf8(c)
+    }
+    s[from..].clone()
+}
+
+fn trim_end_matches(s: str, cut: (std.text.Char) -> bool) -> str {
+    let to: u64 = 0
+    let i: u64 = 0
+    for c in s.chars() {
+        i += char_len_utf8(c)
+        if !cut(c) { to = i }
+    }
+    s[..to].clone()
+}
+
+fn trim_matches(s: str, cut: (std.text.Char) -> bool) -> str { trim_end_matches(trim_start_matches(s, cut), cut) }
+
+fn trim_start_text(s: str, start: str) -> str {
+    let from: u64 = 0
+    while !start.is_empty() && s[from..].starts_with(start) { from += start.len() }
+    s[from..].clone()
+}
+
+fn trim_end_text(s: str, end: str) -> str {
+    let to = s.len()
+    while !end.is_empty() && s[..to].ends_with(end) { to -= end.len() }
+    s[..to].clone()
+}
+
+fn trim_text(s: str, cut: str) -> str { trim_end_text(trim_start_text(s, cut), cut) }
+
+/// Spaces as Unicode knows them, not only the ASCII ones.
+fn trim(s: str) -> str { trim_matches(s, { c => std.text.is_whitespace(c) }) }
+
+fn trim_start(s: str) -> str { trim_start_matches(s, { c => std.text.is_whitespace(c) }) }
+
+fn trim_end(s: str) -> str { trim_end_matches(s, { c => std.text.is_whitespace(c) }) }
+
+/// Each letter with a capital form of more than one letter, followed by that form.
+const LONGER: str = """
+    ßSS ŉʼN ǰJ\u{30c} ΐΙ\u{308}\u{301} ΰΥ\u{308}\u{301} ևԵՒ ẖH\u{331} ẗT\u{308} ẘW\u{30a} ẙY\u{30a} ẚAʾ
+    ὐΥ\u{313} ὒΥ\u{313}\u{300} ὔΥ\u{313}\u{301} ὖΥ\u{313}\u{342} ᾀἈΙ ᾁἉΙ ᾂἊΙ ᾃἋΙ ᾄἌΙ ᾅἍΙ ᾆἎΙ ᾇἏΙ ᾈἈΙ ᾉἉΙ ᾊἊΙ ᾋἋΙ
+    ᾌἌΙ ᾍἍΙ ᾎἎΙ ᾏἏΙ ᾐἨΙ ᾑἩΙ ᾒἪΙ ᾓἫΙ ᾔἬΙ ᾕἭΙ ᾖἮΙ ᾗἯΙ ᾘἨΙ ᾙἩΙ ᾚἪΙ ᾛἫΙ ᾜἬΙ ᾝἭΙ ᾞἮΙ ᾟἯΙ ᾠὨΙ ᾡὩΙ ᾢὪΙ ᾣὫΙ ᾤὬΙ ᾥὭΙ ᾦὮΙ
+    ᾧὯΙ ᾨὨΙ ᾩὩΙ ᾪὪΙ ᾫὫΙ ᾬὬΙ ᾭὭΙ ᾮὮΙ ᾯὯΙ ᾲᾺΙ ᾳΑΙ ᾴΆΙ ᾶΑ\u{342} ᾷΑ\u{342}Ι ᾼΑΙ ῂῊΙ ῃΗΙ ῄΉΙ ῆΗ\u{342} ῇΗ\u{342}Ι
+    ῌΗΙ ῒΙ\u{308}\u{300} ΐΙ\u{308}\u{301} ῖΙ\u{342} ῗΙ\u{308}\u{342} ῢΥ\u{308}\u{300} ΰΥ\u{308}\u{301} ῤΡ\u{313}
+    ῦΥ\u{342} ῧΥ\u{308}\u{342} ῲῺΙ ῳΩΙ ῴΏΙ ῶΩ\u{342} ῷΩ\u{342}Ι ῼΩΙ ﬀFF ﬁFI ﬂFL ﬃFFI ﬄFFL ﬅST ﬆST ﬓՄՆ ﬔՄԵ ﬕՄԻ
+    ﬖՎՆ ﬗՄԽ
+    """
+
+/// The same as a list, in the order of the letters.
+const LONG: Vec<(u32, str)> = long_forms()
+
+fn long_forms() -> Vec<(u32, str)> {
+    let out: Vec<(u32, str)> = []
+    for word in words(LONGER) {
+        for (i, _) in word.char_indices() {
+            if i > 0 {
+                out.push((std.text.scalar_at(word, 0), word[i..].clone()))
+                break
+            }
+        }
+    }
+    out
+}
+
+fn long_form(c: std.text.Char) -> Option<u64> {
+    let (from, to) = (0u64, LONG.len())
+    while from < to {
+        let middle = (from + to) / 2
+        if LONG[middle].0 < c { from = middle + 1 } else { to = middle }
+    }
+    if from < LONG.len() && LONG[from].0 == c { .Some(from) } else { .None }
+}
+
+/// Everything that is longer in capitals included.
+fn upper(s: str) -> str {
+    if s.is_ascii() { return s.upper() }
+    let out = ""
+    for c in s.chars() {
+        if c >= 0x80 && long_form(c) is .Some(i) { out.push(LONG[i].1) } else { out.push_char(std.text.upper_char(c)) }
+    }
+    out
+}
+
+/// A capital sigma at the end of a word becomes the small one for that place.
+fn lower(s: str) -> str {
+    if s.is_ascii() { return s.lower() }
+    let out = ""
+    // Whether the last letter before this one that isn't a mark has a large and a small form.
+    let follows = false
+    for (i, c) in s.char_indices() {
+        if c == 0x130 { out.push("i\u{307}") } else if c == 0x3a3 {
+            out.push_char(if follows && !cased(s[i + 2..]) { std.text.Char(0x3c2) } else { std.text.Char(0x3c3) })
+        } else { out.push_char(std.text.lower_char(c)) }
+        if !mark(c) { follows = two_forms(c) }
+    }
+    out
+}
+
+/// Whether the first letter that isn't a mark has a large and a small form. It never looks further than that.
+fn cased(s: str) -> bool {
+    for c in s.chars() { if !mark(c) { return two_forms(c) } }
+    false
+}
+
+/// The usual ones. Unicode has several hundred more, for example in Arabic. They would count only right beside a capital sigma.
+fn mark(c: std.text.Char) -> bool {
+    c >= 0x300 && c < 0x370 || c == '\'' || c == '.' || c == ':' || c == 0xad || c == 0xb7 || c == 0x2019
+}
+
+fn two_forms(c: std.text.Char) -> bool { std.text.upper_char(c) != c || std.text.lower_char(c) != c }
+
+/// The words between spaces as Unicode knows them.
+fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in move split_where(s, { c => std.text.is_whitespace(c) }) { if !w.is_empty() { out.push(move w) } }
+    out
+}
+
+fn replacen(s: str, old: str, with: str, n: u64) -> str {
+    let out = ""
+    let left = s.clone()
+    let done: u64 = 0
+    while done < n && split_once(left, old) is .Some((a, b)) {
+        out.push(a)
+        out.push(with)
+        left = b.clone()
+        done += 1
+    }
+    out.push(left)
+    out
+}
+
+fn utf16(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in s.chars() {
+        if c < 0x10000 { out.push(c.to_u16()) } else {
+            let x = c - 0x10000
+            out.push((0xd800 + (x >> 10)).to_u16())
+            out.push((0xdc00 + (x & 0x3ff)).to_u16())
+        }
+    }
+    out
+}
+
+// Times
+
+/// A length of time, in nanoseconds.
+@derive(Copy, Eq, Ord, Show, Default)
+struct Span { ns: u64 }
+
+fn Span.from_secs(seconds: u64) -> Span { Span { ns: seconds.saturating_mul(1_000_000_000) } }
+fn Span.from_millis(ms: u64) -> Span { Span { ns: ms.saturating_mul(1_000_000) } }
+fn Span.as_secs(me: Span) -> u64 { me.ns / 1_000_000_000 }
+fn Span.as_millis(me: Span) -> u64 { me.ns / 1_000_000 }
+fn Span.is_zero(me: Span) -> bool { me.ns == 0 }
+fn Span.checked_sub(me: Span, other: Span) -> Option<Span> { if me.ns >= other.ns { .Some(Span { ns: me.ns - other.ns }) } else { .None } }
+
+/// Milliseconds are 128 bits wide in Rust, but ours always fit.
+fn u128_to_u64(x: u64) -> u64 fails { Unreadable } { x }
+
+/// A moment on the clock that only goes forward.
+@derive(Copy, Eq, Ord, Show, Default)
+struct Instant { ns: u64 }
+
+fn Instant.now() -> Instant needs { std.sys.Clock } { Instant { ns: std.sys.Clock.now() } }
+fn Instant.elapsed(me: Instant) -> Span needs { std.sys.Clock } { Instant.now().saturating_duration_since(me) }
+fn Instant.saturating_duration_since(me: Instant, before: Instant) -> Span { Span { ns: me.ns.saturating_sub(before.ns) } }
+fn Instant.checked_add(me: Instant, more: Span) -> Option<Instant> {
+    let .Ok(ns) = try me.ns.checked_add(more.ns) else { return .None }
+    .Some(Instant { ns })
+}
+
+fn sleep(time: Span) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.nanos(time.ns)) }
+
+/// One line on stderr.
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+/// One line on stdout. Nobody has to be there to read it.
+fn print(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }

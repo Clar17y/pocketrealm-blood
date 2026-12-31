@@ -1,0 +1,118 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.rounds.boss_json
+
+fn column(
+    raw: Option<str>, name: str, read: (realm.json.Json) -> Option<realm.json.Json>,
+    move empty: realm.json.Json,
+) -> realm.json.Json needs { realm.works.Log, std.sys.Stdio } {
+    let .Some(raw) = raw else { return empty }
+    match realm.json.read(realm.carry.bytes(raw)) {
+        .Some(.Null) => return empty
+        .Some(value) => if read(value) is .Some(valid) { return valid.clone() }
+        .None => ()
+    }
+    if realm.works.enabled(realm.works.WARN) { realm.carry.say("warning invalid boss JSON $name") }
+    empty
+}
+
+fn list(
+    value: realm.json.Json, item: (realm.json.Json) -> Option<realm.json.Json>,
+) -> Option<realm.json.Json> {
+    let .List(items) = value else { return .None }
+    let out: Vec<realm.json.Json> = []
+    let complete = for x in items[..] {
+        let .Some(it) = item(x) else { break false }
+        out.push(move it)
+    } else { true }
+    match (if complete { Option<Vec<realm.json.Json>>.Some(move out) } else { Option<Vec<realm.json.Json>>.None }) {
+        .Some(x2) => .Some(.List(move x2))
+        .None => .None
+    }
+}
+
+// Project known fields in schema order. An optional field can be absent, but cannot be null.
+fn fields(
+    value: realm.json.Json, required: [(str, fn(realm.json.Json) -> Option<realm.json.Json>)],
+    optional: [(str, fn(realm.json.Json) -> Option<realm.json.Json>)],
+) -> Option<realm.json.Json> {
+    let .Object(_) = value else { return .None }
+    let result: Vec<(str, realm.json.Json)> = []
+    for (key, read) in required {
+        let item = read(value.get(key)?)?
+        result.push((key.clone(), item.clone()))
+    }
+    for (key, read) in optional {
+        if value.get(key) is .Some(v) {
+            let item = read(v)?
+            result.push((key.clone(), item.clone()))
+        }
+    }
+    .Some(.Object(move result))
+}
+
+fn text(v: realm.json.Json) -> Option<realm.json.Json> { if v is .Text(_) { .Some(v.clone()) } else { .None } }
+
+fn number(v: realm.json.Json) -> Option<realm.json.Json> {
+    if (match v { .Number(n) if n.is_finite() => true, _ => false }) { .Some(v.clone()) } else { .None }
+}
+
+fn flag(v: realm.json.Json) -> Option<realm.json.Json> { if v is .Flag(_) { .Some(v.clone()) } else { .None } }
+
+fn damage(v: realm.json.Json) -> Option<realm.json.Json> {
+    if (match v { .Text(s) if s == "physical" || s == "magic" => true, _ => false }) { .Some(v.clone()) } else { .None }
+}
+
+fn effect(v: realm.json.Json) -> Option<realm.json.Json> {
+    fields(
+        v,
+        [("name", text), ("stat", text), ("modifier", number), ("roundsRemaining", number)],
+        [("damagePerRound", number), ("dotDamageType", damage)],
+    )
+}
+
+fn summary(v: realm.json.Json) -> Option<realm.json.Json> {
+    fields(
+        v,
+        [
+            ("round", number), ("bossDamage", number), ("totalPlayerDamage", number), ("bossHpPercent", number),
+            ("playersAlive", number), ("playersDead", number),
+        ],
+        [],
+    )
+}
+
+fn item(v: realm.json.Json) -> Option<realm.json.Json> {
+    fields(v, [("itemTemplateId", text), ("quantity", number)], [("rarity", text), ("itemName", text)])
+}
+
+fn xp(v: realm.json.Json) -> Option<realm.json.Json> {
+    fields(
+        v,
+        [
+            ("skillType", text), ("rawXp", number), ("xpAfterEfficiency", number), ("leveledUp", flag),
+            ("newLevel", number),
+        ],
+        [],
+    )
+}
+
+fn recipe(v: realm.json.Json) -> Option<realm.json.Json> { fields(v, [("recipeId", text), ("recipeName", text), ("soulbound", flag)], []) }
+
+fn by_player(value: realm.json.Json) -> Option<realm.json.Json> {
+    let .Object(players) = value else { return .None }
+    let result: Vec<(str, realm.json.Json)> = []
+    for (id, reward) in players {
+        let entry = fields(reward, [("loot", { v => list(v, item) })], [("xp", xp), ("recipeUnlocked", recipe)])?
+        result.push((id.clone(), move entry))
+    }
+    .Some(.Object(move result))
+}
+
+fn effects(raw: str) -> realm.json.Json
+    needs { realm.works.Log, std.sys.Stdio } { column(.Some(raw.clone()), "bossEffects", { v => list(v, effect) }, .List([])) }
+
+fn summaries(raw: Option<str>) -> realm.json.Json
+    needs { realm.works.Log, std.sys.Stdio } { column(raw, "roundSummaries", { v => list(v, summary) }, .Null) }
+
+fn rewards(raw: Option<str>) -> realm.json.Json
+    needs { realm.works.Log, std.sys.Stdio } { column(raw, "rewardsByPlayer", by_player, .Null) }
