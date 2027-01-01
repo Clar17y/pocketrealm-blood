@@ -107,8 +107,8 @@ python -B tools/lab/trials.py server/realm server/standstill OUT --rival RATTLE_
 A step is right if it equals the original, or if it differs exactly where the Rattle server differs on purpose. `later` is what
 only later versions of the original could record: a raid with bonuses for sets of gear, everything that costs turns at other
 prices, heroes with nine attributes, gear with its new bonuses, five raids that one player fights with hired companions, scenes on
-the road that ask for a decision, fights in which the monsters announce their strong attacks and the player picks moves by hand, and
-two visits to the Endless Dungeon.
+the road that ask for a decision, fights in which the monsters announce their strong attacks and the player picks moves by hand, two
+visits to the Endless Dungeon, and heroes in four sets of jewellery.
 
 Rattle also has 81 trials of a running server: many players at once, connections that break at a `COMMIT`, refused writes, a
 Redis with every kind of bad day. Many of them need a small second program, which the first line builds:

@@ -3,10 +3,11 @@ namespace realm.shared.arena
 
 /// A missing allocation is empty. Never create one or consult the player's current pools.
 fn ghost_fighter(
-    mut tx: realm.works.Tx, player: str, rules: realm.shared.stats.rules.Rules,
+    mut tx: realm.works.Tx, player: str, numbers: realm.shared.numbers.table.Numbers,
 ) -> realm.shared.hand.pvp.fight.Fighter needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rules = numbers.rules()
     let progression = realm.shared.growth.progression(mut tx, player)? ?? fail .BadRow
-    let gear = realm.shared.gear.stats(mut tx, player)?
+    let gear = realm.shared.gear.stats(mut tx, player, numbers)?
     let hand = realm.shared.fighters.main_hand(mut tx, player)?
     let (mask, worn) = realm.shared.fighters.load.equipped(hand, gear, progression, rules)
     let template = realm.shared.fighters.template.active_template(mut tx, player)?

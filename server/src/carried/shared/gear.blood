@@ -44,21 +44,54 @@ const ALL_SLOTS: [str; 12] = [
 
 fn round2(n: f64) -> f64 { (n * 100.0).round() / 100.0 }
 
-/// equipmentService.ts:62 Skip broken pieces. Sum numeric base and bonus stats in slot order.
-fn stats(mut tx: realm.works.Tx, player: str) -> Stats
+/// Everything worn that is not broken, in slot order.
+fn whole(mut tx: realm.works.Tx, player: str) -> realm.sql.Rows
     needs { realm.sql.Database } fails { realm.works.Fault } {
-    let rows = tx.ask(
-        "SELECT t.base_stats::text, i.bonus_stats::text\n        FROM player_equipment e JOIN items i ON i.id=e.item_id JOIN item_templates t ON t.id=i.template_id\n        WHERE e.player_id=$1::text AND COALESCE(i.current_durability,t.max_durability,1)>0 ORDER BY e.ctid",
+    tx.ask(
+        "SELECT t.base_stats::text, i.bonus_stats::text, t.name\n        FROM player_equipment e JOIN items i ON i.id=e.item_id JOIN item_templates t ON t.id=i.template_id\n        WHERE e.player_id=$1::text AND COALESCE(i.current_durability,t.max_durability,1)>0 ORDER BY e.ctid",
         [.Some(player.clone())],
     )?
+}
+
+/// Names the question of `stats`.
+fn ahead(mut tx: realm.works.Tx, player: str)
+    needs { realm.sql.Database } { tx.soon({ mut tx => try { whole(mut tx, player)? } }) }
+
+/// equipmentService.ts:62 Sum numeric base and bonus stats, and add the bonus of a jewellery set.
+fn stats(
+    mut tx: realm.works.Tx, player: str, numbers: realm.shared.numbers.table.Numbers,
+) -> Stats needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = whole(mut tx, player)?
     let stats: Stats = Stats.default()
+    let pieces: [u32; 4] = [0; 4]
     for row in rows.list {
+        if (match realm.rows.common.text(row, 2)? {
+            .Some(name) => match realm.shared.gear.sets.set(name) {
+                .Some(x) => Option<u64>.Some(x)
+                .None => Option<u64>.None
+            }
+            .None => Option<u64>.None
+        }) is .Some(set) { pieces[set] += 1 }
         for index in 0u64..2 {
             if realm.rows.common.text(row, index)? is .Some(raw) {
                 stats.add(realm.json.read(realm.carry.bytes(raw)) ?? fail .BadRow)?
             }
         }
     }
+    let each: [u64; 4] = [0, 1, 2, 3]
+    stats.complete([{
+        let set = each[0]
+        numbers.jewellery(set, pieces[set])
+    }, {
+        let set = each[1]
+        numbers.jewellery(set, pieces[set])
+    }, {
+        let set = each[2]
+        numbers.jewellery(set, pieces[set])
+    }, {
+        let set = each[3]
+        numbers.jewellery(set, pieces[set])
+    }])
     stats
 }
 
