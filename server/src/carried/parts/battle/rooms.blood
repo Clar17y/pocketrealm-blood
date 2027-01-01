@@ -93,6 +93,29 @@ fn realm.parts.battle.Battle.discard(
         "DELETE FROM rattle.room_fights WHERE player_id=$1::text AND site_id=$2::text",
         [.Some(me.player.clone()), .Some(id.clone())],
     )?
+    me.forget(mut tx, id)?
+}
+
+/// Ends the fight that is open here for automatic play, which goes on with it. A fight of the original begins anew, and so does
+/// one that has expired or that `displaced` would end.
+fn realm.parts.battle.Battle.take(
+    me: realm.parts.battle.Battle, mut tx: realm.works.Tx, id: str,
+) -> Option<realm.parts.battle.session.Room> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let now = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
+    let shared = tx.shared()
+    let ended = tx.ask(
+        "DELETE FROM rattle.room_fights f USING\n            (SELECT (SELECT active_encounter_site_id FROM players WHERE id=$1::text) IS DISTINCT FROM $2::text AS gone) p\n            LEFT JOIN encounter_sites s ON s.id=$2::text AND s.player_id=$1::text\n            WHERE f.player_id=$1::text AND f.site_id=$2::text\n            RETURNING CASE WHEN f.state->'course' IS NOT NULL AND f.expires_ms>$3::bigint AND NOT ($4::boolean\n            AND COALESCE(p.gone OR s.current_room<>(f.state#>>'{base,room}')::numeric,false)) THEN f.state::text END",
+        [.Some(me.player.clone()), .Some(id.clone()), .Some("$now"), .Some(if shared { "t" } else { "f" })],
+    )?
+    me.forget(mut tx, id)?
+    let .Some(row) = ended.get(0) else { return .None }
+    let .Some(state) = realm.rows.common.text(row, 0)? else { return .None }
+    .Some(realm.parts.battle.session.Room.resume(realm.parts.battle.parse(state)?, tx.rng.x)?)
+}
+
+fn realm.parts.battle.Battle.forget(
+    me: realm.parts.battle.Battle, mut tx: realm.works.Tx, id: str,
+) fails { realm.works.Fault } {
     if me.observed is .Some(value) {
         let key = abroad(me.player, id)
         tx.after_commit(.DeleteIf { key: move key, sample: value.clone() })
@@ -125,11 +148,10 @@ fn realm.parts.battle.Battle.enter(
     if me.order is .Some(o) && o.overlap && (find(mut tx, me.player, id)?).is_some() {
         return me.error(409, "ENCOUNTER_SITE_UNAVAILABLE", "Encounter site is no longer available")
     }
-    // Since players can pick moves, automatic play goes on with the fight that is open here.
-    let goes_on = manual || realm.shared.fighters.template.has_parts(mut tx)?
-    if goes_on && displaced(mut tx, me.player, id)? && manual {
+    if manual && displaced(mut tx, me.player, id)? {
         return me.no_fight("Your earlier fight has ended. Start the room again.")
     }
+    let taken: Option<realm.parts.battle.session.Room> = if manual { .None } else { me.take(mut tx, id)? }
     // Neither a manual nor an automatic start may displace a live fight, even if the new site is missing.
     if tx.shared() {
         let now = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
@@ -149,16 +171,15 @@ fn realm.parts.battle.Battle.enter(
         if (me.elsewhere == .Err(realm.link.Away {})) { return me.unavailable() }
     }
     realm.parts.battle.sites.lockout(mut tx, me.player, .Some(id.clone()))?
-    let open: Option<realm.parts.battle.session.Room> = if goes_on {
+    let open: Option<realm.parts.battle.session.Room> = if manual {
         realm.parts.battle.session.Room.read(mut tx, me.player, id)?
-    } else { .None }
+    } else { taken }
     let done: realm.works.Done = match move open {
         .Some(room) if room.course.is_some() => {
             let room = move room
             let template = realm.shared.fighters.template.active_template(mut tx, me.player)?
             room.follow(template)
             if manual { return room.start_reply(.Some(template.clone()))? }
-            me.discard(mut tx, id)?
             me.play_out(mut tx, id, move room, template, mut dues)?
         }
         .Some(room) if manual => return room.start_reply(.None)?
@@ -167,7 +188,7 @@ fn realm.parts.battle.Battle.enter(
                 if me.occupied() is .Some(refusal) {
                     if (find(mut tx, me.player, id)?).is_some() { return refusal.clone() }
                 }
-            } else { me.discard(mut tx, id)? }
+            }
             me.begin(mut tx, id, manual, mut dues)?
         }
     }
