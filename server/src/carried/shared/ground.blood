@@ -179,6 +179,33 @@ fn serialize(mobs: [Mob]) -> realm.json.Json {
     .Object([("mobs", .List(move items))])
 }
 
+/// zoneDiscoveryService.ts, `createStarterSite`. A small site of the zone's most common family, with these monsters in
+/// one room. A zone that lacks one of them gets none.
+fn starter_site(mut tx: realm.works.Tx, player: str, zone: str, names: [str])
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let site = realm.rows.world.encounter_sites.EncounterSite {
+        player_id: player.clone(), zone_id: zone.clone(), size: "small",
+        ..realm.rows.world.encounter_sites.EncounterSite.default(),
+    }
+    let mobs: Vec<Mob> = []
+    for name in names {
+        let found = tx.ask(
+            "SELECT f.id, 'Small ' || f.name || ' ' || f.site_noun_small, m.id FROM zone_mob_families z JOIN mob_families f ON f.id = z.mob_family_id JOIN mob_templates m ON m.zone_id = z.zone_id WHERE z.zone_id = $1 AND m.name = $2 ORDER BY z.discovery_weight DESC LIMIT 1",
+            [.Some(zone.clone()), .Some(name.clone())],
+        )?
+        let .Some(row) = found.get(0) else { return }
+        site.mob_family_id = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        site.name = realm.rows.common.text(row, 1)? ?? fail .BadRow
+        let template_id = realm.rows.common.text(row, 2)? ?? fail .BadRow
+        mobs.push(Mob {
+            slot: mobs.len().to_i32(), template_id: move template_id, role: "trash", prefix: .None, status: .Alive,
+            room: 1,
+        })
+    }
+    site.mobs = realm.parts.encode(serialize(mobs))
+    let _ = realm.rows.common.create(site, mut tx, [])?
+}
+
 /// combat/helpers.ts:73
 fn count(mobs: [Mob]) -> Counts fails { realm.works.Fault } {
     Counts {
