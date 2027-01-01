@@ -29,6 +29,74 @@ test "quest templates match kernel keys" {
     }
 }
 
+fn quest(key: str, prefix: Option<str>, target: i32, current: i32) -> realm.shared.progress.Quest {
+    let (kind, name, _) = realm.carry.sure(realm.shared.progress.quest_template(key))
+    realm.shared.progress.Quest {
+        id: key.clone(), kind: kind.clone(), name: name.clone(),
+        prefix: match prefix {
+            .Some(word) => .Some(word.clone())
+            .None => .None
+        },
+        target, saved: current, current, completed: false,
+    }
+}
+
+/// What the next action reads once this is saved.
+fn read_again(move quests: realm.shared.progress.Quests) -> Vec<realm.shared.progress.Quest> {
+    let list: Vec<realm.shared.progress.Quest> = []
+    for quest in move realm.carry.sure(move quests.list) {
+        if quest.completed { continue }
+        let current = quest.current
+        list.push(realm.shared.progress.Quest { saved: current, ..quest })
+    }
+    list
+}
+
+test "steps of one trip count like single ones" {
+    let trip = realm.shared.progress.Quests { list: .Some([
+        quest("weekly_kills", .None, 9, 2), quest("kill_prefix", .Some("swift"), 2, 0),
+        quest("explore_turns", .None, 400, 0), quest("kill_mobs", .None, 3, 1),
+        quest("travel_zones", .None, 2, 2),
+    ]) }
+    let list: Vec<realm.shared.progress.Quest> = [
+        quest("weekly_kills", .None, 9, 2), quest("kill_prefix", .Some("swift"), 2, 0),
+        quest("explore_turns", .None, 400, 0), quest("kill_mobs", .None, 3, 1),
+        quest("travel_zones", .None, 2, 2),
+    ]
+    let completed: u64 = 0
+    for (kind, amount, prefix) in [
+        ("kill_count", 1u32, Option<str>.None), ("kill_prefix", 1, .Some("old")),
+        ("kill_prefix", 1, .Some("swift")), ("kill_count", 2, .None), ("zone_travel", 1, .None),
+        ("kill_count", 3, .None), ("kill_prefix", 5, .Some("swift")), ("exploration_turns", 250, .None),
+        ("kill_prefix", 1, .Some("swift")), ("kill_count", 7, .None),
+    ] {
+        let metadata = realm.shared.progress.Metadata {
+            prefix: match prefix {
+                .Some(word) => .Some(word.clone())
+                .None => .None
+            },
+            ..realm.shared.progress.Metadata.default(),
+        }
+        let ours = realm.carry.sure((try trip.step(kind, amount, metadata)).ok())
+        let single = realm.shared.progress.Quests { list: .Some(move list) }
+        let theirs = realm.carry.sure((try single.step(kind, amount, metadata)).ok())
+        assert realm.carry.same(ours, theirs)
+        let count: u64 = 0
+        for update in ours { if update.get("completed").cloned() == .Some(.Flag(true)) { count += 1 } }
+        completed += count
+        list = read_again(move single)
+    }
+    assert completed == 4
+    // The state of the table stays known until the only write, and the last change stands at the end.
+    let known: Vec<(str, i32, i32, bool)> = []
+    for q in realm.carry.sure(trip.list.clone()) { known.push((q.id.clone(), q.saved, q.current, q.completed)) }
+    assert realm.carry.same(known, [
+        ("kill_mobs", 1, 3, true), ("travel_zones", 2, 2, true), ("kill_prefix", 0, 2, true),
+        ("explore_turns", 0, 250, false), ("weekly_kills", 2, 9, true),
+    ])
+    assert read_again(move trip).len() == list.len()
+}
+
 test "counters add up under their own names" {
     for place in 0..realm.shared.progress.COUNTERS.len() {
         let name = realm.shared.progress.COUNTERS[place]

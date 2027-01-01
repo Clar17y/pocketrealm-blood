@@ -2,10 +2,15 @@
 /// are told. The database has a real connection, so that everything of ours is in use.
 namespace realm.pretend
 
+/// Stands in the diary wherever the program waits for the database.
+const WAIT: str = "|"
+
 /// What was said, in its order.
 shareable service Diary {
     fn note(line: str);
-    /// Everything since the last look.
+    /// Everything since the last look, with the waits.
+    fn read_all() -> Vec<str>;
+    /// The same without them.
     fn read() -> Vec<str>;
 }
 
@@ -13,7 +18,12 @@ layer Diary.Live: Diary {
     let lines: std.sync.Shared<std.sync.Mutex<Vec<str>>> = no_lines()
 
     fn note(line: str) { lines.with_mutex({ mut all => all.push(line.clone()) }) }
-    fn read() -> Vec<str> { lines.with_mutex({ mut all => std.mem.take(mut all) }) }
+    fn read_all() -> Vec<str> { lines.with_mutex({ mut all => std.mem.take(mut all) }) }
+    fn read() -> Vec<str> {
+        let all = lines.with_mutex({ mut all => std.mem.take(mut all) })
+        all.retain({ line => line != WAIT })
+        all
+    }
 }
 
 fn no_lines() -> std.sync.Shared<std.sync.Mutex<Vec<str>>> { std.sync.Shared.new_mutex([]) }
@@ -83,6 +93,10 @@ enum Reply {
     /// No rows. This is the word at the end, with the count.
     Done(str),
     Refused(str),
+    /// The same, and then the connection ends.
+    Ends(str),
+    /// This word at the end, and then the database shuts down.
+    Last(str),
     /// The connection ends without an answer.
     Cut,
     /// The same, and from now on nobody gets a connection.
@@ -200,9 +214,12 @@ fn converse(fd: std.os.Fd, mut rules: Vec<Rule>) -> Option<bool> needs { Diary, 
     let values = ""
     let out: Vec<u8> = []
     let described = false
+    // After a refusal it skips everything up to the end of the packet.
+    let refused = false
     while true {
         let kind = take(fd, 1)?[0]
         let body = part(fd)?
+        if refused && kind != 'S' && kind != 'X' { continue }
         match kind {
             'P' => {
                 let parts = texts(body)
@@ -217,9 +234,8 @@ fn converse(fd: std.os.Fd, mut rules: Vec<Rule>) -> Option<bool> needs { Diary, 
                 out.append_move(message('2', []))
             }
             'D' => described = true
-            'S' => {
-                let reply = me.answer(mut rules, statement, values)
-                match reply {
+            'E' => {
+                match me.answer(mut rules, statement, values) {
                     .Rows(rows) => {
                         let columns = if rows.is_empty() { 1u64 } else { rows[0].len() }
                         if described { out.append_move(head(columns)) }
@@ -230,13 +246,32 @@ fn converse(fd: std.os.Fd, mut rules: Vec<Rule>) -> Option<bool> needs { Diary, 
                         if described { out.append_move(message('n', [])) }
                         out.append_move(message('C', realm.carry.bytes("$tag\0")))
                     }
-                    .Refused(code) => out.append_move(message('E', realm.carry.bytes("SERROR\0C$code\0Mno\0\0")))
+                    .Refused(code) => {
+                        out.append_move(message('E', realm.carry.bytes("SERROR\0C$code\0Mno\0\0")))
+                        refused = true
+                    }
+                    .Ends(code) => {
+                        out.append_move(message('E', realm.carry.bytes("SERROR\0C$code\0Mno\0\0")))
+                        tell(fd, out)?
+                        return .None
+                    }
+                    .Last(tag) => {
+                        out.append_move(message('C', realm.carry.bytes("$tag\0")))
+                        out.append_move(message('E', realm.carry.bytes("SFATAL\0VFATAL\0C57P01\0Mno\0\0")))
+                        tell(fd, out)?
+                        return .None
+                    }
                     .Cut => return .None
                     .Away => return .Some(true)
                 }
+                described = false
+            }
+            'S' => {
+                if statement != realm.sql.SETTINGS { Diary.note(WAIT) }
                 out.append_move(message('Z', [me.status]))
                 tell(fd, out)?
                 out.clear()
+                refused = false
                 described = false
             }
             'X' => return .None
