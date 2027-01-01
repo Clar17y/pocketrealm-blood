@@ -123,25 +123,27 @@ fn end(mut tx: realm.works.Tx, player: str, run: Run)
 
 /// The player's own maximums, without the bonuses of a run.
 fn maximums(
-    mut tx: realm.works.Tx, player: str,
+    mut tx: realm.works.Tx, player: str, shared: realm.shared.numbers.table.Numbers,
 ) -> realm.parts.battle.dungeon.numbers.Vitals needs { realm.sql.Database } fails { realm.works.Fault } {
     let p = realm.shared.pools.load(mut tx, player)? ?? fail .BadRow
-    let pools = realm.shared.pools.resources_from(mut tx, p, .None)?
+    let pools = realm.shared.pools.resources_from(mut tx, p, .None, shared)?
     realm.parts.battle.dungeon.numbers.Vitals {
-        hp: (realm.shared.pools.hp_from(mut tx, p)?).max, stamina: pools.stamina.max, mana: pools.mana.max,
+        hp: (realm.shared.pools.hp_from(mut tx, p, shared)?).max, stamina: pools.stamina.max,
+        mana: pools.mana.max,
     }
 }
 
 /// A run as the player sees it. `fight` is missing if it goes on at another website, which alone can end it.
 fn r#view(
     mut tx: realm.works.Tx, player: str, run: Run, fight: Option<realm.parts.battle.dungeon.fight.Fight>,
+    shared: realm.shared.numbers.table.Numbers,
 ) -> realm.json.Json needs { realm.sql.Database } fails { realm.parts.battle.dungeon.Stop } {
     let most: realm.parts.battle.dungeon.numbers.Vitals = match fight {
         .Some(fight) => {
             try { fight.maximums()? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
         }
         .None => {
-            try { maximums(mut tx, player)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+            try { maximums(mut tx, player, shared)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
         }
     }
     let cap = realm.parts.battle.dungeon.numbers.max_hp(most.hp, run.bonuses)
@@ -164,7 +166,7 @@ fn r#view(
         ("bonuses", .List(realm.parts.battle.dungeon.names(run.bonuses))),
         ("bonusOffer", .List(realm.parts.battle.dungeon.names(offer))),
         ("loot", .List(try { realm.parts.battle.dungeon.loot.describe(mut tx, run.loot)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) })),
-        ("nextFloor", try { realm.parts.battle.dungeon.floors.r#view(mut tx, next, run.level)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }),
+        ("nextFloor", try { realm.parts.battle.dungeon.floors.r#view(mut tx, next, run.level, shared)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }),
         ("fight", (try { match fight {
             .Some(fight) => Option<realm.json.Json>.Some(fight.r#view()?)
             .None => Option<realm.json.Json>.None

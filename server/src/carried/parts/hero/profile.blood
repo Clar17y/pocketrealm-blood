@@ -115,21 +115,19 @@ fn settings(p: realm.rows.accounts.players.Player) -> realm.json.Json {
     ])
 }
 
-fn attributes(s: realm.attributes.Stats) -> realm.json.Json {
+fn progression(p: realm.shared.growth.Progression) -> realm.json.Json {
     .Object([
-        ("vitality", .Number(s.vitality.to_f64())), ("strength", .Number(s.strength.to_f64())),
-        ("dexterity", .Number(s.dexterity.to_f64())), ("intelligence", .Number(s.intelligence.to_f64())),
-        ("luck", .Number(s.luck.to_f64())), ("evasion", .Number(s.evasion.to_f64())),
-    ])
-}
-
-fn progression(p: realm.shared.growth.Progression, with_stats: bool) -> realm.json.Json {
-    let value: realm.json.Json = .Object([
         ("characterXp", .Number(p.character_xp.to_f64())),
         ("characterLevel", .Number(p.character_level.to_f64())),
         ("attributePoints", .Number(p.attribute_points.to_f64())),
     ])
-    if with_stats { realm.parts.hero.append(mut value, "attributes", attributes(p.attributes)) }
+}
+
+fn with_attributes(
+    p: realm.shared.growth.Progression, rules: realm.shared.stats.rules.Rules,
+) -> realm.json.Json {
+    let value = progression(p)
+    realm.parts.hero.append(mut value, "attributes", p.shown(rules))
     value
 }
 
@@ -142,7 +140,7 @@ fn realm.parts.hero.Hero.profile(
         .Buffs => realm.parts.json(200, realm.shared.bag.updates(mut tx, me.player, [.Buffs])?)
         .Attributes => {
             let .Some(p) = realm.shared.growth.progression(mut tx, me.player)? else { return me.missing() }
-            realm.parts.json(200, progression(p, true))
+            realm.parts.json(200, with_attributes(p, (realm.shared.numbers.table.read(mut tx)?).rules()))
         }
         .Allocate(name, points) => me.allocate(mut tx, name, points)?
         .Weapon(kind) => me.weapon(mut tx, kind)?
@@ -210,7 +208,8 @@ fn realm.parts.hero.Hero.page(
         }
         .None => .None
     }
-    let stats = realm.shared.growth.normalize(realm.json.read(realm.carry.bytes(p.attributes)) ?? fail .BadRow)?
+    let (stats, extra) = realm.shared.growth.stored(p.attributes)?
+    let rules = (realm.shared.numbers.table.read(mut tx)?).rules()
     let r#view: realm.json.Json = .Object([
         ("id", .Text(move p.id)), ("username", .Text(move p.username)), ("accountId", .Text(move p.account_id)),
         ("seasonId", match move p.season_id {
@@ -227,7 +226,8 @@ fn realm.parts.hero.Hero.page(
         }),
         ("characterXp", .Number(p.character_xp.to_f64())),
         ("characterLevel", .Number(p.character_level.to_f64())),
-        ("attributePoints", .Number(p.attribute_points.to_f64())), ("attributes", attributes(stats)),
+        ("attributePoints", .Number(p.attribute_points.to_f64())),
+        ("attributes", realm.shared.growth.shown(stats, extra, rules)),
         ("tutorialStep", .Number(p.tutorial_step.to_f64())),
     ])
     if r#view is .Object(_) && preferences is .Object(options) {
@@ -285,28 +285,24 @@ fn realm.parts.hero.Hero.settings(
 fn realm.parts.hero.Hero.allocate(
     me: realm.parts.hero.Hero, mut tx: realm.works.Tx, name: str, points: u32,
 ) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rules = (realm.shared.numbers.table.read(mut tx)?).rules()
+    if !rules.offers(name) {
+        return me.error(400, "ATTRIBUTE_NOT_AVAILABLE", "This attribute is not available yet")
+    }
     let .Some(p) = realm.shared.growth.progression(mut tx, me.player)? else { return me.missing() }
     let p = move p
     if p.attribute_points.to_i64() < points.to_i64() {
         return me.error(400, "INSUFFICIENT_ATTRIBUTE_POINTS", "Not enough unspent attribute points")
     }
-    let index: u32 = match name {
-        "vitality" => 0
-        "strength" => 1
-        "dexterity" => 2
-        "intelligence" => 3
-        "luck" => 4
-        "evasion" => 5
-        _ => fail .BadRow
-    }
-    let (stats, balance) = realm.attributes.rewarded(p.attributes, p.attribute_points.to_u32(), index, points, true, 56) ?? fail .BadRow
-    p.attributes = stats
-    p.attribute_points = balance.to_i32()
+    if points == 0 || !p.funded() { fail .BadRow }
+    let old = p.attribute(name) ?? fail .BadRow
+    p.set(name, old + points)
+    p.attribute_points -= points.to_i32()
     let _ = tx.ask(
         "UPDATE players SET attributes=$2::jsonb,attribute_points=$3::integer WHERE id=$1::text",
-        [.Some(me.player.clone()), .Some(realm.parts.encode(attributes(stats))), .Some("$balance")],
+        [.Some(me.player.clone()), .Some(realm.parts.encode(p.shown(rules))), .Some("${p.attribute_points}")],
     )?
-    realm.parts.json(200, progression(p, true))
+    realm.parts.json(200, with_attributes(p, rules))
 }
 
 fn realm.parts.hero.Hero.tutorial(

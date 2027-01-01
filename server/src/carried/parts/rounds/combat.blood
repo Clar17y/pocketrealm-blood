@@ -1,7 +1,13 @@
 // Carried over from the Rattle server by tools/carry. Change the rules there, not here.
 namespace realm.parts.rounds.combat
 
-struct Profile { attributes: realm.attributes.Stats, melee: u32, ranged: u32, magic: u32 }
+struct Profile {
+    attributes: realm.attributes.Stats,
+    extra: realm.shared.stats.rules.Extra,
+    melee: u32,
+    ranged: u32,
+    magic: u32,
+}
 
 // Signups and rounds use the Evasion attribute, not the evasion skill.
 fn profiles(
@@ -15,9 +21,9 @@ fn profiles(
     for row in rows.list {
         let id = realm.rows.common.text(row, 0)? ?? fail .BadRow
         let raw = realm.rows.common.text(row, 1)? ?? fail .BadRow
-        let attributes = realm.shared.growth.normalize(realm.json.read(realm.carry.bytes(raw)) ?? fail .BadRow)?
+        let (attributes, extra) = realm.shared.growth.normalize(realm.json.read(realm.carry.bytes(raw)) ?? fail .BadRow)?
         let _ = result.insert(move id, Profile {
-            attributes,
+            attributes, extra,
             melee: {
                 let at: u64 = 2
                 std.num.clamp(realm.rows.common.int(row, at)? ?? 1, 1, 100).to_u32()
@@ -73,6 +79,7 @@ fn slots(raw: [realm.rows.quests.combat_template_slots.CombatTemplateSlot]) -> V
 
 fn stats(
     hp: u32, skill: str, level: u32, a: realm.attributes.Stats, e: realm.shared.gear.Stats,
+    rules: realm.shared.stats.rules.Rules,
 ) -> realm.damage.Player {
     let mode: u32 = match skill {
         "ranged" => 1
@@ -111,6 +118,6 @@ fn stats(
             let v = e.dodge
             std.num.min(v.to_u32(), 1_000_000)
         },
-        std.num.min(a.evasion, 160), e.crit_chance, e.crit_damage,
+        std.num.min(a.evasion, 160), rules.critical(e.crit_chance, a.luck, e.luck), e.crit_damage,
     )
 }

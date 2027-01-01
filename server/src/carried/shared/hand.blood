@@ -1,10 +1,14 @@
 // Carried over from the Rattle server by tools/carry. Change the rules there, not here.
 namespace realm.shared.hand
 
-const MARK: u32 = 16
+const MARK: u32 = 20
+
+/// The marks of an earlier version. Its sums hold the health of the gear alone, and rooms that it saved still have them.
+const OLDER: u32 = 16
 
 /// The weapon is 0, 1 or 2 for melee, ranged or magic, also when it is broken, and 3 for an empty hand. The sums are attack,
-/// ranged and magic power, accuracy, armour, magic defence, health and dodge. The last two add to critical chance and damage.
+/// ranged and magic power, accuracy, armour, magic defence, the whole maximum of the health, and dodge. The last two are
+/// what comes on top of the basic critical chance and damage.
 fn packed(weapon: u32, sums: [u32; 8], critical: [f64; 2]) -> (u32, [u32; 12]) {
     let attack = sums[0]
     let ranged = sums[1]
@@ -21,8 +25,10 @@ fn packed(weapon: u32, sums: [u32; 8], critical: [f64; 2]) -> (u32, [u32; 12]) {
     (MARK + std.num.min(weapon, 3), [attack, ranged, magic, accuracy, armour, ward, health, dodge, a, b, c, d])
 }
 
-fn unpacked(mask: u32, worn: [u32; 12]) -> Option<(u32, realm.outfit.Stats)> {
-    if mask < MARK || mask > MARK + 3 { return .None }
+/// The weapon, the sums, and whether their health is the whole maximum.
+fn unpacked(mask: u32, worn: [u32; 12]) -> Option<(u32, realm.outfit.Stats, bool)> {
+    if mask < OLDER || mask > MARK + 3 { return .None }
+    let (mark, whole): (u32, bool) = if mask < MARK { (OLDER, false) } else { (MARK, true) }
     let attack = worn[0]
     let ranged_power = worn[1]
     let magic_power = worn[2]
@@ -35,11 +41,11 @@ fn unpacked(mask: u32, worn: [u32; 12]) -> Option<(u32, realm.outfit.Stats)> {
     let b = worn[9]
     let c = worn[10]
     let d = worn[11]
-    .Some((mask - MARK, realm.outfit.Stats {
+    .Some((mask - mark, realm.outfit.Stats {
         attack, ranged_power, magic_power, accuracy, armour, magic_defence, health, dodge, luck: 0,
         inventory_slots: 0, crit_chance: std.f64.from_bits(joined(a, b)),
         crit_damage: std.f64.from_bits(joined(c, d)),
-    }))
+    }, whole))
 }
 
 fn halves(n: u64) -> (u32, u32) { ((n / 4_294_967_296).to_u32(), (n % 4_294_967_296).to_u32()) }
@@ -51,7 +57,7 @@ fn chosen(
     melee: u32, form: realm.styles.Form, mask: u32, worn: [u32; 12], room: bool,
 ) -> u32 fails { realm.carry.Why } {
     match unpacked(mask, worn) {
-        .Some((weapon, _)) => realm.styles.scaling(weapon, melee, form.ranged, form.magic, room)
+        .Some((weapon, _, _)) => realm.styles.scaling(weapon, melee, form.ranged, form.magic, room)
         .None => realm.styles.chosen(melee, form, mask, worn, room)?
     }
 }
@@ -59,7 +65,7 @@ fn chosen(
 /// As [`outfit::awarded`].
 fn awarded(mask: u32, worn: [u32; 12]) -> realm.outfit.Stats fails { realm.carry.Why } {
     match unpacked(mask, worn) {
-        .Some((_, gear)) => gear
+        .Some((_, gear, _)) => gear
         .None => realm.outfit.awarded(mask, worn)?
     }
 }
@@ -67,7 +73,8 @@ fn awarded(mask: u32, worn: [u32; 12]) -> realm.outfit.Stats fails { realm.carry
 /// As [`outfit::rewarded_maximum`].
 fn rewarded_maximum(s: realm.attributes.Stats, mask: u32, worn: [u32; 12]) -> u32 {
     match unpacked(mask, worn) {
-        .Some((_, gear)) => s.vitality.saturating_mul(5).saturating_add(100).saturating_add(gear.health)
+        .Some((_, gear, true)) => gear.health
+        .Some((_, gear, false)) => s.vitality.saturating_mul(5).saturating_add(100).saturating_add(gear.health)
         .None => realm.outfit.rewarded_maximum(s, mask, worn)
     }
 }
@@ -77,7 +84,7 @@ fn rewarded(
     s: realm.attributes.Stats, hp: u32, melee: u32, mask: u32, worn: [u32; 12], form: realm.styles.Form,
     room: bool,
 ) -> realm.damage.Player fails { realm.carry.Why } {
-    let .Some((weapon, g)) = unpacked(mask, worn) else { return realm.styles.rewarded(s, hp, melee, mask, worn, form, room)? }
+    let .Some((weapon, g, _)) = unpacked(mask, worn) else { return realm.styles.rewarded(s, hp, melee, mask, worn, form, room)? }
     let cap = rewarded_maximum(s, mask, worn)
     if !realm.attributes.extended(s, true, 56) || !trained(melee) || !trained(form.ranged) || !trained(form.magic) || hp == 0 || hp > cap {
         fail realm.carry.Why { text: "invalid combat stats" }

@@ -268,9 +268,10 @@ fn realm.parts.rounds.Rounds.advance(
     if !wiped && !cleared {
         if !auto && e.next_round_at.is_none() { return realm.parts.rounds.empty() }
         let first = (realm.carry.i32_to_u32(e.round_number) ?? fail .BadRow).saturating_add(1)
-        let load = realm.parts.rounds.raid_party.load(mut tx, e, party, foes, first == 1)?
+        let numbers = realm.shared.numbers.table.read(mut tx)?
+        let load = realm.parts.rounds.raid_party.load(mut tx, e, party, foes, first == 1, numbers)?
         let callable = realm.parts.rounds.raid_party.callable(mut tx, e.guild_id, theme, foes)?
-        let area = realm.parts.rounds.raid_party.area(rooms[at], theme, callable)?
+        let area = realm.parts.rounds.raid_party.area(rooms[at], theme, callable, numbers.rules().glancing)?
         let report: realm.shared.hand.raidfight.Report = try {
             if auto {
                 realm.shared.hand.raidfight.sweep(area, mut foes, mut load.fighters, tx.rng.x)?

@@ -250,16 +250,14 @@ fn ranks(party: [realm.json.Json]) -> Vec<u32> fails { realm.works.Fault } {
     out
 }
 
-fn cost(mut tx: realm.works.Tx, party: [realm.json.Json]) -> u32
-    needs { realm.sql.Database } fails { realm.works.Fault } {
-    (realm.shared.numbers.table.read(mut tx)?).cost(.Fight).saturating_mul(party.len().to_u32())
-}
+fn cost(party: [realm.json.Json], shared: realm.shared.numbers.table.Numbers) -> u32 { shared.cost(.Fight).saturating_mul(party.len().to_u32()) }
 
-fn r#view(mut tx: realm.works.Tx, floor: Floor, level: u32) -> realm.json.Json
-    needs { realm.sql.Database } fails { realm.works.Fault } {
+fn r#view(
+    mut tx: realm.works.Tx, floor: Floor, level: u32, shared: realm.shared.numbers.table.Numbers,
+) -> realm.json.Json needs { realm.sql.Database } fails { realm.works.Fault } {
     let party = realm.parts.battle.dungeon.floors.party(mut tx, floor, level)?
     .Object([
         ("floor", .Number(floor.number.to_f64())), ("mobFamilyName", .Text(floor.family_name.clone())),
-        ("mobs", .List(healthy(party)?)), ("turnCost", .Number((cost(mut tx, party)?).to_f64())),
+        ("mobs", .List(healthy(party)?)), ("turnCost", .Number(cost(party, shared).to_f64())),
     ])
 }

@@ -101,7 +101,7 @@ fn companions(mut tx: realm.works.Tx) -> Vec<Companion>
                 skill: 0, hp, cap: hp, attack: high, accuracy, defence, magic_defence, dodge, evasion: 0, low, high,
                 speed: 0, magical: if kind == "magic" { 1 } else { 0 }, crit_chance, crit_damage,
             },
-            stamina, mana, energy: energy.to_f64(), magic: magic.to_f64(), taunts: false, double: 0, splash: 0,
+            stamina, mana, energy: energy.to_f64(), magic: magic.to_f64(), taunts: false, double: 0.0, splash: 0,
         }
         let slots: Vec<realm.rotations.Slot> = []
         for action in actions {
@@ -386,7 +386,7 @@ fn realm.parts.rounds.Rounds.solo_start(
     if whole(row, 1)? < least {
         return me.r#fail(400, "LEVEL_TOO_LOW", "Character level $least required for this raid")
     }
-    if (realm.shared.pools.hp(mut tx, me.player)? ?? fail .BadRow).recovering {
+    if (realm.shared.pools.hp(mut tx, me.player, numbers)? ?? fail .BadRow).recovering {
         return me.r#fail(400, "IS_RECOVERING", "Cannot start a raid while recovering")
     }
     let past = history(mut tx, me.player)?
@@ -464,11 +464,10 @@ fn realm.parts.rounds.Rounds.solo_start(
 /// The player with the gear, the template and the potions of this moment, and the companions with their current numbers.
 fn realm.parts.rounds.Rounds.solo_party(
     me: realm.parts.rounds.Rounds, mut tx: realm.works.Tx, standing: [realm.json.Json], target: u32,
-    ally: Option<str>,
+    ally: Option<str>, numbers: realm.shared.numbers.table.Numbers,
 ) -> Party
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
     let hired = companions(mut tx)?
-    let numbers = realm.shared.numbers.table.read(mut tx)?
     let announces = realm.shared.fighters.template.has_parts(mut tx)?
     let party = Party { names: [], fighters: [], bags: [] }
     for member in standing {
@@ -495,11 +494,11 @@ fn realm.parts.rounds.Rounds.solo_party(
             target, ally: realm.shared.hand.raidfight.NOBODY,
             stamina: {
                 let key = "currentStamina"
-                std.num.min(realm.parts.rounds.raid_party.number(member, key), 1_000).to_f64()
+                std.num.min(realm.parts.rounds.raid_party.number(member, key), 100_000).to_f64()
             },
             mana: {
                 let key = "currentMana"
-                std.num.min(realm.parts.rounds.raid_party.number(member, key), 1_000).to_f64()
+                std.num.min(realm.parts.rounds.raid_party.number(member, key), 100_000).to_f64()
             },
             threat: std.num.clamp(threat, -4_294_967_296, 4_294_967_296),
             taunt: std.num.min(realm.parts.rounds.raid_party.number(member, "tauntRoundsRemaining"), 2),
@@ -533,9 +532,10 @@ fn realm.parts.rounds.Rounds.solo_fight(
         if orders.target == .Some(realm.parts.rounds.raid_log.mob_id(raid.room, id)) { break .Some(f.id) }
     } else { .None }
     let standing: Vec<realm.json.Json> = [m.clone() for m in raid.party if stands(m)]
-    let party = me.solo_party(mut tx, standing, target ?? realm.shared.hand.raidfight.NOBODY, orders.ally)?
+    let numbers = realm.shared.numbers.table.read(mut tx)?
+    let party = me.solo_party(mut tx, standing, target ?? realm.shared.hand.raidfight.NOBODY, orders.ally, numbers)?
     let callable = realm.parts.rounds.raid_party.callable(mut tx, me.player, theme, foes)?
-    let area = realm.parts.rounds.raid_party.area(room, theme, callable)?
+    let area = realm.parts.rounds.raid_party.area(room, theme, callable, numbers.rules().glancing)?
     let most: u32 = if orders.at_once {
         realm.shared.hand.raidfight.PATIENCE.saturating_sub(raid.round)
     } else { 1 }

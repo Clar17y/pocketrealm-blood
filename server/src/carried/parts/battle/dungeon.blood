@@ -72,13 +72,16 @@ fn realm.parts.battle.Battle.dungeon(
     mut dues: realm.shared.settle.Dues,
 ) -> realm.works.Done
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let shared = realm.shared.numbers.table.read(mut tx)?
     let answer: Result<realm.json.Json, Stop> = match visit {
-        .Look => try look(me, mut tx, season)
-        .Enter => try enter(me, mut tx)
-        .Fight => try realm.parts.battle.dungeon.fight.finish(me, mut tx, season, mut dues)
-        .Start => try realm.parts.battle.dungeon.fight.start(me, mut tx)
-        .Round { action, target } => { try realm.parts.battle.dungeon.fight.round(me, mut tx, action, target, season, mut dues) }
-        .Bonus(id) => try choose(me, mut tx, id)
+        .Look => try look(me, mut tx, season, shared)
+        .Enter => try enter(me, mut tx, shared)
+        .Fight => try realm.parts.battle.dungeon.fight.finish(me, mut tx, season, mut dues, shared)
+        .Start => try realm.parts.battle.dungeon.fight.start(me, mut tx, shared)
+        .Round { action, target } => {
+            try realm.parts.battle.dungeon.fight.round(me, mut tx, action, target, season, mut dues, shared)
+        }
+        .Bonus(id) => try choose(me, mut tx, id, shared)
         .Leave => try leave(me, mut tx)
     }
     match move answer {
@@ -89,9 +92,10 @@ fn realm.parts.battle.Battle.dungeon(
 }
 
 /// What stops a player everywhere: a recovery, or a backpack that is too heavy.
-fn able(act: realm.parts.battle.Battle, mut tx: realm.works.Tx) -> realm.shared.pools.Hp
-    needs { realm.sql.Database } fails { Stop } {
-    let hp = (try { realm.shared.pools.hp(mut tx, act.player)? } catch { e => fail Stop.from_fault(move e) }) ?? fail .Failed(.BadRow)
+fn able(
+    act: realm.parts.battle.Battle, mut tx: realm.works.Tx, shared: realm.shared.numbers.table.Numbers,
+) -> realm.shared.pools.Hp needs { realm.sql.Database } fails { Stop } {
+    let hp = (try { realm.shared.pools.hp(mut tx, act.player, shared)? } catch { e => fail Stop.from_fault(move e) }) ?? fail .Failed(.BadRow)
     if hp.recovering { return refuse(400, "IS_RECOVERING", "Cannot perform action while recovering")? }
     if (try { realm.shared.bag.assert_not_over_encumbered(mut tx, act.player)? } catch { e => fail Stop.from_fault(move e) }) is .Err(refusal) {
         fail .Refused(refusal.clone())
@@ -102,6 +106,7 @@ fn able(act: realm.parts.battle.Battle, mut tx: realm.works.Tx) -> realm.shared.
 /// This week's dungeon as the player sees it: their own run, and who has been deepest.
 fn look(
     act: realm.parts.battle.Battle, mut tx: realm.works.Tx, season: Option<str>,
+    shared: realm.shared.numbers.table.Numbers,
 ) -> realm.json.Json
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { Stop } {
     let player = act.player
@@ -109,7 +114,7 @@ fn look(
     let run: Option<realm.json.Json> = match (try { realm.parts.battle.dungeon.run.find(mut tx, player)? } catch { e => fail Stop.from_fault(move e) }) {
         .Some(run) => {
             let fight: Option<realm.parts.battle.dungeon.fight.Fight> = try { realm.parts.battle.dungeon.fight.Fight.resume(mut tx, player, run)? } catch { e => fail Stop.from_fault(move e) }
-            .Some(realm.parts.battle.dungeon.run.r#view(mut tx, player, run, fight)?)
+            .Some(realm.parts.battle.dungeon.run.r#view(mut tx, player, run, fight, shared)?)
         }
         .None => .None
     }
@@ -121,12 +126,13 @@ fn look(
 }
 
 /// Everybody comes in rested. What happens to their HP, stamina and mana in the dungeon stays there.
-fn enter(act: realm.parts.battle.Battle, mut tx: realm.works.Tx) -> realm.json.Json
-    needs { realm.sql.Database } fails { Stop } {
+fn enter(
+    act: realm.parts.battle.Battle, mut tx: realm.works.Tx, shared: realm.shared.numbers.table.Numbers,
+) -> realm.json.Json needs { realm.sql.Database } fails { Stop } {
     let player = act.player
-    let _ = able(act, mut tx)?
+    let _ = able(act, mut tx, shared)?
     let level = ((try { realm.shared.pools.load(mut tx, player)? } catch { e => fail Stop.from_fault(move e) }) ?? fail .Failed(.BadRow)).character_level
-    let most: realm.parts.battle.dungeon.numbers.Vitals = try { realm.parts.battle.dungeon.run.maximums(mut tx, player)? } catch { e => fail Stop.from_fault(move e) }
+    let most: realm.parts.battle.dungeon.numbers.Vitals = try { realm.parts.battle.dungeon.run.maximums(mut tx, player, shared)? } catch { e => fail Stop.from_fault(move e) }
     let (week, _) = realm.parts.battle.dungeon.week(tx.now)
     let begun: realm.sql.Rows = try { tx.ask(
         "INSERT INTO dungeon_runs(player_id,week,level,hp,stamina,mana)\n        VALUES($1::text,$2::text,$3::integer,$4::integer,$5::integer,$6::integer) ON CONFLICT DO NOTHING",
@@ -139,12 +145,13 @@ fn enter(act: realm.parts.battle.Battle, mut tx: realm.works.Tx) -> realm.json.J
         return refuse(409, "DUNGEON_RUN_EXISTS", "You are in the dungeon already")?
     }
     let run = realm.parts.battle.dungeon.run.require(act, mut tx, ["ready"])?
-    .Object([("run", realm.parts.battle.dungeon.run.r#view(mut tx, player, run, .None)?)])
+    .Object([("run", realm.parts.battle.dungeon.run.r#view(mut tx, player, run, .None, shared)?)])
 }
 
 /// Takes one of the three bonuses after a floor, which opens the way to the next one.
 fn choose(
     act: realm.parts.battle.Battle, mut tx: realm.works.Tx, id: str,
+    shared: realm.shared.numbers.table.Numbers,
 ) -> realm.json.Json needs { realm.sql.Database } fails { Stop } {
     let player = act.player
     let run = realm.parts.battle.dungeon.run.require(act, mut tx, ["choosing"])?
@@ -153,14 +160,14 @@ fn choose(
     let .Some(chosen) = found else { return refuse(400, "BONUS_NOT_OFFERED", "This bonus is not on offer")? }
     run.now = realm.parts.battle.dungeon.numbers.take(
         run.now,
-        try { realm.parts.battle.dungeon.run.maximums(mut tx, player)? } catch { e => fail Stop.from_fault(move e) },
+        try { realm.parts.battle.dungeon.run.maximums(mut tx, player, shared)? } catch { e => fail Stop.from_fault(move e) },
         run.bonuses, chosen,
     )
     run.state = "ready"
     run.floor = realm.parts.battle.dungeon.numbers.below(run.floor)
     run.bonuses.push(chosen.clone())
     try { realm.parts.battle.dungeon.run.save(mut tx, player, run)? } catch { e => fail Stop.from_fault(move e) }
-    .Object([("run", realm.parts.battle.dungeon.run.r#view(mut tx, player, run, .None)?)])
+    .Object([("run", realm.parts.battle.dungeon.run.r#view(mut tx, player, run, .None, shared)?)])
 }
 
 /// Ends the run with all of its loot. Whoever runs away from a fight pays for it like after a defeat.

@@ -6,6 +6,52 @@ struct Progression {
     character_level: i32,
     attribute_points: i32,
     attributes: realm.attributes.Stats,
+    /// The attributes that the original does not have.
+    extra: realm.shared.stats.rules.Extra,
+}
+
+/// The points in the attribute with this name.
+fn Progression.attribute(me: Progression, name: str) -> Option<u32> {
+    .Some(match name {
+        "vitality" => me.attributes.vitality
+        "strength" => me.attributes.strength
+        "dexterity" => me.attributes.dexterity
+        "intelligence" => me.attributes.intelligence
+        "luck" => me.attributes.luck
+        "evasion" => me.attributes.evasion
+        "spirit" => me.extra.spirit
+        "speed" => me.extra.speed
+        "perception" => me.extra.perception
+        _ => return .None
+    })
+}
+
+/// Give the attribute with this name so many points. An unknown name changes nothing.
+fn Progression.set(mut me: Progression, name: str, points: u32) {
+    match name {
+        "vitality" => { me.attributes.vitality = points }
+        "strength" => { me.attributes.strength = points }
+        "dexterity" => { me.attributes.dexterity = points }
+        "intelligence" => { me.attributes.intelligence = points }
+        "luck" => { me.attributes.luck = points }
+        "evasion" => { me.attributes.evasion = points }
+        "spirit" => { me.extra.spirit = points }
+        "speed" => { me.extra.speed = points }
+        "perception" => { me.extra.perception = points }
+        _ => ()
+    }
+}
+
+/// The attributes in an answer and in the database, in the original's order. Without points the later three only appear
+/// if the shared numbers offer them.
+fn Progression.shown(me: Progression, rules: realm.shared.stats.rules.Rules) -> realm.json.Json { shown(me.attributes, me.extra, rules) }
+
+/// Whether all points together, spent or not, are at most those of level 100 and the achievements.
+fn Progression.funded(me: Progression) -> bool {
+    match (try realm.carry.i32_to_u32(me.attribute_points)) {
+        .Ok(n) => realm.attributes.funded(me.attributes, n.saturating_add(me.extra.sum()), true, 56)
+        .Err(_) => false
+    }
 }
 
 struct Grant {
@@ -56,8 +102,10 @@ struct Charge { bonus: f64, uses: i32 }
 struct CombatBuffs { damage: Charge, defence: Charge, durability: Charge }
 
 /// attributesService.ts:16
-fn normalize(raw: realm.json.Json) -> realm.attributes.Stats fails { realm.works.Fault } {
-    realm.attributes.Stats {
+fn normalize(
+    raw: realm.json.Json,
+) -> (realm.attributes.Stats, realm.shared.stats.rules.Extra) fails { realm.works.Fault } {
+    (realm.attributes.Stats {
         vitality: {
             let name = "vitality"
             match raw.get(name) {
@@ -106,7 +154,50 @@ fn normalize(raw: realm.json.Json) -> realm.attributes.Stats fails { realm.works
                 _ => 0
             }
         },
-    }
+    }, realm.shared.stats.rules.Extra {
+        spirit: {
+            let name = "spirit"
+            match raw.get(name) {
+                .Some(.Number(n)) if n > 4_294_967_295.0 => fail .BadRow
+                .Some(.Number(n)) if n.is_finite() => n.to_u32()
+                _ => 0
+            }
+        },
+        speed: {
+            let name = "speed"
+            match raw.get(name) {
+                .Some(.Number(n)) if n > 4_294_967_295.0 => fail .BadRow
+                .Some(.Number(n)) if n.is_finite() => n.to_u32()
+                _ => 0
+            }
+        },
+        perception: {
+            let name = "perception"
+            match raw.get(name) {
+                .Some(.Number(n)) if n > 4_294_967_295.0 => fail .BadRow
+                .Some(.Number(n)) if n.is_finite() => n.to_u32()
+                _ => 0
+            }
+        },
+    })
+}
+
+/// The same from the text of the column.
+fn stored(
+    raw: str,
+) -> (realm.attributes.Stats, realm.shared.stats.rules.Extra) fails { realm.works.Fault } { normalize(realm.json.read(realm.carry.bytes(raw)) ?? fail .BadRow)? }
+
+/// `Progression::shown` for attributes that were loaded without the rest.
+fn shown(
+    s: realm.attributes.Stats, extra: realm.shared.stats.rules.Extra, rules: realm.shared.stats.rules.Rules,
+) -> realm.json.Json {
+    let fields: Vec<(str, u32)> = [
+        ("vitality", s.vitality), ("strength", s.strength), ("dexterity", s.dexterity),
+        ("intelligence", s.intelligence), ("luck", s.luck), ("evasion", s.evasion),
+    ]
+    for (name, points) in [("spirit", extra.spirit), ("speed", extra.speed), ("perception", extra.perception)] { if points > 0 || rules.offers(name) { fields.push((name.clone(), points)) } }
+    let out: Vec<(str, realm.json.Json)> = [(name.clone(), .Number(points.to_f64())) for (name, points) in fields]
+    .Object(move out)
 }
 
 /// attributesService.ts:34
@@ -117,12 +208,11 @@ fn progression(mut tx: realm.works.Tx, player: str) -> Option<Progression>
         [.Some(player.clone())],
     )?
     let .Some(row) = result.get(0) else { return .None }
-    let raw = realm.rows.common.text(row, 3)? ?? fail .BadRow
+    let (attributes, extra) = stored(realm.rows.common.text(row, 3)? ?? fail .BadRow)?
     .Some(Progression {
         character_xp: realm.rows.common.big(row, 0)? ?? fail .BadRow,
         character_level: realm.rows.common.int(row, 1)? ?? fail .BadRow,
-        attribute_points: realm.rows.common.int(row, 2)? ?? fail .BadRow,
-        attributes: normalize(realm.json.read(realm.carry.bytes(raw)) ?? fail .BadRow)?,
+        attribute_points: realm.rows.common.int(row, 2)? ?? fail .BadRow, attributes, extra,
     })
 }
 
@@ -253,7 +343,7 @@ fn Training.step(
     me.skills.push(Practice { saved: move known.saved, now: move next })
     me.hero = .Some(Progression {
         character_xp: grant.character_xp_after, character_level: grant.character_level_after.to_i32(),
-        attribute_points: grant.attribute_points_after, attributes: p.attributes,
+        attribute_points: grant.attribute_points_after, attributes: p.attributes, extra: p.extra,
     })
     if shop.is_some() { me.spent = me.spent.saturating_add(1) }
     me.scroll = .Some(match shop {

@@ -33,7 +33,15 @@ struct Active {
 }
 
 /// The character as it entered the room.
-struct Hero { stats: realm.damage.Player, stamina: u32, mana: u32, energy: f64, magic: f64 }
+struct Hero {
+    stats: realm.damage.Player,
+    stamina: u32,
+    mana: u32,
+    energy: f64,
+    magic: f64,
+    double: f64,
+    glancing: f64,
+}
 
 struct Foe {
     /// How many of its moves it skips before its first one.
@@ -79,7 +87,7 @@ struct Strike {
     damage: u32,
 }
 
-/// Result 0 is a move without a blow, 1 blocked, 2 dodged and 3 a hit.
+/// Result 0 is a move without a blow, 1 blocked, 2 dodged, 3 a hit and 4 a sure blow that only glances.
 @derive(Copy, Eq)
 struct Reply {
     foe: u32,
@@ -156,7 +164,8 @@ fn hero(
     let magic = realm.resources.read_pool(2, form.magic, 0, 0, 0, 0, 0, 0)
     Hero {
         stats: move stats, stamina: energy.maximum, mana: magic.maximum, energy: energy.combat,
-        magic: magic.combat,
+        magic: magic.combat, double: realm.parts.battle.siteplay.fp(0),
+        glancing: realm.parts.battle.siteplay.fp(1),
     }
 }
 
@@ -341,6 +350,15 @@ fn attack(mut f: Fight, mut row: Row, action: u32, skill: u32, chosen: u32) -> u
             f.player_hits = f.player_hits.saturating_add(realm.parts.battle.siteplay.wear(landed, jumped))
             strike.after = foe.hp
             row.strikes.push(strike)
+            if landed && !jumped {
+                let (more, word) = twice(mut foe, f.hero, swing, strike, f.seed)
+                f.seed = word
+                if more is .Some(second) {
+                    total = total.saturating_add(second.damage)
+                    f.player_hits = f.player_hits.saturating_add(1)
+                    row.strikes.push(second)
+                }
+            }
             if jumped && landed { break }
         }
     }
@@ -464,14 +482,14 @@ fn answer(mut f: Fight, mut row: Row, shield: Shield, round: u32) -> Vec<Active>
                 }
             } else {
                 let landed = true
-                if is_plain(kind) {
+                if is_plain(kind) || f.hero.glancing < realm.parts.battle.siteplay.fp(1) {
                     let (hit, word) = realm.parts.battle.siteplay.lands(foe.accuracy, avoid, f.seed)
                     reply.aim.word = .Some(word)
                     landed = hit
                     f.seed = word
                 }
-                reply.result = if landed { 3 } else { 2 }
-                if landed {
+                reply.result = if landed { 3 } else if is_plain(kind) { 2 } else { 4 }
+                if reply.result != 2 {
                     f.seed = realm.wilds.next(f.seed)
                     let (up, down) = shift(foe.effects, "attack")
                     let (low, high) = realm.parts.battle.siteplay.range(
@@ -488,6 +506,7 @@ fn answer(mut f: Fight, mut row: Row, shield: Shield, round: u32) -> Vec<Active>
                     let armour = realm.parts.battle.siteplay.effective(base, a.saturating_add(c).saturating_add(up), b.saturating_add(d))
                     reply.defence = armour
                     reply.damage = realm.parts.battle.siteplay.hurt(raw, armour, shield.exposed, shield.action == DEFEND)
+                    if !landed { reply.damage = realm.shared.stats.glancing(reply.damage, f.hero.glancing) }
                     f.hp = f.hp.saturating_sub(reply.damage)
                     f.mob_hits = f.mob_hits.saturating_add(1)
                     if kind == realm.parts.battle.siteplay.data.DRAIN {
@@ -817,4 +836,35 @@ fn made(f: Fight, action: u32) -> u32 {
     if has(f.effects, "rooted") { DEFEND } else {
         choose(f, realm.rotations.plain(action)).action
     }
+}
+
+/// What the later attributes of the character give, and what a dodge leaves of a blow that always hits.
+fn Hero.gifted(move me: Hero, edge: realm.shared.stats.Edge, glancing: f64) -> Hero {
+    me.stamina = me.stamina.saturating_add(edge.pool)
+    me.mana = me.mana.saturating_add(edge.pool)
+    me.energy = me.energy + edge.regen
+    me.magic = me.magic + edge.regen
+    me.double = edge.double
+    me.glancing = glancing
+    me
+}
+
+/// A hit can land once more on an enemy that still stands. The second one has its own damage and its own chance of a
+/// critical hit against the same armour. It needs no roll, costs nothing and leaves no effect. Its aim has no word.
+fn twice(mut foe: Foe, hero: Hero, swing: Swing, first: Strike, seed: u32) -> (Option<Strike>, u32) {
+    if foe.hp == 0 { return (.None, seed) }
+    let (lands, word) = realm.shared.stats.again(hero.double, seed)
+    if !lands { return (.None, word) }
+    let own = hero.stats
+    let damage_word = realm.wilds.next(word)
+    let last = realm.wilds.next(damage_word)
+    let sample = realm.wilds.draw(last)
+    let raw = realm.wilds.roll(own.low, own.high, damage_word)
+    let damage = realm.damage.mitigate_scaled_with_bonuses(
+        realm.shared.hand.tactics.scale(raw, swing.rule.power, realm.parts.battle.siteplay.fp(1)),
+        first.defence, sample, own.crit_chance, own.crit_damage,
+    )
+    foe.hp = foe.hp.saturating_sub(damage)
+    let critical = realm.damage.compute_critical(own.crit_chance, sample) == 1
+    (.Some(Strike { critical, aim: Aim { score: 0, avoid: 0, word: .None }, after: foe.hp, raw, damage, ..first }), last)
 }

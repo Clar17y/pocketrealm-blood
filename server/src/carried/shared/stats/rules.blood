@@ -1,0 +1,100 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.stats.rules
+
+/// The original's numbers, in the order of the page and of `Rules`.
+const ORIGINAL: [f64; 14] = [5.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.6]
+
+/// The points in the attributes that the original does not know.
+@derive(Copy, Eq, Default)
+struct Extra { spirit: u32, speed: u32, perception: u32 }
+
+fn Extra.sum(me: Extra) -> u32 { me.spirit.saturating_add(me.speed).saturating_add(me.perception) }
+
+@derive(Copy, Eq)
+struct Rules {
+    health_per_vitality: f64,
+    health_per_level: f64,
+    rest_share: f64,
+    critical_per_luck: f64,
+    profession_luck: f64,
+    /// What is left of a blow that always hits if somebody dodges it. At 1 nobody dodges it.
+    glancing: f64,
+    boss_misses: bool,
+    boss_damage: f64,
+    pool_per_spirit: f64,
+    regen_per_spirit: f64,
+    double_per_speed: f64,
+    initiative_per_speed: f64,
+    find_per_perception: f64,
+    most_find: f64,
+}
+
+impl std.Default for Rules {
+    fn r#default() -> Rules { Rules.of(ORIGINAL) }
+}
+
+fn Rules.of(numbers: [f64; 14]) -> Rules {
+    let health_per_vitality = numbers[0]
+    let health_per_level = numbers[1]
+    let rest_share = numbers[2]
+    let critical_per_luck = numbers[3]
+    let profession_luck = numbers[4]
+    let glancing = numbers[5]
+    let boss_misses = numbers[6]
+    let boss_damage = numbers[7]
+    let pool_per_spirit = numbers[8]
+    let regen_per_spirit = numbers[9]
+    let double_per_speed = numbers[10]
+    let initiative_per_speed = numbers[11]
+    let find_per_perception = numbers[12]
+    let most_find = numbers[13]
+    Rules {
+        health_per_vitality, health_per_level, rest_share, critical_per_luck, profession_luck, glancing,
+        boss_misses: boss_misses > 0.0, boss_damage, pool_per_spirit, regen_per_spirit, double_per_speed,
+        initiative_per_speed, find_per_perception, most_find,
+    }
+}
+
+/// The most health of somebody with these points and this much health from gear.
+fn Rules.maximum(me: Rules, level: u32, vitality: u32, gear: u32) -> u32 {
+    (100.0 + level.to_f64() * me.health_per_level + vitality.to_f64() * me.health_per_vitality + gear.to_f64()).to_u32()
+}
+
+/// The health that a turn of rest and a second bring back. None if both follow Vitality, as in the original.
+fn Rules.healing(me: Rules, maximum: u32) -> Option<(f64, f64)> {
+    let turn = maximum.to_f64() * me.rest_share
+    if me.rest_share > 0.0 { .Some((turn, turn * 0.2)) } else { .None }
+}
+
+/// What gear and both kinds of Luck add to the chance of a critical hit.
+fn Rules.critical(me: Rules, gear: f64, luck: u32, gear_luck: f64) -> f64 { gear + (luck.to_f64() + gear_luck) * me.critical_per_luck }
+
+/// The Luck of somebody who crafts or gathers.
+fn Rules.profession(me: Rules, gear: f64, luck: u32) -> f64 { gear + luck.to_f64() * me.profession_luck }
+
+/// What a fight does not know from the original's stats. They have the initiative of Evasion already.
+fn Rules.edge(me: Rules, evasion: u32, extra: Extra) -> realm.shared.stats.Edge {
+    let spirit = extra.spirit.to_f64()
+    let speed = extra.speed.to_f64()
+    let initiative = (evasion.to_f64() / 10.0 + speed * me.initiative_per_speed).to_u32()
+    realm.shared.stats.Edge {
+        speed: initiative.saturating_sub(evasion / 10), double: speed * me.double_per_speed,
+        pool: (spirit * me.pool_per_spirit).to_u32(), regen: spirit * me.regen_per_spirit,
+    }
+}
+
+/// How many times as often somebody finds encounter sites, resource nodes and hidden caches.
+fn Rules.finding(me: Rules, perception: u32) -> f64 { 1.0 + (perception.to_f64() * me.find_per_perception).min(me.most_find) }
+
+/// The lowest or highest damage of a world boss.
+fn Rules.bossed(me: Rules, damage: u32) -> u32 { (damage.to_f64() * me.boss_damage).round().to_u32() }
+
+/// Whether players can put points into this attribute.
+fn Rules.offers(me: Rules, attribute: str) -> bool {
+    match attribute {
+        "spirit" => me.pool_per_spirit > 0.0
+        "speed" => me.double_per_speed > 0.0
+        "perception" => me.find_per_perception > 0.0
+        _ => true
+    }
+}

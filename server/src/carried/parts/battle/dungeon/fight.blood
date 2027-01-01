@@ -112,10 +112,11 @@ fn Fight.r#view(me: Fight) -> realm.json.Json fails { realm.works.Fault } {
 /// Sets up the fight on the next floor of a run.
 fn prepare(
     act: realm.parts.battle.Battle, mut tx: realm.works.Tx, run: realm.parts.battle.dungeon.run.Run,
+    shared: realm.shared.numbers.table.Numbers,
 ) -> Fight
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.parts.battle.dungeon.Stop } {
     let player = act.player
-    let hp = realm.parts.battle.dungeon.able(act, mut tx)?
+    let hp = realm.parts.battle.dungeon.able(act, mut tx, shared)?
     let floor = realm.parts.battle.dungeon.floors.floor(mut tx, run.week, run.floor)?
     let party: Vec<realm.json.Json> = try { realm.parts.battle.dungeon.floors.party(mut tx, floor, run.level)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
     for monster in mut party {
@@ -125,8 +126,8 @@ fn prepare(
         )
         realm.shared.foes.put(mut monster, "start", .Number(start.to_f64()))
     }
-    let cost: u32 = try { realm.parts.battle.dungeon.floors.cost(mut tx, party)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
-    let prep: realm.shared.fighters.Prepared = try { realm.shared.fighters.prepare(mut tx, player, .None, hp)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+    let cost = realm.parts.battle.dungeon.floors.cost(party, shared)
+    let prep: realm.shared.fighters.Prepared = try { realm.shared.fighters.prepare(mut tx, player, .None, hp, shared)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
     let levels = prep.scaling.levels
     let (mask, worn) = realm.shared.fighters.load.gear(prep)
     let s = prep.progression.attributes
@@ -138,9 +139,10 @@ fn prepare(
         ("skills", .List(realm.json.Json.list_of_whole([levels.melee.to_u32(), levels.ranged.to_u32(), levels.magic.to_u32(), 0]))),
         ("mask", .Number(mask.to_f64())),
         ("worn", .List(realm.json.Json.list_of_whole(realm.carry.list(worn)))),
-        ("attackSkill", .Text(move prep.attack_skill)), ("boost", .Number(prep.guild.xp_boost)),
-        ("stock", .List([])), ("bottles", .List([])), ("guildDamage", .Number(prep.guild.combat_damage)),
-        ("guildDefence", .Number(prep.guild.defense_boost)), ("hp", .Number(hp.max.to_f64())),
+        ("edge", realm.parts.battle.session.gifts(prep)), ("attackSkill", .Text(move prep.attack_skill)),
+        ("boost", .Number(prep.guild.xp_boost)), ("stock", .List([])), ("bottles", .List([])),
+        ("guildDamage", .Number(prep.guild.combat_damage)), ("guildDefence", .Number(prep.guild.defense_boost)),
+        ("hp", .Number(hp.max.to_f64())),
         ("stamina", .Number(std.num.min(run.now.stamina, prep.resources.stamina.max).to_f64())),
         ("mana", .Number(std.num.min(run.now.mana, prep.resources.mana.max).to_f64())),
         ("dungeon", .Object([
@@ -190,17 +192,17 @@ fn pay(
 /// Begins the fight for a player who wants to choose the moves. It costs its turns now, so nobody can leave a fight that
 /// looks bad and begin it again for nothing.
 fn start(
-    act: realm.parts.battle.Battle, mut tx: realm.works.Tx,
+    act: realm.parts.battle.Battle, mut tx: realm.works.Tx, shared: realm.shared.numbers.table.Numbers,
 ) -> realm.json.Json
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.parts.battle.dungeon.Stop } {
     let run = realm.parts.battle.dungeon.run.require(act, mut tx, ["ready"])?
-    let fight = prepare(act, mut tx, run)?
+    let fight = prepare(act, mut tx, run, shared)?
     let turns = pay(act, mut tx, try { fight.cost()? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) })?
     run.state = "fighting"
     run.fight = .Some(fight.saved())
     try { realm.parts.battle.dungeon.run.save(mut tx, act.player, run)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
     .Object([
-        ("run", realm.parts.battle.dungeon.run.r#view(mut tx, act.player, run, .Some(fight.clone()))?),
+        ("run", realm.parts.battle.dungeon.run.r#view(mut tx, act.player, run, .Some(fight.clone()), shared)?),
         ("turns", turns),
     ])
 }
@@ -209,7 +211,7 @@ fn start(
 /// the plan, which goes on after it.
 fn round(
     act: realm.parts.battle.Battle, mut tx: realm.works.Tx, action: Option<str>, target: Option<f64>,
-    season: Option<str>, mut dues: realm.shared.settle.Dues,
+    season: Option<str>, mut dues: realm.shared.settle.Dues, shared: realm.shared.numbers.table.Numbers,
 ) -> realm.json.Json
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.parts.battle.dungeon.Stop } {
     let run = realm.parts.battle.dungeon.run.require(act, mut tx, ["fighting"])?
@@ -229,18 +231,18 @@ fn round(
         fight.room.course = .Some(move course)
     }
     let round: realm.json.Json = try { fight.room.play(mut tx, plan, .Some(wits.clone()), target)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
-    settle(act, mut tx, move run, move fight, [move round], .None, season, mut dues)?
+    settle(act, mut tx, move run, move fight, [move round], .None, season, mut dues, shared)?
 }
 
 /// Lets the plan play the next floor, or what is left of a fight that has begun.
 fn finish(
     act: realm.parts.battle.Battle, mut tx: realm.works.Tx, season: Option<str>,
-    mut dues: realm.shared.settle.Dues,
+    mut dues: realm.shared.settle.Dues, shared: realm.shared.numbers.table.Numbers,
 ) -> realm.json.Json
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.parts.battle.dungeon.Stop } {
     let run = realm.parts.battle.dungeon.run.require(act, mut tx, ["ready", "fighting"])?
     let (fight, turns): (Fight, Option<realm.json.Json>) = if run.state == "fighting" { (begun(act, mut tx, run)?, .None) } else {
-        let fight = prepare(act, mut tx, run)?
+        let fight = prepare(act, mut tx, run, shared)?
         let turns = pay(act, mut tx, try { fight.cost()? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) })?
         (move fight, .Some(move turns))
     }
@@ -250,14 +252,14 @@ fn finish(
     while fight.room.fight.outcome == 0 {
         rounds.push(try { fight.room.play(mut tx, plan, .Some(wits.clone()), .None)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) })
     }
-    settle(act, mut tx, move run, move fight, move rounds, move turns, season, mut dues)?
+    settle(act, mut tx, move run, move fight, move rounds, move turns, season, mut dues, shared)?
 }
 
 /// Saves what these rounds have done, and what follows if they have decided the fight.
 fn settle(
     act: realm.parts.battle.Battle, mut tx: realm.works.Tx, move run: realm.parts.battle.dungeon.run.Run,
     move fight: Fight, move rounds: Vec<realm.json.Json>, move turns: Option<realm.json.Json>,
-    season: Option<str>, mut dues: realm.shared.settle.Dues,
+    season: Option<str>, mut dues: realm.shared.settle.Dues, shared: realm.shared.numbers.table.Numbers,
 ) -> realm.json.Json
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.parts.battle.dungeon.Stop } {
     let player = act.player
@@ -360,9 +362,9 @@ fn settle(
     }
 
     let shown: Option<realm.json.Json> = if over && !cleared { .None } else {
-        .Some(
-            realm.parts.battle.dungeon.run.r#view(mut tx, player, run, if over { .None } else { .Some(fight.clone()) })?,
-        )
+        .Some(realm.parts.battle.dungeon.run.r#view(
+            mut tx, player, run, if over { .None } else { .Some(fight.clone()) }, shared,
+        )?)
     }
     let reply: realm.json.Json = .Object([
         ("outcome", .Text(outcome.clone())), ("floor", .Number(floor.to_f64())),
@@ -382,7 +384,7 @@ fn settle(
     if !drunk.fully_consumed_ids.is_empty() {
         realm.carry.extend(mut fields, [realm.shared.bag.Field.InventoryUsedSlots, .MaterialTotals])
     }
-    let updates: realm.json.Json = try { realm.shared.bag.updates(mut tx, player, fields)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+    let updates: realm.json.Json = try { realm.shared.bag.updates_at(mut tx, player, fields, shared)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
     if !drunk.fully_consumed_ids.is_empty() {
         realm.shared.foes.put(
             mut updates, "inventoryRemoved", .List(realm.json.Json.list_of_text(drunk.fully_consumed_ids)),

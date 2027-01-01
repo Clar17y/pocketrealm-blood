@@ -179,6 +179,24 @@ fn potions(r#all: [u32; 17]) -> Vec<u32> {
     out
 }
 
+/// What the later attributes of a hero give, and what a dodge leaves of a blow that always hits.
+fn gifts(prep: realm.shared.fighters.Prepared) -> realm.json.Json {
+    let edge = prep.edge()
+    .Object([
+        ("pool", .Number(edge.pool.to_f64())), ("regen", .Number(real(edge.regen))),
+        ("double", .Number(real(edge.double))), ("glancing", .Number(prep.rules.glancing)),
+    ])
+}
+
+// A room from before these rules keeps the ones that it began with.
+fn gifted(base: realm.json.Json) -> (realm.shared.stats.Edge, f64) fails { realm.works.Fault } {
+    let .Some(gifts) = base.get("edge") else { return (realm.shared.stats.plain(), 1.0) }
+    let edge = realm.shared.stats.Edge {
+        speed: 0, double: number(gifts, "double")?, pool: uint(gifts, "pool")?, regen: number(gifts, "regen")?,
+    }
+    (edge, number(gifts, "glancing")?)
+}
+
 /// What a fight remembers in which the player can pick moves. Its rounds are kept as automatic play shows them.
 /// A fight of the original has none of this.
 struct Course {
@@ -210,8 +228,12 @@ fn Room.open(move base: realm.json.Json, seed: u32, manual: bool) -> Room fails 
     let magic = skills[2]
     let broken = skills[3]
     let form = realm.styles.Form { ranged, magic, broken }
-    // The pools depend on the skills alone, so they come from bare hands.
-    let hero = realm.parts.battle.siteplay.round.hero(stats, 1, melee, 0, [0; 12], realm.styles.Form { broken: 0, ..form }) ?? fail .BadRow
+    let (edge, glancing) = gifted(base)?
+    // The pools depend on the skills and Spirit alone, so they come from bare hands.
+    let hero: realm.parts.battle.siteplay.round.Hero = try {
+        let hero = realm.parts.battle.siteplay.round.hero(stats, 1, melee, 0, [0; 12], realm.styles.Form { broken: 0, ..form })?
+        hero.gifted(edge, glancing)
+    } catch { _ => fail .BadRow }
     hero.stats = realm.shared.hand.rewarded(
         stats, uint(base, "hp")?, melee, uint(base, "mask")?, array_12(base, "worn")?, form, true,
     ) ?? fail .BadRow
@@ -244,7 +266,10 @@ fn Room.open(move base: realm.json.Json, seed: u32, manual: bool) -> Room fails 
     let fight = realm.parts.battle.siteplay.round.open(move hero, marks, [first], stamina, mana, stock, seed, manual) ?? fail .BadRow
     for place in others {
         realm.carry.extend(mut fight.foes, ({
-            let hero = realm.parts.battle.siteplay.round.hero(stats, 1, melee, 0, [0; 12], realm.styles.Form { broken: 0, ..form }) ?? fail .BadRow
+            let hero: realm.parts.battle.siteplay.round.Hero = try {
+                let hero = realm.parts.battle.siteplay.round.hero(stats, 1, melee, 0, [0; 12], realm.styles.Form { broken: 0, ..form })?
+                hero.gifted(edge, glancing)
+            } catch { _ => fail .BadRow }
             realm.parts.battle.siteplay.round.open(move hero, marks, [place], stamina, mana, stock, seed, manual) ?? fail .BadRow
         }).foes)
     }

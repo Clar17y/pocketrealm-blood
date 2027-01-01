@@ -1,0 +1,179 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.bag.bonus.tests
+
+fn piece(
+    slot: str, class: Option<str>, level: i32, base: str,
+) -> realm.rows.items.item_templates.ItemTemplate {
+    realm.rows.items.item_templates.ItemTemplate {
+        slot: .Some(slot.clone()),
+        weight_class: match class {
+            .Some(x) => .Some(x.clone())
+            .None => .None
+        },
+        required_level: level, base_stats: base.clone(),
+        ..realm.rows.items.item_templates.ItemTemplate.default(),
+    }
+}
+
+fn keys(stats: realm.json.Json) -> Vec<str> {
+    let .Object(fields) = stats else { assert false }
+    let out: Vec<str> = [key.clone() for (key, _) in fields]
+    out
+}
+
+fn draw(seed: u32) -> realm.works.Draw { realm.works.Draw { x: seed, count: 0 } }
+
+test "each slot gives what fits it and nothing twice" {
+    for (slot, class, base, found) in [
+        ("main_hand", "heavy", "{\"attack\":22}", "accuracy attack critChance critDamage"),
+        ("main_hand", "light", "{\"magicPower\":22,\"accuracy\":3}", "accuracy critChance critDamage magicPower"),
+        ("gloves", "medium", "{\"armor\":4}", "accuracy critChance critDamage rangedPower"),
+        ("off_hand", "heavy", "{\"attack\":4}", "accuracy armor health magicDefence"),
+        ("head", "light", "{}", "armor dodge health magicDefence"),
+        ("boots", "light", "{}", "armor dodge health magicDefence"),
+        ("belt", "heavy", "{}", "armor health inventorySlots magicDefence"),
+    ] {
+        for seed in 0u32..20 {
+            let rng = draw(seed * 200_000_000)
+            let stats = realm.carry.sure(realm.carry.sure((try realm.shared.bag.bonus.bonus(mut rng, piece(slot, .Some(class.clone()), 20, base), 4, .Null)).ok()))
+            let names = keys(stats)
+            names.sort()
+            assert (std.text.join(names, " "), rng.count) == (found.clone(), 8)
+        }
+    }
+    // A backpack has only two kinds, so the third and the fourth come on top.
+    let stats = realm.carry.sure(realm.carry.sure((try {
+        let scratch: realm.works.Draw = draw(9)
+        realm.shared.bag.bonus.bonus(mut scratch, piece("backpack", .None, 20, "{\"inventorySlots\":10}"), 4, .Null)?
+    }).ok()))
+    assert keys(stats).len() == 2
+    assert realm.carry.sure((try {
+        let scratch2: realm.works.Draw = draw(9)
+        realm.shared.bag.bonus.bonus(mut scratch2, piece("main_hand", .None, 20, "{}"), 0, .Null)?
+    }).ok()).is_none()
+    assert realm.carry.sure((try {
+        let scratch3: realm.works.Draw = draw(9)
+        realm.shared.bag.bonus.bonus(
+            mut scratch3,
+            realm.rows.items.item_templates.ItemTemplate {
+                base_stats: "{}", ..realm.rows.items.item_templates.ItemTemplate.default(),
+            },
+            4, .Null,
+        )?
+    }).ok()).is_none()
+}
+
+test "power follows the piece then its weight class" {
+    assert realm.carry.same(realm.shared.bag.bonus.raised("power", .Some("heavy"), {
+        let text = "{\"magicPower\":3,\"attack\":2}"
+        realm.carry.sure(realm.json.read(realm.carry.bytes(text)))
+    }), ["attack", "magicPower"])
+    for (class, stat) in [("heavy", "attack"), ("medium", "rangedPower"), ("light", "magicPower")] {
+        assert realm.carry.same(realm.shared.bag.bonus.raised("power", .Some(class.clone()), {
+            let text = "{\"attack\":0,\"armor\":2}"
+            realm.carry.sure(realm.json.read(realm.carry.bytes(text)))
+        }), [stat.clone()])
+    }
+    assert realm.carry.same(realm.shared.bag.bonus.raised("power", .None, {
+        let text = "{}"
+        realm.carry.sure(realm.json.read(realm.carry.bytes(text)))
+    }), realm.shared.bag.bonus.POWERS)
+    assert realm.carry.same(realm.shared.bag.bonus.raised("luck", .Some("heavy"), {
+        let text = "{}"
+        realm.carry.sure(realm.json.read(realm.carry.bytes(text)))
+    }), ["luck"])
+    // A ring for every style gets all three, and each as large.
+    let gloves = piece("gloves", .None, 30, "{}")
+    let taken: realm.json.Json = {
+        let text = "{\"critChance\":0.03,\"critDamage\":0.2,\"accuracy\":2}"
+        realm.carry.sure(realm.json.read(realm.carry.bytes(text)))
+    }
+    let stats = realm.carry.sure(realm.carry.sure((try {
+        let scratch: realm.works.Draw = draw(3)
+        realm.shared.bag.bonus.bonus(mut scratch, gloves, 1, taken)?
+    }).ok()))
+    assert realm.carry.same(keys(stats), realm.shared.bag.bonus.POWERS)
+    let found: bool = for key in realm.shared.bag.bonus.POWERS {
+        if !(realm.shared.bag.bonus.amount(stats, key) == realm.shared.bag.bonus.amount(stats, "attack")) { break false }
+    } else { true }
+    assert found
+}
+
+test "sizes follow the level and two slots what the piece has" {
+    for (bonus, low, high) in [
+        ("power", 1.0f64, 2.0f64), ("armor", 4.0, 8.0), ("magicDefence", 6.0, 11.0), ("health", 3.0, 6.0),
+        ("accuracy", 2.0, 4.0), ("dodge", 1.0, 2.0), ("luck", 1.0, 3.0), ("inventorySlots", 1.0, 3.0),
+    ] {
+        assert ({
+            let slot = "chest"
+            let level: i32 = 30
+            let own: f64 = 99.0
+            (realm.shared.bag.bonus.size(bonus, .Some(slot.clone()), level, own, 0.0), realm.shared.bag.bonus.size(bonus, .Some(slot.clone()), level, own, 1.0))
+        }) == (low, high)
+        assert ({
+            let slot = "chest"
+            let level: i32 = 1
+            let own: f64 = 99.0
+            (realm.shared.bag.bonus.size(bonus, .Some(slot.clone()), level, own, 0.0), realm.shared.bag.bonus.size(bonus, .Some(slot.clone()), level, own, 1.0))
+        }) == (1.0, 1.0)
+    }
+    assert ({
+        let bonus = "power"
+        let slot = "main_hand"
+        let level: i32 = 30
+        let own: f64 = 32.0
+        (realm.shared.bag.bonus.size(bonus, .Some(slot.clone()), level, own, 0.0), realm.shared.bag.bonus.size(bonus, .Some(slot.clone()), level, own, 1.0))
+    }) == (2.0, 3.0)
+    assert ({
+        let bonus = "inventorySlots"
+        let slot = "backpack"
+        let level: i32 = 30
+        let own: f64 = 20.0
+        (realm.shared.bag.bonus.size(bonus, .Some(slot.clone()), level, own, 0.0), realm.shared.bag.bonus.size(bonus, .Some(slot.clone()), level, own, 1.0))
+    }) == (2.0, 6.0)
+    assert ({
+        let bonus = "power"
+        let slot = "main_hand"
+        let level: i32 = 30
+        let own: f64 = 0.0
+        (realm.shared.bag.bonus.size(bonus, .Some(slot.clone()), level, own, 0.0), realm.shared.bag.bonus.size(bonus, .Some(slot.clone()), level, own, 1.0))
+    }) == (1.0, 1.0)
+    assert ({
+        let bonus = "critChance"
+        let slot = "ring"
+        let level: i32 = 1
+        let own: f64 = 0.0
+        (realm.shared.bag.bonus.size(bonus, .Some(slot.clone()), level, own, 0.0), realm.shared.bag.bonus.size(bonus, .Some(slot.clone()), level, own, 1.0))
+    }, {
+        let bonus = "critDamage"
+        let slot = "ring"
+        let level: i32 = 40
+        let own: f64 = 0.0
+        (realm.shared.bag.bonus.size(bonus, .Some(slot.clone()), level, own, 0.0), realm.shared.bag.bonus.size(bonus, .Some(slot.clone()), level, own, 1.0))
+    }) == ((0.02, 0.04), (0.15, 0.25))
+}
+
+test "an upgrade adds a stat that the piece does not have" {
+    let ring = piece("ring", .None, 20, "{\"luck\":4}")
+    let old = realm.carry.sure(realm.json.read(b"{\"luck\":2,\"critChance\":0.03,\"health\":0,\"attack\":\"x\"}"))
+    for seed in 0u32..40 {
+        let new = realm.carry.sure(realm.carry.sure((try {
+            let scratch: realm.works.Draw = draw(seed * 100_000_000)
+            realm.shared.bag.bonus.bonus(mut scratch, ring, 1, old)?
+        }).ok()))
+        assert keys(new)[0] is "critDamage" | "health" | "accuracy"
+        let r#all = realm.carry.sure((try realm.shared.bag.bonus.add_stats(old, new)).ok())
+        assert realm.carry.same(keys(r#all), ["luck", "critChance", keys(new)[0].clone()])
+    }
+    // With everything taken, a stat grows.
+    let full = realm.carry.sure(realm.json.read(b"{\"luck\":2,\"critChance\":0.03,\"critDamage\":0.2,\"health\":3,\"accuracy\":2}"))
+    let new = realm.carry.sure(realm.carry.sure((try {
+        let scratch2: realm.works.Draw = draw(5)
+        realm.shared.bag.bonus.bonus(mut scratch2, ring, 1, full)?
+    }).ok()))
+    let key = keys(new)[0].clone()
+    let r#all = realm.carry.sure((try realm.shared.bag.bonus.add_stats(full, new)).ok())
+    assert (keys(r#all).len(), realm.shared.bag.bonus.amount(r#all, key)) == (5, realm.shared.bag.bonus.amount(full, key) + realm.shared.bag.bonus.amount(new, key))
+    let huge: realm.json.Json = .Object([("luck", .Number(std.f64.MAX))])
+    assert (try realm.shared.bag.bonus.add_stats(huge, huge)).is_err()
+}

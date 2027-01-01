@@ -6,10 +6,8 @@ test "stored rank is not a grant" {
         skill_type: "melee", level: 20, daily_xp_gained: 7000,
         ..realm.rows.items.player_skills.PlayerSkill.default(),
     }
-    let p = realm.shared.growth.Progression {
-        character_xp: 0, character_level: 20, attribute_points: 5,
-        attributes: realm.carry.sure((try realm.shared.growth.normalize(.Null)).ok()),
-    }
+    let (attributes, extra) = realm.carry.sure((try realm.shared.growth.normalize(.Null)).ok())
+    let p = realm.shared.growth.Progression { character_xp: 0, character_level: 20, attribute_points: 5, attributes, extra }
     let (first, reset) = realm.carry.sure((try realm.shared.growth.award(s, p, 80, 0.0, 43_200_000)).ok())
     assert reset && first.new_level == 2 && first.character_level_after == 1
     assert first.attribute_points_after == 5
@@ -21,6 +19,49 @@ test "stored rank is not a grant" {
     assert second.skill_points_gained == 1
     assert second.new_daily_xp_gained == 152
     assert realm.carry.sure((try realm.shared.growth.award(s, p, 152, 0.25, 43_199_999)).ok()).0.at_daily_cap
+}
+
+test "the later attributes appear once they count" {
+    let six = "\"vitality\":5,\"strength\":0,\"dexterity\":7,\"intelligence\":0,\"luck\":0,\"evasion\":1"
+    let original: realm.shared.stats.rules.Rules = realm.shared.stats.rules.Rules.default()
+    let offers: realm.shared.stats.rules.Rules = realm.shared.stats.rules.Rules.default()
+    offers.pool_per_spirit = 5.0
+    offers.find_per_perception = 0.03
+    for (raw, rules, expected) in [
+        ("", original, ""), (",\"speed\":0", original, ""),
+        (",\"perception\":2.9,\"speed\":-4", original, ",\"perception\":2"),
+        ("", offers, ",\"spirit\":0,\"perception\":0"),
+        (",\"speed\":3", offers, ",\"spirit\":0,\"speed\":3,\"perception\":0"),
+    ] {
+        let (stats, extra) = realm.carry.sure((try realm.shared.growth.stored("{$six$raw}")).ok())
+        assert ({
+            let value = realm.shared.growth.shown(stats, extra, rules)
+            let out: Vec<u8> = []
+            realm.json.push_value(mut out, value)
+            realm.carry.sure((try std.text.from_utf8_slice(out)).ok())
+        }) == "{$six$expected}"
+    }
+}
+
+test "all nine attributes share one budget" {
+    let (attributes, extra) = realm.carry.sure((try realm.shared.growth.stored("{\"vitality\":50,\"luck\":50}")).ok())
+    let p = realm.shared.growth.Progression {
+        character_xp: 0, character_level: 20, attribute_points: 25, attributes, extra,
+    }
+    for (name, points) in [("spirit", 20u32), ("speed", 10), ("perception", 4)] { p.set(name, points) }
+    assert p.extra == realm.shared.stats.rules.Extra { spirit: 20, speed: 10, perception: 4 }
+    for name in ["vitality", "strength", "dexterity", "intelligence", "luck", "evasion", "spirit", "speed", "perception"] {
+        let before = realm.carry.sure(p.attribute(name))
+        p.attribute_points = 26
+        assert p.funded()
+        p.set(name, before + 1)
+        assert !p.funded()
+        p.attribute_points = 25
+        assert p.funded() && p.attribute(name) == .Some(before + 1)
+        p.set(name, before)
+    }
+    p.attribute_points = -1
+    assert !p.funded() && p.attribute("charisma").is_none()
 }
 
 const NOW: u64 = 50_000_000
@@ -35,10 +76,8 @@ fn training(uses: i32) -> realm.shared.growth.Training {
         }
         skills.push(realm.shared.growth.Practice { saved: row.clone(), now: move row })
     }
-    let hero = realm.shared.growth.Progression {
-        character_xp: 0, character_level: 1, attribute_points: 0,
-        attributes: realm.carry.sure((try realm.shared.growth.normalize(.Null)).ok()),
-    }
+    let (attributes, extra) = realm.carry.sure((try realm.shared.growth.normalize(.Null)).ok())
+    let hero = realm.shared.growth.Progression { character_xp: 0, character_level: 1, attribute_points: 0, attributes, extra }
     realm.shared.growth.Training {
         skills: move skills, hero: .Some(move hero), scroll: .Some(scroll(uses)), uses, spent: 0,
     }

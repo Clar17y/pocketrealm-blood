@@ -39,13 +39,13 @@ fn price(offer: u32) -> (i32, str, i32) {
     (realm.vex.gold(offer).to_i32(), name.clone(), realm.vex.trophies(offer).to_i32())
 }
 
-struct NamedTemplate { id: str, name: str, max_durability: i32 }
+struct NamedTemplate { id: str, name: str, max_durability: i32, base_stats: str }
 
 fn find_template_by_name(
     mut tx: realm.works.Tx, name: str, season_id: Option<str>,
 ) -> Result<NamedTemplate, realm.api.Refusal> needs { realm.sql.Database } fails { realm.works.Fault } {
     let rows = tx.ask(
-        "SELECT id, name, max_durability FROM public.item_templates\n         WHERE name=$1::text AND (season_id=$2::text OR season_id IS NULL)\n         ORDER BY season_id IS NULL, CASE WHEN season_id IS NULL THEN id END, ctid LIMIT 1",
+        "SELECT id, name, max_durability, base_stats::text FROM public.item_templates\n         WHERE name=$1::text AND (season_id=$2::text OR season_id IS NULL)\n         ORDER BY season_id IS NULL, CASE WHEN season_id IS NULL THEN id END, ctid LIMIT 1",
         [.Some(name.clone()), season_id.clone()],
     )?
     if rows.get(0) is .Some(row) {
@@ -53,6 +53,7 @@ fn find_template_by_name(
             id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
             name: realm.rows.common.text(row, 1)? ?? fail .BadRow,
             max_durability: realm.rows.common.int(row, 2)? ?? fail .BadRow,
+            base_stats: realm.rows.common.text(row, 3)? ?? fail .BadRow,
         })
     }
     .Err(realm.api.refusal(500, "CONFIG_ERROR", "Item template not found for Vex exchange: $name"))
@@ -64,6 +65,21 @@ fn to_numeric_stats(raw: Option<str>) -> realm.json.Json fails { realm.works.Fau
     let out: Vec<(str, realm.json.Json)> = []
     for (k, v) in move fields { if v is .Number(n) { out.push((move k, .Number(n))) } }
     .Object(move out)
+}
+
+/// What an item gives, such as "Accuracy +10, Armor +4".
+fn worth(raw: str) -> str fails { realm.works.Fault } {
+    let stats = to_numeric_stats(.Some(raw.clone()))?
+    let parts: Vec<str> = []
+    for (key, name) in [
+        ("attack", "Attack"), ("rangedPower", "Ranged Power"), ("magicPower", "Magic Power"),
+        ("accuracy", "Accuracy"), ("armor", "Armor"), ("magicDefence", "Magic Defence"), ("health", "Health"),
+        ("dodge", "Dodge"), ("luck", "Luck"),
+    ] {
+        let .Some(.Number(n)) = stats.get(key) else { continue }
+        if n > 0.0 { parts.push("$name +${n.to_i64()}") }
+    }
+    std.text.join(parts, ", ")
 }
 
 fn merge_stats(raw: Option<str>, bonuses: [(str, f64)]) -> realm.json.Json fails { realm.works.Fault } {
@@ -186,11 +202,17 @@ fn realm.parts.goods.Goods.vex_list(
             4 => .Some("No eligible target item without this augment")
             _ => fail .BadRow
         }
-        let details_json: Vec<realm.json.Json> = [.Text(s.clone()) for s in ex.details if !s.is_empty()]
+        let details: Vec<realm.json.Json> = [.Text(s.clone()) for s in ex.details if !s.is_empty()]
+        if effect is .Create | .Transform {
+            // The database says what the shield gives. The program only knows the numbers of the original.
+            if find_template_by_name(mut tx, ex.name, season_id)? is .Ok(shield) {
+                if details.len() > 0 { details[0] = .Text(worth(shield.base_stats)?) }
+            }
+        }
         exchanges_json.push(.Object([
             ("key", .Text(ex.key.clone())), ("name", .Text(ex.name.clone())),
             ("description", .Text(ex.description.clone())),
-            ("preview", .Object([("summary", .Text(ex.summary.clone())), ("details", .List(move details_json))])),
+            ("preview", .Object([("summary", .Text(ex.summary.clone())), ("details", .List(move details))])),
             ("category", .Text(ex.category.clone())), ("goldCost", .Number(cost.to_f64())),
             ("playerGold", .Number(gold.to_f64())), ("requiredItems", .List([move requirement])),
             ("targetOptions", .List(move target_options)), ("canPurchase", .Flag(blocked_reason.is_none())),

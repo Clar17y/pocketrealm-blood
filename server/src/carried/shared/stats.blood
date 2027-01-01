@@ -1,0 +1,32 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.stats
+
+/// What a hero brings into a fight on top of the original's rules.
+@derive(Copy)
+struct Edge {
+    /// More initiative.
+    speed: u32,
+    /// The chance that a hit lands twice.
+    double: f64,
+    /// More maximum stamina and as much more maximum mana.
+    pool: u32,
+    /// More stamina and as much more mana back in each round.
+    regen: f64,
+}
+
+fn fp(n: u32) -> f64 { n.to_f64() }
+
+/// A hero of the original.
+fn plain() -> Edge { Edge { speed: 0, double: fp(0), pool: 0, regen: fp(0) } }
+
+/// Whether a hit lands a second time, and the last word drawn. Without a chance nobody draws a word.
+fn again(chance: f64, seed: u32) -> (bool, u32) {
+    let word = realm.wilds.next(seed)
+    if fp(0) < chance { (realm.wilds.draw(word) < chance, word) } else { (false, seed) }
+}
+
+/// What an attack that always hits still does to somebody who dodges it.
+fn glancing(damage: u32, share: f64) -> u32 {
+    let part: u32 = (fp(damage) * share).to_u32()
+    std.num.max(part, 1)
+}

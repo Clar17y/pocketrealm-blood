@@ -67,15 +67,18 @@ fn target(
     l: realm.shared.hand.raidfight.Line, party: [(str, str)],
 ) -> realm.json.Json fails { realm.works.Fault } {
     let (id, name) = player(party, l.whom)?
-    let blocked = l.mark == realm.shared.hand.raidfight.BLOCKED
-    let dodged = l.mark == realm.shared.hand.raidfight.DODGED
+    let mark = l.mark % realm.shared.hand.raidfight.GLANCED
+    let blocked = mark == realm.shared.hand.raidfight.BLOCKED
+    let dodged = mark == realm.shared.hand.raidfight.DODGED
     let .Object(fields) = realm.json.Json.Object([
         ("playerId", .Text(id.clone())), ("username", .Text(name.clone())),
         ("damageTaken", .Number(l.amount.to_f64())), ("blocked", .Flag(blocked)), ("dodged", .Flag(dodged)),
-        ("knockedOut", .Flag(l.mark == realm.shared.hand.raidfight.FELLED)),
     ]) else { fail .BadRow }
     let fields = move fields
-    if !blocked && !(realm.shared.hand.raidfight.data.deed(l.what) ?? fail .BadRow).sure {
+    if l.mark >= realm.shared.hand.raidfight.GLANCED { fields.push(("glanced", .Flag(true))) }
+    fields.push(("knockedOut", .Flag(mark == realm.shared.hand.raidfight.FELLED)))
+    // A move that always hits has a word only where a dodge can soften it.
+    if !blocked && (l.word > 0 || !(realm.shared.hand.raidfight.data.deed(l.what) ?? fail .BadRow).sure) {
         fields.push(("hitChance", .Number(chance(l))))
         fields.push(("hitRollValue", .Number(roll(l))))
     }

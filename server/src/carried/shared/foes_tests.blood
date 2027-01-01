@@ -6,7 +6,7 @@ test "journey journal" {
     let prefix = realm.prefixes.roll(realm.wilds.draw(seed))
     let worn: [u32; 12] = [0; 12]
     worn[1] = 136
-    let stats = realm.carry.sure((try realm.shared.growth.normalize(.Object([]))).ok())
+    let (stats, _) = realm.carry.sure((try realm.shared.growth.normalize(.Object([]))).ok())
     let mouse = realm.carry.sure(realm.roster.data.mob(1))
     let battle = realm.carry.sure((try realm.shared.hand.tactics.hunt_detail(
         stats, 84, 91, 53, 1, 0, worn, realm.styles.PLAIN, mouse, prefix, 0, 0, seed,
@@ -25,7 +25,7 @@ test "journey journal" {
 }
 
 test "an announced attack stands in the log before it comes" {
-    let stats = realm.carry.sure((try realm.shared.growth.normalize(.Object([]))).ok())
+    let (stats, _) = realm.carry.sure((try realm.shared.growth.normalize(.Object([]))).ok())
     let wolf = realm.carry.sure(realm.roster.data.mob(13))
     let counter = realm.shared.plans.Reaction {
         slot: realm.rotations.Slot {
@@ -91,6 +91,51 @@ test "an announced attack stands in the log before it comes" {
         let key = all_of[4]
         realm.carry.sure((try realm.shared.foes.text(lost, key)).ok())
     }], ["defend", "Staggered", "staggered", "Dire Wolf is staggered and loses a move!", "normal"])
+}
+
+test "a second hit has its own line" {
+    let (stats, _) = realm.carry.sure((try realm.shared.growth.normalize(.Object([]))).ok())
+    let edge = realm.shared.stats.Edge { double: 1.0, ..realm.shared.stats.plain() }
+    let might = realm.shared.hand.tactics.Might { edge, ..realm.shared.hand.tactics.alone() }
+    let seen: i32 = 0
+    for seed in 0u32..40 {
+        // A Forest Wolf with enough health for a second hit.
+        let wolf = realm.roster.Mob { hp: 60, ..realm.carry.sure(realm.roster.data.mob(2)) }
+        let battle = realm.carry.sure((try realm.shared.hand.tactics.hunt_detail(
+            stats, 84, 91, 53, 1, 0, [0; 12], realm.styles.PLAIN, wolf, 0, 0, 0, seed, [realm.rotations.plain(0)],
+            realm.talents.EMPTY, [0; 17], might, true,
+        )).ok())
+        let log = realm.carry.sure((try realm.shared.foes.journal.render(battle, "Hero", "Wolf", [], false)).ok())
+        for i in 0..log.len() {
+            let row = log[i]
+            if row.get("doubleHit").is_some() {
+                let row = log[i]
+                let first = realm.carry.sure(log.get_view(i - 1).cloned())
+                assert (match first.get("damage") {
+                    .Some(.Number(n)) => n
+                    _ => realm.carry.stop<f64>("no damage")
+                }) >= 1.0
+                let critical: str = if row.get("critMultiplier").is_some() { " CRITICAL HIT!" } else { "" }
+                let part: str = realm.carry.number(match row.get("damage") {
+                    .Some(.Number(n)) => n
+                    _ => realm.carry.stop<f64>("no damage")
+                })
+                assert realm.carry.sure((try realm.shared.foes.text(row, "message")).ok()) == "Hero hits Wolf again for $part damage!$critical"
+                assert realm.carry.sure((try realm.shared.foes.text(row, "actionName")).ok()) == "Light Attack (double hit)"
+                assert realm.carry.sure((try realm.shared.foes.text(row, "combatantAAction")).ok()) == "light_attack"
+                for key in [
+                    "roll", "hitChance", "hitRollValue", "attackerHitScore", "defenderAvoidScore", "accuracyModifier",
+                    "targetDodge", "targetEvasion", "staminaCost", "manaCost", "effectsApplied",
+                ] { assert row.get(key).is_none() }
+                for key in [
+                    "rawDamage", "isCritical", "targetDefence", "armorReduction", "wasExhausted", "interactionResult",
+                    "staminaAfter",
+                ] { assert row.get(key).is_some() }
+                seen += 1
+            }
+        }
+    }
+    assert seen > 40
 }
 
 test "a stored amount gives the kind of a potion" {

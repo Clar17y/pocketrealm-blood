@@ -422,7 +422,8 @@ fn realm.parts.world.World.choose(
 ) -> realm.works.Done
     needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     let player = me.player
-    let .Some(hp) = realm.shared.pools.hp(mut tx, player)? else { return me.error(404, "NOT_FOUND", "Player not found") }
+    let numbers = realm.shared.numbers.table.read(mut tx)?
+    let .Some(hp) = realm.shared.pools.hp(mut tx, player, numbers)? else { return me.error(404, "NOT_FOUND", "Player not found") }
     if hp.recovering { return me.error(400, "IS_RECOVERING", "Cannot perform action while recovering") }
     if realm.shared.bag.assert_not_over_encumbered(mut tx, player)? is .Err(error) {
         return realm.parts.refused(error, me.request)

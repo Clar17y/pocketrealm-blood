@@ -161,7 +161,8 @@ fn realm.parts.battle.Battle.enter(
             room.follow(template)
             if manual { return room.start_reply(.Some(template.clone()))? }
             me.discard(mut tx, id)?
-            me.play_out(mut tx, id, move room, template, mut dues)?
+            let numbers = realm.shared.numbers.table.read(mut tx)?
+            me.play_out(mut tx, id, move room, template, mut dues, numbers)?
         }
         .Some(room) if manual => return room.start_reply(.None)?
         _ => {
@@ -185,7 +186,8 @@ fn realm.parts.battle.Battle.begin(
     needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     let player = me.player
     let .Some(site) = find(mut tx, player, id)? else { return me.error(404, "NOT_FOUND", "Encounter site not found") }
-    let hp = realm.shared.pools.hp(mut tx, player)? ?? fail .BadRow
+    let numbers = realm.shared.numbers.table.read(mut tx)?
+    let hp = realm.shared.pools.hp(mut tx, player, numbers)? ?? fail .BadRow
     if hp.recovering { return me.error(400, "IS_RECOVERING", "Cannot perform action while recovering") }
     if realm.shared.bag.assert_not_over_encumbered(mut tx, player)? is .Err(error) {
         return realm.parts.refused(error, me.request)
@@ -208,7 +210,7 @@ fn realm.parts.battle.Battle.begin(
             current = .Some(m.room)
         }
     }
-    let .Some(current) = current else { return me.decayed(mut tx, site, state.mobs, manual)? }
+    let .Some(current) = current else { return me.decayed(mut tx, site, state.mobs, manual, numbers)? }
     if current != site.current_room {
         let _ = tx.ask(
             "UPDATE encounter_sites SET current_room=$2::integer WHERE id=$1::text",
@@ -221,9 +223,10 @@ fn realm.parts.battle.Battle.begin(
     let modifiers = (realm.shared.events.effects(local, global, .Some(site.mob_family_id.clone()), .None)?).multipliers.clone()
     let members = party(mut tx, state.mobs, current, site, zone, modifiers)?
     if members.is_empty() { return me.error(410, "SITE_DECAYED", "No valid mobs in encounter room") }
-    let prep = realm.shared.fighters.prepare(mut tx, player, .None, hp)?
+    let prep = realm.shared.fighters.prepare(mut tx, player, .None, hp, numbers)?
     let levels = prep.scaling.levels
     let (mask, worn) = realm.shared.fighters.load.gear(prep)
+    let gifts = realm.parts.battle.session.gifts(prep)
     let picks_moves = prep.template.wits().is_some()
     // By hand the player can drink without a step for it in the template.
     let potions: Vec<realm.json.Json> = if manual && picks_moves {
@@ -244,12 +247,12 @@ fn realm.parts.battle.Battle.begin(
         ("mobFamilyId", .Text(move site.mob_family_id)), ("mobFamilyName", .Text(move family)),
         ("zoneId", .Text(move site.zone_id)), ("zoneName", .Text(move zone)),
         ("room", .Number(current.to_f64())), ("totalRooms", .Number(site.total_rooms.to_f64())),
-        ("turnCost", .Number((realm.shared.numbers.table.read(mut tx)?).cost(.Fight).to_f64())),
-        ("marks", .List([])), ("party", .List(move members)),
+        ("turnCost", .Number(numbers.cost(.Fight).to_f64())), ("marks", .List([])),
+        ("party", .List(move members)),
         ("attributes", .List(realm.json.Json.list_of_whole([s.vitality, s.strength, s.dexterity, s.intelligence, s.luck, s.evasion]))),
         ("skills", .List(realm.json.Json.list_of_whole([levels.melee.to_u32(), levels.ranged.to_u32(), levels.magic.to_u32(), 0]))),
         ("mask", .Number(mask.to_f64())),
-        ("worn", .List(realm.json.Json.list_of_whole(realm.carry.list(worn)))),
+        ("worn", .List(realm.json.Json.list_of_whole(realm.carry.list(worn)))), ("edge", gifts),
         ("attackSkill", .Text(move prep.attack_skill)), ("boost", .Number(prep.guild.xp_boost)),
         ("stock", .List(realm.json.Json.list_of_whole(realm.parts.battle.session.potions(stock)))),
         ("guildDamage", .Number(prep.guild.combat_damage)), ("guildDefence", .Number(prep.guild.defense_boost)),
@@ -263,14 +266,14 @@ fn realm.parts.battle.Battle.begin(
         room.save(mut tx, player, id)?
         return room.start_reply(.Some(prep.template.clone()))?
     }
-    me.play_out(mut tx, id, move room, prep.template, mut dues)?
+    me.play_out(mut tx, id, move room, prep.template, mut dues, numbers)?
 }
 
 /// Lets the template play until the room is decided, and settles it.
 fn realm.parts.battle.Battle.play_out(
     me: realm.parts.battle.Battle, mut tx: realm.works.Tx, id: str,
     move room: realm.parts.battle.session.Room, template: realm.shared.fighters.template.Template,
-    mut dues: realm.shared.settle.Dues,
+    mut dues: realm.shared.settle.Dues, numbers: realm.shared.numbers.table.Numbers,
 ) -> realm.works.Done
     needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     let slots = template.plan()?
@@ -289,7 +292,7 @@ fn realm.parts.battle.Battle.play_out(
     if telegraphs is .Some(first) {
         realm.shared.foes.put(mut reply, "telegraphs", .List(first.clone()))
     }
-    me.finish_room(mut tx, id, room, move reply, mut dues)?
+    me.finish_room(mut tx, id, room, move reply, mut dues, numbers)?
 }
 
 /// Only the template can lead a fight of the original.
@@ -341,7 +344,8 @@ fn realm.parts.battle.Battle.advance(
         return realm.parts.json(200, reply)
     }
     me.discard(mut tx, id)?
-    me.finish_room(mut tx, id, room, move reply, mut dues)?
+    let numbers = realm.shared.numbers.table.read(mut tx)?
+    me.finish_room(mut tx, id, room, move reply, mut dues, numbers)?
 }
 
 // By hand, from tools/carry/by_hand.

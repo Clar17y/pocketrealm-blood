@@ -55,10 +55,16 @@ struct Battle {
 /// What a guild adds to the player: a part of each strike's damage and a part
 /// of both defences.
 @derive(Copy)
-struct Might { iron: bool, damage: f64, defence: f64 }
+struct Might {
+    iron: bool,
+    damage: f64,
+    defence: f64,
+    /// What the later attributes of the hero give.
+    edge: realm.shared.stats.Edge,
+}
 
 /// Without a guild.
-fn alone() -> Might { Might { iron: false, damage: fp(0), defence: fp(0) } }
+fn alone() -> Might { Might { iron: false, damage: fp(0), defence: fp(0), edge: realm.shared.stats.plain() } }
 
 /// Power, pierce, leech and heal are percentages. Magic is the action's own
 /// damage type. Weapon attacks take theirs from the main hand.
@@ -103,7 +109,15 @@ struct Stats {
 }
 
 @derive(Copy)
-struct Limits { hp: u32, enemy: u32, stamina: u32, mana: u32, energy_regen: f64, magic_regen: f64 }
+struct Limits {
+    hp: u32,
+    enemy: u32,
+    stamina: u32,
+    mana: u32,
+    energy_regen: f64,
+    magic_regen: f64,
+    double: f64,
+}
 
 struct State {
     hp: u32,
@@ -615,13 +629,11 @@ fn player_turn(
     let offensive = action.category == "offensive"
     let damage: u32 = 0
     let detail: Option<realm.shared.hand.tactics.journal.Check> = .None
+    let actor = base
     if offensive {
         if action.scaling == "weapon" { rule.magic = skill == 2 }
-        let actor = effective(base, state.active, false, rule.accuracy)
-        let (hit, end, used, checked) = strike(
-            boosted(actor, state.active, false), target, rule, false, false, mob.channel, mob.defend, state.seed,
-            state.record,
-        )
+        actor = boosted(effective(base, state.active, false, rule.accuracy), state.active, false)
+        let (hit, end, used, checked) = strike(actor, target, rule, false, false, mob.channel, mob.defend, state.seed, state.record)
         detail = checked
         state.seed = end
         state.used = state.used.saturating_add(used)
@@ -642,7 +654,8 @@ fn player_turn(
     }
     let spell = action.category == "supportive" || realm.shared.hand.tactics.data.effect(step.action).is_some() || rule.heal > 0
     state.action(false, offensive, spell, detail, damage, step.healed)
-    damage
+    let more = twice(mut state, mut step, limits, actor, target, rule, mob, skill, damage, detail)?
+    damage.saturating_add(more)
 }
 
 fn mob_turn(
@@ -785,10 +798,12 @@ fn simulate(
     }
     let energy = realm.resources.read_pool(1, melee, form.ranged, 1, 0, 0, 0, 0)
     let magic = realm.resources.read_pool(2, form.magic, 0, 0, 0, 0, 0, 0)
-    if enemy > toughest || enemy_cap > toughest || valid_pool(mana, magic.maximum) == 0 {
+    if enemy > toughest || enemy_cap > toughest || valid_pool(mana, magic.maximum.saturating_add(might.edge.pool)) == 0 {
         fail realm.carry.Why { text: "invalid combat stats" }
     }
-    if valid_pool(stamina, energy.maximum) == 0 { fail realm.carry.Why { text: "invalid stamina" } }
+    if valid_pool(stamina, energy.maximum.saturating_add(might.edge.pool)) == 0 {
+        fail realm.carry.Why { text: "invalid stamina" }
+    }
     for slot in slots {
         if !realm.rotations.valid(slot) { fail realm.carry.Why { text: "INVALID_SLOT" } }
     }
@@ -805,14 +820,17 @@ fn simulate(
         extra: fp(0),
     }
     let limits = Limits {
-        hp: hero.cap, enemy: realm.frontier.healing_cap(f.hp, enemy_cap), stamina: energy.maximum,
-        mana: magic.maximum, energy_regen: energy.combat, magic_regen: magic.combat,
+        hp: hero.cap, enemy: realm.frontier.healing_cap(f.hp, enemy_cap),
+        stamina: energy.maximum.saturating_add(might.edge.pool),
+        mana: magic.maximum.saturating_add(might.edge.pool), energy_regen: energy.combat + might.edge.regen,
+        magic_regen: magic.combat + might.edge.regen, double: might.edge.double,
     }
     let rotation = pattern(m.id, prefix)
     let (tells, seed) = prepare(rotation, slots, wits, seed)
     let a = realm.wilds.next(seed)
     let b = realm.wilds.next(a)
-    let first = flag(realm.wilds.roll(1, 20, a).saturating_add(hero.speed) >= realm.wilds.roll(1, 20, b))
+    let speed = hero.speed.saturating_add(might.edge.speed)
+    let first = flag(realm.wilds.roll(1, 20, a).saturating_add(speed) >= realm.wilds.roll(1, 20, b))
     // Math.max(0, pool - 0) yields positive zero even on a free first action.
     let stamina: f64 = if stamina == fp(0) { fp(0) } else { stamina }
     let mana: f64 = if mana == fp(0) { fp(0) } else { mana }
@@ -996,4 +1014,44 @@ fn ambush_announced(
         s, hp, stamina, mana, melee, mask, worn, form, m, prefix, elite, 0, 0, 0, seed, slots, book, stock,
         might, true, wits,
     )?
+}
+
+/// A hit can land once more on a monster that still stands. The second one has its own damage and its own chance of a
+/// critical hit against the same armour. It needs no roll, costs nothing and leaves no effect.
+fn twice(
+    mut state: State, mut step: Step, limits: Limits, actor: Stats, target: Stats, rule: Rule, mob: Cast,
+    skill: u32, first: u32, detail: Option<realm.shared.hand.tactics.journal.Check>,
+) -> u32 fails { realm.carry.Why } {
+    if first == 0 || state.enemy == 0 || !(fp(0) < limits.double) { return 0 }
+    let (lands, word) = realm.shared.stats.again(limits.double, state.seed)
+    state.seed = word
+    state.used = state.used.saturating_add(1)
+    if !lands { return 0 }
+    let interaction = realm.actions.interact(1, flag(rule.magic), 0, 0, flag(mob.channel), fp(0))
+    let defence: u32 = if rule.magic { target.magic_defence } else { target.defence }
+    let armour: u32 = if rule.magic { defence } else { pierce(defence, rule.pierce) }
+    let damage_word = realm.wilds.next(word)
+    let crit_word = realm.wilds.next(damage_word)
+    let amount = scale(realm.wilds.roll(actor.low, actor.high, damage_word), rule.power, interaction.multiplier)
+    let luck = realm.wilds.draw(crit_word)
+    let full = realm.damage.mitigate_scaled_with_bonuses(amount, armour, luck, actor.crit_chance, actor.crit_damage)
+    let hit: u32 = if mob.defend { realm.wilds.guarded(full) } else { full }
+    state.seed = crit_word
+    state.used = state.used.saturating_add(2)
+    state.enemy = state.enemy.saturating_sub(hit)
+    let at: u64 = skill.to_u64()
+    if !(at < state.damage.len()) { fail realm.carry.Why { text: "invalid combat skill" } }
+    state.damage[at] = state.damage[at].saturating_add(hit)
+    state.player_hits = state.player_hits.saturating_add(1)
+    let before = step.healed
+    let leech = hit.saturating_mul(rule.leech) / 100
+    if leech > 0 { heal(mut state, mut step, limits.hp, leech, 0) }
+    let check: Option<realm.shared.hand.tactics.journal.Check> = .None
+    if detail is .Some(c) {
+        let critical = realm.damage.compute_critical(actor.crit_chance, luck) == 1
+        check = .Some(c.landed(amount, critical, actor.crit_damage, rule.magic, defence, armour))
+    }
+    state.note(.Again, false, check, hit, step.healed.saturating_sub(before), "")
+    if state.enemy == 0 { state.note(.Fall, false, .None, 0, 0, "") }
+    hit
 }

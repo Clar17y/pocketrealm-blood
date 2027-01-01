@@ -37,6 +37,9 @@ enum Field {
 const PENDING_LOOT_TTL_MS: u64 = 600_000
 const JOINED_ITEM_COLS: str = "i.id,i.template_id,i.owner_id,i.rarity,i.current_durability,i.max_durability,i.quantity,i.bonus_stats::text,(extract(epoch from i.created_at)*1000)::bigint,i.in_stash,i.is_soulbound,t.id,t.name,t.season_id,t.item_type,t.weight_class,t.set_id,t.slot,t.tier,t.base_stats::text,t.required_skill,t.required_level,t.max_durability,t.stackable,t.consumable_effect::text,t.sell_price,t.flavor_text"
 
+/// What `read_template` reads.
+const TEMPLATE_COLS: str = "t.id,t.name,t.season_id,t.item_type,t.weight_class,t.set_id,t.slot,t.tier,t.base_stats::text,t.required_skill,t.required_level,t.max_durability,t.stackable,t.consumable_effect::text,t.sell_price,t.flavor_text"
+
 fn read_joined(
     row: realm.sql.Row, offset: u64,
 ) -> (realm.rows.items.items.Item, realm.rows.items.item_templates.ItemTemplate) fails { realm.works.Fault } {
@@ -733,6 +736,18 @@ fn updates(
     mut tx: realm.works.Tx, player: str, fields: [Field],
 ) -> realm.json.Json needs { realm.sql.Database } fails { realm.works.Fault } {
     updates_ahead(mut tx, player, fields)
+    let counts = std.slice.any(fields, { f => f is .Hp | .Resources })
+    let numbers: realm.shared.numbers.table.Numbers = if counts { realm.shared.numbers.table.read(mut tx)? } else {
+        realm.shared.numbers.table.Numbers.default()
+    }
+    updates_at(mut tx, player, fields, numbers)?
+}
+
+/// The same for an action that has read the shared numbers.
+fn updates_at(
+    mut tx: realm.works.Tx, player: str, fields: [Field], numbers: realm.shared.numbers.table.Numbers,
+) -> realm.json.Json needs { realm.sql.Database } fails { realm.works.Fault } {
+    updates_ahead(mut tx, player, fields)
     let result: realm.json.Json = .Object([])
     let preloaded_levels: Option<realm.shared.pools.Levels> = .None
 
@@ -762,7 +777,7 @@ fn updates(
             let f: Field = .Hp
             realm.carry.contains(fields, f)
         }) {
-            let h = realm.shared.pools.hp_from(mut tx, p)?
+            let h = realm.shared.pools.hp_from(mut tx, p, numbers)?
             set_field(
                 mut result, "hp",
                 .Object([
@@ -780,7 +795,7 @@ fn updates(
             let f: Field = .Resources
             realm.carry.contains(fields, f)
         }) {
-            let r = realm.shared.pools.resources_from(mut tx, p, preloaded_levels)?
+            let r = realm.shared.pools.resources_from(mut tx, p, preloaded_levels, numbers)?
             set_field(
                 mut result, "resources",
                 .Object([

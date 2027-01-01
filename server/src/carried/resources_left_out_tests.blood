@@ -3,7 +3,37 @@ namespace realm.resources
 
 // The server leaves this out, but tests need it.
 
+fn compute_credit(kind: u32, level: u32, maximum: u32, current: u32, turns: u32, rate: f64) -> f64 {
+    let missing: u32 = maximum - current
+    let potential: f64 = rate * fp_u32(turns)
+    let amount: f64 = fp_u32(missing).min(potential)
+    if kind < 1 { amount } else { amount.floor() }
+}
+
+fn compute_used(kind: u32, level: u32, turns: u32, credit: f64, rate: f64) -> u32 {
+    let ratio: f64 = credit / rate
+    let ceiled: f64 = ratio.ceil()
+    let needed: u32 = ceiled.to_u32()
+    let floor_used: u32 = if 0 < turns { 1 } else { 0 }
+    if needed < floor_used { floor_used } else { needed }
+}
+
+fn compute_restored(maximum: u32, current: u32, credit: f64) -> f64 {
+    let sum: f64 = fp_u32(current) + credit
+    sum.min(fp_u32(maximum))
+}
+
 fn rest(kind: u32, level: u32, maximum: u32, current: u32, turns: u32) -> Rest { rest_at_level(kind, level, maximum, current, turns) }
+
+/// Use the same level domain as read_at_level, including vitality 101..160.
+fn rest_at_level(kind: u32, level: u32, maximum: u32, current: u32, turns: u32) -> Rest {
+    let rate = compute_heal(kind, level)
+    let credit = compute_credit(kind, level, maximum, current, turns, rate)
+    let used = compute_used(kind, level, turns, credit, rate)
+    let restored = compute_restored(maximum, current, credit)
+
+    Rest { used, credit, restored }
+}
 
 fn tax_factor(rate: u32) -> f64 { fp_u32(1) - frac_u32(rate, 100) }
 
