@@ -22,7 +22,8 @@ fn error(move checked: Result<realm.api.input.Input, realm.api.Refusal>) -> Opti
 }
 
 test "no route hides another" {
-    assert realm.api.routes.ROUTES.len() == 278
+    // Those of the pinned original, and the seven of the endless dungeon.
+    assert realm.api.routes.ROUTES.len() == 278 + 7
     for route in realm.api.routes.ROUTES {
         let path = route.path.replace(":", "")
         let (found, _) = realm.carry.sure(realm.api.routes.find(route.method, path))
@@ -68,6 +69,40 @@ test "nine routes look at the state before they refuse the fields" {
     let call = realm.api.Call { sender: .Nobody, address: move address, query: .Null, body: .Null }
     assert match try realm.api.routes.check(route, call) { .Err(it) if it.status == 401 => true, _ => false }
     assert (try request(.Post, "zones/travel", "{}", "{}")).is_err()
+}
+
+test "rounds and bonuses of the dungeon" {
+    let round = try request(.Post, "dungeon/round", "{}", "{}")
+    assert round is .Ok(.DungeonRound { action: .None, target_mob_slot: .None })
+    let round = try request(.Post, "dungeon/round", "{}", "{\"action\":\"counter\",\"targetMobSlot\":0}")
+    assert match round { .Ok(.DungeonRound { action: .Some(id), target_mob_slot: .Some(slot) }) if id == "counter" && slot == 0.0 => true, _ => false }
+    assert realm.carry.sure({
+        let path = "round"
+        let body = "{\"action\":\"\",\"targetMobSlot\":-1}"
+        match error(try request(.Post, "dungeon/$path", "{}", body)) {
+            .Some(it) => .Some(move it.message)
+            .None => .None
+        }
+    }) == "action: String must contain at least 1 character(s); targetMobSlot: Number must be greater than or equal to 0"
+    let bonus = try request(.Post, "dungeon/bonus", "{}", "{\"bonusId\":\"mending\"}")
+    assert match bonus { .Ok(.DungeonBonus { bonus_id }) if bonus_id == "mending" => true, _ => false }
+    for body in ["{}", "{\"bonusId\":7}", "{\"bonusId\":\"toString\"}"] {
+        assert realm.carry.sure({
+            let path = "bonus"
+            match error(try request(.Post, "dungeon/$path", "{}", body)) {
+                .Some(it) => .Some(move it.message)
+                .None => .None
+            }
+        }) == "bonusId: Unknown bonus"
+    }
+    assert realm.carry.sure({
+        let path = "bonus"
+        let body = "[]"
+        match error(try request(.Post, "dungeon/$path", "{}", body)) {
+            .Some(it) => .Some(move it.message)
+            .None => .None
+        }
+    }) == ": Expected object, received array"
 }
 
 // zod asks a rule about several fields only if each of them has the right type.

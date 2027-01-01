@@ -1,0 +1,51 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.battle.dungeon.ranking
+
+/// Places that the ranking shows.
+const SIZE: i32 = 20
+
+/// Only a deeper floor changes what a player has reached, so the time is that of the first visit.
+fn record(mut tx: realm.works.Tx, week: str, player: str, depth: u32)
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let _ = tx.ask(
+        "INSERT INTO \"dungeon_records\" (\"week\", \"player_id\", \"depth\", \"reached_at\")\n        VALUES ($1::text, $2::text, $3::integer, now() AT TIME ZONE 'UTC')\n        ON CONFLICT (\"week\", \"player_id\") DO UPDATE SET \"depth\" = EXCLUDED.\"depth\", \"reached_at\" = EXCLUDED.\"reached_at\"\n        WHERE \"dungeon_records\".\"depth\" < EXCLUDED.\"depth\"",
+        [.Some(week.clone()), .Some(player.clone()), .Some("${depth.to_i32()}")],
+    )?
+}
+
+// Computer players don't really go down. Their depth is 4 plus half the product of two dice from 0 to 8, and that and the
+// moment in the week when they get there follow from their ID and the week.
+const RANKING: str = "WITH \"entries\" AS (\n      SELECT r.\"player_id\", r.\"depth\", r.\"reached_at\"\n      FROM \"dungeon_records\" r\n      JOIN \"players\" p ON p.\"id\" = r.\"player_id\"\n      WHERE r.\"week\" = $1::text AND NOT p.\"is_bot\" AND p.\"season_id\" IS NOT DISTINCT FROM $2::text\n      UNION ALL\n      SELECT\n        p.\"id\",\n        4::int + (get_byte(h.\"hash\", 0) % 9::int) * (get_byte(h.\"hash\", 1) % 9::int) / 2,\n        $1::text::date + interval '7 days' * (((get_byte(h.\"hash\", 2) * 256 + get_byte(h.\"hash\", 3)) / 65536.0) ^ 2)::float8\n      FROM \"players\" p\n      CROSS JOIN LATERAL (SELECT decode(md5(p.\"id\" || ':' || $1::text), 'hex') AS \"hash\") h\n      WHERE p.\"is_bot\" AND p.\"season_id\" IS NOT DISTINCT FROM $2::text\n    ), \"ranked\" AS (\n      SELECT\n        \"player_id\", \"depth\",\n        row_number() OVER (ORDER BY \"depth\" DESC, \"reached_at\", \"player_id\" COLLATE \"C\")::int AS \"rank\"\n      FROM \"entries\"\n      WHERE \"reached_at\" <= now() AT TIME ZONE 'UTC'\n    )\n    SELECT\n      r.\"rank\", p.\"id\" AS \"playerId\", p.\"username\", p.\"character_level\" AS \"characterLevel\", p.\"is_bot\" AS \"isBot\", r.\"depth\"\n    FROM \"ranked\" r\n    JOIN \"players\" p ON p.\"id\" = r.\"player_id\"\n    WHERE r.\"rank\" <= $3::integer OR p.\"id\" = $4::text\n    ORDER BY r.\"rank\""
+
+/// The deepest players of a week and the place of this one, which can be among them.
+fn ranking(
+    mut tx: realm.works.Tx, week: str, player: str, season: Option<str>,
+) -> (Vec<realm.json.Json>, Option<realm.json.Json>)
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let best: Vec<realm.json.Json> = []
+    let own: Option<realm.json.Json> = .None
+    for row in (tx.ask(RANKING, [.Some(week.clone()), season.clone(), .Some("${SIZE}"), .Some(player.clone())])?).list {
+        let rank: i32 = {
+            let index: u64 = 0
+            realm.rows.common.int(row, index)? ?? fail .BadRow
+        }
+        let id = realm.rows.common.text(row, 1)? ?? fail .BadRow
+        let mine = id == player
+        let entry: realm.json.Json = .Object([
+            ("rank", .Number(rank.to_f64())), ("playerId", .Text(move id)),
+            ("username", .Text(realm.rows.common.text(row, 2)? ?? fail .BadRow)),
+            ("characterLevel", .Number(realm.carry.i32({
+                let index: u64 = 3
+                realm.rows.common.int(row, index)? ?? fail .BadRow
+            }).to_f64())),
+            ("isBot", .Flag(realm.rows.common.flag(row, 4)? ?? fail .BadRow)),
+            ("depth", .Number(realm.carry.i32({
+                let index: u64 = 5
+                realm.rows.common.int(row, index)? ?? fail .BadRow
+            }).to_f64())),
+        ])
+        if mine { own = .Some(entry.clone()) }
+        if rank <= SIZE { best.push(move entry) }
+    }
+    (move best, move own)
+}
