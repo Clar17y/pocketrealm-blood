@@ -8,78 +8,78 @@ const PINNING_SHOT: u32 = 26
 fn hero(
     move slots: Vec<realm.rotations.Slot>, move reactions: Vec<realm.shared.plans.Reaction>,
 ) -> realm.shared.hand.raidfight.Member {
-    let r#all = realm.shared.plans.examples.list("fighter")
+    let r#all = realm.shared.plans.examples.reader.list("fighter")
     let stats = realm.carry.sure(r#all[0].get("stats").cloned())
-    let stamina = realm.carry.sure(realm.shared.plans.examples.whole(r#all[0], "maxStamina"))
-    let mana = realm.carry.sure(realm.shared.plans.examples.whole(r#all[0], "maxMana"))
+    let stamina = realm.carry.sure(realm.shared.plans.examples.reader.whole(r#all[0], "maxStamina"))
+    let mana = realm.carry.sure(realm.shared.plans.examples.reader.whole(r#all[0], "maxMana"))
     realm.shared.hand.raidfight.Member {
         fighter: realm.shared.hand.raidfight.Fighter {
             stats: realm.damage.Player {
                 skill: 0,
                 hp: {
                     let name = "hp"
-                    realm.carry.sure(realm.shared.plans.examples.whole(stats, name))
+                    realm.carry.sure(realm.shared.plans.examples.reader.whole(stats, name))
                 },
                 cap: {
                     let name = "maxHp"
-                    realm.carry.sure(realm.shared.plans.examples.whole(stats, name))
+                    realm.carry.sure(realm.shared.plans.examples.reader.whole(stats, name))
                 },
                 attack: {
                     let name = "attack"
-                    realm.carry.sure(realm.shared.plans.examples.whole(stats, name))
+                    realm.carry.sure(realm.shared.plans.examples.reader.whole(stats, name))
                 },
                 accuracy: {
                     let name = "accuracy"
-                    realm.carry.sure(realm.shared.plans.examples.whole(stats, name))
+                    realm.carry.sure(realm.shared.plans.examples.reader.whole(stats, name))
                 },
                 defence: {
                     let name = "defence"
-                    realm.carry.sure(realm.shared.plans.examples.whole(stats, name))
+                    realm.carry.sure(realm.shared.plans.examples.reader.whole(stats, name))
                 },
                 magic_defence: {
                     let name = "magicDefence"
-                    realm.carry.sure(realm.shared.plans.examples.whole(stats, name))
+                    realm.carry.sure(realm.shared.plans.examples.reader.whole(stats, name))
                 },
                 dodge: {
                     let name = "dodge"
-                    realm.carry.sure(realm.shared.plans.examples.whole(stats, name))
+                    realm.carry.sure(realm.shared.plans.examples.reader.whole(stats, name))
                 },
                 evasion: {
                     let name = "evasion"
-                    realm.carry.sure(realm.shared.plans.examples.whole(stats, name))
+                    realm.carry.sure(realm.shared.plans.examples.reader.whole(stats, name))
                 },
                 low: {
                     let name = "damageMin"
-                    realm.carry.sure(realm.shared.plans.examples.whole(stats, name))
+                    realm.carry.sure(realm.shared.plans.examples.reader.whole(stats, name))
                 },
                 high: {
                     let name = "damageMax"
-                    realm.carry.sure(realm.shared.plans.examples.whole(stats, name))
+                    realm.carry.sure(realm.shared.plans.examples.reader.whole(stats, name))
                 },
                 speed: {
                     let name = "speed"
-                    realm.carry.sure(realm.shared.plans.examples.whole(stats, name))
+                    realm.carry.sure(realm.shared.plans.examples.reader.whole(stats, name))
                 },
                 magical: 0,
                 crit_chance: {
                     let name = "critChance"
-                    realm.carry.sure(realm.shared.plans.examples.field(stats, name))
+                    realm.carry.sure(realm.shared.plans.examples.reader.field(stats, name))
                 },
                 crit_damage: {
                     let name = "critDamage"
-                    realm.carry.sure(realm.shared.plans.examples.field(stats, name))
+                    realm.carry.sure(realm.shared.plans.examples.reader.field(stats, name))
                 },
             },
             stamina, mana,
             energy: {
                 let entry = r#all[0]
                 let name = "staminaRegenPerRound"
-                realm.carry.sure(realm.shared.plans.examples.field(entry, name))
+                realm.carry.sure(realm.shared.plans.examples.reader.field(entry, name))
             },
             magic: {
                 let entry = r#all[0]
                 let name = "manaRegenPerRound"
-                realm.carry.sure(realm.shared.plans.examples.field(entry, name))
+                realm.carry.sure(realm.shared.plans.examples.reader.field(entry, name))
             },
             taunts: false, double: 0, splash: 0,
         },
@@ -88,7 +88,7 @@ fn hero(
         ally: realm.shared.hand.raidfight.NOBODY,
         hp: {
             let name = "hp"
-            realm.carry.sure(realm.shared.plans.examples.whole(stats, name))
+            realm.carry.sure(realm.shared.plans.examples.reader.whole(stats, name))
         },
         stamina: realm.shared.hand.raidfight.fp(stamina), mana: realm.shared.hand.raidfight.fp(mana), threat: 0,
         taunt: 0, turn: 1, active: [], dealt: 0, healed: 0,
@@ -145,22 +145,22 @@ test "raid monsters announce as in the original" {
         },
     )
     let seen: i32 = 0
-    for case in move realm.shared.plans.examples.list("raidWarnings") {
-        for told in realm.shared.plans.examples.items(case, "announced") {
-            let told = realm.shared.plans.examples.rows(told)
-            let what: u32 = match realm.shared.plans.examples.word(told[1]) {
+    for case in move realm.shared.plans.examples.reader.list("raidWarnings") {
+        for told in realm.shared.plans.examples.reader.items(case, "announced") {
+            let told = realm.shared.plans.examples.reader.rows(told)
+            let what: u32 = match realm.shared.plans.examples.reader.word(told[1]) {
                 "boss_execution_strike" => realm.shared.hand.raidfight.data.EXECUTION
                 "boss_venom_cloud" => 8
                 _ => 6
             }
-            let kind: Option<bool> = match realm.shared.plans.examples.word(told[2]) {
+            let kind: Option<bool> = match realm.shared.plans.examples.reader.word(told[2]) {
                 "physical" => .Some(false)
                 "magic" => .Some(true)
                 _ => .None
             }
             assert realm.shared.hand.raidfight.magical(what) == kind
             if case.get("hasAttention").cloned() != .Some(.Flag(true)) { continue }
-            assert realm.shared.hand.raidfight.expected(wolf, what, hero) == (match realm.shared.plans.examples.number(told[3]) {
+            assert realm.shared.hand.raidfight.expected(wolf, what, hero) == (match realm.shared.plans.examples.reader.number(told[3]) {
                 .Some(n) => .Some(n.to_u32())
                 .None => .None
             })

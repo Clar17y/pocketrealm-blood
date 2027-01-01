@@ -72,8 +72,6 @@ struct Choice { action: u32, aim: u32, refused: bool }
 
 fn fp(n: u32) -> f64 { n.to_f64() }
 
-fn flag(value: bool) -> u32 { if value { 1 } else { 0 } }
-
 fn is_potion(action: u32) -> bool { action >= 6 && action <= 11 }
 
 fn announces(sight: Sight, place: u32) -> bool { std.slice.any(sight.warnings, { w => w.place == place }) }
@@ -133,7 +131,10 @@ fn marked(slot: realm.rotations.Slot, me: Me) -> u32 {
         if m.weakens { debuff = true }
         if m.poisons { dot = true }
     }
-    realm.actions.condition(slot.condition, 0, 0, 0, flag(named), flag(buff), flag(debuff), flag(dot))
+    realm.actions.condition(
+        slot.condition, 0, 0, 0, if named { 1 } else { 0 }, if buff { 1 } else { 0 },
+        if debuff { 1 } else { 0 }, if dot { 1 } else { 0 },
+    )
 }
 
 // One if the condition holds.
@@ -148,9 +149,9 @@ fn holds(slot: realm.rotations.Slot, aim: u32, me: Me, sight: Sight) -> u32 {
             }
             realm.tactics.threshold(slot.condition, current, cap, slot.threshold)
         }
-        PHYSICAL_ANNOUNCED => flag(threatened(false, slot.threshold, me, sight))
-        MAGIC_ANNOUNCED => flag(threatened(true, slot.threshold, me, sight))
-        ENEMIES_AT_LEAST => flag(sight.foes.len() >= slot.threshold.to_u64())
+        PHYSICAL_ANNOUNCED => if threatened(false, slot.threshold, me, sight) { 1 } else { 0 }
+        MAGIC_ANNOUNCED => if threatened(true, slot.threshold, me, sight) { 1 } else { 0 }
+        ENEMIES_AT_LEAST => if sight.foes.len() >= slot.threshold.to_u64() { 1 } else { 0 }
         TARGET_HP_BELOW => match target(sight, aim) {
             .Some(foe) => realm.tactics.threshold(1, fp(foe.hp), foe.cap, slot.threshold)
             .None => 0
@@ -187,7 +188,7 @@ fn decide(slots: [realm.rotations.Slot], wits: Wits, round: u32, me: Me, sight: 
         choice = Choice { action: reaction.slot.normal, aim: reaction.aim, refused: false }
         tired = false
     }
-    if !tired && is_potion(choice.action) && me.potions & (1u32 << choice.action) == 0 {
+    if !tired && is_potion(choice.action) && me.potions & (1u32 << std.num.min(choice.action, 31)) == 0 {
         if other is .Some(way) { return way }
         choice.refused = true
     }
