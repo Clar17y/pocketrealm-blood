@@ -1,0 +1,680 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.rounds.solo
+
+const THERE: str = "SELECT 1 WHERE to_regclass('public.companions') IS NOT NULL AND to_regclass('public.companion_raids') IS NOT NULL"
+
+/// All four themes belong to the first tier.
+const TIER: u32 = 1
+
+const ATTEMPTS: u32 = 3
+const RUNNING: str = "in_progress"
+
+enum Errand { Page, Start { theme: str, companions: Vec<str> }, Fight(Orders), Abandon(str) }
+
+struct Orders {
+    /// The whole room in place of one round.
+    at_once: bool,
+    /// What the player saw: the raid with its attempt, room and round. An order that arrives twice must not fight twice,
+    /// and one from an old page not in another raid.
+    raid: str,
+    seen: [f64; 3],
+    target: Option<str>,
+    ally: Option<str>,
+}
+
+fn word(row: realm.sql.Row, at: u64) -> str fails { realm.works.Fault } { realm.rows.common.text(row, at)? ?? fail .BadRow }
+
+fn whole(row: realm.sql.Row, at: u64) -> u32 fails { realm.works.Fault } {
+    match realm.rows.common.int(row, at)? {
+        .Some(n) => match (try realm.carry.i32_to_u32(n)).ok() {
+            .Some(x) => x
+            .None => fail .BadRow
+        }
+        .None => fail .BadRow
+    }
+}
+
+/// Somebody for hire.
+struct Companion {
+    id: str,
+    name: str,
+    price: u32,
+    r#view: realm.json.Json,
+    fighter: realm.shared.hand.raidfight.Fighter,
+    slots: Vec<realm.rotations.Slot>,
+}
+
+fn companions(mut tx: realm.works.Tx) -> Vec<Companion>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT id,name,role,description,damage_type,actions::text,crit_chance,crit_damage,price,hp,accuracy,defence,\n        magic_defence,dodge,damage_min,damage_max,stamina,stamina_regen,mana,mana_regen FROM public.companions\n        ORDER BY sort_order,id",
+        [],
+    )?
+    let r#all: Vec<Companion> = []
+    for row in rows.list {
+        let id = word(row, 0)?
+        let name = word(row, 1)?
+        let kind = word(row, 4)?
+        let actions = realm.parts.rounds.expedition.array(.Some(word(row, 5)?))
+        let crit_chance: f64 = {
+            let at: u64 = 6
+            realm.rows.common.real(row, at)? ?? fail .BadRow
+        }
+        let crit_damage: f64 = {
+            let at: u64 = 7
+            realm.rows.common.real(row, at)? ?? fail .BadRow
+        }
+        let numbers: [u32; 12] = [0; 12]
+        for i in 0..numbers.len() {
+            let at = 8 + i
+            numbers[i] = whole(row, at)?
+        }
+        let price = numbers[0]
+        let hp = numbers[1]
+        let accuracy = numbers[2]
+        let defence = numbers[3]
+        let magic_defence = numbers[4]
+        let dodge = numbers[5]
+        let low = numbers[6]
+        let high = numbers[7]
+        let stamina = numbers[8]
+        let energy = numbers[9]
+        let mana = numbers[10]
+        let magic = numbers[11]
+        let r#view: realm.json.Json = .Object([
+            ("id", .Text(id.clone())), ("name", .Text(name.clone())), ("role", .Text(word(row, 2)?)),
+            ("description", .Text(word(row, 3)?)), ("price", .Number(price.to_f64())), ("hp", .Number(hp.to_f64())),
+            ("accuracy", .Number(accuracy.to_f64())), ("defence", .Number(defence.to_f64())),
+            ("magicDefence", .Number(magic_defence.to_f64())), ("dodge", .Number(dodge.to_f64())),
+            ("damageMin", .Number(low.to_f64())), ("damageMax", .Number(high.to_f64())),
+            ("damageType", .Text(kind.clone())), ("critChance", .Number(crit_chance)),
+            ("critDamage", .Number(crit_damage)), ("stamina", .Number(stamina.to_f64())),
+            ("staminaRegen", .Number(energy.to_f64())), ("mana", .Number(mana.to_f64())),
+            ("manaRegen", .Number(magic.to_f64())), ("actions", .List(actions.clone())),
+        ])
+        let fighter = realm.shared.hand.raidfight.Fighter {
+            stats: realm.damage.Player {
+                skill: 0, hp, cap: hp, attack: high, accuracy, defence, magic_defence, dodge, evasion: 0, low, high,
+                speed: 0, magical: if kind == "magic" { 1 } else { 0 }, crit_chance, crit_damage,
+            },
+            stamina, mana, energy: energy.to_f64(), magic: magic.to_f64(), taunts: false, double: 0, splash: 0,
+        }
+        let slots: Vec<realm.rotations.Slot> = []
+        for action in actions {
+            let known: u32 = match action {
+                .Text(id) => realm.rotations.data.lookup(id)
+                _ => realm.rotations.data.COUNT
+            }
+            slots.push(realm.rotations.plain(
+                if known < realm.rotations.data.COUNT { known } else { realm.rotations.data.lookup("defend") },
+            ))
+        }
+        r#all.push(Companion { id: move id, name: move name, price, r#view: move r#view, fighter: move fighter, slots: move slots })
+    }
+    r#all
+}
+
+/// What the player has of a raid, now or from before.
+struct Past { theme: str, status: str, room: u32, began: u64 }
+
+fn history(mut tx: realm.works.Tx, player: str) -> Vec<Past>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let out: Vec<Past> = []
+    for row in (tx.ask(
+        "SELECT theme_id,status,current_room,(extract(epoch FROM started_at)*1000)::bigint FROM public.companion_raids\n        WHERE player_id=$1::text",
+        [.Some(player.clone())],
+    )?).list {
+        let began: u64 = match realm.rows.common.ms(row, 3)? {
+            .Some(at) => match (try realm.carry.i64_to_u64(at)).ok() {
+                .Some(x) => x
+                .None => fail .BadRow
+            }
+            .None => fail .BadRow
+        }
+        out.push(Past { theme: word(row, 0)?, status: word(row, 1)?, room: whole(row, 2)?, began })
+    }
+    out
+}
+
+/// Whoever has cleared a room can begin the same raid again a week after its start.
+fn opens_at(past: [Past], theme: str, now: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for p in past {
+        if p.theme == theme && p.room > 0 {
+            let x = p.began.saturating_add(realm.raids.LOCKOUT)
+            if best is .Some(b) && !(x >= b) { continue }
+            best = .Some(x)
+        }
+    }
+    match best {
+        .Some(at) => if at > now { .Some(at) } else { .None }
+        .None => .None
+    }
+}
+
+struct Raid {
+    id: str,
+    theme: str,
+    status: str,
+    attempt: u32,
+    room: u32,
+    round: u32,
+    rooms: Vec<realm.json.Json>,
+    /// The enemies that still stand in this room.
+    mobs: Vec<realm.json.Json>,
+    /// The player first, then the companions.
+    party: Vec<realm.json.Json>,
+    /// The rounds of this room, or of the one before while nobody has fought here.
+    logs: Vec<realm.json.Json>,
+    tokens: u32,
+}
+
+fn current(mut tx: realm.works.Tx, player: str) -> Option<Raid>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT id,theme_id,rooms::text,mobs::text,party::text,round_logs::text,attempt,current_room,round_number,tokens_earned\n        FROM public.companion_raids WHERE player_id=$1::text AND status='in_progress' LIMIT 1",
+        [.Some(player.clone())],
+    )?
+    let .Some(row) = rows.get(0) else { return .None }
+    .Some(Raid {
+        id: word(row, 0)?, theme: word(row, 1)?, status: RUNNING.clone(),
+        rooms: {
+            let at: u64 = 2
+            realm.parts.rounds.expedition.array(.Some(word(row, at)?))
+        },
+        mobs: {
+            let at: u64 = 3
+            realm.parts.rounds.expedition.array(.Some(word(row, at)?))
+        },
+        party: {
+            let at: u64 = 4
+            realm.parts.rounds.expedition.array(.Some(word(row, at)?))
+        },
+        logs: {
+            let at: u64 = 5
+            realm.parts.rounds.expedition.array(.Some(word(row, at)?))
+        },
+        attempt: whole(row, 6)?, room: whole(row, 7)?, round: whole(row, 8)?, tokens: whole(row, 9)?,
+    })
+}
+
+fn stands(member: realm.json.Json) -> bool { member.get("isKnockedOut").cloned() == .Some(.Flag(false)) }
+
+fn change(mut member: realm.json.Json, move news: realm.json.Json) fails { realm.works.Fault } {
+    let .Object(fields) = move news else { fail .BadRow }
+    for (key, value) in move fields { realm.parts.rounds.raid_party.put(mut member, key, move value)? }
+}
+
+/// Nobody takes an effect, threat or a taunt along into a room.
+fn enter(mut member: realm.json.Json, given: [u32; 3], turn: u32) fails { realm.works.Fault } {
+    let hp = given[0]
+    let stamina = given[1]
+    let mana = given[2]
+    change(
+        mut member,
+        .Object([
+            ("currentHp", .Number(hp.to_f64())), ("currentStamina", .Number(stamina.to_f64())),
+            ("currentMana", .Number(mana.to_f64())), ("isKnockedOut", .Flag(false)), ("roomDamage", .Number(0.0)),
+            ("roomHealing", .Number(0.0)), ("activeEffects", .List([])), ("threatValue", .Number(0.0)),
+            ("tauntRoundsRemaining", .Number(0.0)), ("templateRound", .Number(turn.to_f64())),
+        ]),
+    )?
+}
+
+/// Somebody at the door of the first room.
+fn recruit(
+    id: str, name: str, hp: u32, f: realm.shared.hand.raidfight.Fighter,
+) -> realm.json.Json fails { realm.works.Fault } {
+    let pools: [u32; 3] = [hp, f.stamina, f.mana]
+    let member: realm.json.Json = .Object([
+        ("playerId", .Text(id.clone())), ("username", .Text(name.clone())),
+        ("maxHp", .Number(pools[0].to_f64())), ("maxStamina", .Number(pools[1].to_f64())),
+        ("maxMana", .Number(pools[2].to_f64())), ("totalDamage", .Number(0.0)), ("totalHealing", .Number(0.0)),
+    ])
+    enter(mut member, pools, 1)?
+    member
+}
+
+fn Raid.r#view(me: Raid) -> realm.json.Json {
+    let kinds: Vec<realm.json.Json> = []
+    for room in me.rooms { kinds.push(room.get("roomType").cloned() ?? realm.json.Json.Null) }
+    .Object([
+        ("id", .Text(me.id.clone())), ("themeId", .Text(me.theme.clone())),
+        ("status", .Text(me.status.clone())), ("attempt", .Number(me.attempt.to_f64())),
+        ("currentRoom", .Number(me.room.to_f64())), ("roomTypes", .List(move kinds)),
+        ("roundNumber", .Number(me.round.to_f64())),
+        ("mobs", .List(realm.parts.rounds.expedition.enemies(me.mobs))), ("party", .List(me.party.clone())),
+        ("roundLogs", .List(me.logs.clone())), ("tokensEarned", .Number(me.tokens.to_f64())),
+    ])
+}
+
+/// What clearing this room pays. A room that was fought in one go pays more, as in the raid of a guild.
+fn Raid.pay(me: Raid, at_once: bool) -> u32 fails { realm.works.Fault } {
+    let kinds: Vec<u32> = [realm.parts.rounds.raid_finish.kind(x) for x in me.rooms]
+    if kinds.len() > 8 { fail .BadRow }
+    let normal = realm.raids.tokens(kinds.get_view(me.room.to_u64()) ?? fail .BadRow, TIER)
+    let bonus: u32 = if at_once { realm.raids.bonus(normal) } else { 0 }
+    let completion: u32 = if me.room.to_u64() + 1 == kinds.len() { realm.raids.completion(kinds, TIER) } else { 0 }
+    normal + bonus + completion
+}
+
+/// Behind a cleared room is the next one, or the end. A lost room begins again, unless this was the last attempt.
+fn Raid.proceed(mut me: Raid, cleared: bool) fails { realm.works.Fault } {
+    let next: u32 = if cleared { me.room + 1 } else { me.room }
+    let room: Option<realm.json.Json> = if cleared || me.attempt < ATTEMPTS {
+        me.rooms.get_view(next.to_u64()).cloned()
+    } else { .None }
+    let .Some(room) = room else {
+        me.status = if cleared { "completed" } else { "failed" }
+        return
+    }
+    me.mobs = realm.carry.list(realm.parts.rounds.expedition.mobs(room))
+    me.room = next
+    me.round = 0
+    if !cleared { me.attempt += 1 }
+    for member in mut me.party {
+        let each: [str; 3] = ["maxHp", "maxStamina", "maxMana"]
+        let most: [u32; 3] = [{
+            let key = each[0]
+            realm.parts.rounds.raid_party.number(member, key)
+        }, {
+            let key = each[1]
+            realm.parts.rounds.raid_party.number(member, key)
+        }, {
+            let key = each[2]
+            realm.parts.rounds.raid_party.number(member, key)
+        }]
+        if cleared {
+            let all_of: [str; 3] = ["currentHp", "currentStamina", "currentMana"]
+            let left: [u32; 3] = [{
+                let key = all_of[0]
+                realm.parts.rounds.raid_party.number(member, key)
+            }, {
+                let key = all_of[1]
+                realm.parts.rounds.raid_party.number(member, key)
+            }, {
+                let key = all_of[2]
+                realm.parts.rounds.raid_party.number(member, key)
+            }]
+            let each2: [u64; 3] = [0, 1, 2]
+            let rested: [u32; 3] = [{
+                let i = each2[0]
+                realm.raids.rest(left[i], most[i], realm.raids.REST[i])
+            }, {
+                let i = each2[1]
+                realm.raids.rest(left[i], most[i], realm.raids.REST[i])
+            }, {
+                let i = each2[2]
+                realm.raids.rest(left[i], most[i], realm.raids.REST[i])
+            }]
+            let turn = realm.parts.rounds.raid_party.number(member, "templateRound")
+            enter(mut member, rested, turn)?
+        } else { enter(mut member, most, 1)? }
+    }
+}
+
+/// The fighters who still stand, with the names and the bags that the log needs.
+struct Party {
+    names: Vec<(str, str)>,
+    fighters: Vec<realm.shared.hand.raidfight.Member>,
+    bags: Vec<Vec<realm.shared.foes.Bottle>>,
+}
+
+fn realm.parts.rounds.Rounds.solo(
+    me: realm.parts.rounds.Rounds, mut tx: realm.works.Tx, errand: Errand,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    if (tx.ask(THERE, [])?).is_empty() { return me.r#fail(404, "NOT_FOUND", "Raid not found") }
+    match errand {
+        .Page => me.solo_page(mut tx)?
+        .Start { theme, companions } => me.solo_start(mut tx, theme, companions)?
+        .Fight(orders) => me.solo_fight(mut tx, orders)?
+        .Abandon(id) => me.solo_end(mut tx, id)?
+    }
+}
+
+fn realm.parts.rounds.Rounds.without_raid(me: realm.parts.rounds.Rounds) -> realm.works.Done { me.r#fail(404, "NOT_IN_RAID", "You are not in a raid") }
+
+fn realm.parts.rounds.Rounds.moved_on(me: realm.parts.rounds.Rounds) -> realm.works.Done { me.r#fail(409, "CONCURRENT_MODIFICATION", "The raid has moved on in the meantime") }
+
+fn realm.parts.rounds.Rounds.solo_page(
+    me: realm.parts.rounds.Rounds, mut tx: realm.works.Tx,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let companions: Vec<realm.json.Json> = []
+    for c in move realm.parts.rounds.solo.companions(mut tx)? { companions.push(move c.r#view) }
+    let past = history(mut tx, me.player)?
+    let themes: Vec<realm.json.Json> = []
+    for theme in realm.parts.rounds.layout.THEMES {
+        let count: u64 = 0
+        for p in past { if p.theme == theme && p.status == "completed" { count += 1 } }
+        themes.push(.Object([
+            ("id", .Text(theme.clone())),
+            ("opensAt", match opens_at(past, theme, tx.now) {
+                .Some(x) => .Text(realm.online.turns.iso(x))
+                .None => .Null
+            }),
+            ("timesCompleted", .Number(count.to_u32().to_f64())),
+        ]))
+    }
+    let raid: Option<realm.json.Json> = match current(mut tx, me.player)? {
+        .Some(raid) => .Some(raid.r#view())
+        .None => .None
+    }
+    realm.parts.json(
+        200,
+        .Object([("companions", .List(move companions)), ("themes", .List(move themes)), ("raid", move raid ?? .Null)]),
+    )
+}
+
+fn realm.parts.rounds.Rounds.solo_start(
+    me: realm.parts.rounds.Rounds, mut tx: realm.works.Tx, theme: str, ids: [str],
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let .Some(code) = realm.parts.rounds.layout.theme(.Some(theme.clone())) else { return me.r#fail(404, "NOT_FOUND", "Raid not found") }
+    let hired = companions(mut tx)?
+    hired.retain({ c => realm.carry.contains(ids, c.id) })
+    if hired.len() != ids.len() { return me.r#fail(400, "INVALID_COMPANION", "Unknown companion") }
+    let rows = tx.ask("SELECT username,character_level FROM players WHERE id=$1::text", [.Some(me.player.clone())])?
+    let row = rows.get(0) ?? fail .BadRow
+    let name = word(row, 0)?
+    let numbers = realm.shared.numbers.table.read(mut tx)?
+    let least = numbers.least_level(TIER)
+    if whole(row, 1)? < least {
+        return me.r#fail(400, "LEVEL_TOO_LOW", "Character level $least required for this raid")
+    }
+    if (realm.shared.pools.hp(mut tx, me.player)? ?? fail .BadRow).recovering {
+        return me.r#fail(400, "IS_RECOVERING", "Cannot start a raid while recovering")
+    }
+    let past = history(mut tx, me.player)?
+    if (std.slice.any(past, { p => p.status == RUNNING })) {
+        return me.r#fail(409, "ALREADY_IN_RAID", "You are already in a raid")
+    }
+    if opens_at(past, theme, tx.now).is_some() {
+        return me.r#fail(400, "RAID_CLOSED", "This raid is closed for you until a week after its last start")
+    }
+    let price: u32 = 0
+    for c in hired { price += c.price }
+    let paid = tx.ask(
+        "UPDATE players SET gold=gold-$2::integer WHERE id=$1::text AND gold>=$2::integer RETURNING gold",
+        [.Some(me.player.clone()), .Some("$price")],
+    )?
+    let .Some(row) = paid.get(0) else { return me.r#fail(400, "INSUFFICIENT_GOLD", "Not enough gold") }
+    let gold = whole(row, 0)?
+    let cost = numbers.cost(.Raid)
+    let step: realm.bank.Step = match realm.online.turns.checked_change(mut tx, me.player, cost, false)? {
+        .Ok(step) => step
+        .Err(error) => return realm.parts.refused(error, me.request)
+    }
+    let hero = (realm.parts.rounds.raid_stats.fresh(mut tx, me.player, numbers)?).0.clone()
+    let party: Vec<realm.json.Json> = [recruit(me.player, name, hero.stats.cap, hero)?]
+    for c in hired { party.push(recruit(c.id, c.name, c.fighter.stats.cap, c.fighter)?) }
+    let rooms = realm.parts.rounds.layout.generate(mut tx, me.player, code, TIER)?
+    let mobs: Vec<realm.json.Json> = match realm.carry.first(rooms) {
+        .Some(x) => realm.parts.rounds.expedition.mobs(x)
+        .None => fail .BadRow
+    }
+    let raid = Raid {
+        id: "", theme: theme.clone(), status: RUNNING.clone(), attempt: 1, room: 0, round: 0, rooms: move rooms,
+        mobs: move mobs, party: move party, logs: [], tokens: 0,
+    }
+    let now = tx.now
+    let each: [Vec<realm.json.Json>; 3] = [raid.rooms.clone(), raid.mobs.clone(), raid.party.clone()]
+    let items: [str; 3] = [{
+        let list = each[0]
+        realm.parts.encode(.List(list.clone()))
+    }, {
+        let list = each[1]
+        realm.parts.encode(.List(list.clone()))
+    }, {
+        let list = each[2]
+        realm.parts.encode(.List(list.clone()))
+    }]
+    let rooms = items[0].clone()
+    let mobs = items[1].clone()
+    let party = items[2].clone()
+    let saved = tx.ask(
+        "INSERT INTO public.companion_raids(id,player_id,theme_id,rooms,mobs,party,started_at)\n            VALUES(gen_random_uuid()::text,$1::text,$2::text,$3::jsonb,$4::jsonb,$5::jsonb,TIMESTAMP 'epoch'+$6::bigint*INTERVAL '1 ms')\n            RETURNING id",
+        [
+            .Some(me.player.clone()), .Some(theme.clone()), .Some(rooms.clone()), .Some(mobs.clone()),
+            .Some(party.clone()), .Some("$now"),
+        ],
+    )?
+    raid.id = word(saved.get(0) ?? fail .BadRow, 0)?
+    realm.parts.json(
+        201,
+        .Object([
+            ("raid", raid.r#view()),
+            ("turns", .Object([
+                ("previousTurns", .Number(step.previous.to_f64())), ("spent", .Number(cost.to_f64())),
+                ("currentTurns", .Number(step.balance.to_f64())), ("lastRegenAt", .Text(realm.online.turns.iso(now))),
+                ("timeToCapMs", match step.wait {
+                    .Some(it) => .Number(it.to_f64())
+                    .None => .Null
+                }),
+            ])),
+            ("stateUpdates", .Object([("gold", .Number(gold.to_f64()))])),
+        ]),
+    )
+}
+
+/// The player with the gear, the template and the potions of this moment, and the companions with their current numbers.
+fn realm.parts.rounds.Rounds.solo_party(
+    me: realm.parts.rounds.Rounds, mut tx: realm.works.Tx, standing: [realm.json.Json], target: u32,
+    ally: Option<str>,
+) -> Party
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let hired = companions(mut tx)?
+    let numbers = realm.shared.numbers.table.read(mut tx)?
+    let party = Party { names: [], fighters: [], bags: [] }
+    for member in standing {
+        let id = realm.parts.rounds.raid_party.text(member, "playerId")?
+        let (fighter, slots, stock, bag): (realm.shared.hand.raidfight.Fighter, Vec<realm.rotations.Slot>, [u32; 17], Vec<realm.shared.foes.Bottle>) = if id == me.player {
+            let (fighter, plan, potions) = realm.parts.rounds.raid_stats.fresh(mut tx, id, numbers)?
+            let (stock, bag) = realm.parts.rounds.raid_party.supplies(move potions)?
+            (move fighter, realm.parts.rounds.combat.slots(plan), stock, move bag)
+        } else {
+            let .Some(at) = std.slice.find_index(hired, { c => c.id == id }) else { continue }
+            let companion = realm.carry.swap_remove(mut hired, at)
+            (move companion.fighter, move companion.slots, [0; 17], [])
+        }
+        let threat: i64 = match member.get("threatValue") {
+            .Some(.Number(n)) => (n * 2.0).to_i64()
+            _ => 0
+        }
+        party.names.push((id.clone(), realm.parts.rounds.raid_party.text(member, "username")?))
+        party.bags.push(move bag)
+        party.fighters.push(realm.shared.hand.raidfight.Member {
+            hp: std.num.min(realm.parts.rounds.raid_party.number(member, "currentHp"), fighter.stats.cap),
+            fighter: move fighter, slots: move slots, stock, target, ally: realm.shared.hand.raidfight.NOBODY,
+            stamina: {
+                let key = "currentStamina"
+                std.num.min(realm.parts.rounds.raid_party.number(member, key), 1_000).to_f64()
+            },
+            mana: {
+                let key = "currentMana"
+                std.num.min(realm.parts.rounds.raid_party.number(member, key), 1_000).to_f64()
+            },
+            threat: std.num.clamp(threat, -4_294_967_296, 4_294_967_296),
+            taunt: std.num.min(realm.parts.rounds.raid_party.number(member, "tauntRoundsRemaining"), 2),
+            turn: std.num.max(realm.parts.rounds.raid_party.number(member, "templateRound"), 1),
+            active: realm.parts.rounds.raid_party.active(member.get("activeEffects").cloned())?,
+            dealt: 0, healed: 0,
+        })
+    }
+    if std.slice.find_index(party.names, { it => Option<str>.Some(it.0.clone()) == ally }) is .Some(at) {
+        for m in mut party.fighters { m.ally = at.to_u32() }
+    }
+    party
+}
+
+fn realm.parts.rounds.Rounds.solo_fight(
+    me: realm.parts.rounds.Rounds, mut tx: realm.works.Tx, orders: Orders,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let .Some(raid) = current(mut tx, me.player)? else { return me.without_raid() }
+    let raid = move raid
+    let seen: [u32; 3] = [raid.attempt, raid.room, raid.round]
+    if orders.raid != raid.id || !realm.carry.same(orders.seen, [seen[0].to_f64(), seen[1].to_f64(), seen[2].to_f64()]) {
+        return me.moved_on()
+    }
+    let theme = realm.parts.rounds.layout.theme(.Some(raid.theme.clone())) ?? fail .BadRow
+    let room = (raid.rooms.get_view(raid.room.to_u64()) ?? fail .BadRow).to_owned()
+    realm.parts.rounds.raid_party.put(mut room, "mobs", .List(raid.mobs.clone()))?
+    let foes = realm.parts.rounds.raid_party.enemies(room, theme)?
+    let target: Option<u32> = for f in foes {
+        let id = f.id
+        if orders.target == .Some(realm.parts.rounds.raid_log.mob_id(raid.room, id)) { break .Some(f.id) }
+    } else { .None }
+    let standing: Vec<realm.json.Json> = [m.clone() for m in raid.party if stands(m)]
+    let party = me.solo_party(mut tx, standing, target ?? realm.shared.hand.raidfight.NOBODY, orders.ally)?
+    let callable = realm.parts.rounds.raid_party.callable(mut tx, me.player, theme, foes)?
+    let area = realm.parts.rounds.raid_party.area(room, theme, callable)?
+    let most: u32 = if orders.at_once {
+        realm.shared.hand.raidfight.PATIENCE.saturating_sub(raid.round)
+    } else { 1 }
+    let called: Vec<u32> = []
+    let report = realm.shared.hand.raidfight.resume(area, raid.round, most, mut foes, mut party.fighters, tx.rng.x, mut called) ?? fail .BadRow
+    tx.rng.x = report.seed
+    let killed = realm.parts.rounds.raid_party.update_room(mut room, theme, foes, callable)?
+    // The room has never held whoever came and fell during this order.
+    for id in called {
+        if (std.slice.all(foes, { f => f.id != id })) {
+            killed.push(realm.parts.rounds.raid_party.text(realm.parts.rounds.raid_party.summoned(id, callable)?, "mobTemplateId")?)
+        }
+    }
+    let rounds = realm.parts.rounds.raid_log.logs(
+        report, theme, raid.room, raid.round.saturating_add(1), party.names, party.bags,
+    )?
+
+    let untouched = raid.round == 0
+    if untouched { raid.logs.clear() }
+    let logs = raid.logs.clone()
+    for log in rounds {
+        let log = log.clone()
+        realm.shared.progress.shorten(mut log)?
+        logs.push(move log)
+    }
+    raid.logs.append_move(move rounds)
+    raid.round += report.rounds
+    let out: Vec<realm.json.Json> = []
+    for mob in realm.parts.rounds.expedition.mobs(room) { if realm.parts.rounds.expedition.alive(mob) { out.push(mob.clone()) } }
+    raid.mobs = move out
+    for i in 0..std.num.min(party.names.len(), party.fighters.len()) {
+        let id = party.names[i].0
+        let m = party.fighters[i]
+        let .Some(at) = raid.party.find_index({ p => (try realm.parts.rounds.raid_party.text(p, "playerId")).ok() == .Some(id.clone()) }) else { fail .BadRow }
+        let dealt = m.dealt.to_f64()
+        let healed = m.healed.to_f64()
+        let news: realm.json.Json = .Object([
+            ("currentHp", .Number(m.hp.to_f64())),
+            ("currentStamina", .Number(std.f64.from_bits(m.stamina.to_bits()))),
+            ("currentMana", .Number(std.f64.from_bits(m.mana.to_bits()))),
+            ("maxHp", .Number(m.fighter.stats.cap.to_f64())), ("maxStamina", .Number(m.fighter.stamina.to_f64())),
+            ("maxMana", .Number(m.fighter.mana.to_f64())), ("isKnockedOut", .Flag(m.hp == 0)),
+            ("totalDamage", .Number({
+                let key = "totalDamage"
+                realm.parts.rounds.raid_party.number(raid.party[at], key).to_f64() + dealt
+            })),
+            ("totalHealing", .Number({
+                let key = "totalHealing"
+                realm.parts.rounds.raid_party.number(raid.party[at], key).to_f64() + healed
+            })),
+            ("roomDamage", .Number({
+                let key = "roomDamage"
+                realm.parts.rounds.raid_party.number(raid.party[at], key).to_f64() + dealt
+            })),
+            ("roomHealing", .Number({
+                let key = "roomHealing"
+                realm.parts.rounds.raid_party.number(raid.party[at], key).to_f64() + healed
+            })),
+            ("activeEffects", realm.parts.rounds.raid_party.effects(m.active)?),
+            ("threatValue", .Number(m.threat.to_f64() / 2.0)), ("tauntRoundsRemaining", .Number(m.taunt.to_f64())),
+            ("templateRound", .Number(m.turn.to_f64())),
+        ])
+        change(mut raid.party[at], move news)?
+    }
+
+    let cleared = foes.is_empty()
+    let lost = !cleared && (raid.round >= realm.shared.hand.raidfight.PATIENCE || !std.slice.any(raid.party, { it => stands(it) }))
+    let tokens: u32 = if cleared { raid.pay(orders.at_once && untouched)? } else { 0 }
+    raid.tokens += tokens
+    if cleared || lost { raid.proceed(cleared)? }
+    // Nobody can open a raid again that has ended, and the log is by far the largest part of it.
+    if raid.status != RUNNING { logs.clear() }
+    let updates = me.solo_save(mut tx, raid, seen, logs, tokens, party)?
+    realm.parts.rounds.raid_party.count_kills(mut tx, me.player, raid.theme, killed)?
+    let outcome: str = if cleared { "cleared" } else if lost { "lost" } else { "undecided" }
+    realm.parts.json(
+        200,
+        .Object([
+            ("raid", raid.r#view()), ("outcome", .Text(outcome.clone())),
+            ("tokensAwarded", .Number(tokens.to_f64())), ("stateUpdates", updates),
+        ]),
+    )
+}
+
+/// Saves the raid, the tokens and the potions. The answer names what changed in the bag.
+fn realm.parts.rounds.Rounds.solo_save(
+    me: realm.parts.rounds.Rounds, mut tx: realm.works.Tx, raid: Raid, seen: [u32; 3],
+    logs: Vec<realm.json.Json>, tokens: u32, party: Party,
+) -> realm.json.Json needs { realm.sql.Database } fails { realm.works.Fault } {
+    let each: [Vec<realm.json.Json>; 3] = [raid.mobs.clone(), raid.party.clone(), logs.clone()]
+    let list2: [str; 3] = [{
+        let list = each[0]
+        realm.parts.encode(.List(list.clone()))
+    }, {
+        let list = each[1]
+        realm.parts.encode(.List(list.clone()))
+    }, {
+        let list = each[2]
+        realm.parts.encode(.List(list.clone()))
+    }]
+    let mobs = list2[0].clone()
+    let members = list2[1].clone()
+    let logs = list2[2].clone()
+    let ended: Option<i64> = if raid.status != RUNNING { .Some(tx.now.to_i64()) } else { .None }
+    let attempt = seen[0]
+    let room = seen[1]
+    let round = seen[2]
+    // An original can give the raid up without the lock on its player.
+    let saved = tx.ask(
+        "UPDATE public.companion_raids SET status=$2::text,attempt=$3::integer,current_room=$4::integer,\n            round_number=$5::integer,mobs=$6::jsonb,party=$7::jsonb,round_logs=$8::jsonb,tokens_earned=$9::integer,\n            completed_at=TIMESTAMP 'epoch'+$10::bigint*INTERVAL '1 ms'\n            WHERE id=$1::text AND status='in_progress' AND attempt=$11::integer AND current_room=$12::integer AND round_number=$13::integer",
+        [
+            .Some(raid.id.clone()), .Some(raid.status.clone()), .Some("${raid.attempt}"), .Some("${raid.room}"),
+            .Some("${raid.round}"), .Some(mobs.clone()), .Some(members.clone()), .Some(logs.clone()),
+            .Some("${raid.tokens}"),
+            match ended {
+                .Some(x) => .Some("$x")
+                .None => .None
+            },
+            .Some("$attempt"), .Some("$room"), .Some("$round"),
+        ],
+    )?
+    if saved.rows_affected() != .Some(1) { fail .Replan }
+    if tokens > 0 {
+        let _ = tx.ask(
+            "UPDATE players SET expedition_tokens=expedition_tokens+$2::integer WHERE id=$1::text",
+            [.Some(me.player.clone()), .Some("$tokens")],
+        )?
+    }
+    let .Some(at) = std.slice.find_index(party.names, { it => it.0 == me.player }) else { return .Object([]) }
+    let used = realm.parts.rounds.raid_party.empty(mut tx, me.player, party.fighters[at], party.bags[at])?
+    if used.fully_consumed_ids.is_empty() && used.partially_consumed_ids.is_empty() {
+        return .Object([])
+    }
+    let items = realm.shared.bag.items(mut tx, used.partially_consumed_ids, .None)?
+    let slots = realm.shared.bag.used_slots(mut tx, me.player)?
+    realm.shared.bag.inventory_updates(used.fully_consumed_ids, [], items, slots, .None)?
+}
+
+fn realm.parts.rounds.Rounds.solo_end(
+    me: realm.parts.rounds.Rounds, mut tx: realm.works.Tx, id: str,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let now = tx.now
+    let ended = tx.ask(
+        "UPDATE public.companion_raids SET status='failed',round_logs='[]',\n            completed_at=TIMESTAMP 'epoch'+$3::bigint*INTERVAL '1 ms' WHERE id=$1::text AND player_id=$2::text AND status='in_progress'",
+        [.Some(id.clone()), .Some(me.player.clone()), .Some("$now")],
+    )?
+    if ended.rows_affected() == .Some(0) { return me.moved_on() }
+    realm.parts.json(200, .Object([("success", .Flag(true))]))
+}

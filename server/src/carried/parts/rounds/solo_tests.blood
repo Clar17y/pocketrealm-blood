@@ -1,0 +1,128 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.rounds.solo.tests
+
+fn raid(room: u32, attempt: u32) -> realm.parts.rounds.solo.Raid {
+    let items: [str; 3] = ["trash", "elite", "final_boss"]
+    let rooms: Vec<realm.json.Json> = []
+    for k in 0..items.len() {
+        let kind = items[k]
+        let i = k.to_u32()
+        rooms.push(.Object([
+            ("roomType", .Text(kind.clone())),
+            ("mobs", .List([.Object([("id", .Text("mob-$i-0")), ("hp", .Number(50.0))])])),
+        ]))
+    }
+    let member: realm.json.Json = .Object([
+        ("playerId", .Text("amber")), ("maxHp", .Number(200.0)), ("maxStamina", .Number(101.0)),
+        ("maxMana", .Number(50.0)), ("currentHp", .Number(0.0)), ("currentStamina", .Number(90.0)),
+        ("currentMana", .Number(3.0)), ("isKnockedOut", .Flag(true)), ("totalDamage", .Number(70.0)),
+        ("roomDamage", .Number(9.0)), ("threatValue", .Number(12.5)), ("templateRound", .Number(6.0)),
+    ])
+    realm.parts.rounds.solo.Raid {
+        id: "r", theme: "wolf_pack", status: realm.parts.rounds.solo.RUNNING.clone(), attempt, room, round: 7,
+        rooms: move rooms, mobs: [], party: [move member], logs: [], tokens: 0,
+    }
+}
+
+fn pools(raid: realm.parts.rounds.solo.Raid) -> [u32; 3] {
+    let each: [str; 3] = ["currentHp", "currentStamina", "currentMana"]
+    [{
+        let key = each[0]
+        realm.parts.rounds.raid_party.number(raid.party[0], key)
+    }, {
+        let key = each[1]
+        realm.parts.rounds.raid_party.number(raid.party[0], key)
+    }, {
+        let key = each[2]
+        realm.parts.rounds.raid_party.number(raid.party[0], key)
+    }]
+}
+
+test "behind a cleared room everybody stands and has rested" {
+    let raid = realm.parts.rounds.solo.tests.raid(0, 2)
+    realm.carry.sure((try raid.proceed(true)).ok())
+    assert (raid.status.clone(), raid.room, raid.round, raid.attempt) == (realm.parts.rounds.solo.RUNNING.clone(), 1, 0, 2)
+    assert realm.carry.same(pools(raid), [40, 101, 18])
+    assert realm.parts.rounds.solo.stands(raid.party[0]) && (try realm.parts.rounds.raid_party.text(raid.mobs[0], "id")).ok() == .Some("mob-1-0")
+    let each: [str; 4] = ["totalDamage", "roomDamage", "threatValue", "templateRound"]
+    assert realm.carry.same([{
+        let key = each[0]
+        realm.parts.rounds.raid_party.number(raid.party[0], key)
+    }, {
+        let key = each[1]
+        realm.parts.rounds.raid_party.number(raid.party[0], key)
+    }, {
+        let key = each[2]
+        realm.parts.rounds.raid_party.number(raid.party[0], key)
+    }, {
+        let key = each[3]
+        realm.parts.rounds.raid_party.number(raid.party[0], key)
+    }], [70, 0, 0, 6])
+}
+
+test "a lost room begins again twice" {
+    let raid = realm.parts.rounds.solo.tests.raid(1, 1)
+    for attempt in [2u32, 3] {
+        realm.carry.sure((try raid.proceed(false)).ok())
+        assert (raid.status.clone(), raid.room, raid.round, raid.attempt) == (realm.parts.rounds.solo.RUNNING.clone(), 1, 0, attempt)
+        assert (pools(raid), realm.parts.rounds.raid_party.number(raid.party[0], "templateRound"), raid.mobs.len()) == ([200, 101, 50], 1, 1)
+    }
+    raid.round = 4
+    realm.carry.sure((try raid.proceed(false)).ok())
+    assert (raid.status.clone(), raid.round, raid.attempt) == ("failed", 4, 3)
+}
+
+test "the last room pays all rooms once more" {
+    let each: [(u32, bool); 5] = [(0, false), (0, true), (1, false), (2, false), (2, true)]
+    assert realm.carry.same([{
+        let room = each[0].0
+        let at_once = each[0].1
+        realm.carry.sure((try realm.parts.rounds.solo.tests.raid(room, 1).pay(at_once)).ok())
+    }, {
+        let room = each[1].0
+        let at_once = each[1].1
+        realm.carry.sure((try realm.parts.rounds.solo.tests.raid(room, 1).pay(at_once)).ok())
+    }, {
+        let room = each[2].0
+        let at_once = each[2].1
+        realm.carry.sure((try realm.parts.rounds.solo.tests.raid(room, 1).pay(at_once)).ok())
+    }, {
+        let room = each[3].0
+        let at_once = each[3].1
+        realm.carry.sure((try realm.parts.rounds.solo.tests.raid(room, 1).pay(at_once)).ok())
+    }, {
+        let room = each[4].0
+        let at_once = each[4].1
+        realm.carry.sure((try realm.parts.rounds.solo.tests.raid(room, 1).pay(at_once)).ok())
+    }], [5, 6, 8, 20 + 33, 25 + 33])
+    let raid = realm.parts.rounds.solo.tests.raid(2, 1)
+    realm.carry.sure((try raid.proceed(true)).ok())
+    assert (raid.status.clone(), raid.room, raid.round) == ("completed", 2, 7)
+}
+
+test "a raid closes for a week once a room was cleared" {
+    let r#all: [realm.parts.rounds.solo.Past; 3] = [
+        {
+            let theme = "wolf_pack"
+            let room: u32 = 1
+            let began: u64 = 1_000
+            realm.parts.rounds.solo.Past { theme: theme.clone(), status: "failed", room, began }
+        },
+        {
+            let theme = "wolf_pack"
+            let room: u32 = 4
+            let began: u64 = 5_000
+            realm.parts.rounds.solo.Past { theme: theme.clone(), status: "failed", room, began }
+        },
+        {
+            let theme = "spider_nest"
+            let room: u32 = 0
+            let began: u64 = 9_000
+            realm.parts.rounds.solo.Past { theme: theme.clone(), status: "failed", room, began }
+        },
+    ]
+    let end = 5_000 + realm.raids.LOCKOUT
+    assert realm.parts.rounds.solo.opens_at(r#all, "wolf_pack", end - 1) == .Some(end)
+    assert realm.parts.rounds.solo.opens_at(r#all, "wolf_pack", end) == .None
+    assert realm.parts.rounds.solo.opens_at(r#all, "spider_nest", 9_001) == .None
+}
