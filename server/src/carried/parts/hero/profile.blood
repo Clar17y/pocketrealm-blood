@@ -309,43 +309,6 @@ fn realm.parts.hero.Hero.allocate(
     realm.parts.json(200, progression(p, true))
 }
 
-fn realm.parts.hero.Hero.weapon(
-    me: realm.parts.hero.Hero, mut tx: realm.works.Tx, kind: str,
-) -> realm.works.Done
-    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
-    let id: str = match kind {
-        "melee" => "starter_training_sword"
-        "ranged" => "starter_training_bow"
-        "magic" => "starter_training_staff"
-        _ => fail .BadRow
-    }
-    let prior = tx.ask(
-        "SELECT id FROM items WHERE owner_id=$1::text\n            AND template_id IN ('starter_training_sword','starter_training_bow','starter_training_staff') LIMIT 1",
-        [.Some(me.player.clone())],
-    )?
-    if prior.get(0).is_some() {
-        return me.error(400, "ALREADY_CLAIMED", "Starter weapon already claimed")
-    }
-    let found = tx.ask("SELECT max_durability FROM item_templates WHERE id=$1::text", [.Some(id.clone())])?
-    let .Some(row) = found.get(0) else { return me.error(500, "MISSING_TEMPLATE", "Starter weapon template missing") }
-    let max = realm.rows.common.int(row, 0)?
-    let item = realm.rows.common.create(
-        realm.rows.items.items.Item {
-            owner_id: me.player.clone(), template_id: id.clone(),
-            current_durability: match max {
-                .Some(x) => .Some(x.to_f64())
-                .None => .None
-            },
-            max_durability: max, ..realm.rows.items.items.Item.default(),
-        },
-        mut tx, [],
-    )?
-    realm.parts.json(
-        200,
-        .Object([("success", .Flag(true)), ("itemId", .Text(move item.id)), ("weaponType", .Text(kind.clone()))]),
-    )
-}
-
 fn realm.parts.hero.Hero.tutorial(
     me: realm.parts.hero.Hero, mut tx: realm.works.Tx, step: i32,
 ) -> realm.works.Done
