@@ -93,6 +93,8 @@ enum Reply {
     /// No rows. This is the word at the end, with the count.
     Done(str),
     Refused(str),
+    /// The same, and then the connection ends.
+    Ends(str),
     /// The connection ends without an answer.
     Cut,
     /// The same, and from now on nobody gets a connection.
@@ -245,6 +247,11 @@ fn converse(fd: std.os.Fd, mut rules: Vec<Rule>) -> Option<bool> needs { Diary, 
                     .Refused(code) => {
                         out.append_move(message('E', realm.carry.bytes("SERROR\0C$code\0Mno\0\0")))
                         refused = true
+                    }
+                    .Ends(code) => {
+                        out.append_move(message('E', realm.carry.bytes("SERROR\0C$code\0Mno\0\0")))
+                        tell(fd, out)?
+                        return .None
                     }
                     .Cut => return .None
                     .Away => return .Some(true)

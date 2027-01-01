@@ -74,10 +74,10 @@ test "each answer goes where it belongs" {
     line.put("hold", [], .Keep)
     line.note("SELECT 1", [])
     line.put("one", [], .One)
-    line.put("COMMIT ", [], .Asked)
+    line.put("SELECT 2", [], .Asked)
     let orders = std.mem.take(mut line.waiting)
     let answers: Vec<realm.sql.Rows> = [realm.sql.Rows { list: [], tag: order.statement.clone() } for order in orders]
-    assert line.answered(move orders, move answers) is .Some(rows) && rows.tag == "COMMIT "
+    assert line.answered(move orders, move answers) is .Some(rows) && rows.tag == "SELECT 2"
     assert line.kept is .Some(rows) && rows.tag == "hold"
-    assert left(line) == ""
+    assert left(line) == "SELECT 1" && line.find("SELECT 1", []) is .Some(rows) && rows.tag == "SELECT 1"
 }

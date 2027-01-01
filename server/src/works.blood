@@ -295,8 +295,19 @@ fn Tx.ask(mut me: Tx, statement: str, values: [Option<str>]) -> realm.sql.Rows n
     }
     me.line.put(statement, values, .Asked)
     let rows = me.packet()? ?? fail .BadRow
-    if ahead is .Some(ahead) && ahead != rows { fail .Db(.Refused("ahead")) }
+    if ahead is .Some(ahead) && !same(statement, ahead, rows) { fail .Db(.Refused("ahead")) }
     rows
+}
+
+/// PostgreSQL chooses the order of rows that nobody asked to sort, and the next time it can choose another one.
+fn same(statement: str, one: realm.sql.Rows, two: realm.sql.Rows) -> bool {
+    one == two || (!statement.contains("ORDER BY") && sorted(one) == sorted(two))
+}
+
+fn sorted(rows: realm.sql.Rows) -> Vec<str> {
+    let lines: Vec<str> = ["${row.cells}" for row in rows.list]
+    lines.sort()
+    lines
 }
 
 /// Sends everything that waits.

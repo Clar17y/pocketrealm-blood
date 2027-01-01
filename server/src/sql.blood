@@ -357,7 +357,8 @@ fn say_all(mut link: Link, orders: [realm.line.Order]) -> Vec<Rows>
     let packet = pg.Pipeline.new()
     for order in orders { packet.add_query_stmt(order.statement, params(order.values), id(order.statement), .Auto) }
     let results = provide { Until(until), Bounded } {
-        try { link.line.run_pipeline(move packet)? } catch { e => fail trouble(e) }
+        // A connection that ends behind a refusal doesn't say which statement it was.
+        try { link.line.run_pipeline(move packet)? } catch { e => fail if link.line.is_closed() { Trouble.Lost } else { trouble(e) } }
     }
     let answers: Vec<Rows> = Vec.with_capacity(orders.len())
     for result in move results {

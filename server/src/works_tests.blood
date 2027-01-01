@@ -388,6 +388,7 @@ fn packets(steps: [Step], again: bool) -> (str, str)
         once("SELECT a", realm.pretend.one("0")), rule("SELECT a", realm.pretend.one("1")), rule("SELECT b", realm.pretend.one("5")),
         rule("UPDATE a", .Done("UPDATE 1")), rule("UPDATE wrong", .Refused("23514")), rule("UPDATE cut", .Cut), named("one a", "${HIT}UPDATE a ", realm.pretend.one("1")),
         named("one nobody", "${HIT}UPDATE nobody ", .Refused("22012")),
+        once("SELECT two", .Rows([[.Some("1")], [.Some("2")]])), rule("SELECT two", .Rows([[.Some("2")], [.Some("1")]])),
         named("SAVEPOINT", "SAVEPOINT", .Done("SAVEPOINT")), named("RELEASE", "RELEASE", .Done("RELEASE")),
     ]
     let source = realm.pretend.way(listener)?
@@ -406,6 +407,10 @@ fn packets(steps: [Step], again: bool) -> (str, str)
                 walk(mut tx, steps)?
                 let _ = tx.ask(realm.sql.COMMIT, [])?
             }
+            // What a look ahead has drawn is there again.
+            let rng = Draw { x: 7, count: 0 }
+            for _ in 0..tx.rng.count { let _ = rng.unit() }
+            assert tx.rng.x == rng.x
             let why = match end {
                 .Ok(()) => "${tx.rng.count} ${tx.later.len()} ${tx.copies.len()}"
                 .Err(fault) => "${heard(fault).1} ${tx.last()}"
@@ -467,9 +472,9 @@ test "statements travel together" {
             "nothing before the question",
             [
                 .Soon([.Tell("a"), .Ask("b")]), .Soon([.One("a"), .Ask("b")]), .Soon([.Later, .Ask("b")]), .Soon([.Forget, .Ask("b")]),
-                .Soon([.Aside([]), .Ask("b")]), .Soon([.Ask("c FOR UPDATE"), .Ask("b")]),
+                .Soon([.Aside([]), .Ask("b")]), .Soon([.Ask("c FOR UPDATE"), .Ask("b")]), .Ask("c"),
             ],
-            "BEGIN COMMIT |", "0 0 0",
+            "BEGIN SELECT c | c=- COMMIT |", "0 0 0",
         ),
         (
             "a look inside", [.Soon([.Soon(b.clone()), .Ask("a"), .Ask("c")]), .Ask("b"), .Soon([.Ask("a"), .Ask("c")]), .Ask("c")],
@@ -490,6 +495,38 @@ test "statements travel together" {
         assert packets([.Soon(b.clone()), .Ask("b"), .Ask("b")], true)? ==
             ("BEGIN SELECT b | SELECT b | b=5 SELECT b | b=5 COMMIT |", "0 0 0")
         assert packets([.Soon(a.clone()), .Ask("a")], true)? == ("BEGIN SELECT a | SELECT a | ROLLBACK |", "ahead SELECT a")
+        // The second answer has the same rows the other way round.
+        assert packets([.Soon([.Ask("two")]), .Ask("two")], true)? == ("BEGIN SELECT two | SELECT two | two=2 COMMIT |", "0 0 0")
+        assert packets([.Soon([.Ask("two ORDER BY n")]), .Ask("two ORDER BY n")], true)?.1 == "ahead SELECT two ORDER BY n"
+    }
+}
+
+test "a change that waits is saved once, or the action starts again" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World, realm.push.Push.Live(.None) } {
+        let bank = named("bank", realm.online.turns.READ, .Rows([[.Some("100"), .Some("0"), .Some("0"), .Some("f"), .None]]))
+        let spend = named("spend", "${HIT}UPDATE turn_banks ", realm.pretend.one("1"))
+        let missed = realm.pretend.Rule { reply: .Refused("22012"), ..spend.clone() }
+        // The connection ends behind the refusal, and nobody knows which statement it was.
+        let ended = realm.pretend.Rule { reply: .Ends("22012"), times: 1, ..spend.clone() }
+        let free = rule(FIND, realm.pretend.one("free"))
+        let all = "BEGIN, hold, bank, spend, COMMIT"
+        let look = "BEGIN, receipt?, ROLLBACK"
+        let once_all = "BEGIN, hold, bank, spend, ROLLBACK"
+        let cases: Vec<(str, Vec<realm.pretend.Rule>, str, Result<u16, Why>)> = [
+            ("saved", [], "$all, DEL $MINE", .Ok(200)),
+            ("no such row", [move missed], "$once_all, $once_all, $once_all", .Err(.Busy)),
+            ("saved without an answer", [once(realm.sql.COMMIT, .Cut)], "$all, $look, DEL $MINE", .Ok(200)),
+            ("lost", [once(realm.sql.COMMIT, .Cut), free.clone()], "$all, $look, $all, DEL $MINE", .Ok(200)),
+            ("lost behind a refusal", [move ended, move free], "BEGIN, hold, bank, spend, $look, $all, DEL $MINE", .Ok(200)),
+        ]
+        for (name, rules, said, end) in cases {
+            let rules = rules.clone()
+            rules.push(bank.clone())
+            rules.push(spend.clone())
+            let act = realm.acts.Act.Hero(realm.parts.hero.Hero { player: "me", request: "r", seed: 7, action: .Spend(5) })
+            let found = play(move act, with(move rules))?
+            if found.0 != said || found.1 != end { assert "$name: ${found.0}" == "$name: $said" }
+        }
     }
 }
 

@@ -467,6 +467,13 @@ fn asked(_: &Trial) -> usize { 0 }
 """),
         ("db.writes", "asked(db)", 8),
     ],
+    ONLINE + "works/trials/src/main.rt": [
+        ('tx.one(ADD, &[&if self.name == "packet-hidden" { -5 } else { -4 }, &1])?;',
+         'let rest: i32 = if self.name == "packet-hidden" { -5 } else { -4 };\n        tx.one(ADD, &[&rest, &1])?;'),
+    ],
+    ONLINE + "works/trials/src/random.rt": [
+        ('format!("{:?}{:?}", row.get_i32(0).unwrap(), row.get_i32(1).unwrap())', 'format!("{}={}", row.get_i32(0).unwrap().unwrap(), row.get_i32(1).unwrap().unwrap())'),
+    ],
     # Blood doesn't walk through a list while something still looks at an item of it.
     "made/realm_online_shared_hand_pvp/src/fight_tests.rt": [("for e in &shots {", "for e in &own(&f, false) {")],
 }
