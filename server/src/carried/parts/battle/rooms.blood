@@ -177,7 +177,8 @@ fn realm.parts.battle.Battle.begin(
     needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     let player = me.player
     let .Some(site) = find(mut tx, player, id)? else { return me.error(404, "NOT_FOUND", "Encounter site not found") }
-    let hp = realm.shared.pools.hp(mut tx, player)? ?? fail .BadRow
+    let numbers = realm.shared.numbers.table.read(mut tx)?
+    let hp = realm.shared.pools.hp(mut tx, player, numbers)? ?? fail .BadRow
     if hp.recovering { return me.error(400, "IS_RECOVERING", "Cannot perform action while recovering") }
     if realm.shared.bag.assert_not_over_encumbered(mut tx, player)? is .Err(error) {
         return realm.parts.refused(error, me.request)
@@ -200,7 +201,7 @@ fn realm.parts.battle.Battle.begin(
             current = .Some(m.room)
         }
     }
-    let .Some(current) = current else { return me.decayed(mut tx, site, state.mobs, manual)? }
+    let .Some(current) = current else { return me.decayed(mut tx, site, state.mobs, manual, numbers)? }
     if current != site.current_room {
         let _ = tx.ask(
             "UPDATE encounter_sites SET current_room=$2::integer WHERE id=$1::text",
@@ -213,7 +214,7 @@ fn realm.parts.battle.Battle.begin(
     let modifiers = (realm.shared.events.effects(local, global, .Some(site.mob_family_id.clone()), .None)?).multipliers.clone()
     let members = party(mut tx, state.mobs, current, site, zone, modifiers)?
     if members.is_empty() { return me.error(410, "SITE_DECAYED", "No valid mobs in encounter room") }
-    let prep = realm.shared.fighters.prepare(mut tx, player, .None, hp)?
+    let prep = realm.shared.fighters.prepare(mut tx, player, .None, hp, numbers)?
     let levels = prep.scaling.levels
     let (mask, worn) = realm.shared.fighters.load.gear(prep)
     let (stock, bottles) = realm.shared.foes.stock(prep.potions)?
@@ -231,13 +232,14 @@ fn realm.parts.battle.Battle.begin(
         ("mobFamilyId", .Text(move site.mob_family_id)), ("mobFamilyName", .Text(move family)),
         ("zoneId", .Text(move site.zone_id)), ("zoneName", .Text(move zone)),
         ("room", .Number(current.to_f64())), ("totalRooms", .Number(site.total_rooms.to_f64())),
-        ("turnCost", .Number((realm.shared.numbers.table.read(mut tx)?).cost(.Fight).to_f64())),
-        ("marks", .List([])), ("party", .List(move members)),
+        ("turnCost", .Number(numbers.cost(.Fight).to_f64())), ("marks", .List([])),
+        ("party", .List(move members)),
         ("attributes", .List(realm.json.Json.list_of_whole([s.vitality, s.strength, s.dexterity, s.intelligence, s.luck, s.evasion]))),
         ("skills", .List(realm.json.Json.list_of_whole([levels.melee.to_u32(), levels.ranged.to_u32(), levels.magic.to_u32(), 0]))),
         ("mask", .Number(mask.to_f64())),
         ("worn", .List(realm.json.Json.list_of_whole(realm.carry.list(worn)))),
-        ("attackSkill", .Text(move prep.attack_skill)), ("boost", .Number(prep.guild.xp_boost)),
+        ("edge", realm.parts.battle.session.gifts(prep)), ("attackSkill", .Text(move prep.attack_skill)),
+        ("boost", .Number(prep.guild.xp_boost)),
         ("stock", .List(realm.json.Json.list_of_whole(realm.parts.battle.session.potions(stock)))),
         ("guildDamage", .Number(prep.guild.combat_damage)), ("guildDefence", .Number(prep.guild.defense_boost)),
         ("bottles", .List(move out)), ("hp", .Number(hp.current.to_f64())),
@@ -254,7 +256,7 @@ fn realm.parts.battle.Battle.begin(
     while room.fight.outcome == 0 { rounds.push(room.play(mut tx, slots, .None)?) }
     realm.parts.battle.rounds.finish_effects(mut rounds)?
     let reply: realm.json.Json = .Object([("rounds", .List(move rounds)), ("initialMobs", .List(room.initial(false)?))])
-    me.finish_room(mut tx, id, room, move reply, mut dues)?
+    me.finish_room(mut tx, id, room, move reply, mut dues, numbers)?
 }
 
 fn realm.parts.battle.Battle.advance(
@@ -283,7 +285,8 @@ fn realm.parts.battle.Battle.advance(
         return realm.parts.json(200, reply)
     }
     me.discard(mut tx, id)?
-    me.finish_room(mut tx, id, room, move reply, mut dues)?
+    let numbers = realm.shared.numbers.table.read(mut tx)?
+    me.finish_room(mut tx, id, room, move reply, mut dues, numbers)?
 }
 
 // By hand, from tools/carry/by_hand.

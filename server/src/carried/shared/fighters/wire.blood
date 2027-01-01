@@ -158,13 +158,16 @@ fn map_log(entries: [realm.json.Json]) -> Vec<realm.json.Json> fails { realm.wor
             }
             .None => .None
         }
+        // A second hit belongs to the action of the line before, which has paid for both.
+        let again = entry.get("doubleHit") is .Some(.Flag(true))
         // A stored log already has mapped keys. Overwrite them in place as the original does.
         if mapped is .Object(_) {
             let .Object(fields) = std.mem.replace(mut mapped, .Null) else { assert false }
             fields.retain({ it =>
                 match it.0 {
                     "actionId" => id.is_some()
-                    "actionName" | "staminaCost" | "manaCost" => action.is_some()
+                    "actionName" => action.is_some()
+                    "staminaCost" | "manaCost" => action.is_some() && !again
                     "staminaAfter" => entry.get(stamina).is_some()
                     "manaAfter" => entry.get(mana).is_some()
                     "wasExhausted" | "interactionResult" => !(it.1 is .Null)
@@ -175,11 +178,17 @@ fn map_log(entries: [realm.json.Json]) -> Vec<realm.json.Json> fails { realm.wor
         }
         if id is .Some(id) {
             put(mut mapped, "actionId", .Text(id.clone()))
-            if action is .Some(action) { put(mut mapped, "actionName", .Text(action.name.clone())) }
+            if action is .Some(action) {
+                let name: str = if again { "${action.name} (double hit)" } else { action.name.clone() }
+                put(mut mapped, "actionName", .Text(move name))
+            }
         }
         if entry.get(stamina) is .Some(n) { put(mut mapped, "staminaAfter", n.to_owned()) }
         if entry.get(mana) is .Some(n) { put(mut mapped, "manaAfter", n.to_owned()) }
-        if action is .Some(action) {
+        if (match action {
+            .Some(item) => if !again { Option<realm.rotations.data.Action>.Some(item.clone()) } else { Option<realm.rotations.data.Action>.None }
+            .None => Option<realm.rotations.data.Action>.None
+        }) is .Some(action) {
             put(mut mapped, "staminaCost", .Number(action.stamina.to_f64()))
             put(mut mapped, "manaCost", .Number(action.mana.to_f64()))
         }

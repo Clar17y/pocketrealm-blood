@@ -332,7 +332,8 @@ fn realm.parts.world.World.start(
 ) -> realm.works.Done
     needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     let player = me.player
-    let .Some(hp) = realm.shared.pools.hp(mut tx, player)? else { return me.error(404, "NOT_FOUND", "Player not found") }
+    let numbers = realm.shared.numbers.table.read(mut tx)?
+    let .Some(hp) = realm.shared.pools.hp(mut tx, player, numbers)? else { return me.error(404, "NOT_FOUND", "Player not found") }
     if hp.recovering { return me.error(400, "IS_RECOVERING", "Cannot perform action while recovering") }
     if realm.shared.bag.assert_not_over_encumbered(mut tx, player)? is .Err(error) {
         return realm.parts.refused(error, me.request)
@@ -370,7 +371,7 @@ fn realm.parts.world.World.start(
     me.offer_ahead(mut tx, req.zone)
     // Nearly every trip meets somebody.
     realm.parts.world.ambush.ahead(mut tx, player, req.zone, false)
-    let prepared = realm.shared.fighters.prepare(mut tx, player, .None, hp)?
+    let prepared = realm.shared.fighters.prepare(mut tx, player, .None, hp, numbers)?
     // Preparation can create skill allocations. The original keeps them even when a later check refuses.
     let buffs = realm.shared.growth.combat_buffs(mut tx, player)?
     let progress = realm.shared.ground.exploration(mut tx, player, req.zone)?
@@ -445,8 +446,9 @@ fn realm.parts.world.World.start(
     if area.tracking.is_some() { spawn *= 0.75 }
     let premium = realm.shared.growth.premium(mut tx, player)?
     let exit: f64 = if area.exits.is_empty() { 0.0 } else { area.zone.zone_exit_chance ?? 0.0 }
+    let perception = prepared.progression.extra.perception
     let finds: Option<[f64; 4]> = if guided { .None } else {
-        .Some((realm.shared.numbers.table.read(mut tx)?).finds(spawn, target.is_some(), premium))
+        .Some(numbers.finds(spawn, target.is_some(), premium, perception))
     }
     let masks = tape(mut tx.rng, turns, finds, exit, area.progress.percent)?
     if (std.slice.any(masks, { mask => mask & 1 != 0 })) {
@@ -590,7 +592,7 @@ fn realm.parts.world.World.start(
             ("description", .Text(move description)), ("details", .Object([])),
         ]))
     }
-    let updates = me.combat_updates(mut tx, battle.kills, .Some(battle.granted.clone()))?
+    let updates = me.combat_updates(mut tx, battle.kills, .Some(battle.granted.clone()), numbers)?
     let shown = before.saturating_add(add)
     let progress: realm.json.Json = .Object([
         ("turnsExplored", .Number(shown.to_f64())),

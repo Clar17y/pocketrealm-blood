@@ -62,17 +62,19 @@ fn realm.parts.world.World.travel(
         .None => Option<str>.None
     } else { return me.error(400, "NO_CURRENT_ZONE", "Player has no current zone") }
     if dest == r#from { return me.error(400, "ALREADY_IN_ZONE", "Already in this zone") }
-    let hp = realm.shared.pools.hp(mut tx, me.player)? ?? fail .BadRow
+    let numbers = realm.shared.numbers.table.read(mut tx)?
+    let hp = realm.shared.pools.hp(mut tx, me.player, numbers)? ?? fail .BadRow
     if hp.recovering || hp.current == 0 {
         return me.error(400, "IS_RECOVERING", "Cannot travel while recovering")
     }
     let free = realm.rows.common.text(row, 1)? == .Some(dest.clone())
-    me.available(mut tx, { mut tx => try { me.depart(mut tx, r#from, dest, free, hp, mut dues)? } })?
+    me.available(mut tx, { mut tx => try { me.depart(mut tx, r#from, dest, free, hp, numbers, mut dues)? } })?
 }
 
 fn realm.parts.world.World.depart(
     me: realm.parts.world.World, mut tx: realm.works.Tx, r#from: str, dest: str, free: bool,
-    hp: realm.shared.pools.Hp, mut dues: realm.shared.settle.Dues,
+    hp: realm.shared.pools.Hp, numbers: realm.shared.numbers.table.Numbers,
+    mut dues: realm.shared.settle.Dues,
 ) -> realm.works.Done
     needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     if realm.shared.bag.assert_not_over_encumbered(mut tx, me.player)? is .Err(error) {
@@ -120,13 +122,10 @@ fn realm.parts.world.World.depart(
             return me.error(404, "NOT_FOUND", "Turn bank not found")
         }
         spent = cost
-        let hits: Vec<u32> = if town { [] } else {
-            let numbers = realm.shared.numbers.table.read(mut tx)?
-            road(mut tx.rng, numbers, fare)
-        }
+        let hits: Vec<u32> = if town { [] } else { road(mut tx.rng, numbers, fare) }
         if !hits.is_empty() {
             realm.parts.world.ambush.ahead(mut tx, me.player, r#from, true)
-            let prepared = realm.shared.fighters.prepare(mut tx, me.player, .None, hp)?
+            let prepared = realm.shared.fighters.prepare(mut tx, me.player, .None, hp, numbers)?
             let party = realm.parts.world.ambush.Party.new(move prepared, hp, .None, r#from)
             let progress = realm.shared.ground.exploration(mut tx, me.player, r#from)?
             let tiers = realm.parts.world.site.tiers(origin)?
@@ -179,7 +178,7 @@ fn realm.parts.world.World.depart(
         let counters: [(str, u32); 2] = [("totalTurnsSpent", spent), ("totalDeaths", if respawn.is_some() { 1 } else { 0 })]
         realm.shared.progress.achieve(mut tx, me.player, counters, .Some(keys.clone()), families, mut live)?
     }
-    let updates = me.combat_updates(mut tx, kills, if !free && !aborted { .Some(grants.clone()) } else { .None })?
+    let updates = me.combat_updates(mut tx, kills, if !free && !aborted { .Some(grants.clone()) } else { .None }, numbers)?
     realm.shared.foes.put(mut updates, "currentZoneId", .Text(id.clone()))
     let body: realm.json.Json = .Object([
         ("zone", .Object([("id", .Text(id.clone())), ("name", .Text(name.clone())), ("zoneType", .Text(kind.clone()))])),

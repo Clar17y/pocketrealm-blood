@@ -3,12 +3,12 @@ namespace realm.shared.arena
 
 /// A missing allocation is empty. Never create one or consult the player's current pools.
 fn ghost_fighter(
-    mut tx: realm.works.Tx, player: str,
+    mut tx: realm.works.Tx, player: str, rules: realm.shared.stats.rules.Rules,
 ) -> realm.shared.hand.pvp.fight.Fighter needs { realm.sql.Database } fails { realm.works.Fault } {
-    let stats = (realm.shared.growth.progression(mut tx, player)? ?? fail .BadRow).attributes
+    let progression = realm.shared.growth.progression(mut tx, player)? ?? fail .BadRow
     let gear = realm.shared.gear.stats(mut tx, player)?
     let hand = realm.shared.fighters.main_hand(mut tx, player)?
-    let (mask, worn) = realm.shared.fighters.load.equipped(hand, gear)
+    let (mask, worn) = realm.shared.fighters.load.equipped(hand, gear, progression, rules)
     let slots: Vec<realm.rotations.Slot> = []
     for x in realm.shared.fighters.active_template(mut tx, player)? { slots.push(realm.shared.fighters.load.slot(x)?) }
     let allocations = tx.ask("SELECT allocations::text FROM skill_point_allocations WHERE player_id=$1", [.Some(player.clone())])?
@@ -45,8 +45,11 @@ fn ghost_fighter(
         },
         broken: 0,
     }
-    realm.shared.hand.pvp.fight.fighter(
+    let stats = progression.attributes
+    let edge = rules.edge(stats.evasion, progression.extra)
+    realm.shared.hand.pvp.fight.gifted(
         realm.shared.hand.pvp.fight.Loadout { stats, melee, form, mask, worn, slots: move slots, book },
+        edge,
     ) ?? fail .BadRow
 }
 

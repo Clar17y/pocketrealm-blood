@@ -275,13 +275,12 @@ fn is_equipped(mut tx: realm.works.Tx, player: str, item_id: str) -> bool
 
 fn assert_not_recovering(
     mut tx: realm.works.Tx, player: str,
-) -> Result<realm.shared.pools.Hp, realm.api.Refusal>
-    needs { realm.sql.Database } fails { realm.works.Fault } {
-    let .Some(hp) = realm.shared.pools.hp(mut tx, player)? else { return .Err(realm.api.refusal(404, "NOT_FOUND", "Player not found")) }
-    if hp.recovering {
+) -> Result<(), realm.api.Refusal> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some(p) = realm.shared.pools.load(mut tx, player)? else { return .Err(realm.api.refusal(404, "NOT_FOUND", "Player not found")) }
+    if p.is_recovering {
         return .Err(realm.api.refusal(400, "IS_RECOVERING", "Cannot perform action while recovering"))
     }
-    .Ok(hp)
+    .Ok(())
 }
 
 fn assert_in_town(

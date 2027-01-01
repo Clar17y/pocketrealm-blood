@@ -25,11 +25,11 @@ fn energy(pool: realm.shared.pools.Pool) -> realm.json.Json {
 }
 
 fn pools(
-    mut tx: realm.works.Tx, id: str,
+    mut tx: realm.works.Tx, id: str, numbers: realm.shared.numbers.table.Numbers,
 ) -> (realm.json.Json, realm.json.Json) needs { realm.sql.Database } fails { realm.works.Fault } {
     let player = realm.shared.pools.load(mut tx, id)? ?? fail .BadRow
-    let h = realm.shared.pools.hp_from(mut tx, player)?
-    let r = realm.shared.pools.resources_from(mut tx, player, .None)?
+    let h = realm.shared.pools.hp_from(mut tx, player, numbers)?
+    let r = realm.shared.pools.resources_from(mut tx, player, .None, numbers)?
     let hp: realm.json.Json = .Object([
         ("currentHp", .Number(h.current.to_f64())), ("maxHp", .Number(h.max.to_f64())),
         ("regenPerSecond", .Number(h.regen_per_second)),
@@ -53,7 +53,8 @@ fn realm.parts.entry.Request.bootstrap(
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
     let id = me.player()?
     let now = tx.now
-    let .Some(player) = realm.parts.entry.profile.profile(mut tx, id)? else { return me.error(realm.api.refusal(404, "NOT_FOUND", "Player not found")) }
+    let numbers = realm.shared.numbers.table.read(mut tx)?
+    let .Some(player) = realm.parts.entry.profile.profile(mut tx, id, numbers.rules())? else { return me.error(realm.api.refusal(404, "NOT_FOUND", "Player not found")) }
     realm.shared.gear.ensure_slots(mut tx, id)?
     let points = realm.shared.growth.skill_points(mut tx, id)?
     let .Some((map, current)) = realm.parts.entry.zones.map(mut tx, id)? else {
@@ -85,7 +86,7 @@ fn realm.parts.entry.Request.bootstrap(
     let templates = realm.parts.entry.catalogue.templates(mut tx)?
     let (inventory, equipment) = realm.parts.entry.catalogue.inventory(mut tx, id, templates)?
     let crafting = realm.parts.entry.catalogue.crafting(mut tx, id, current, templates)?
-    let (hp, resources) = pools(mut tx, id)?
+    let (hp, resources) = pools(mut tx, id, numbers)?
     let (guild, cooldowns) = realm.parts.entry.guild.read(mut tx, id)?
     let events = zone_events(mut tx, current)?
     let combat: realm.json.Json = .Object([("templates", realm.parts.entry.zones.list(tx.ask(COMBAT, [.Some(id.clone())])?)?)])

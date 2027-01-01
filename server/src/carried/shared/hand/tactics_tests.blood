@@ -655,3 +655,168 @@ test "capped dose uses post cost fraction and recording is observational" {
     assert (s.to_bits(), m.to_bits()) == (qs.to_bits(), qm.to_bits())
     assert realm.shared.hand.tactics.absorbed(5, 1.5, 70) == 3
 }
+
+/// A hero of level 50 with little health, and what the later attributes give.
+fn gifted(
+    edge: realm.shared.stats.Edge, slots: [realm.rotations.Slot], stamina: u32, mob: u32, seed: u32,
+) -> realm.shared.hand.tactics.Battle fails { realm.carry.Why } {
+    let stats = realm.attributes.Stats { strength: 50, dexterity: 50, intelligence: 50, ..realm.attributes.starter() }
+    let form = realm.styles.Form { ranged: 50, magic: 50, broken: 0 }
+    realm.shared.hand.tactics.hunt(
+        stats, 60, stamina, 40, 50, 0, [0; 12], form, mob, 0, 0, seed, slots, ALL, NONE,
+        realm.shared.hand.tactics.Might { edge, ..realm.shared.hand.tactics.alone() },
+    )?
+}
+
+fn chance(double: f64) -> realm.shared.stats.Edge { realm.shared.stats.Edge { double, ..realm.shared.stats.plain() } }
+
+fn hit(e: realm.shared.hand.tactics.journal.Event) -> bool { !e.enemy && e.kind is .Hit | .Again }
+
+/// The Eldritch Abomination stands for several rounds.
+const TOUGH: u32 = 106
+
+test "nobody without speed hits twice or draws for it" {
+    let slots = actions([0, 12, 26, 34])
+    for seed in 0u32..40 {
+        let plain = realm.carry.sure((try gifted(realm.shared.stats.plain(), slots, 40, TOUGH, seed)).ok())
+        assert std.slice.all(plain.events, { e => e.kind != .Again })
+        // A chance that never decides costs one word after each hit that the monster survives.
+        let drawn = realm.carry.sure((try gifted(chance(1e-300), slots, 40, TOUGH, seed)).ok())
+        assert ({
+            let found: Option<view realm.shared.hand.tactics.journal.Event> = for x in plain.events { if hit(x) { break .Some(x) } } else { .None }
+            match found {
+                .Some(e) => Option<(u32, u32, u32)>.Some((e.round, e.damage, e.hp[1]))
+                .None => Option<(u32, u32, u32)>.None
+            }
+        }) == ({
+            let found2: Option<view realm.shared.hand.tactics.journal.Event> = for it in drawn.events { if hit(it) { break .Some(it) } } else { .None }
+            match found2 {
+                .Some(e) => .Some((e.round, e.damage, e.hp[1]))
+                .None => .None
+            }
+        })
+        assert std.slice.all(drawn.events, { e => e.kind != .Again })
+    }
+}
+
+test "a hit lands twice while the monster stands" {
+    let seconds: i32 = 0
+    let felled: u32 = 0
+    for seed in 0u32..120 {
+        let b = realm.carry.sure((try gifted(chance(1.0), actions([0, 12, 26, 34]), 40, if seed < 60 { TOUGH } else { 7 }, seed)).ok())
+        for i in 0..b.events.len() {
+            let e = b.events[i]
+            if !hit(e) { continue }
+            let next = b.events.get_view(i + 1)
+            if e.hp[1] == 0 {
+                assert next is .Some(n) && n.kind == .Fall && n.round == e.round
+                felled += (if e.kind == .Again { 1 } else { 0 })
+            } else if e.kind == .Hit {
+                let again = realm.carry.sure(next.cloned())
+                assert (again.kind, again.round, again.enemy) == (.Again, e.round, false)
+                assert (again.hp[1], again.stamina, again.mana) == (e.hp[1].saturating_sub(again.damage), e.stamina, e.mana)
+                let one = realm.carry.sure(e.check)
+                let two = realm.carry.sure(again.check)
+                assert (one.face, one.defence, one.magic) == (two.face, two.defence, two.magic)
+                seconds += 1
+            }
+        }
+        let dealt: u32 = 0
+        for e in b.events { if hit(e) { dealt += e.damage } }
+        let ticks: u32 = 0
+        for s in b.steps { ticks += s.enemy_tick }
+        let sum: u32 = 0
+        for x in b.damage { sum += x }
+        assert sum == dealt + ticks
+        let count: u64 = 0
+        for it in b.events { if hit(it) { count += 1 } }
+        assert b.fight.player_hits.to_u64() >= count
+    }
+    assert seconds > 60 && felled > 0
+}
+
+test "a second hit leeches for itself" {
+    let found: Option<u32> = for id in 0..realm.rotations.data.COUNT { if realm.shared.hand.tactics.data.rule(id).leech > 0 { break .Some(id) } } else { .None }
+    let drain = realm.carry.sure(found)
+    let healed: u32 = 0
+    for seed in 0u32..40 {
+        let b = realm.carry.sure((try gifted(chance(1.0), actions([drain]), 40, TOUGH, seed)).ok())
+        for i in 0..b.steps.len() {
+            let step = b.steps[i]
+            assert step.healed >= ({
+                let kind: realm.shared.hand.tactics.journal.Kind = .Hit
+                let sum: u32 = 0
+                for e in b.events { if e.kind == kind && !e.enemy && e.round.to_u64() == i + 1 { sum += e.gain } }
+                sum
+            }) + ({
+                let kind: realm.shared.hand.tactics.journal.Kind = .Again
+                let total: u32 = 0
+                for e in b.events {
+                    if e.kind == kind && !e.enemy && e.round.to_u64() == i + 1 { total += e.gain }
+                }
+                total
+            })
+            healed += ({
+                let kind: realm.shared.hand.tactics.journal.Kind = .Again
+                let sum2: u32 = 0
+                for e in b.events {
+                    if e.kind == kind && !e.enemy && e.round.to_u64() == i + 1 { sum2 += e.gain }
+                }
+                sum2
+            })
+        }
+    }
+    assert healed > 0
+}
+
+test "spirit gives larger pools that fill faster" {
+    let most = realm.resources.read_pool(1, 50, 50, 1, 0, 0, 0, 0).maximum
+    let calm = realm.shared.stats.Edge { pool: 50, regen: 4.5, ..realm.shared.stats.plain() }
+    let slots = actions([3])
+    assert (try gifted(realm.shared.stats.plain(), slots, most + 1, 7, 3)).is_err()
+    assert (try gifted(calm, slots, most + 50, 7, 3)).is_ok() && (try gifted(calm, slots, most + 51, 7, 3)).is_err()
+    let (stamina, mana): (f64, f64) = {
+        let edge = realm.shared.stats.plain()
+        let b = realm.carry.sure((try gifted(edge, slots, 40, 7, 3)).ok())
+        let found: Option<view realm.shared.hand.tactics.journal.Event> = for e in b.events { if e.round == 2 && e.kind == .Recovery { break .Some(e) } } else { .None }
+        let e = realm.carry.sure(found.cloned())
+        (std.f64.from_bits(e.stamina), std.f64.from_bits(e.mana))
+    }
+    let (more, magic): (f64, f64) = {
+        let b = realm.carry.sure((try gifted(calm, slots, 40, 7, 3)).ok())
+        let hit: Option<view realm.shared.hand.tactics.journal.Event> = for e in b.events { if e.round == 2 && e.kind == .Recovery { break .Some(e) } } else { .None }
+        let e = realm.carry.sure(hit.cloned())
+        (std.f64.from_bits(e.stamina), std.f64.from_bits(e.mana))
+    }
+    assert (more - stamina - 4.5).abs() < 1e-9 && (magic - mana - 4.5).abs() < 1e-9
+}
+
+test "speed acts first" {
+    let each: [u32; 3] = [0, 5, 19]
+    let list: [u64; 3] = [{
+        let speed = each[0]
+        let count: u64 = 0
+        for seed in 0u32..200 {
+            if (realm.carry.sure((try gifted(realm.shared.stats.Edge { speed, ..realm.shared.stats.plain() }, actions([3]), 40, 7, seed * 21_000_000)).ok()).fight.first == 1) { count += 1 }
+        }
+        count
+    }, {
+        let speed = each[1]
+        let total: u64 = 0
+        for seed in 0u32..200 {
+            if (realm.carry.sure((try gifted(realm.shared.stats.Edge { speed, ..realm.shared.stats.plain() }, actions([3]), 40, 7, seed * 21_000_000)).ok()).fight.first == 1) { total += 1 }
+        }
+        total
+    }, {
+        let speed = each[2]
+        let n: u64 = 0
+        for seed in 0u32..200 {
+            if (realm.carry.sure((try gifted(realm.shared.stats.Edge { speed, ..realm.shared.stats.plain() }, actions([3]), 40, 7, seed * 21_000_000)).ok()).fight.first == 1) { n += 1 }
+        }
+        n
+    }]
+    let none = list[0]
+    let some = list[1]
+    let r#all = list[2]
+    assert none < some && some < r#all && r#all == 200
+}

@@ -74,6 +74,9 @@ const BLOCKED: u32 = 1
 const DODGED: u32 = 2
 const FELLED: u32 = 3
 
+/// Added to the mark of somebody who dodged a move that always hits.
+const GLANCED: u32 = 4
+
 /// Marks of an enemy's move, which add up.
 const EVERYONE: u32 = 1
 
@@ -118,8 +121,8 @@ struct Fighter {
     magic: f64,
     /// Counter works like Taunt.
     taunts: bool,
-    /// The chance that a hit lands twice, in percent.
-    double: u32,
+    /// The chance that a hit lands twice.
+    double: f64,
     /// The part of a heal that a second member gets, in percent.
     splash: u32,
 }
@@ -166,6 +169,8 @@ struct Room {
     hazard: bool,
     /// The kinds 5 and 6.
     calls: [Enemy; 2],
+    /// What a dodge leaves of a blow that always hits. At 1 nobody dodges it.
+    glancing: f64,
 }
 
 /// `who` acts or suffers, as a place in the party or an enemy's identity. `what`
@@ -306,7 +311,7 @@ fn fighter(
     let magic = realm.resources.read_pool(2, form.magic, 0, 0, 0, 0, 0, 0)
     Fighter {
         stats: move stats, stamina: energy.maximum, mana: magic.maximum, energy: energy.combat,
-        magic: magic.combat, taunts: false, double: 0, splash: 0,
+        magic: magic.combat, taunts: false, double: fp(0), splash: 0,
     }
 }
 
@@ -676,7 +681,7 @@ fn replace(
 }
 
 fn blows(
-    foe: Foe, what: u32, deed: Deed, everyone: bool, mut party: [Member], mut turns: [Turn],
+    glancing: f64, foe: Foe, what: u32, deed: Deed, everyone: bool, mut party: [Member], mut turns: [Turn],
     mut report: Report,
 ) fails { realm.carry.Why } {
     let enemy = foe.own.clone()
@@ -702,10 +707,12 @@ fn blows(
             report.log.push(entry)
             continue
         }
-        if !deed.sure {
+        let glanced = false
+        if !deed.sure || glancing < fp(1) {
             report.seed = realm.wilds.next(report.seed)
             entry.word = report.seed
-            if !(realm.wilds.draw(report.seed) < chance(enemy.accuracy, avoid)) {
+            glanced = !(realm.wilds.draw(report.seed) < chance(enemy.accuracy, avoid))
+            if glanced && !deed.sure {
                 entry.mark = DODGED
                 report.log.push(entry)
                 continue
@@ -723,10 +730,14 @@ fn blows(
         }
         report.seed = realm.wilds.next(report.seed)
         let (rolled, hit) = blow((low, high, deed.power, cursed, armour, channels, turns[i].stance == DEFEND), report.seed)
+        let hit: u32 = if glanced {
+            realm.shared.stats.glancing(hit, glancing)
+        } else { hit }
         party[i].hp = party[i].hp.saturating_sub(hit)
         entry.rolled = rolled
         entry.amount = hit
         if party[i].hp == 0 { entry.mark = FELLED }
+        if glanced { entry.mark = entry.mark.saturating_add(GLANCED) }
         report.log.push(entry)
         if party[i].hp == 0 { continue }
         if realm.shared.hand.raidfight.data.mark(what) is .Some(e) {
@@ -779,7 +790,7 @@ fn enemies(
         }
         if !standing(party) { continue }
         if deed.kind == ASSAULT {
-            blows(foes[at], what, deed, everyone, mut party, mut turns, mut report)?
+            blows(room.glancing, foes[at], what, deed, everyone, mut party, mut turns, mut report)?
         } else if deed.kind == MENDING {
             let cap = foes[at].own.cap
             foes[at].hp = realm.support.heal(cap, 0, fp(deed.heal) / fp(100), foes[at].hp, cap, 0, 0).after
@@ -927,7 +938,7 @@ fn resolve(
     })
 }
 
-fn within(pool: f64) -> bool { fp(0) <= pool && pool <= fp(1000) }
+fn within(pool: f64) -> bool { fp(0) <= pool && pool <= fp(100_000) }
 
 /// Positions that a round accepts. A pool can start above a lowered maximum,
 /// and gear can give more health than the program knows.
@@ -998,11 +1009,11 @@ const SECOND: u32 = 2
 /// A hit can land once more on an enemy that still stands. The second one has its own damage against the same armour
 /// and leaves no effect.
 fn twice(
-    who: u32, action: u32, percent: u32, attack: (u32, u32, u32, u32, u32, u32, f64, f64), mut foe: Foe,
+    who: u32, action: u32, chance: f64, attack: (u32, u32, u32, u32, u32, u32, f64, f64), mut foe: Foe,
     mut report: Report,
 ) -> u32 {
     if foe.hp == 0 { return 0 }
-    let (lands, word) = realm.shared.sets.again(percent, report.seed)
+    let (lands, word) = realm.shared.stats.again(chance, report.seed)
     report.seed = word
     if !lands { return 0 }
     let (rolled, hit, mark, last) = land(attack, word)

@@ -63,6 +63,47 @@ test "first manual round" {
     )).ok()) == 5
 }
 
+test "the log names second hits and glancing blows" {
+    let base = fixture(1)
+    realm.shared.foes.put(mut base, "attributes", .List(realm.json.Json.list_of_whole([0, 0, 0, 0, 0, 160])))
+    realm.shared.foes.put(
+        mut base, "edge",
+        .Object([("pool", .Number(10.0)), ("regen", .Number(1.5)), ("double", .Number(1.0)), ("glancing", .Number(0.5))]),
+    )
+    let seconds: i32 = 0
+    let glanced: i32 = 0
+    for seed in 0u32..40 {
+        let room = realm.carry.sure((try realm.parts.battle.session.Room.open(base.clone(), seed, true)).ok())
+        assert room.fight.hero.stamina == realm.carry.sure((try realm.parts.battle.session.Room.open(fixture(1), seed, true)).ok()).fight.hero.stamina + 10
+        for action in [3u32, 3, 3, 0] {
+            if room.fight.outcome != 0 { break }
+            realm.carry.sure((try realm.parts.battle.siteplay.round.round(mut room.fight, realm.rotations.plain(action), 1)).ok())
+            let log = realm.carry.sure((try realm.parts.battle.rounds.journal(
+                room.base, room.fight, realm.carry.sure(realm.carry.last(room.fight.log).cloned()), 1, "",
+            )).ok())
+            let phases = realm.carry.sure(log.get("phases").cloned())
+            for a in realm.carry.sure((try realm.parts.battle.session.list(phases, "playerAttacks")).ok()) {
+                if realm.carry.sure((try realm.shared.foes.text(a, "actionLabel")).ok()) != "Light Attack (double hit)" {
+                    continue
+                }
+                assert (realm.carry.sure((try realm.parts.battle.session.uint(a, "staminaCost")).ok()), realm.carry.sure((try realm.parts.battle.session.uint(a, "manaCost")).ok())) == (0, 0)
+                assert a.get("hitChance").is_none() && a.get("attackerHitScore").is_none()
+                assert realm.carry.sure((try realm.parts.battle.session.uint(a, "damageRoll")).ok()) > 0 && realm.carry.sure((try realm.parts.battle.session.uint(a, "totalDamage")).ok()) > 0
+                seconds += 1
+            }
+            for m in realm.carry.sure((try realm.parts.battle.session.list(phases, "mobActions")).ok()) {
+                for target in realm.carry.sure((try realm.parts.battle.session.list(m, "targets")).ok()) {
+                    if target.get("glanced").is_none() { continue }
+                    assert target.get("dodged") is .Some(.Flag(false)) && target.get("hitChance").is_some()
+                    assert realm.carry.sure((try realm.parts.battle.session.uint(target, "damageRoll")).ok()) > 0 && realm.carry.sure((try realm.parts.battle.session.uint(target, "damageTaken")).ok()) > 0
+                    glanced += 1
+                }
+            }
+        }
+    }
+    assert seconds > 0 && glanced > 0
+}
+
 test "a wound names its damage except death mark" {
     let shown = realm.parts.battle.rounds.active([
         {

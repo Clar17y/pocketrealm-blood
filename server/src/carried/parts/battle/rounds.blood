@@ -143,7 +143,7 @@ fn realm.parts.battle.session.Room.play(
     if (me.fight.by_hand && me.fight.rounds >= realm.parts.battle.siteplay.MANUAL_ROUNDS && me.fight.hp > 0 && std.slice.any(me.fight.foes, { m => m.hp > 0 })) {
         me.fight.outcome = 0
     }
-    // The kernel exposes its cursor. Each strike or reply takes at most three draws.
+    // The kernel exposes its cursor. Each of five enemies takes at most six draws from the hero and two for its own move.
     for x in 0i32..64 {
         if tx.rng.x == me.fight.seed { break }
         let _ = tx.rng.unit()
@@ -254,10 +254,17 @@ fn journal(
                     mut attack, "hitRollValue", .Number(realm.parts.battle.session.real(realm.wilds.draw(word))),
                 )
             }
-            realm.shared.foes.put(mut attack, "attackerHitScore", .Number(s.aim.score.to_f64()))
-            realm.shared.foes.put(mut attack, "defenderAvoidScore", .Number(s.aim.avoid.to_f64()))
-            realm.shared.foes.put(mut attack, "staminaCost", .Number(a.stamina.to_f64()))
-            realm.shared.foes.put(mut attack, "manaCost", .Number(a.mana.to_f64()))
+            // A second hit follows the first one. It had no roll and costs nothing.
+            let second = s.landed && s.aim.word.is_none()
+            if second {
+                realm.shared.foes.put(mut attack, "actionLabel", .Text("${a.name} (double hit)"))
+            } else {
+                realm.shared.foes.put(mut attack, "attackerHitScore", .Number(s.aim.score.to_f64()))
+                realm.shared.foes.put(mut attack, "defenderAvoidScore", .Number(s.aim.avoid.to_f64()))
+            }
+            let (stamina, mana): (u32, u32) = if second { (0, 0) } else { (a.stamina, a.mana) }
+            realm.shared.foes.put(mut attack, "staminaCost", .Number(stamina.to_f64()))
+            realm.shared.foes.put(mut attack, "manaCost", .Number(mana.to_f64()))
             realm.shared.foes.put(mut attack, "hit", .Flag(s.landed))
             realm.shared.foes.put(mut attack, "crit", .Flag(s.critical))
             if s.landed {
@@ -311,6 +318,7 @@ fn journal(
                 ("damageTaken", .Number(r.damage.to_f64())), ("blocked", .Flag(r.result == 1)),
                 ("dodged", .Flag(r.result == 2)), ("knockedOut", .Flag(r.after == 0)),
             ])
+            if r.result == 4 { realm.shared.foes.put(mut target, "glanced", .Flag(true)) }
             if r.aim.word is .Some(word) {
                 realm.shared.foes.put(mut target, "hitChance", .Number(realm.parts.battle.session.real(r.aim.chance())))
                 realm.shared.foes.put(
@@ -319,7 +327,7 @@ fn journal(
             }
             realm.shared.foes.put(mut target, "mobHitScore", .Number(r.aim.score.to_f64()))
             realm.shared.foes.put(mut target, "playerAvoidScore", .Number(r.aim.avoid.to_f64()))
-            if r.result == 3 { realm.shared.foes.put(mut target, "damageRoll", .Number(r.raw.to_f64())) }
+            if r.result > 2 { realm.shared.foes.put(mut target, "damageRoll", .Number(r.raw.to_f64())) }
             targets.push(move target)
         }
         moves.push(.Object([

@@ -9,20 +9,21 @@ fn starter() -> realm.attributes.Stats {
     realm.attributes.Stats { vitality: 0, strength: 0, dexterity: 0, intelligence: 0, luck: 0, evasion: 0 }
 }
 
-fn wolf_fighter(hp: u32) -> realm.bossfight.Member {
+fn wolf_fighter(hp: u32) -> realm.shared.hand.bossfight.Member {
     let stats = starter()
     let form = realm.styles.Form { ranged: 20, magic: 20, broken: 0 }
-    let fighter = realm.carry.sure((try realm.bossfight.fighter(stats, 20, 0, [0; 12], form, realm.parts.rounds.combat.slots([]))).ok())
-    fighter.stats = realm.parts.rounds.combat.stats(104, "melee", 20, stats, gear())
-    let now = realm.bossfight.Carried { hp, stamina: 139.0, mana: 110.0, threat: 0, turn: 1 }
-    realm.bossfight.Member { fighter: move fighter, now }
+    let fighter = realm.carry.sure((try realm.shared.hand.bossfight.fighter(stats, 20, 0, [0; 12], form, realm.parts.rounds.combat.slots([]))).ok())
+    fighter.stats = realm.parts.rounds.combat.stats(104, "melee", 20, stats, gear(), realm.shared.stats.rules.Rules.default())
+    let now = realm.shared.hand.bossfight.Carried { hp, stamina: 139.0, mana: 110.0, threat: 0, turn: 1 }
+    realm.shared.hand.bossfight.Member { fighter: move fighter, now }
 }
 
 test "wolf defeat and party wipe" {
     for (round, hp, member_hp, seed, remaining, damage, alive) in [(1u32, 1u32, 100u32, 0xcfb76fb1u32, 0u32, [6u32, 0], 100u32), (4, 300, 1, 0xfb363f5a, 286, [8, 6], 0)] {
-        let boss = realm.bossfight.Boss { mob: realm.bossfight.ALPHA_WOLF, hp, cap: 300, round }
-        let party: [realm.bossfight.Member; 2] = [wolf_fighter(member_hp), wolf_fighter(member_hp)]
-        let result = realm.carry.sure((try realm.bossfight.resolve(boss, party, seed)).ok())
+        let boss = realm.shared.hand.bossfight.Boss { mob: realm.shared.hand.bossfight.ALPHA_WOLF, hp, cap: 300, round }
+        let party: [realm.shared.hand.bossfight.Member; 2] = [wolf_fighter(member_hp), wolf_fighter(member_hp)]
+        let fury = realm.carry.sure(realm.parts.rounds.boss_resolve.fury(boss.mob, realm.shared.stats.rules.Rules.default()))
+        let result = realm.carry.sure((try realm.shared.hand.bossfight.resolve(boss, fury, party, seed)).ok())
         assert result.hp == remaining
         assert result.turns.len() == 2
         for i in 0..std.num.min(result.turns.len(), damage.len()) {
@@ -39,7 +40,7 @@ fn raider(
     let form = realm.styles.Form { ranged: 20, magic: 20, broken: 0 }
     let zero: f64 = 0.0
     let fighter = realm.carry.sure((try realm.shared.hand.raidfight.fighter(a, 20, 0, [0; 12], form, zero, zero)).ok())
-    fighter.stats = realm.parts.rounds.combat.stats(hp, "melee", 20, a, gear())
+    fighter.stats = realm.parts.rounds.combat.stats(hp, "melee", 20, a, gear(), realm.shared.stats.rules.Rules.default())
     realm.shared.hand.raidfight.Member {
         fighter: move fighter, slots: realm.parts.rounds.combat.slots([]), stock: [0; 17],
         target: realm.shared.hand.raidfight.NOBODY, ally: realm.shared.hand.raidfight.NOBODY, hp, stamina,
@@ -47,7 +48,7 @@ fn raider(
     }
 }
 
-fn area(theme: u32) -> realm.shared.hand.raidfight.Room { realm.carry.sure((try realm.parts.rounds.raid_party.area(.Null, theme, [])).ok()) }
+fn area(theme: u32) -> realm.shared.hand.raidfight.Room { realm.carry.sure((try realm.parts.rounds.raid_party.area(.Null, theme, [], 1.0)).ok()) }
 
 fn foe(theme: u32, id: u32) -> realm.shared.hand.raidfight.Foe {
     realm.shared.hand.raidfight.foe(id, realm.carry.sure(realm.shared.hand.raidfight.enemy(theme, id)))

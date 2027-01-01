@@ -7,7 +7,8 @@ fn realm.parts.battle.Battle.start(
 ) -> realm.works.Done
     needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     let player = me.player
-    let .Some(hp) = realm.shared.pools.hp(mut tx, player)? else { return me.error(404, "NOT_FOUND", "Player not found") }
+    let numbers = realm.shared.numbers.table.read(mut tx)?
+    let .Some(hp) = realm.shared.pools.hp(mut tx, player, numbers)? else { return me.error(404, "NOT_FOUND", "Player not found") }
     if hp.recovering { return me.error(400, "IS_RECOVERING", "Cannot perform action while recovering") }
     if realm.shared.bag.assert_not_over_encumbered(mut tx, player)? is .Err(error) {
         return realm.parts.refused(error, me.request)
@@ -41,7 +42,7 @@ fn realm.parts.battle.Battle.start(
         .None => .None
     }
     let name = realm.shared.foes.display(mob.name, key)
-    let prep = realm.shared.fighters.prepare(mut tx, player, skill, hp)?
+    let prep = realm.shared.fighters.prepare(mut tx, player, skill, hp, numbers)?
     let families = tx.ask(
         "SELECT mob_family_id FROM mob_family_members WHERE mob_template_id=$1::text LIMIT 1",
         [.Some(mob.id.clone())],
@@ -71,7 +72,7 @@ fn realm.parts.battle.Battle.start(
     let maximum = battle.enemy_cap
     let outcome = realm.parts.battle.outcome(fight.outcome)
     let win = fight.outcome == 1
-    let cost = (realm.shared.numbers.table.read(mut tx)?).cost(.Fight)
+    let cost = numbers.cost(.Fight)
     let turns: realm.json.Json = match realm.online.turns.checked_change(mut tx, player, cost, false)? {
         .Err(r) => return realm.parts.battle.saved(realm.parts.refused(r, me.request))
         .Ok(step) => .Object([
@@ -192,7 +193,7 @@ fn realm.parts.battle.Battle.start(
                 .None => .Null
             }),
         ])),
-        ("stateUpdates", me.updates(mut tx, wear, move potions)?),
+        ("stateUpdates", me.updates(mut tx, wear, move potions, numbers)?),
     ])
     if !active.is_empty() { realm.shared.foes.put(mut reply, "activeEvents", .List(move active)) }
     if !progress_updates.is_empty() {

@@ -117,9 +117,9 @@ fn member(
 
 fn updated(
     mut tx: realm.works.Tx, m: realm.rows.guilds.guild_expedition_members.GuildExpeditionMember, name: str,
-    fields: [realm.shared.bag.Field],
+    fields: [realm.shared.bag.Field], numbers: realm.shared.numbers.table.Numbers,
 ) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
-    let updates = realm.shared.bag.updates(mut tx, m.player_id, fields)?
+    let updates = realm.shared.bag.updates_at(mut tx, m.player_id, fields, numbers)?
     realm.parts.json(200, .Object([("member", member(m, name)?), ("stateUpdates", updates)]))
 }
 
@@ -354,12 +354,14 @@ fn realm.parts.rounds.Rounds.launch(
     realm.parts.json(201, .Object([("expedition", r#view(e, 0)?)]))
 }
 
-fn pools(mut tx: realm.works.Tx, player: str) -> (i32, i32)
-    needs { realm.sql.Database } fails { realm.works.Fault } {
+fn pools(
+    mut tx: realm.works.Tx, player: str, numbers: realm.shared.numbers.table.Numbers,
+) -> (i32, i32) needs { realm.sql.Database } fails { realm.works.Fault } {
     let found: realm.carry.TreeMap<str, realm.parts.rounds.combat.Profile> = realm.parts.rounds.combat.profiles(mut tx, [player.clone()])?
     let p = found.remove(player) ?? fail .BadRow
     let (stamina, mana) = realm.parts.rounds.rules.pools(p.melee, p.ranged, p.magic, p.attributes.evasion)
-    (stamina.to_i32(), mana.to_i32())
+    let more = numbers.rules().edge(p.attributes.evasion, p.extra).pool
+    (stamina.saturating_add(more).to_i32(), mana.saturating_add(more).to_i32())
 }
 
 fn cooldown(
@@ -575,12 +577,12 @@ fn realm.parts.rounds.Rounds.join(
     if (std.slice.any(party, { m => m.player_id == me.player })) {
         return me.r#fail(400, "ALREADY_SIGNED_UP", "Already signed up for this expedition")
     }
-    let hp = realm.shared.pools.hp(mut tx, me.player)? ?? fail .BadRow
+    let hp = realm.shared.pools.hp(mut tx, me.player, numbers)? ?? fail .BadRow
     if hp.recovering { return me.r#fail(400, "IS_RECOVERING", "Cannot sign up while recovering") }
     if party.len() >= realm.shared.hand.raidfight.ROSTER {
         return me.r#fail(409, "ROUND_FULL", "Expedition is full")
     }
-    let (stamina, mana) = pools(mut tx, me.player)?
+    let (stamina, mana) = pools(mut tx, me.player, numbers)?
     let cost = numbers.cost(.Raid)
     if realm.shared.pools.debit(mut tx, me.player, cost)? is .Err(error) {
         return realm.parts.refused(error, me.request)
@@ -594,7 +596,7 @@ fn realm.parts.rounds.Rounds.join(
         },
         mut tx, [],
     )?
-    updated(mut tx, m, name, [.Resources])?
+    updated(mut tx, m, name, [.Resources], numbers)?
 }
 
 fn realm.parts.rounds.Rounds.revive(
@@ -602,13 +604,13 @@ fn realm.parts.rounds.Rounds.revive(
     mut m: realm.rows.guilds.guild_expedition_members.GuildExpeditionMember,
 ) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
     if !m.is_knocked_out { return me.r#fail(400, "NOT_KNOCKED_OUT", "Not knocked out") }
-    let hp = realm.shared.pools.hp(mut tx, me.player)? ?? fail .BadRow
+    let numbers = realm.shared.numbers.table.read(mut tx)?
+    let hp = realm.shared.pools.hp(mut tx, me.player, numbers)? ?? fail .BadRow
     let names = tx.ask("SELECT username FROM players WHERE id=$1::text", [.Some(me.player.clone())])?
     let name = realm.rows.common.text(names.get(0) ?? fail .BadRow, 0)? ?? fail .BadRow
     if realm.shared.pools.debit(mut tx, me.player, 500)? is .Err(error) {
         return realm.parts.refused(error, me.request)
     }
-    let numbers = realm.shared.numbers.table.read(mut tx)?
     m.is_knocked_out = false
     m.max_hp = (realm.parts.rounds.raid_stats.worn(mut tx, me.player, numbers, hp.max)?).1.to_i32()
     m.current_hp = (m.max_hp.to_f64() * 0.3).floor().to_i32()
@@ -616,5 +618,5 @@ fn realm.parts.rounds.Rounds.revive(
         "UPDATE guild_expedition_members SET is_knocked_out=false,current_hp=$2::integer,max_hp=$3::integer WHERE id=$1::text",
         [.Some(m.id.clone()), .Some("${m.current_hp}"), .Some("${m.max_hp}")],
     )?
-    updated(mut tx, m, name, [.Hp, .Resources])?
+    updated(mut tx, m, name, [.Hp, .Resources], numbers)?
 }

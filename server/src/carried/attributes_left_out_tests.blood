@@ -10,6 +10,30 @@ fn valid(s: Stats) -> bool { s.vitality >= 5 && allocated(s) <= 104 }
 /// Named characters can spend their entire budget outside Vitality.
 fn valid_build(s: Stats) -> bool { allocated(s) <= 104 }
 
+fn spend(s: Stats, balance: u32, attr: u32, quantity: u32) -> (Stats, u32) {
+    let next = s
+    match attr {
+        0 => { next.vitality += quantity }
+        1 => { next.strength += quantity }
+        2 => { next.dexterity += quantity }
+        3 => { next.intelligence += quantity }
+        4 => { next.luck += quantity }
+        _ => { next.evasion += quantity }
+    }
+    (next, balance - quantity)
+}
+
+/// Claimed points raise the ceiling only. The caller has already credited the balance.
+fn rewarded(
+    s: Stats, balance: u32, attr: u32, quantity: u32, named: bool, earned: u32,
+) -> (Stats, u32) fails { realm.carry.Why } {
+    if quantity == 0 { fail realm.carry.Why { text: "INVALID_POINTS" } }
+    if attr > 5 { fail realm.carry.Why { text: "INVALID_ATTRIBUTE" } }
+    if !funded(s, balance, named, earned) { fail realm.carry.Why { text: "INVALID_STATE" } }
+    if quantity > balance { fail realm.carry.Why { text: "INSUFFICIENT_ATTRIBUTE_POINTS" } }
+    spend(s, balance, attr, quantity)
+}
+
 /// Legacy preset. The five starting points are already spent on Vitality.
 fn grant(s: Stats, balance: u32, attr: u32, quantity: u32) -> (Stats, u32) fails { realm.carry.Why } { rewarded(s, balance, attr, quantity, false, 0)? }
 

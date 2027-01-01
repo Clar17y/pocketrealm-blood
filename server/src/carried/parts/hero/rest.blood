@@ -46,13 +46,19 @@ fn realm.parts.hero.Hero.pools(
     needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     let player = me.player
     let (label, spent, details, reply, after, tax): (str, u32, realm.json.Json, realm.json.Json, realm.shared.pools.After, Option<realm.shared.tax.Tax>) = match me.action {
-        .Hp => return match realm.shared.pools.hp(mut tx, player)? {
-            .Some(state) => realm.parts.json(200, hp(state)?)
-            .None => me.missing()
+        .Hp => {
+            let numbers = realm.shared.numbers.table.read(mut tx)?
+            return match realm.shared.pools.hp(mut tx, player, numbers)? {
+                .Some(state) => realm.parts.json(200, hp(state)?)
+                .None => me.missing()
+            }
         }
-        .Resources => return match realm.shared.pools.resources(mut tx, player, .None)? {
-            .Some(state) => realm.parts.json(200, resources(state)?)
-            .None => me.missing()
+        .Resources => {
+            let numbers = realm.shared.numbers.table.read(mut tx)?
+            return match realm.shared.pools.resources(mut tx, player, .None, numbers)? {
+                .Some(state) => realm.parts.json(200, resources(state)?)
+                .None => me.missing()
+            }
         }
         .Estimate(kind, requested) => return me.estimate(mut tx, kind, requested)?
         .Recover => {
@@ -121,8 +127,9 @@ fn realm.parts.hero.Hero.pools(
 fn realm.parts.hero.Hero.estimate(
     me: realm.parts.hero.Hero, mut tx: realm.works.Tx, kind: realm.shared.pools.Kind, requested: f64,
 ) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let numbers = realm.shared.numbers.table.read(mut tx)?
     let (current, max, rate): (u32, u32, f64) = if kind == .All {
-        let .Some((h, rate, exit)) = realm.shared.pools.hp_for_rest(mut tx, me.player)? else { return me.missing() }
+        let .Some((h, rate, exit)) = realm.shared.pools.hp_for_rest(mut tx, me.player, numbers)? else { return me.missing() }
         if h.recovering {
             return realm.parts.json(
                 200,
@@ -138,7 +145,7 @@ fn realm.parts.hero.Hero.estimate(
         }
         (h.current, h.max, rate)
     } else {
-        let .Some(r) = realm.shared.pools.resources(mut tx, me.player, .None)? else { return me.missing() }
+        let .Some(r) = realm.shared.pools.resources(mut tx, me.player, .None, numbers)? else { return me.missing() }
         let pool: realm.shared.pools.Pool = if kind == .Mana { r.mana } else { r.stamina }
         (pool.current, pool.max, pool.rest_heal_per_turn)
     }

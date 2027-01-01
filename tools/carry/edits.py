@@ -263,7 +263,7 @@ pub struct Numbers {"""),
     ],
     # A list of unknown length doesn't become one of two in Blood.
     ONLINE + "parts/rounds/src/raid_party.rt": [
-        ("""pub fn area(room: &Json, theme: u32, callable: &[Json]) -> Work<raid::Room> {
+        ("""pub fn area(room: &Json, theme: u32, callable: &[Json], glancing: f64) -> Work<raid::Room> {
     let mut calls = Vec::new();
     for (i, &code) in CALLED.iter().enumerate() {
         calls.push(match callable.get(i) {
@@ -279,7 +279,7 @@ pub struct Numbers {"""),
     }
 }
 
-pub fn area(room: &Json, theme: u32, callable: &[Json]) -> Work<raid::Room> {
+pub fn area(room: &Json, theme: u32, callable: &[Json], glancing: f64) -> Work<raid::Room> {
     let first = called(callable, theme, 0)?;
     let second = called(callable, theme, 1)?;
 """),
@@ -300,7 +300,7 @@ pub fn area(room: &Json, theme: u32, callable: &[Json]) -> Work<raid::Room> {
         }
 """),
         ("raid_party::enemies(room, theme)?", "raid_party::enemies(&rooms[at], theme)?"),
-        ("raid_party::area(room, theme, &callable)?", "raid_party::area(&rooms[at], theme, &callable)?"),
+        ("raid_party::area(room, theme, &callable, ", "raid_party::area(&rooms[at], theme, &callable, "),
         ("raid_party::update_room(room, theme, &foes, &callable)?", "raid_party::update_room(&mut rooms[at], theme, &foes, &callable)?"),
         # Blood's guards only look. These ask the database or a service.
         ("""            Some(row) if rowbase::text(row, 0)?.as_deref() != Some("in_progress") => Seen::Inactive,

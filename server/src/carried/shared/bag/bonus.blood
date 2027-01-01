@@ -1,0 +1,111 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.bag.bonus
+
+const POWERS: [str; 3] = ["attack", "rangedPower", "magicPower"]
+
+/// The bonuses of a slot. "power" stands for the power that fits the piece.
+fn offered(slot: Option<str>) -> Vec<str> {
+    match slot {
+        .Some("main_hand" | "gloves") => ["power", "critChance", "critDamage", "accuracy"]
+        .Some("off_hand") => ["armor", "magicDefence", "health", "accuracy"]
+        .Some("head" | "chest" | "legs" | "boots") => ["armor", "magicDefence", "health", "dodge"]
+        .Some("belt") => ["armor", "magicDefence", "health", "inventorySlots"]
+        .Some("neck" | "ring" | "charm") => ["luck", "critChance", "critDamage", "health", "accuracy"]
+        .Some("backpack") => ["inventorySlots", "luck"]
+        _ => []
+    }
+}
+
+fn amount(stats: realm.json.Json, key: str) -> f64 {
+    match stats.get(key) {
+        .Some(.Number(n)) if n.is_finite() => n
+        _ => 0.0
+    }
+}
+
+/// The stats that a bonus raises. Power is the one that the piece has, else the one of its weight class, else all three.
+fn raised(bonus: str, class: Option<str>, base: realm.json.Json) -> Vec<str> {
+    if bonus != "power" { return [bonus.clone()] }
+    let own: Vec<str> = [key.clone() for key in POWERS if amount(base, key) != 0.0]
+    if !own.is_empty() { return own }
+    match class {
+        .Some("heavy") => ["attack"]
+        .Some("medium") => ["rangedPower"]
+        .Some("light") => ["magicPower"]
+        _ => realm.carry.list(POWERS)
+    }
+}
+
+fn between(low: f64, high: f64, unit: f64) -> f64 { low + unit * (high - low) }
+
+/// The size of a bonus. `own` is what the piece has of the stat itself.
+fn size(bonus: str, slot: Option<str>, level: i32, own: f64, unit: f64) -> f64 {
+    let share: f64 = match bonus {
+        "critChance" => return (between(0.02, 0.04, unit) * 100.0).round() / 100.0
+        "critDamage" => return (between(0.15, 0.25, unit) * 100.0).round() / 100.0
+        "power" => 0.06
+        "armor" => 0.2
+        "magicDefence" => 0.28
+        "health" => 0.15
+        "accuracy" => 0.1
+        "dodge" => 0.05
+        // Luck and space.
+        _ => 0.07
+    }
+    let size: f64 = match (slot.clone(), bonus.clone()) {
+        (.Some("main_hand"), "power") => own * between(0.05, 0.1, unit)
+        (.Some("backpack"), "inventorySlots") => own * between(0.1, 0.3, unit)
+        _ => level.to_f64() * share * between(0.7, 1.3, unit)
+    }
+    size.round().max(1.0)
+}
+
+/// Both stats together, first those of `old`.
+fn add_stats(old: realm.json.Json, new: realm.json.Json) -> realm.json.Json fails { realm.works.Fault } {
+    let r#all: Vec<(str, f64)> = []
+    for source in [old.clone(), new.clone()] {
+        let .Object(fields) = source else { continue }
+        for (key, value) in fields {
+            let .Number(n) = value else { continue }
+            if !n.is_finite() || n == 0.0 { continue }
+            if r#all.find_index({ it => it.0 == key }) is .Some(at) { r#all[at].1 += n } else { r#all.push((key.clone(), n)) }
+        }
+    }
+    if (std.slice.any(r#all, { item => !item.1.is_finite() })) { fail .BadRow }
+    let out: Vec<(str, realm.json.Json)> = []
+    for (key, n) in move r#all { out.push((move key, .Number(n))) }
+    .Object(move out)
+}
+
+/// `count` new bonuses for a piece that already has the bonuses `present`, or none if its slot has none. Each takes two draws,
+/// the kind and the size. No stat comes twice while the slot still offers another one.
+fn bonus(
+    mut draw: realm.works.Draw, t: realm.rows.items.item_templates.ItemTemplate, count: u32,
+    present: realm.json.Json,
+) -> Option<realm.json.Json> fails { realm.works.Fault } {
+    let slot = t.slot.clone()
+    let r#all = offered(slot)
+    if r#all.is_empty() || count == 0 { return .None }
+    let base = realm.json.read(realm.carry.bytes(t.base_stats)) ?? fail .BadRow
+    let added: realm.json.Json = .Object([])
+    for x in 0..count {
+        let left: Vec<str> = []
+        for kind in r#all {
+            let stats = raised(kind, t.weight_class, base)
+            if (std.slice.all(stats, { key => amount(present, key) == 0.0 && amount(added, key) == 0.0 })) {
+                left.push(kind.clone())
+            }
+        }
+        let choices: Vec<str> = if left.is_empty() { r#all.clone() } else { left.clone() }
+        let kind = choices.get_view((draw.unit() * choices.len().to_f64()).to_u64()) ?? fail .BadRow
+        let stats = raised(kind.to_owned(), t.weight_class, base)
+        let own: f64 = match realm.carry.first(stats) {
+            .Some(key) => amount(base, key.to_owned())
+            .None => 0.0
+        }
+        let size = realm.shared.bag.bonus.size(kind.to_owned(), slot, t.required_level, own, draw.unit())
+        let new: Vec<(str, realm.json.Json)> = [(key.clone(), .Number(size)) for key in stats]
+        added = add_stats(added, .Object(move new))?
+    }
+    .Some(move added)
+}

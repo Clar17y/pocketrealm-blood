@@ -35,6 +35,7 @@ struct Fighter {
     hero: realm.damage.Player,
     energy: f64,
     magic: f64,
+    double: f64,
     powers: [Power; 3],
     slots: Vec<realm.rotations.Slot>,
     book: [u32; 4],
@@ -59,6 +60,8 @@ enum Kind {
     /// Damage or healing over time.
     Harm,
     Cure,
+    /// The hit of the line before lands a second time.
+    Again,
 }
 
 struct Applied { effect: realm.tactics.Effect, defender: bool }
@@ -159,7 +162,7 @@ fn fighter(l: Loadout) -> Fighter fails { realm.carry.Why } {
     Fighter {
         hp: hero.cap, stamina: energy.maximum, mana: magic.maximum,
         style: realm.shared.hand.chosen(l.melee, l.form, l.mask, l.worn, true)?, hero: move hero,
-        energy: energy.combat, magic: magic.combat,
+        energy: energy.combat, magic: magic.combat, double: realm.shared.hand.pvp.fp(0),
         powers: [power(0, l, gear)?, power(1, l, gear)?, power(2, l, gear)?], slots: l.slots.clone(),
         book: l.book,
     }
@@ -400,10 +403,8 @@ fn act(
     let armour: u32 = if magic { target.magic } else {
         realm.tactics.pierce(target.defence, own.rule.pierce)
     }
-    let blow = realm.shared.hand.pvp.strike(
-        (power.accuracy, target.avoid, power.low, power.high, own.rule.power, armour, interaction.multiplier, other.id == DEFEND, f.hero.crit_chance, f.hero.crit_damage),
-        state.seed,
-    )
+    let attack: (u32, u32, u32, u32, u32, u32, f64, bool, f64, f64) = (power.accuracy, target.avoid, power.low, power.high, own.rule.power, armour, interaction.multiplier, other.id == DEFEND, f.hero.crit_chance, f.hero.crit_damage)
+    let blow = realm.shared.hand.pvp.strike(attack, state.seed)
     state.seed = blow.last
     let dodge = shown[foe].dodge
     let c = realm.tactics.journal.check(
@@ -431,6 +432,7 @@ fn act(
         }
     }
     note(mut state, e)
+    if blow.damage > 0 { twice(mut state, f, own.rule.leech, attack, e) }
     let fallen = blow.damage > 0 && state.hp[foe] == 0
     if fallen {
         note(
@@ -535,4 +537,48 @@ fn fight(
         rounds, hp: state.hp, stamina: state.stamina, mana: state.mana, hits: state.hits, damage: state.damage,
         seed: state.seed, log: move state.log,
     }
+}
+
+/// As [`fighter`], with what the later attributes add.
+fn gifted(l: Loadout, edge: realm.shared.stats.Edge) -> Fighter fails { realm.carry.Why } {
+    let f = fighter(l)?
+    f.stamina = f.stamina.saturating_add(edge.pool)
+    f.mana = f.mana.saturating_add(edge.pool)
+    f.energy = f.energy + edge.regen
+    f.magic = f.magic + edge.regen
+    f.hero.speed = f.hero.speed.saturating_add(edge.speed)
+    f.double = edge.double
+    f
+}
+
+/// A hit can land once more on an opponent who still stands. The second one has its own damage and its own chance of a
+/// critical hit against the same armour. It needs no roll, costs nothing and leaves no effect.
+fn twice(
+    mut state: State, f: Fighter, leech: u32, attack: (u32, u32, u32, u32, u32, u32, f64, bool, f64, f64),
+    first: Event,
+) {
+    let me = at(first.defender)
+    let foe = at(!first.defender)
+    if state.hp[foe] == 0 { return }
+    let (lands, word) = realm.shared.stats.again(f.double, state.seed)
+    state.seed = word
+    if !lands { return }
+    let blow = realm.shared.hand.pvp.land(attack, 0, realm.shared.hand.pvp.fp(0), word)
+    state.seed = blow.last
+    state.hp[foe] = state.hp[foe].saturating_sub(blow.damage)
+    state.hits[me] = state.hits[me].saturating_add(1)
+    state.damage[me] = state.damage[me].saturating_add(blow.damage)
+    let healed = heal(mut state, me, f.hp, blow.damage.saturating_mul(leech) / 100)
+    let critical = blow.critical == 1
+    let check: Option<realm.tactics.journal.Check> = .None
+    if first.check is .Some(c) {
+        check = .Some(c.landed(blow.raw, critical, f.hero.crit_damage, c.magic, c.defence, attack.5))
+    }
+    note(
+        mut state,
+        Event {
+            kind: .Again, check, raw: blow.raw, damage: blow.damage, critical, healed, applied: .None,
+            ..first.clone(),
+        },
+    )
 }

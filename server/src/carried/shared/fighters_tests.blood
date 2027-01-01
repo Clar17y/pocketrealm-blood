@@ -41,6 +41,22 @@ test "both actors null pools and ticks" {
     assert realm.carry.sure(log.next()).get("actionId").is_none()
 }
 
+test "a second hit names its action and costs nothing" {
+    let hit: realm.json.Json = .Object([
+        ("actor", .Text("combatantA")), ("combatantAAction", .Text("light_attack")),
+        ("combatantAStaminaAfter", .Number(50.0)), ("doubleHit", .Flag(true)),
+    ])
+    let once = realm.carry.sure((try realm.shared.fighters.wire.map_log([move hit])).ok())
+    let items: Vec<Vec<realm.json.Json>> = [realm.carry.sure((try realm.shared.fighters.wire.map_log(once)).ok()), move once]
+    for log in move items {
+        let row = realm.carry.sure(realm.carry.first(log).cloned())
+        assert match row.get("actionName") { .Some(.Text(s)) if s == "Light Attack (double hit)" => true, _ => false }
+        assert match row.get("staminaAfter") { .Some(.Number(n)) if n == 50.0 => true, _ => false }
+        assert row.get("doubleHit") is .Some(.Flag(true))
+        assert row.get("staminaCost").is_none() && row.get("manaCost").is_none()
+    }
+}
+
 test "guild rounding and potion percent" {
     let stats: realm.json.Json = .Object([
         ("damageMin", .Number(5.0)), ("damageMax", .Number(15.0)), ("defence", .Number(2.0)),

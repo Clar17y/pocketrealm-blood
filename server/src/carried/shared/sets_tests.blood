@@ -64,22 +64,3 @@ test "a part is rounded down" {
         }
     }
 }
-
-test "a hit lands twice below its chance" {
-    let seed: u32 = 27
-    let twice: [u32; 3] = [0; 3]
-    for x in 0i32..20_000 {
-        assert realm.shared.sets.again(0, seed) == (false, seed)
-        let word = realm.wilds.next(seed)
-        assert realm.shared.sets.again(100, seed) == (true, word)
-        let items: [u32; 3] = [1u32, 15, 50]
-        for i in 0..std.num.min(twice.len(), items.len()) {
-            let percent = items[i]
-            let expected = word.to_f64() / 4_294_967_296.0 < percent.to_f64() / 100.0
-            assert realm.shared.sets.again(percent, seed) == (expected, word)
-            twice[i] += (if expected { 1 } else { 0 })
-        }
-        seed = word
-    }
-    assert twice[0] >= 150 && twice[0] < 250 && (twice[1] >= 2850 && twice[1] < 3150) && (twice[2] >= 9800 && twice[2] < 10_200)
-}

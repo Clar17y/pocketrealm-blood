@@ -30,22 +30,29 @@ fn interaction(a: u32, b: u32) -> str fails { realm.works.Fault } {
 
 fn check(mut row: realm.json.Json, e: realm.shared.hand.pvp.fight.Event) {
     let .Some(c) = e.check else { return }
-    put(mut row, "roll", .Number(c.face.to_f64()))
-    put(mut row, "hitChance", .Number(std.f64.from_bits(c.chance)))
-    put(mut row, "hitRollValue", .Number(std.f64.from_bits(c.sample)))
-    put(mut row, "attackerHitScore", .Number(std.num.max(c.accuracy, 1).to_f64()))
-    put(mut row, "defenderAvoidScore", .Number(c.dodge.saturating_add(c.evasion).to_f64()))
-    if e.kind == .Hit {
+    // A second hit has no roll of its own.
+    let again = e.kind == .Again
+    let landed = again || e.kind == .Hit
+    if again { put(mut row, "doubleHit", .Flag(true)) } else {
+        put(mut row, "roll", .Number(c.face.to_f64()))
+        put(mut row, "hitChance", .Number(std.f64.from_bits(c.chance)))
+        put(mut row, "hitRollValue", .Number(std.f64.from_bits(c.sample)))
+        put(mut row, "attackerHitScore", .Number(std.num.max(c.accuracy, 1).to_f64()))
+        put(mut row, "defenderAvoidScore", .Number(c.dodge.saturating_add(c.evasion).to_f64()))
+    }
+    if landed {
         put(mut row, "damage", .Number(e.damage.to_f64()))
         put(mut row, "rawDamage", .Number(c.raw.to_f64()))
         put(mut row, "isCritical", .Flag(c.critical))
         if c.critical { put(mut row, "critMultiplier", .Number(std.f64.from_bits(c.multiplier))) }
         if e.healed > 0 { put(mut row, "leechHeal", .Number(e.healed.to_f64())) }
     }
-    put(mut row, "accuracyModifier", .Number(c.accuracy.to_f64()))
-    put(mut row, "targetDodge", .Number(c.dodge.to_f64()))
-    put(mut row, "targetEvasion", .Number(c.evasion.to_f64()))
-    if e.kind == .Hit {
+    if !again {
+        put(mut row, "accuracyModifier", .Number(c.accuracy.to_f64()))
+        put(mut row, "targetDodge", .Number(c.dodge.to_f64()))
+        put(mut row, "targetEvasion", .Number(c.evasion.to_f64()))
+    }
+    if landed {
         put(mut row, if c.magic { "targetMagicDefence" } else { "targetDefence" }, .Number(c.defence.to_f64()))
         put(mut row, if c.magic { "magicDefenceReduction" } else { "armorReduction" }, .Number(c.reduction.to_f64()))
     }
@@ -87,8 +94,9 @@ fn message(
         .Fall => "$target falls defeated!"
         .Avoided => "$target avoids $who's $name!"
         .Miss => "$who uses $name but misses $target!"
-        .Hit => {
-            let text = "$who uses $name on $target for ${e.damage} damage!"
+        .Hit | .Again => {
+            let start: str = if e.kind == .Hit { "$who uses $name on $target" } else { "$who hits $target again" }
+            let text = "$start for ${e.damage} damage!"
             if e.critical { text.push(" CRITICAL HIT!") }
             if e.healed > 0 { text.push(" Leeches ${e.healed} HP!") }
             text
