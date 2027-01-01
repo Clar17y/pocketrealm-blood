@@ -92,13 +92,11 @@ fn settle_all(
     if free.is_empty() { return }
     let ids: Vec<str> = [book.id.clone() for (book, _) in free]
     // The guild comes last in the lock order. It is read again after its lock, and its contracts too, so nobody else
-    // can count meanwhile.
+    // can count meanwhile. Somebody may have left it or joined it, and then another player may have to owe the experience.
     tx.tell(HOLD, [.Some(realm.sql.array_of_text(players))])?
-    tx.soon({ mut tx => try { contracts(mut tx, ids, kinds)? } })
+    if !kinds.is_empty() { tx.soon({ mut tx => try { contracts(mut tx, ids, kinds)? } }) }
     let books = open(guilds(mut tx, players)?, owed)?
-    let items: Vec<str> = [book.id.clone() for (book, _) in books]
-    let list: Vec<str> = [it.clone() for it in ids]
-    if !(items == list) { fail .Replan }
+    if !realm.carry.same(seats(books), seats(free)) { fail .Replan }
     if !kinds.is_empty() { enter(contracts(mut tx, ids, kinds)?, mut books)? }
     for i in 0..books.len() {
         let before = books[i].0.sums.clone()
@@ -162,6 +160,16 @@ fn open(
         }
     }
     books
+}
+
+/// Who of them belongs to which guild.
+fn seats(books: [(realm.shared.settle.book.Book, Vec<Member>)]) -> Vec<(str, Vec<str>)> {
+    let out: Vec<(str, Vec<str>)> = []
+    for (book, members) in books {
+        let list: Vec<str> = [member.player.clone() for member in members]
+        out.push((book.id.clone(), move list))
+    }
+    out
 }
 
 fn guilds(mut tx: realm.works.Tx, players: [str]) -> realm.sql.Rows

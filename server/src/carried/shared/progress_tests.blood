@@ -37,7 +37,7 @@ fn quest(key: str, prefix: Option<str>, target: i32, current: i32) -> realm.shar
             .Some(word) => .Some(word.clone())
             .None => .None
         },
-        target, saved: current, current, changed: false, completed: false,
+        target, saved: current, current, completed: false,
     }
 }
 
@@ -47,7 +47,7 @@ fn read_again(move quests: realm.shared.progress.Quests) -> Vec<realm.shared.pro
     for quest in move realm.carry.sure(move quests.list) {
         if quest.completed { continue }
         let current = quest.current
-        list.push(realm.shared.progress.Quest { saved: current, changed: false, ..quest })
+        list.push(realm.shared.progress.Quest { saved: current, ..quest })
     }
     list
 }
@@ -75,10 +75,9 @@ test "steps of one trip count like single ones" {
             },
             ..realm.shared.progress.Metadata.default(),
         }
-        let known = realm.carry.sure(trip.list.take())
-        let ours = realm.carry.sure((try trip.step(move known, kind, amount, metadata)).ok())
-        let single: realm.shared.progress.Quests = realm.shared.progress.Quests.default()
-        let theirs = realm.carry.sure((try single.step(move list, kind, amount, metadata)).ok())
+        let ours = realm.carry.sure((try trip.step(kind, amount, metadata)).ok())
+        let single = realm.shared.progress.Quests { list: .Some(move list) }
+        let theirs = realm.carry.sure((try single.step(kind, amount, metadata)).ok())
         assert realm.carry.same(ours, theirs)
         let count: u64 = 0
         for update in ours { if update.get("completed").cloned() == .Some(.Flag(true)) { count += 1 } }

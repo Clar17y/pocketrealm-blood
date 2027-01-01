@@ -47,7 +47,6 @@ struct Quest {
     target: i32,
     saved: i32,
     current: i32,
-    changed: bool,
     completed: bool,
 }
 
@@ -78,7 +77,7 @@ fn active(mut tx: realm.works.Tx, player: str) -> Vec<Quest>
         }
         list.push(Quest {
             id: move id, kind: kind.clone(), name: name.clone(), prefix: move prefix, target, saved, current: saved,
-            changed: false, completed: false,
+            completed: false,
         })
     }
     list
@@ -92,22 +91,20 @@ fn Quests.track(
     mut me: Quests, mut tx: realm.works.Tx, player: str, kind: str, amount: u32, metadata: Metadata,
 ) -> Vec<realm.json.Json> needs { realm.sql.Database } fails { realm.works.Fault } {
     if amount == 0 { return [] }
-    let list: Vec<Quest> = match me.list.take() {
-        .Some(list) => list
-        .None => active(mut tx, player)?
-    }
-    me.step(move list, kind, amount, metadata)?
+    if me.list.is_none() { me.list = .Some(active(mut tx, player)?) }
+    me.step(kind, amount, metadata)?
 }
 
 /// The same once the quests are read.
 fn Quests.step(
-    mut me: Quests, move list: Vec<Quest>, kind: str, amount: u32, metadata: Metadata,
+    mut me: Quests, kind: str, amount: u32, metadata: Metadata,
 ) -> Vec<realm.json.Json> fails { realm.works.Fault } {
     let delta = realm.carry.u32_to_i32(amount) ?? fail .BadRow
     let rest: Vec<Quest> = []
     let counted: Vec<Quest> = []
     let updates: Vec<realm.json.Json> = []
-    for quest in move list {
+    let items: Vec<Quest> = me.list.take() ?? fail .BadRow
+    for quest in move items {
         let quest = move quest
         let fits = quest.prefix.is_none() || quest.prefix == metadata.prefix
         if quest.completed || quest.kind != kind || !fits {
@@ -117,7 +114,6 @@ fn Quests.step(
         let sum = quest.current.checked_add(delta) ?? fail .BadRow
         quest.current = std.num.min(sum, quest.target)
         quest.completed = sum >= quest.target
-        quest.changed = true
         updates.push(.Object([
             ("questId", .Text(quest.id.clone())), ("questName", .Text(quest.name.clone())),
             ("current", .Number(quest.current.to_f64())), ("target", .Number(quest.target.to_f64())),
@@ -134,7 +130,7 @@ fn Quests.save(me: Quests, mut tx: realm.works.Tx) needs { realm.sql.Database } 
     let .Some(list) = me.list else { return }
     let now = now_ms(tx)?
     for quest in list {
-        if !quest.changed { continue }
+        if quest.current == quest.saved && !quest.completed { continue }
         tx.one(
             "UPDATE player_quests SET current_value=$2::integer,\n                    status=CASE WHEN $3::boolean THEN 'completed' ELSE status END,\n                    completed_at=CASE WHEN $3::boolean THEN\n                        TIMESTAMP 'epoch'+($4::bigint/86400000)*INTERVAL '1 day'+($4::bigint%86400000)*INTERVAL '1 ms'\n                        ELSE completed_at END\n                 WHERE id=$1::text AND status='active' AND current_value=$5::integer",
             [

@@ -38,9 +38,11 @@ fn event(name: str, room: str, move value: realm.json.Json) -> realm.online.live
 
 fn say(name: str, room: str) -> realm.online.live.Input { event(name, room, .Null) }
 
-fn foreign(rooms: [str], except: [str], name: str, move value: realm.json.Json) -> (str, Vec<u8>) {
+fn message(
+    r#from: str, rooms: [str], except: [str], name: str, move value: realm.json.Json,
+) -> (str, Vec<u8>) {
     realm.online.link.wire.message(realm.online.link.wire.Message {
-        r#from: "orig",
+        r#from: r#from.clone(),
         rooms: {
             let out: Vec<str> = [it.clone() for it in rooms[..]]
             out
@@ -53,6 +55,8 @@ fn foreign(rooms: [str], except: [str], name: str, move value: realm.json.Json) 
     })
 }
 
+fn foreign(rooms: [str], except: [str], name: str, move value: realm.json.Json) -> (str, Vec<u8>) { message("orig", rooms, except, name, move value) }
+
 fn order(rooms: [str], move wish: realm.online.link.wire.Wish) -> (str, Vec<u8>) {
     let rooms2: Vec<str> = [it.clone() for it in rooms[..]]
     let id: str = if wish is .People | .Connections | .Rooms { "q" } else { "" }
@@ -60,7 +64,12 @@ fn order(rooms: [str], move wish: realm.online.link.wire.Wish) -> (str, Vec<u8>)
     (realm.online.link.wire.REQUESTS.clone(), realm.online.link.wire.request(move request))
 }
 
-fn presence(move value: realm.json.Json) -> (str, Vec<u8>) { foreign(["chat:world"], [], "chat:presence", move value) }
+/// How many people a server has.
+fn report(r#from: str, move value: realm.json.Json) -> (str, Vec<u8>) { message(r#from, ["chat:world"], [], "chat:presence", move value) }
+
+fn presence(move value: realm.json.Json) -> (str, Vec<u8>) { report("orig", move value) }
+
+fn anna() -> realm.online.link.wire.Person { realm.online.link.wire.Person { id: "n1", player: "p", rooms: [] } }
 
 fn World.new(names: [str]) -> World {
     let world: World = World.default()
@@ -676,7 +685,7 @@ test "a lost update is corrected after five minutes" {
     assert world.got(1) == online(1, 1)
 }
 
-test "a change during a break is told right after it" {
+test "a change during a break is told after it" {
     let world = World.new(["one", "two"])
     world.arrive(0, 1, "p", "z", "")
     world.arrive(1, 2, "q", "z", "")
@@ -731,10 +740,9 @@ fn count(
     let found: Option<view realm.online.live.others.Work> = for it in work { if (it is .Ask { .. }) { break .Some(it) } } else { .None }
     let .Some(.Ask { id, .. }) = found else { assert false }
     others.heard(now, .Echo(id.clone()))
-    let anna = realm.online.link.wire.Person { id: "n1", player: "p", rooms: [] }
     for (name, people) in answers {
         let r#from: Option<str> = if name.is_empty() { .None } else { .Some(name.clone()) }
-        others.heard(now, .People(id.clone(), Vec.filled(people, anna.clone()), move r#from))
+        others.heard(now, .People(id.clone(), Vec.filled(people, anna()), move r#from))
     }
     others.counted(id, listeners)
     others.step(now, hub)
@@ -751,10 +759,7 @@ fn list(servers: [str]) -> Vec<str> {
 
 /// Another server says how many people it has.
 fn tell(mut others: realm.online.live.others.Others, now: u64, name: str, people: u32) {
-    let (channel, body) = realm.online.link.wire.message(realm.online.link.wire.Message {
-        r#from: name.clone(), rooms: ["chat:world"], except: [], event: "chat:presence",
-        values: [.Object([("worldOnline", .Number(people.to_f64())), ("zoneOnline", .Object([]))])],
-    })
+    let (channel, body) = report(name, .Object([("worldOnline", .Number(people.to_f64())), ("zoneOnline", .Object([]))]))
     others.heard(now, realm.carry.sure(realm.online.live.others.heard("one", channel, body)))
 }
 
@@ -1048,8 +1053,7 @@ test "numbers that come during a count are newer than it" {
     if !(work.len() == 1) { assert false }
     let .Ask { id, .. } = work[0] else { assert false }
     others.heard(1_000, .Echo(id.clone()))
-    let anna = realm.online.link.wire.Person { id: "n1", player: "p", rooms: [] }
-    others.heard(1_000, .People(id.clone(), [move anna], .None))
+    others.heard(1_000, .People(id.clone(), [anna()], .None))
     // One was there when it answered. Two more have come before the count ends.
     let (channel, body) = presence(.Object([("worldOnline", .Number(3.0)), ("zoneOnline", .Object([]))]))
     others.heard(1_001, realm.carry.sure(realm.online.live.others.heard("one", channel, body)))
@@ -1067,11 +1071,10 @@ test "a report during a count takes no answer from a quiet server" {
     let found: Option<view realm.online.live.others.Work> = for it in work { if (it is .Ask { .. }) { break .Some(it) } } else { .None }
     let .Some(.Ask { id, .. }) = found else { assert false }
     others.heard(1_000, .Echo(id.clone()))
-    let anna = realm.online.link.wire.Person { id: "n1", player: "p", rooms: [] }
-    others.heard(1_000, .People(id.clone(), Vec.filled(2, anna.clone()), .None))
+    others.heard(1_000, .People(id.clone(), Vec.filled(2, anna()), .None))
     // Somebody comes to `two`. Now it has as many people as `three`, which has not answered yet.
     tell(mut others, 1_001, "two", 3)
-    others.heard(1_002, .People(id.clone(), Vec.filled(3, move anna), .None))
+    others.heard(1_002, .People(id.clone(), Vec.filled(3, anna()), .None))
     others.counted(id, .Some(3))
     assert total(others.step(1_003, hub)) == .Some(.Number(6.0))
 }
@@ -1088,10 +1091,7 @@ test "a sum has only so many servers and zones" {
             let out: Vec<(str, realm.json.Json)> = [("z$i", .Number(1.0)) for i in r#from..to]
             .Object(move out)
         }
-        let (channel, body) = realm.online.link.wire.message(realm.online.link.wire.Message {
-            r#from: name.clone(), rooms: ["chat:world"], except: [], event: "chat:presence",
-            values: [.Object([("worldOnline", .Number(count.to_f64())), ("zoneOnline", zones)])],
-        })
+        let (channel, body) = report(name, .Object([("worldOnline", .Number(count.to_f64())), ("zoneOnline", zones)]))
         others.heard(0, realm.carry.sure(realm.online.live.others.heard("one", channel, body)))
         ()
     }
@@ -1104,10 +1104,7 @@ test "a sum has only so many servers and zones" {
             let list: Vec<(str, realm.json.Json)> = [("z$i", .Number(1.0)) for i in r#from..to]
             .Object(move list)
         }
-        let (channel, body) = realm.online.link.wire.message(realm.online.link.wire.Message {
-            r#from: name.clone(), rooms: ["chat:world"], except: [], event: "chat:presence",
-            values: [.Object([("worldOnline", .Number(count.to_f64())), ("zoneOnline", zones)])],
-        })
+        let (channel, body) = report(name, .Object([("worldOnline", .Number(count.to_f64())), ("zoneOnline", zones)]))
         others.heard(0, realm.carry.sure(realm.online.live.others.heard("one", channel, body)))
         ()
     }
@@ -1121,10 +1118,7 @@ test "a sum has only so many servers and zones" {
             let all_of: Vec<(str, realm.json.Json)> = [("z$i", .Number(1.0)) for i in r#from..to]
             .Object(move all_of)
         }
-        let (channel, body) = realm.online.link.wire.message(realm.online.link.wire.Message {
-            r#from: name.clone(), rooms: ["chat:world"], except: [], event: "chat:presence",
-            values: [.Object([("worldOnline", .Number(count.to_f64())), ("zoneOnline", zones)])],
-        })
+        let (channel, body) = report(name, .Object([("worldOnline", .Number(count.to_f64())), ("zoneOnline", zones)]))
         others.heard(0, realm.carry.sure(realm.online.live.others.heard("one", channel, body)))
         ()
     }
@@ -1133,10 +1127,7 @@ test "a sum has only so many servers and zones" {
             let name = "s$i"
             let count: u32 = 1
             let zones: realm.json.Json = .Object([])
-            let (channel, body) = realm.online.link.wire.message(realm.online.link.wire.Message {
-                r#from: name.clone(), rooms: ["chat:world"], except: [], event: "chat:presence",
-                values: [.Object([("worldOnline", .Number(count.to_f64())), ("zoneOnline", zones)])],
-            })
+            let (channel, body) = report(name, .Object([("worldOnline", .Number(count.to_f64())), ("zoneOnline", zones)]))
             others.heard(0, realm.carry.sure(realm.online.live.others.heard("one", channel, body)))
             ()
         }
