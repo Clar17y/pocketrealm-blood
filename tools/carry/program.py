@@ -48,6 +48,8 @@ class Module:
 class Package:
     def __init__(self, name, dir, root, deps, test_deps=()):
         self.name, self.dir, self.root, self.deps, self.test_deps = name, dir, root, deps, test_deps
+        # Nothing but tests uses it.
+        self.helps_tests = False
         self.label = name
         # What the names of other packages mean in this one.
         self.others = {}
@@ -111,6 +113,9 @@ def read_builds(root, made=None):
             label = f"//{pkg}:{name}"
             out[label] = Package(name, place, root_file, deps, test_deps)
             out[label].label = label
+    for label in {x for p in out.values() for x in p.test_deps} - {x for p in out.values() for x in p.deps}:
+        if label in out:
+            out[label].helps_tests = True
     return out
 
 
