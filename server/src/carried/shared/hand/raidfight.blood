@@ -1038,3 +1038,26 @@ fn splash(
     party[who].threat = party[who].threat.saturating_add(gain.to_i64())
     log.push(Line { whom: small(target - 1), amount: gain, mark: SECOND, ..line(HELP, small(who), action) })
 }
+
+/// Fight on behind round `last` until one side is down, but at most this many rounds. This is for the raids of one
+/// player. There a taunt lasts from call to call, and only the caller forgets it after the room. `called` gets all enemies
+/// that came in these rounds, also those that have fallen again.
+fn resume(
+    room: Room, last: u32, most: u32, mut foes: Vec<Foe>, mut party: [Member], seed: u32,
+    mut called: Vec<u32>,
+) -> Report fails { realm.carry.Why } {
+    admit(room, last.saturating_add(1), foes, mut party)?
+    let report = Report { rounds: 0, seed, log: [] }
+    while report.rounds < most && foes.len() > 0 && standing(party) {
+        report.rounds = report.rounds.saturating_add(1)
+        let round = last.saturating_add(report.rounds)
+        resolve(room, round, mut foes, mut party, mut report)?
+        for foe in foes { if foe.id / SUMMONED == round { called.push(foe.id) } }
+    }
+    for foe in mut foes { foe.linked = false }
+    for m in mut party {
+        m.stamina = stored(m.stamina)
+        m.mana = stored(m.mana)
+    }
+    report
+}

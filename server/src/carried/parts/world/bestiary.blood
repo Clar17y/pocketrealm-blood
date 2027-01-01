@@ -104,12 +104,22 @@ fn expeditions(mut tx: realm.works.Tx, player: str) -> realm.json.Json
     needs { realm.sql.Database } fails { realm.works.Fault } {
     let kills: realm.carry.TreeMap<str, i32> = realm.carry.TreeMap.new()
     let attempted: realm.carry.TreeSet<str> = realm.carry.TreeSet.new()
+    // Every season can have a row of its own for the same monster, so its kills add up by its name. REPAIRS.md
     for row in (tx.ask(
-        "SELECT mob_template_id,theme,kill_count FROM player_expedition_bestiary WHERE player_id=$1::text",
+        "SELECT COALESCE(m.name,''),b.theme,b.kill_count FROM player_expedition_bestiary b\n        LEFT JOIN mob_templates m ON m.id=b.mob_template_id WHERE b.player_id=$1::text",
         [.Some(player.clone())],
     )?).list {
-        let _ = kills.insert(realm.parts.world.string(row, 0)?, realm.parts.world.integer(row, 2)?)
+        let at = kills.slot(realm.parts.world.string(row, 0)?, 0)
+        kills.vals[at] = kills.vals[at].saturating_add(realm.parts.world.integer(row, 2)?)
         let _ = attempted.insert(realm.parts.world.string(row, 1)?)
+    }
+    // The strength that a raid of this player finds. Of two rows with the same name the last one counts here.
+    let strength: realm.carry.TreeMap<str, (i32, i32, i32)> = realm.carry.TreeMap.new()
+    for row in (tx.ask(
+        "SELECT name,hp,accuracy,defence FROM mob_templates WHERE is_expedition_mob AND (season_id IS NULL\n        OR season_id=(SELECT season_id FROM players WHERE id=$1::text)) ORDER BY season_id NULLS FIRST,id DESC",
+        [.Some(player.clone())],
+    )?).list {
+        let _ = strength.insert(realm.parts.world.string(row, 0)?, (realm.parts.world.integer(row, 1)?, realm.parts.world.integer(row, 2)?, realm.parts.world.integer(row, 3)?))
     }
     let themes: Vec<realm.json.Json> = []
     for index in 0..realm.parts.world.themes.THEMES.len() {
@@ -122,12 +132,10 @@ fn expeditions(mut tx: realm.works.Tx, player: str) -> realm.json.Json
         ] {
             let enemy = realm.shared.hand.raidfight.enemy(theme, member) ?? fail .BadRow
             let (key, actions) = realm.parts.world.themes.entry(theme, member) ?? fail .BadRow
-            let count = kills.get(key).cloned() ?? 0
+            let count = kills.get(enemy.name).cloned() ?? 0
+            let (hp, attack, defence) = strength.get(enemy.name).cloned() ?? (enemy.cap.to_i32(), enemy.accuracy.to_i32(), enemy.defence.to_i32())
             let stats: Option<realm.json.Json> = if count >= 3 {
-                .Some(.Object([
-                    ("hp", .Number(enemy.cap.to_f64())), ("attack", .Number(enemy.accuracy.to_f64())),
-                    ("defence", .Number(enemy.defence.to_f64())),
-                ]))
+                .Some(.Object([("hp", .Number(hp.to_f64())), ("attack", .Number(attack.to_f64())), ("defence", .Number(defence.to_f64()))]))
             } else { .None }
             let reveal: Option<realm.json.Json> = if count >= 5 {
                 let out: Vec<realm.json.Json> = []

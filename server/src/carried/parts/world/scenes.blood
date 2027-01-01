@@ -323,7 +323,8 @@ fn are_there(mut tx: realm.works.Tx) -> bool needs { realm.sql.Database } fails 
 
 struct Waiting { scene: Scene, zone: str, name: str }
 
-/// The scene that waits for this player's choice, or only if it is this one.
+/// The scene that waits for this player's choice, or only if it is this one. Never ask for it ahead of a change of zone:
+/// the trigger in `road_scenes.sql` then deletes the row, and none of our statements shows that.
 fn realm.parts.world.World.waiting(
     me: realm.parts.world.World, mut tx: realm.works.Tx, key: Option<str>,
 ) -> Option<Waiting>
@@ -356,8 +357,8 @@ fn realm.parts.world.World.scene(
     )
 }
 
-/// Lets the player meet a scene at the end of a trip, if chance has it. It waits until the player has chosen, and until
-/// then there is no other one. Call it after all other draws of the trip.
+/// Lets the player meet a scene at the end of a trip, if chance has it. It waits until the player has chosen or leaves the
+/// zone, and until then there is no other one. Call it after all other draws of the trip, and after its change of zone.
 fn realm.parts.world.World.meet(
     me: realm.parts.world.World, mut tx: realm.works.Tx, place: str, zone: realm.rows.items.zones.Zone,
     each: f64, turns: u32,

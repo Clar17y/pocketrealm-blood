@@ -32,9 +32,9 @@ Each server has an address of its own, such as `blood.example.org` beside `rattl
 They share the database and the Redis. Accounts, items, chat and fights are the same on all of them.
 
 1. Prepare the database as the Rattle page says. If the world is older than the shared numbers, the bonuses of the raid sets, the
-   shared turn costs or the scenes on the road, follow the order in its sections "From a version without the shared numbers",
-   "From a version with the shared numbers" and "From a version without scenes on the road", for all servers together. Where they
-   say `online check`, take the line of step 3.
+   shared turn costs, the raids for one player or the scenes on the road, follow the order in its sections "From a version without
+   the shared numbers", "From a version with the shared numbers", "From a version without the raids for one player" and "From a
+   version without scenes on the road", for all servers together. Where they say `online check`, take the line of step 3.
 2. Write the settings into a file that only you can read, one `NAME=value` per line and without quotes. These are enough to
    start:
 
