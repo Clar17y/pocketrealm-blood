@@ -46,20 +46,12 @@ fn party(
     modifiers: realm.shared.events.Modifiers,
 ) -> Vec<realm.json.Json> needs { realm.sql.Database } fails { realm.works.Fault } {
     let result: Vec<realm.json.Json> = []
-    // Combat uses role order. Decay still consumes the stored slots in order.
-    let living: Vec<(u32, str, realm.shared.ground.Mob)> = []
-    for m in mobs {
-        if m.room == room && m.status == .Alive {
-            let (rank, label): (u32, str) = match m.role {
-                "elite" => (1, "Elite ")
-                "mini_boss" => (2, "Mini-Boss ")
-                _ => (0, "")
-            }
-            living.push((rank, label.clone(), m.clone()))
+    for m in realm.shared.ground.living(mobs, room) {
+        let (rank, label): (u32, str) = match m.role {
+            "elite" => (1, "Elite ")
+            "mini_boss" => (2, "Mini-Boss ")
+            _ => (0, "")
         }
-    }
-    living.sort_by({ a, b => a.0.cmp(b.0).then(a.2.slot.cmp(b.2.slot)) })
-    for (rank, label, m) in living {
         let .Some(row) = realm.parts.battle.wild.find(mut tx, m.template_id)? else { continue }
         // A site from the administrator's desk holds the whole family, also its members from other zones.
         let home: Option<realm.rows.items.zones.Zone> = if row.zone_id == site.zone_id { .None } else {

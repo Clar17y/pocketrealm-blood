@@ -63,6 +63,45 @@ test "first manual round" {
     )).ok()) == 5
 }
 
+test "a missed blow names every enemy that it jumps to" {
+    let base = fixture(0)
+    let party: Vec<realm.json.Json> = []
+    for slot in 0u32..3 {
+        let mouse = realm.carry.sure(realm.carry.first(realm.carry.sure((try realm.parts.battle.session.list(base, "party")).ok())).cloned())
+        realm.shared.foes.put(mut mouse, "mobId", .Text("encounter-mob-$slot"))
+        party.push(move mouse)
+    }
+    realm.shared.foes.put(mut base, "party", .List(move party))
+    // All three have the same name, so only the id tells which one was hit. Most blows hit, so two misses are rare.
+    let found: Option<Vec<realm.json.Json>> = for seed in 0u32..4000 {
+        if (realm.carry.now<Option<Vec<realm.json.Json>>>({ =>
+            let room = realm.carry.sure((try realm.parts.battle.session.Room.open(base.clone(), seed, true)).ok())
+            realm.carry.sure((try realm.parts.battle.siteplay.round.round(mut room.fight, realm.rotations.plain(0), 2)).ok())
+            let log = realm.carry.sure((try realm.parts.battle.rounds.journal(
+                room.base, room.fight, realm.carry.sure(realm.carry.first(room.fight.log).cloned()), 3, "",
+            )).ok())
+            let attack = realm.carry.sure(realm.carry.first(realm.carry.sure((try realm.parts.battle.session.list(realm.carry.sure(log.get("phases").cloned()), "playerAttacks")).ok())).cloned())
+            assert realm.carry.sure((try realm.shared.foes.text(attack, "targetMobId")).ok()) == "encounter-mob-1"
+            let jumps = (match attack.get("splashCascade") {
+                .Some(x) => Option<Vec<realm.json.Json>>.Some(realm.carry.sure((try realm.parts.battle.session.list(attack, "splashCascade")).ok()))
+                .None => Option<Vec<realm.json.Json>>.None
+            })?
+            if jumps.len() == 2 { .Some(move jumps) } else { .None }
+        })) is .Some(hit) { break .Some(move hit) }
+    } else { .None }
+    let jumps = realm.carry.sure(found.clone())
+    assert realm.carry.same(({
+        let key = "targetMobId"
+        let out: Vec<str> = [realm.carry.sure((try realm.shared.foes.text(j, key)).ok()) for j in jumps]
+        out
+    }), ["encounter-mob-0", "encounter-mob-2"])
+    assert realm.carry.same(({
+        let key = "targetMobName"
+        let all_of: Vec<str> = [realm.carry.sure((try realm.shared.foes.text(j, key)).ok()) for j in jumps]
+        all_of
+    }), ["Tough Elite Field Mouse", "Tough Elite Field Mouse"])
+}
+
 test "a wound names its damage except death mark" {
     let shown = realm.parts.battle.rounds.active([
         {

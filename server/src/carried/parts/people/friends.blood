@@ -9,7 +9,7 @@ const DELETE_FRIENDSHIP: str = "DELETE FROM friendships WHERE id = $1::text"
 const LIST_FRIENDS_SQL: str = "SELECT f.id, p.id, p.username, p.character_level FROM friendships f JOIN accounts a ON a.id = CASE WHEN f.sender_id = $1::text THEN f.receiver_id ELSE f.sender_id END JOIN players p ON p.id = a.active_player_id WHERE f.status = 'accepted' AND (f.sender_id = $1::text OR f.receiver_id = $1::text) ORDER BY f.accepted_at DESC"
 const LIST_INCOMING_SQL: str = "SELECT f.id, p.id, p.username, p.character_level, (extract(epoch FROM f.created_at) * 1000)::bigint FROM friendships f JOIN accounts a ON a.id = f.sender_id JOIN players p ON p.id = a.active_player_id WHERE f.receiver_id = $1::text AND f.status = 'pending' ORDER BY f.created_at DESC"
 const LIST_OUTGOING_SQL: str = "SELECT f.id, p.id, p.username, p.character_level, (extract(epoch FROM f.created_at) * 1000)::bigint FROM friendships f JOIN accounts a ON a.id = f.receiver_id JOIN players p ON p.id = a.active_player_id WHERE f.sender_id = $1::text AND f.status = 'pending' ORDER BY f.created_at DESC"
-const SELECT_FRIEND_PROFILE: str = "SELECT p.id, p.username, p.character_level FROM friendships f JOIN accounts a ON a.id = CASE WHEN f.sender_id = $2::text THEN f.receiver_id ELSE f.sender_id END JOIN players p ON p.id = a.active_player_id WHERE f.id = $1::text AND f.status = 'accepted' AND (f.sender_id = $2::text OR f.receiver_id = $2::text) LIMIT 1"
+const SELECT_FRIEND: str = "SELECT p.id, p.username, p.character_level FROM friendships f JOIN accounts a ON a.id = CASE WHEN f.sender_id = $2::text THEN f.receiver_id ELSE f.sender_id END JOIN players p ON p.id = a.active_player_id WHERE f.id = $1::text AND f.status = 'accepted' AND (f.sender_id = $2::text OR f.receiver_id = $2::text) LIMIT 1"
 const SELECT_PLAYER_EQUIPMENT: str = "SELECT pe.slot, t.name, i.rarity FROM player_equipment pe LEFT JOIN items i ON i.id = pe.item_id LEFT JOIN item_templates t ON t.id = i.template_id WHERE pe.player_id = $1::text"
 const SEARCH_PLAYER_SQL: str = "SELECT p.id, p.username, p.character_level FROM players p WHERE p.username ILIKE $1::text ESCAPE '\\' AND p.account_id <> $2::text AND NOT EXISTS ( SELECT 1 FROM player_blocks pb WHERE pb.blocked_id = $2::text AND pb.blocker_id = p.account_id ) LIMIT 1"
 const UPSERT_BLOCK: str = "INSERT INTO player_blocks (id, blocker_id, blocked_id, created_at) VALUES ($1::text, $2::text, $3::text, (TIMESTAMP 'epoch' + ($4::bigint / 86400000) * INTERVAL '1 day' + ($4::bigint % 86400000) * INTERVAL '1 ms')) ON CONFLICT (blocker_id, blocked_id) DO NOTHING"
@@ -209,33 +209,44 @@ fn outgoing_requests(
 ) -> realm.works.Done
     needs { realm.sql.Database } fails { realm.works.Fault } { list_requests(mut tx, actor_id, LIST_OUTGOING_SQL, req)? }
 
+/// The character that a friend plays. The friendship itself is between the two accounts.
+struct Friend { id: str, name: str, level: i32 }
+
+fn friend(
+    mut tx: realm.works.Tx, actor_id: str, friendship_id: str,
+) -> Result<Friend, realm.api.Refusal> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some(actor_acc) = realm.shared.news.player_account(mut tx, actor_id)? else { return .Err(realm.api.refusal(404, "NOT_FOUND", "Player not found")) }
+    let rows = tx.ask(SELECT_FRIEND, [.Some(friendship_id.clone()), .Some(actor_acc.clone())])?
+    let .Some(row) = rows.get(0) else { return .Err(realm.api.refusal(404, "NOT_FOUND", "Friendship not found")) }
+    .Ok(Friend {
+        id: realm.rows.common.text(row, 0)? ?? fail .BadRow,
+        name: realm.rows.common.text(row, 1)? ?? fail .BadRow,
+        level: realm.rows.common.int(row, 2)? ?? fail .BadRow,
+    })
+}
+
+/// The name and the rarity of the item in each slot. An empty slot has neither.
+fn worn(
+    mut tx: realm.works.Tx, player: str,
+) -> realm.carry.TreeMap<str, (Option<str>, Option<str>)>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(SELECT_PLAYER_EQUIPMENT, [.Some(player.clone())])?
+    let worn: realm.carry.TreeMap<str, (Option<str>, Option<str>)> = realm.carry.TreeMap.new()
+    for i in 0..rows.len() {
+        let row = rows.get(i) ?? fail .BadRow
+        let _ = worn.insert(realm.rows.common.text(row, 0)? ?? fail .BadRow, (realm.rows.common.text(row, 1)?, realm.rows.common.text(row, 2)?))
+    }
+    worn
+}
+
 fn friend_profile(
     mut tx: realm.works.Tx, actor_id: str, friendship_id: str, req: str,
 ) -> realm.works.Done needs { realm.shared.news.Presence, realm.sql.Database } fails { realm.works.Fault } {
-    let .Some(actor_acc) = realm.shared.news.player_account(mut tx, actor_id)? else { return realm.parts.people.missing_player(req) }
-    let rows = tx.ask(SELECT_FRIEND_PROFILE, [.Some(friendship_id.clone()), .Some(actor_acc.clone())])?
-    let .Some(row) = rows.get(0) else {
-        return realm.parts.people.err_done(req, 404, "NOT_FOUND", "Friendship not found")
+    let friend: Friend = match realm.parts.people.friends.friend(mut tx, actor_id, friendship_id)? {
+        .Ok(f) => f
+        .Err(r) => return realm.parts.refused(r, req)
     }
-    let friend_id = ((row.get_text(0) ?? fail .BadRow) ?? fail .BadRow).to_owned()
-    let username = ((row.get_text(1) ?? fail .BadRow) ?? fail .BadRow).to_owned()
-    let level = (row.get_i32(2) ?? fail .BadRow) ?? fail .BadRow
-
-    let eq_rows = tx.ask(SELECT_PLAYER_EQUIPMENT, [.Some(friend_id.clone())])?
-    let equipped: realm.carry.TreeMap<str, (Option<str>, Option<str>)> = realm.carry.TreeMap.new()
-    for i in 0..eq_rows.len() {
-        let eq = eq_rows.get(i) ?? fail .BadRow
-        let slot = ((eq.get_text(0) ?? fail .BadRow) ?? fail .BadRow).to_owned()
-        let name: Option<str> = match eq.get_text(1) ?? fail .BadRow {
-            .Some(x) => .Some(x.to_owned())
-            .None => .None
-        }
-        let rarity: Option<str> = match eq.get_text(2) ?? fail .BadRow {
-            .Some(it) => .Some(it.to_owned())
-            .None => .None
-        }
-        let _ = equipped.insert(move slot, (move name, move rarity))
-    }
+    let equipped = worn(mut tx, friend.id)?
     let slots: Vec<realm.json.Json> = []
     for s in realm.shared.gear.ALL_SLOTS {
         if s != "backpack" {
@@ -243,11 +254,11 @@ fn friend_profile(
             slots.push(.Object([
                 ("slot", .Text(s.clone())),
                 ("itemName", match move name {
-                    .Some(item) => .Text(move item)
+                    .Some(x) => .Text(move x)
                     .None => .Null
                 }),
                 ("rarity", match move rarity {
-                    .Some(x2) => .Text(move x2)
+                    .Some(it) => .Text(move it)
                     .None => .Null
                 }),
             ]))
@@ -256,9 +267,9 @@ fn friend_profile(
     realm.parts.json(
         200,
         .Object([("profile", .Object([
-            ("playerId", .Text(friend_id.clone())), ("username", .Text(move username)),
-            ("characterLevel", .Number(level.to_f64())),
-            ("isOnline", .Flag(realm.shared.news.is_online(friend_id))), ("equipment", .List(move slots)),
+            ("playerId", .Text(friend.id.clone())), ("username", .Text(friend.name.clone())),
+            ("characterLevel", .Number(friend.level.to_f64())),
+            ("isOnline", .Flag(realm.shared.news.is_online(friend.id))), ("equipment", .List(move slots)),
         ]))]),
     )
 }
