@@ -35,7 +35,7 @@ fn to_json(event: realm.shared.events.Event) -> realm.json.Json fails { realm.wo
         .Some(ms) => .Text(iso_ms(ms)?)
         .None => .Null
     }
-    .Object([
+    let shown: realm.json.Json = .Object([
         ("id", .Text(row.id.clone())), ("type", .Text(row.kind.clone())), ("scope", .Text(r#scope.clone())),
         ("zoneId", match row.zone_id {
             .Some(x) => .Text(x.clone())
@@ -62,6 +62,12 @@ fn to_json(event: realm.shared.events.Event) -> realm.json.Json fails { realm.wo
         ("startedAt", .Text(move started)), ("expiresAt", expires), ("status", .Text(row.status.clone())),
         ("createdBy", .Text(row.created_by.clone())),
     ])
+    if event.personal == true && shown is .Object(_) {
+        let .Object(fields) = std.mem.replace(mut shown, .Null) else { assert false }
+        fields.push(("personal", .Flag(true)))
+        shown = .Object(move fields)
+    }
+    shown
 }
 
 fn read_with_zone(
@@ -94,7 +100,7 @@ fn read_with_zone(
             }
             .None => .None
         }
-        out.push(realm.shared.events.Event { row: move row, zone_name: move zone_name })
+        out.push(realm.shared.events.Event { row: move row, zone_name: move zone_name, personal: false })
     }
     out
 }
@@ -189,7 +195,7 @@ fn spawn(
         },
         mut tx, ["created_by"],
     )?
-    .Some(realm.shared.events.Event { row: move created, zone_name: move zone_name })
+    .Some(realm.shared.events.Event { row: move created, zone_name: move zone_name, personal: false })
 }
 
 // A standalone expiry never requests stricter isolation. 25001 from the chat insert is an

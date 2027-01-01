@@ -22,7 +22,8 @@ fn error(move checked: Result<realm.api.input.Input, realm.api.Refusal>) -> Opti
 }
 
 test "no route hides another" {
-    assert realm.api.routes.ROUTES.len() == 282
+    // Those of the pinned original, two of the road scenes and four of the raids for one player.
+    assert realm.api.routes.ROUTES.len() == 278 + 2 + 4
     for route in realm.api.routes.ROUTES {
         let path = route.path.replace(":", "")
         let (found, _) = realm.carry.sure(realm.api.routes.find(route.method, path))
@@ -162,6 +163,22 @@ test "pagination and filter order" {
     )
     let nodes = try request(.Get, "gathering/nodes", "{\"skillRequired\":\" MINING \",\"resourceType\":\" Ore \"}", "{}")
     assert match nodes { .Ok(.Nodes { resource_type: .Some(a), skill_required: .Some(b), .. }) if a == "ore" && b == "mining" => true, _ => false }
+}
+
+test "a choice on the road names its scene and its option" {
+    let choice = try request(.Post, "road-scenes/choose", "{}", "{\"sceneKey\":\"toll\",\"option\":\"pay\"}")
+    assert match choice { .Ok(.Scene { key, option }) if key == "toll" && option == "pay" => true, _ => false }
+    invalid(
+        .Post, "road-scenes/choose", "{}", "{\"option\":7}",
+        "sceneKey: Required; option: Expected string, received number",
+    )
+    let part: str = std.text.repeat("s", 49)
+    let piece: str = std.text.repeat("o", 33)
+    let long = "{\"sceneKey\":\"$part\",\"option\":\"$piece\"}"
+    invalid(
+        .Post, "road-scenes/choose", "{}", long,
+        "sceneKey: String must contain at most 48 character(s); option: String must contain at most 32 character(s)",
+    )
 }
 
 test "a raid names each companion once and an order its round" {

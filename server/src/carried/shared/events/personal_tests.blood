@@ -1,0 +1,39 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.events.personal.tests
+
+fn effect(kind: str, family: Option<str>) -> realm.shared.events.Event {
+    realm.shared.events.personal.personal(
+        "z", "Woods", "bandit",
+        realm.rows.events.world_events.WorldEvent {
+            title: "T", effect_type: kind.clone(), effect_value: 0.5,
+            target_family: match family {
+                .Some(x) => .Some(x.clone())
+                .None => .None
+            },
+            expires_at: .Some(0), ..realm.rows.events.world_events.WorldEvent.default(),
+        },
+    )
+}
+
+test "a personal effect counts like an event and says whose it is" {
+    let event = effect("damage_up", .Some("bandits"))
+    let shown = realm.carry.sure((try realm.shared.events.manage.to_json(event)).ok())
+    for (key, value) in [
+        ("id", "z:bandit"), ("type", "mob"), ("scope", "zone"), ("zoneName", "Woods"), ("status", "active"),
+        ("createdBy", "player_discovery"),
+    ] { assert shown.get(key).cloned() == .Some(.Text(value.clone())) }
+    assert shown.get("personal").cloned() == .Some(.Flag(true))
+    let common = realm.shared.events.Event { row: event.row.clone(), zone_name: .None, personal: false }
+    assert realm.carry.sure((try realm.shared.events.manage.to_json(common)).ok()).get("personal").is_none()
+    assert effect("yield_up", .None).row.kind == "resource"
+    assert realm.carry.same([
+        {
+            let family = "bandits"
+            realm.carry.sure((try realm.shared.events.effects([effect("damage_up", .Some("bandits"))], [], .Some(family.clone()), .None)).ok()).multipliers.mob_damage
+        },
+        {
+            let family = "wolves"
+            realm.carry.sure((try realm.shared.events.effects([effect("damage_up", .Some("bandits"))], [], .Some(family.clone()), .None)).ok()).multipliers.mob_damage
+        },
+    ], [1.5, 1.0])
+}

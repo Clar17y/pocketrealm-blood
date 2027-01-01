@@ -260,21 +260,7 @@ fn Discoveries.persist(
     }
     let sites: Vec<realm.json.Json> = []
     for s in me.sites {
-        let best: Option<i32> = .None
-        for m in s.mobs {
-            if best is .Some(b) && !(m.room >= b) { continue }
-            best = .Some(m.room)
-        }
-        let rooms = best ?? 1
-        let id = realm.rows.common.place(
-            realm.rows.world.encounter_sites.EncounterSite {
-                player_id: player.clone(), zone_id: zone.clone(), mob_family_id: s.family.clone(), name: s.name.clone(),
-                size: s.size.clone(), total_rooms: rooms,
-                mobs: realm.parts.encode(realm.shared.ground.serialize(s.mobs)),
-                ..realm.rows.world.encounter_sites.EncounterSite.default(),
-            },
-            mut tx, ["total_rooms"],
-        )?
+        let id = s.save(mut tx, player, zone)?
         sites.push(.Object([
             ("turnOccurred", .Number(s.turn.to_f64())), ("encounterSiteId", .Text(move id)),
             ("mobFamilyId", .Text(s.family.clone())), ("siteName", .Text(s.name.clone())),
@@ -319,7 +305,7 @@ fn realm.parts.world.World.explore_ahead(
 fn realm.parts.world.World.offer_ahead(me: realm.parts.world.World, mut tx: realm.works.Tx, zone: str)
     needs { realm.sql.Database } {
     let player = me.player
-    tx.soon({ mut tx => try { realm.shared.events.active(mut tx, .Some(zone.clone()))? } })
+    tx.soon({ mut tx => try { realm.shared.events.personal.noticed(mut tx, player, zone)? } })
     tx.soon({ mut tx => try { realm.shared.events.active(mut tx, .None)? } })
     tx.soon({ mut tx => try { realm.online.turns.state(mut tx, player)? } })
     tx.soon({ mut tx => try { realm.shared.tax.rate(mut tx, player)? } })
@@ -424,7 +410,7 @@ fn realm.parts.world.World.start(
     let done: realm.works.Done = realm.works.Done.default()
     realm.parts.world.scheduler.catch_up(mut tx, mut done)?
     me.offer_ahead(mut tx, req.zone)
-    area.here = realm.shared.events.active(mut tx, .Some(req.zone.clone()))?
+    area.here = realm.shared.events.personal.noticed(mut tx, player, req.zone)?
     area.global = realm.shared.events.active(mut tx, .None)?
     let gross: u32 = if guided { 100 } else { req.turns.to_u32() }
     let spend: realm.json.Json = match me.spend(mut tx, gross)? {
@@ -445,8 +431,12 @@ fn realm.parts.world.World.start(
     if area.tracking.is_some() { spawn *= 0.75 }
     let premium = realm.shared.growth.premium(mut tx, player)?
     let exit: f64 = if area.exits.is_empty() { 0.0 } else { area.zone.zone_exit_chance ?? 0.0 }
-    let finds: Option<[f64; 4]> = if guided { .None } else {
-        .Some((realm.shared.numbers.table.read(mut tx)?).finds(spawn, target.is_some(), premium))
+    let numbers: Option<realm.shared.numbers.table.Numbers> = if guided { .None } else {
+        .Some(realm.shared.numbers.table.read(mut tx)?)
+    }
+    let finds: Option<[f64; 4]> = match numbers {
+        .Some(numbers) => .Some(numbers.finds(spawn, target.is_some(), premium))
+        .None => .None
     }
     let masks = tape(mut tx.rng, turns, finds, exit, area.progress.percent)?
     if (std.slice.any(masks, { mask => mask & 1 != 0 })) {
@@ -603,7 +593,7 @@ fn realm.parts.world.World.start(
     let body: realm.json.Json = .Object([
         ("logId", .Text(move log)),
         ("zone", .Object([
-            ("id", .Text(req.zone.clone())), ("name", .Text(move area.zone.name)),
+            ("id", .Text(req.zone.clone())), ("name", .Text(area.zone.name.clone())),
             ("difficulty", .Number(area.zone.difficulty.to_f64())),
         ])),
         ("turns", balance), ("aborted", .Flag(aborted)), ("refundedTurns", .Number(refund.to_f64())),
@@ -624,6 +614,13 @@ fn realm.parts.world.World.start(
     realm.shared.foes.put(mut body, "tax", realm.shared.tax.info(tax)?)
     if !battle.quests.is_empty() {
         realm.shared.foes.put(mut body, "questProgress", .List(move battle.quests))
+    }
+    if numbers is .Some(numbers) && aborted == false {
+        let list = numbers.scenes()
+        let each = list[0]
+        if me.meet(mut tx, "explore", area.zone, each, turns)? is .Some(scene) {
+            realm.shared.foes.put(mut body, "roadScene", scene.clone())
+        }
     }
     realm.shared.foes.put(mut body, "stateUpdates", move updates)
     dues.tax = .Some(move tax)
