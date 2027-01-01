@@ -33,7 +33,8 @@ They share the database and the Redis. Accounts, items, chat and fights are the 
 
 1. Prepare the database as the Rattle page says. If the world is older than the shared numbers, the bonuses of the raid sets or
    the shared turn costs, follow the order in its sections "From a version without the shared numbers" and "From a version with
-   the shared numbers", for all servers together. Where they say `online check`, take the line of step 3.
+   the shared numbers", for all servers together. Where they say `online check`, take the line of step 3. The raids for one
+   player need two tables more, see "From a version without the raids for one player" there.
 2. Write the settings into a file that only you can read, one `NAME=value` per line and without quotes. These are enough to
    start:
 

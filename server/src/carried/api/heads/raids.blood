@@ -1,0 +1,48 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.api.heads.raids
+
+const COMPANIONS: u64 = 4
+
+fn post_raids(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let theme_id = body.at("themeId").text(mut body).get()
+    let companion_ids = body.at("companionIds").list(mut body, 0, COMPANIONS, { mut fields, move it => it.text(mut fields).get() })
+    let seen: Vec<str> = []
+    let is_double = false
+    for id in companion_ids {
+        is_double = is_double || seen.contains(id)
+        seen.push(id.clone())
+    }
+    body.refuse_if(is_double, "companionIds", "A companion can only join once")
+    body.end()?
+    .NewRaid { theme_id: move theme_id, companion_ids: move companion_ids }
+}
+
+fn post_raids_fight(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let mode = body.at("mode").one_of(mut body, ["round", "room"])
+    let id = body.at("id").text(mut body).get()
+    let attempt = body.at("attempt").whole(mut body).get()
+    let current_room = body.at("currentRoom").whole(mut body).get()
+    let round_number = body.at("roundNumber").whole(mut body).get()
+    let target_mob_id: Option<str> = match body.at("targetMobId").given() {
+        .Some(it) => .Some(it.text(mut body).get())
+        .None => .None
+    }
+    let heal_target_id: Option<str> = match body.at("healTargetId").given() {
+        .Some(it) => .Some(it.text(mut body).get())
+        .None => .None
+    }
+    body.end()?
+    .RaidFight {
+        mode: move mode, id: move id, attempt, current_room, round_number, target_mob_id: move target_mob_id,
+        heal_target_id: move heal_target_id,
+    }
+}
+
+fn post_raids_abandon(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let id = body.at("id").text(mut body).get()
+    body.end()?
+    .Id { id: move id }
+}
