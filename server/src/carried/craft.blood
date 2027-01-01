@@ -3,28 +3,6 @@ namespace realm.craft
 
 struct Pick { key: u32, value: f64, after: u32 }
 
-struct Bonus {
-    pool: u32,
-    count: u32,
-    used: u32,
-    p0: Pick,
-    p1: Pick,
-    p2: Pick,
-    p3: Pick,
-    attack: f64,
-    magic_power: f64,
-    ranged_power: f64,
-    armor: f64,
-    health: f64,
-    dodge: f64,
-    accuracy: f64,
-    luck: f64,
-    magic_defence: f64,
-    crit_chance: f64,
-    crit_damage: f64,
-    inventory_slots: f64,
-}
-
 struct Crit {
     pool: u32,
     multiplier: f64,
@@ -115,48 +93,6 @@ fn compute_tier(elig: u32, crit_c: f64, rare_c: f64, epic_c: f64, d: f64) -> u32
 fn compute_success(tier: u32) -> u32 { if 0 < tier { 1 } else { 0 } }
 
 fn first_cursor(code: u32, mask: u32) -> u32 { if 0 < code { advance(0, bit(mask, 1)) } else { 0 } }
-
-/// Derive eligible pool, ordered picks, generator consumption, and all twelve accumulated bonus totals.
-fn bonus(
-    kind: u32, slot: u32, b: (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32), rank: u32, mask: u32,
-    s: (f64, f64, f64, f64, f64, f64, f64, f64), t: (f64, f64, f64, f64, f64, f64, f64, f64),
-) -> Bonus {
-    let code = realm.bonuses.pool(kind, slot, b.0, b.1, b.2, b.3, b.4)
-    let n = realm.bonuses.count(code, rank)
-    let p0 = pick_one(b, code, n, 0, mask, s.0, s.1, t, 0)
-    let p1 = pick_one(b, code, n, 1, mask / 4, s.2, s.3, t, p0.after)
-    let p2 = pick_one(b, code, n, 2, mask / 16, s.4, s.5, t, p1.after)
-    let p3 = pick_one(b, code, n, 3, mask / 64, s.6, s.7, t, p2.after)
-
-    let k0 = p0.key
-    let v0 = p0.value
-    let k1 = p1.key
-    let v1 = p1.value
-    let k2 = p2.key
-    let v2 = p2.value
-    let k3 = p3.key
-    let v3 = p3.value
-    let used = p3.after
-
-    let attack = realm.bonuses.total(1, k0, v0, k1, v1, k2, v2, k3, v3)
-    let magic_power = realm.bonuses.total(2, k0, v0, k1, v1, k2, v2, k3, v3)
-    let ranged_power = realm.bonuses.total(3, k0, v0, k1, v1, k2, v2, k3, v3)
-    let armor = realm.bonuses.total(4, k0, v0, k1, v1, k2, v2, k3, v3)
-    let health = realm.bonuses.total(5, k0, v0, k1, v1, k2, v2, k3, v3)
-    let dodge = realm.bonuses.total(6, k0, v0, k1, v1, k2, v2, k3, v3)
-    let accuracy = realm.bonuses.total(7, k0, v0, k1, v1, k2, v2, k3, v3)
-    let luck = realm.bonuses.total(8, k0, v0, k1, v1, k2, v2, k3, v3)
-    let magic_defence = realm.bonuses.total(9, k0, v0, k1, v1, k2, v2, k3, v3)
-    let crit_chance = realm.bonuses.total(10, k0, v0, k1, v1, k2, v2, k3, v3)
-    let crit_damage = realm.bonuses.total(11, k0, v0, k1, v1, k2, v2, k3, v3)
-    let inventory_slots = realm.bonuses.total(12, k0, v0, k1, v1, k2, v2, k3, v3)
-
-    Bonus {
-        pool: code, count: n, used, p0: move p0, p1: move p1, p2: move p2, p3: move p3, attack, magic_power,
-        ranged_power, armor, health, dodge, accuracy, luck, magic_defence, crit_chance, crit_damage,
-        inventory_slots,
-    }
-}
 
 /// Derive crafting eligibility, resolved multiplier, final chances, tier, initial bonus, and generator consumption.
 fn crit(

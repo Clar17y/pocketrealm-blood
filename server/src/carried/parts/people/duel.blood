@@ -29,15 +29,19 @@ struct Bout {
     weapon_skill: str,
     other_style: str,
     start: [u32; 3],
+    /// What the later attributes give to both.
+    edges: [realm.shared.stats.Edge; 2],
 }
 
 fn Bout.prepare(
     mut tx: realm.works.Tx, actor: str, target: str, name: str, other: str, hp: realm.shared.pools.Hp,
+    numbers: realm.shared.numbers.table.Numbers,
 ) -> Bout
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
-    let a = realm.shared.fighters.practice(mut tx, actor, hp.gear)?
+    let a = realm.shared.fighters.practice(mut tx, actor, hp.gear, numbers)?
     let gear = realm.shared.gear.stats(mut tx, target)?
-    let b = realm.shared.fighters.practice(mut tx, target, gear)?
+    let b = realm.shared.fighters.practice(mut tx, target, gear, numbers)?
+    let edges: [realm.shared.stats.Edge; 2] = [a.edge(), b.edge()]
     let left = realm.parts.people.load.kit(a)?
     let right = realm.parts.people.load.kit(b)?
     // An empty hand displays melee, but direct combat uses the strongest skill.
@@ -53,15 +57,17 @@ fn Bout.prepare(
         actor: actor.clone(), target: target.clone(), name: name.clone(), other: other.clone(), left: move left,
         right: move right, style: move a.attack_skill, weapon_skill: move weapon_skill,
         other_style: move b.attack_skill,
-        start: [hp.current, a.resources.stamina.current, a.resources.mana.current],
+        start: [hp.current, a.resources.stamina.current, a.resources.mana.current], edges,
     }
 }
 
 fn Bout.play(
     me: Bout, mut tx: realm.works.Tx, spar: bool,
 ) -> (realm.shared.hand.pvp.fight.Fight, realm.json.Json, Option<str>) fails { realm.works.Fault } {
-    let a = realm.shared.hand.pvp.fight.fighter(me.left) ?? fail .BadRow
-    let b = realm.shared.hand.pvp.fight.fighter(me.right) ?? fail .BadRow
+    let edge = me.edges[0]
+    let other = me.edges[1]
+    let a = realm.shared.hand.pvp.fight.gifted(me.left, edge) ?? fail .BadRow
+    let b = realm.shared.hand.pvp.fight.gifted(me.right, other) ?? fail .BadRow
     let f = realm.shared.hand.pvp.fight.fight(a, me.start, b, tx.rng.x) ?? fail .BadRow
     tx.rng.x = f.seed
     let winner: Option<str> = match f.outcome {
@@ -96,7 +102,8 @@ fn spar(
         .Ok(f) => f
         .Err(r) => return realm.parts.refused(r, req)
     }
-    let .Some(hp) = realm.shared.pools.hp(mut tx, actor)? else { return realm.parts.people.missing_player(req) }
+    let numbers = realm.shared.numbers.table.read(mut tx)?
+    let .Some(hp) = realm.shared.pools.hp(mut tx, actor, numbers)? else { return realm.parts.people.missing_player(req) }
     if hp.recovering {
         return realm.parts.people.err_done(req, 400, "IS_RECOVERING", "Cannot spar while recovering")
     }
@@ -105,9 +112,10 @@ fn spar(
     }
     // All characters of the friend are locked, except one that is newer than the plan.
     if !tx.players.contains(friend.id) { fail .Replan }
-    let cost = (realm.shared.numbers.table.read(mut tx)?).cost(.Spar)
-    if realm.shared.pools.debit(mut tx, actor, cost)? is .Err(r) { return realm.parts.refused(r, req) }
-    let bout = Bout.prepare(mut tx, actor, friend.id, name, friend.name, hp)?
+    if realm.shared.pools.debit(mut tx, actor, numbers.cost(.Spar))? is .Err(r) {
+        return realm.parts.refused(r, req)
+    }
+    let bout = Bout.prepare(mut tx, actor, friend.id, name, friend.name, hp, numbers)?
     let (fight, combat, winner) = bout.play(mut tx, true)?
     let left = fight.hp[0]
     let right = fight.hp[1]
@@ -143,26 +151,34 @@ fn spar(
 fn power(mut tx: realm.works.Tx, player: str) -> f64
     needs { realm.sql.Database } fails { realm.works.Fault } {
     let g = realm.shared.gear.stats(mut tx, player)?
-    let a = (realm.shared.growth.progression(mut tx, player)? ?? fail .BadRow).attributes
+    let p = realm.shared.growth.progression(mut tx, player)? ?? fail .BadRow
+    let a = p.attributes
     let skill = tx.ask(
         "SELECT COALESCE(sum(level),0)::bigint FROM player_skills\n        WHERE player_id=$1 AND skill_type IN ('melee','ranged','magic')",
         [.Some(player.clone())],
     )?
     let levels = realm.rows.common.big(skill.get(0) ?? fail .BadRow, 0)? ?? fail .BadRow
-    let base: [u32; 6] = [a.vitality, a.strength, a.dexterity, a.intelligence, a.luck, a.evasion]
+    let base: [u32; 9] = [
+        a.vitality, a.strength, a.dexterity, a.intelligence, a.luck, a.evasion, p.extra.spirit, p.extra.speed,
+        p.extra.perception,
+    ]
+    // Gear for every style has all three powers, but an attack uses only one of them.
+    let power = g.attack.max(g.ranged_power).max(g.magic_power)
     let sum: f64 = 0.0
     for x in base { sum += x.to_f64() }
-    let value = g.attack + g.ranged_power + g.magic_power + g.armor + g.magic_defence + g.health + g.dodge + g.accuracy + sum + levels.to_f64()
+    let value = power + g.armor + g.magic_defence + g.health + g.dodge + g.accuracy + sum + levels.to_f64()
     if !value.is_finite() { fail .BadRow }
     value
 }
 
 fn scout(
-    mut tx: realm.works.Tx, actor: str, name: str, target: str, level: u32, req: str,
+    mut tx: realm.works.Tx, actor: str, name: str, target: str, level: u32,
+    numbers: realm.shared.numbers.table.Numbers, req: str,
 ) -> realm.works.Done
     needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
-    let cost = (realm.shared.numbers.table.read(mut tx)?).cost(.Scout)
-    if realm.shared.pools.debit(mut tx, actor, cost)? is .Err(r) { return realm.parts.refused(r, req) }
+    if realm.shared.pools.debit(mut tx, actor, numbers.cost(.Scout))? is .Err(r) {
+        return realm.parts.refused(r, req)
+    }
     let gear = tx.ask(
         "SELECT max(t.weight_class) FILTER (WHERE e.slot='chest'),\n        max(t.required_skill) FILTER (WHERE e.slot='main_hand' AND t.required_skill IN ('melee','ranged','magic'))\n        FROM player_equipment e JOIN items i ON e.item_id=i.id JOIN item_templates t ON t.id=i.template_id\n        WHERE e.player_id=$1::text AND e.slot IN ('chest','main_hand')",
         [.Some(target.clone())],
@@ -176,7 +192,7 @@ fn scout(
     let offensive = list[0]
     let defensive = list[1]
     let supportive = list[2]
-    let resources = realm.shared.pools.resources(mut tx, target, .None)? ?? fail .BadRow
+    let resources = realm.shared.pools.resources(mut tx, target, .None, numbers)? ?? fail .BadRow
     let trees: [u32; 4] = [0; 4]
     if (realm.shared.growth.skill_points(mut tx, target)?).allocations is .Object(fields) {
         for (key, _) in fields {
@@ -216,7 +232,7 @@ fn scout(
             ("combatLevel", .Number(level.to_f64())), ("attackStyle", .Text(style.clone() ?? "melee")),
             ("armorClass", .Text(armor.clone() ?? "none")), ("powerRating", .Number(power(mut tx, target)?)),
             ("myPowerRating", .Number(power(mut tx, actor)?)), ("templateInfo", info),
-            ("stateUpdates", realm.shared.bag.updates(mut tx, actor, [.Resources])?),
+            ("stateUpdates", realm.shared.bag.updates_at(mut tx, actor, [.Resources], numbers)?),
         ]),
     )
 }
@@ -267,7 +283,8 @@ fn attempt(
             realm.parts.people.err_done(req, 400, code, message)
         }
     }
-    let .Some(hp) = realm.shared.pools.hp(mut tx, actor)? else { return realm.parts.people.missing_player(req) }
+    let numbers = realm.shared.numbers.table.read(mut tx)?
+    let .Some(hp) = realm.shared.pools.hp(mut tx, actor, numbers)? else { return realm.parts.people.missing_player(req) }
     if hp.recovering {
         return {
             let code = "IS_RECOVERING"
@@ -294,7 +311,7 @@ fn attempt(
         let .Some(other) = player(mut tx, target)? else {
             return realm.parts.people.err_done(req, 404, "NOT_FOUND", "Target player not found")
         }
-        return scout(mut tx, actor, name, target, other.level, req)?
+        return scout(mut tx, actor, name, target, other.level, numbers, req)?
     }
     if me.level < realm.shared.hand.pvp.LEVEL {
         return {
@@ -339,11 +356,10 @@ fn attempt(
         "SELECT 1 FROM pvp_matches WHERE attacker_id=$1 AND defender_id=$2\n        AND created_at>=TIMESTAMP 'epoch'+$3::bigint*INTERVAL '1 ms' LIMIT 1",
         [.Some(target.clone()), .Some(actor.clone()), .Some("$since")],
     )?).is_empty()
-    let bout = Bout.prepare(mut tx, actor, target, name, other.name, hp)?
+    let bout = Bout.prepare(mut tx, actor, target, name, other.name, hp, numbers)?
     if !close {
         return keep(realm.parts.people.err_done(req, 409, "OUT_OF_BRACKET", "Target moved outside your rating bracket"))
     }
-    let numbers = realm.shared.numbers.table.read(mut tx)?
     let price = realm.parts.people.duel.price(numbers, revenge)
     if realm.shared.pools.debit(mut tx, actor, price)? is .Err(r) {
         return keep(realm.parts.refused(r, req))
@@ -492,7 +508,7 @@ fn challenge(
                 .None => .Null
             }),
             ("durability", .Object([("attacker", .List(move left)), ("defender", .List(move right))])),
-            ("stateUpdates", realm.shared.bag.updates(mut tx, bout.actor, fields)?),
+            ("stateUpdates", realm.shared.bag.updates_at(mut tx, bout.actor, fields, numbers)?),
         ]),
     )
     // The pinned original stops here if the attacker beats another player. REPAIRS.md

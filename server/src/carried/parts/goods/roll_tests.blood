@@ -1,0 +1,31 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.goods.roll.tests
+
+test "one draw decides the rarity of a crafted item" {
+    for (level, need, luck, champion) in [(1u32, 1u32, 0u32, false), (60, 20, 50, false), (100, 1, 400, true)] {
+        let found: [u32; 4] = [0; 4]
+        for i in 0u32..2000 {
+            let start = i * 2_000_003
+            let draw = realm.works.Draw { x: start, count: 0 }
+            let unit = draw.unit()
+            let chances = realm.parts.goods.roll.decide(1, level, need, luck, champion, 0.999)
+            let tier: u32 = if ({
+                let chance = chances.epic
+                unit < chance
+            }) { 3 } else if ({
+                let chance = chances.rare
+                unit < chance
+            }) { 2 } else if ({
+                let chance = chances.crit
+                unit < chance
+            }) { 1 } else { 0 }
+            for kind in ["weapon", "armor", "resource"] {
+                let draw = realm.works.Draw { x: start, count: 0 }
+                let expected: u32 = if kind == "resource" { 0 } else { tier }
+                assert (realm.parts.goods.roll.crafted(mut draw, kind, level, need, luck, champion), draw.count) == (expected, 1)
+            }
+            found[tier.to_u64()] += 1
+        }
+        assert found[0] > found[1] && found[1] > found[2]
+    }
+}

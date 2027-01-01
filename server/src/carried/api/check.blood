@@ -201,10 +201,10 @@ fn Field.one_of(move me: Field, mut fields: Fields, names: [str]) -> str {
     ""
 }
 
-fn Field.attribute(move me: Field, mut fields: Fields, names: [str]) -> str {
+fn Field.attribute(move me: Field, mut fields: Fields, names: [str], later: [str]) -> str {
     let place = move me
     if place.value is .Some(.Text(text)) {
-        if realm.carry.contains(names, text) { return text.clone() }
+        if realm.carry.contains(names, text) || realm.carry.contains(later, text) { return text.clone() }
     }
     place.break_off(mut fields, "Invalid attribute type")
     ""
@@ -221,9 +221,9 @@ fn Field.player_id(move me: Field, mut fields: Fields) -> str {
     ""
 }
 
-/// A record checks each key before its value. An empty choice list allows every key.
+/// A record checks each key before its value. An empty choice list allows every key. No message names the later choices.
 fn Field.record<T: std.Clone>(
-    move me: Field, mut fields: Fields, names: [str], read: (mut Fields, move Field) -> T,
+    move me: Field, mut fields: Fields, names: [str], later: [str], read: (mut Fields, move Field) -> T,
 ) -> Vec<(str, T)> {
     let place = move me
     let values: Vec<(str, T)> = []
@@ -233,7 +233,7 @@ fn Field.record<T: std.Clone>(
     }
     for (_, name, item) in members_in_order(members) {
         let path = "${place.path}.$name"
-        if !names.is_empty() && !realm.carry.contains(names, name) {
+        if !names.is_empty() && !realm.carry.contains(names, name) && !realm.carry.contains(later, name) {
             fields.problems.push("$path: ${bad_choice(names, name)}")
             fields.is_broken = true
         }

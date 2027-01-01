@@ -89,11 +89,12 @@ fn realm.parts.battle.Battle.train(
     let modifier = realm.parts.battle.sites.prefix(prefix)
     let name = realm.parts.battle.load.variant(mob.name, modifier)
     let username = realm.rows.common.text(row, 2)? ?? fail .BadRow
-    let hp = realm.shared.pools.hp(mut tx, player)? ?? fail .BadRow
+    let numbers = realm.shared.numbers.table.read(mut tx)?
+    let hp = realm.shared.pools.hp(mut tx, player, numbers)? ?? fail .BadRow
     if hp.current == 0 {
         return me.error(400, "NO_HP", "Cannot fight with 0 HP. Rest to recover health.")
     }
-    let prep = realm.shared.fighters.practice(mut tx, player, hp.gear)?
+    let prep = realm.shared.fighters.practice(mut tx, player, hp.gear, numbers)?
     let result = realm.parts.battle.load.play(
         mut tx, username, hp, prep, opponent, name, modifier, 0, 0, realm.shared.growth.CombatBuffs.default(),
     )?

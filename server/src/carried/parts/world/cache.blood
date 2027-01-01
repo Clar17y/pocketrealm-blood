@@ -4,7 +4,7 @@ namespace realm.parts.world.cache
 struct Cache { turn: u32, family: Option<str>, index: u64 }
 
 /// The name of the rarity and its number of bonus rolls.
-fn rarity(draw: f64, luck: f64) -> (str, u64) {
+fn rarity(draw: f64, luck: f64) -> (str, u32) {
     let bonus = luck * 0.005
     let common = (50.0 - bonus * 100.0).max(5.0)
     let uncommon = common + (30.0 + bonus * 30.0)
@@ -60,10 +60,8 @@ fn cut_gems(mut tx: realm.works.Tx, names: Vec<str>) -> Vec<(str, str)>
 fn recipes(
     mut tx: realm.works.Tx, zone: str, family: Option<str>,
 ) -> realm.sql.Rows needs { realm.sql.Database } fails { realm.works.Fault } {
-    tx.ask(
-        "SELECT t.id,t.name,t.item_type,t.max_durability,t.slot,t.base_stats::text FROM crafting_recipes r\n        JOIN item_templates t ON t.id=r.result_template_id JOIN mob_families f ON f.id=r.mob_family_id WHERE r.soulbound AND\n        (f.id=$1::text OR ($1::text IS NULL AND f.id IN\n          (SELECT mob_family_id FROM zone_mob_families WHERE zone_id=$2::text))) ORDER BY f.ctid,r.ctid",
-        [family.clone(), .Some(zone.clone())],
-    )?
+    let sql = "SELECT ${realm.shared.bag.TEMPLATE_COLS} FROM crafting_recipes r\n        JOIN item_templates t ON t.id=r.result_template_id JOIN mob_families f ON f.id=r.mob_family_id WHERE r.soulbound AND\n        (f.id=$1::text OR ($1::text IS NULL AND f.id IN\n          (SELECT mob_family_id FROM zone_mob_families WHERE zone_id=$2::text))) ORDER BY f.ctid,r.ctid"
+    tx.ask(sql, [family.clone(), .Some(zone.clone())])?
 }
 
 /// Template and ID of everything in the bag.
@@ -92,29 +90,22 @@ fn Pack.equipment(
     let recipes = realm.parts.world.cache.recipes(mut tx, zone, family)?
     if recipes.is_empty() { return .None }
     let row = recipes.get((tx.rng.unit() * recipes.len().to_f64()).to_u64()) ?? fail .BadRow
-    let id = realm.parts.world.string(row, 0)?
-    let name = realm.parts.world.string(row, 1)?
+    let t = realm.shared.bag.read_template(row, 0)?
     let (quality, picks) = rarity(tx.rng.unit(), luck)
-    let kind = realm.parts.world.string(row, 2)?
-    let (wear, bonus_stats): (Option<f64>, Option<realm.json.Json>) = if kind is "weapon" | "armor" {
+    let (wear, bonus_stats): (Option<f64>, Option<realm.json.Json>) = if t.item_type is "weapon" | "armor" {
         // The pinned original forgets the bonuses. REPAIRS.md
-        let slot = realm.rows.common.text(row, 4)?
-        let bonus = realm.shared.fighters.loot.bonus(mut tx.rng, kind == "weapon", slot, realm.parts.world.string(row, 5)?, picks)?
-        (match realm.rows.common.int(row, 3)? {
-            .Some(x) => .Some(x.to_f64())
-            .None => .None
-        }, move bonus)
+        (.Some(t.max_durability.to_f64()), realm.shared.bag.bonus.bonus(mut tx.rng, t, picks, .Null)?)
     } else { (.None, .None) }
     let item = realm.shared.bag.Pending {
-        template_id: id.clone(), template_name: name.clone(), rarity: quality.clone(), quantity: 1,
+        template_id: t.id.clone(), template_name: t.name.clone(), rarity: quality.clone(), quantity: 1,
         bonus_stats: move bonus_stats, current_durability: wear, max_durability: wear,
     }
     if me.slots > 0 {
         granted.new_item_ids.push(me.haul.keep(me.player, item)?)
         me.slots = me.slots.saturating_sub(1)
     } else { me.overflow.push(move item) }
-    let summary: realm.json.Json = .Object([("itemTemplateId", .Text(move id)), ("name", .Text(name.clone())), ("rarity", .Text(quality.clone()))])
-    .Some((move name, quality.clone(), move summary))
+    let summary: realm.json.Json = .Object([("itemTemplateId", .Text(move t.id)), ("name", .Text(t.name.clone())), ("rarity", .Text(quality.clone()))])
+    .Some((move t.name, quality.clone(), move summary))
 }
 
 fn Pack.materials(

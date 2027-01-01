@@ -27,7 +27,7 @@ fn pack(f: realm.shared.hand.raidfight.Fighter) -> realm.json.Json {
         ("stamina", .Number(f.stamina.to_f64())), ("mana", .Number(f.mana.to_f64())),
         ("energy", .Number(std.f64.from_bits(f.energy.to_bits()))),
         ("magic", .Number(std.f64.from_bits(f.magic.to_bits()))), ("taunts", .Flag(f.taunts)),
-        ("double", .Number(f.double.to_f64())), ("splash", .Number(f.splash.to_f64())),
+        ("twice", .Number(std.f64.from_bits(f.double.to_bits()))), ("splash", .Number(f.splash.to_f64())),
     ])
 }
 
@@ -229,13 +229,13 @@ fn unpack(raw: str, attempt: Option<realm.json.Json>) -> Option<realm.shared.han
         })?,
         taunts: data.get("taunts")? == .Flag(true),
         double: ({
-            let key = "double"
+            let key = "twice"
             match (match data.get(key) {
                 .Some(.Number(n)) => Option<f64>.Some(n)
                 _ => Option<f64>.None
             }) {
-                .Some(v) => Option<u32>.Some(v.to_u32())
-                .None => Option<u32>.None
+                .Some(x3) => Option<f64>.Some(x3)
+                .None => Option<f64>.None
             }
         })?,
         splash: ({
@@ -270,14 +270,14 @@ fn fresh(
     mut tx: realm.works.Tx, id: str, numbers: realm.shared.numbers.table.Numbers,
 ) -> (realm.shared.hand.raidfight.Fighter, realm.shared.fighters.template.Template, Vec<realm.json.Json>)
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
-    let whole = realm.shared.pools.hp(mut tx, id)? ?? fail .BadRow
+    let whole = realm.shared.pools.hp(mut tx, id, numbers)? ?? fail .BadRow
     let (sets, hp) = worn(mut tx, id, numbers, whole.max)?
     whole.max = hp
-    let p = realm.shared.fighters.prepare(mut tx, id, .None, whole)?
+    let p = realm.shared.fighters.prepare(mut tx, id, .None, whole, numbers)?
     p.equipment.crit_chance += sets.critical.to_f64() / 100.0
     let stats = realm.parts.rounds.combat.stats(
         hp, p.attack_skill, std.num.clamp(p.attack_level, 1, 100).to_u32(), p.progression.attributes,
-        p.equipment,
+        p.equipment, p.rules,
     )
     let modifiers: realm.json.Json = .Object([
         ("damageMin", .Number(stats.low.to_f64())), ("damageMax", .Number(stats.high.to_f64())),
@@ -316,7 +316,7 @@ fn fresh(
     let f = realm.shared.hand.raidfight.Fighter {
         stats: move stats, stamina: p.resources.stamina.max, mana: p.resources.mana.max,
         energy: p.resources.stamina.regen_per_round, magic: mana + mana * sets.mana.to_f64() / 100.0,
-        taunts: sets.taunts, double: sets.double, splash: sets.splash,
+        taunts: sets.taunts, double: sets.double.to_f64() / 100.0 + p.edge().double, splash: sets.splash,
     }
     (move f, move p.template, move p.potions)
 }

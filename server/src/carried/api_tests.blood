@@ -221,6 +221,13 @@ test "analytics periods and nested records" {
         "{\"attributePoints\":-1,\"attributes\":{\"bad\":null,\"luck\":-1}}",
         "attributePoints: Number must be greater than or equal to 0; attributes.bad: Invalid enum value. Expected 'vitality' | 'strength' | 'dexterity' | 'intelligence' | 'luck' | 'evasion', received 'bad'; attributes.bad: Expected number, received null; attributes.luck: Number must be greater than or equal to 0",
     )
+    // The part decides about the names that came after the original.
+    for name in ["spirit", "speed", "perception"] {
+        let result = try request(.Post, "admin/player/attributes", "{}", "{\"attributes\":{\"$name\":3}}")
+        assert match result { .Ok(.Attributes { attributes: .Some(list), .. }) if list.len() == 1 && list[0].0 == name => true, _ => false }
+        let result = try request(.Post, "player/attributes", "{}", "{\"attribute\":\"$name\"}")
+        assert match result { .Ok(.Spend { attribute, points: n }) if n == 1.0 && attribute == name => true, _ => false }
+    }
     invalid(
         .Post, "admin/seasons", "{}",
         "{\"name\":\"S\",\"startsAt\":\"2024-02-29T00:00Z\",\"endsAt\":\"2025-02-29T00:00Z\",\n        \"constantOverrides\":{\"game\":{\"cap\":false}},\"features\":[false]}",

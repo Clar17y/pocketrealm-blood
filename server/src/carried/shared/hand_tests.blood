@@ -39,9 +39,13 @@ test "the sums of every piece fight like its number" {
             "magic" => 2
             _ => 3
         }
+        let s = realm.attributes.starter()
         let (mask, sums) = realm.shared.hand.packed(
             weapon,
-            [g.attack, g.ranged_power, g.magic_power, g.accuracy, g.armour, g.magic_defence, g.health, g.dodge],
+            [
+                g.attack, g.ranged_power, g.magic_power, g.accuracy, g.armour, g.magic_defence,
+                100 + 5 * s.vitality + g.health, g.dodge,
+            ],
             [g.crit_chance, g.crit_damage],
         )
         for room in [false, true] {
@@ -49,7 +53,7 @@ test "the sums of every piece fight like its number" {
             let list: [([u32; 13], [u64; 2]); 2] = [{
                 let mask = each[0].0
                 let worn = each[0].1
-                let p = realm.carry.sure((try realm.shared.hand.rewarded(realm.attributes.starter(), 50, 100, mask, worn, form, room)).ok())
+                let p = realm.carry.sure((try realm.shared.hand.rewarded(s, 50, 100, mask, worn, form, room)).ok())
                 let all_of: [f64; 2] = [p.crit_chance, p.crit_damage]
                 ([
                     p.skill, p.hp, p.cap, p.attack, p.accuracy, p.defence, p.magic_defence, p.dodge, p.evasion, p.low,
@@ -64,7 +68,7 @@ test "the sums of every piece fight like its number" {
             }, {
                 let mask = each[1].0
                 let worn = each[1].1
-                let p = realm.carry.sure((try realm.shared.hand.rewarded(realm.attributes.starter(), 50, 100, mask, worn, form, room)).ok())
+                let p = realm.carry.sure((try realm.shared.hand.rewarded(s, 50, 100, mask, worn, form, room)).ok())
                 let each2: [f64; 2] = [p.crit_chance, p.crit_damage]
                 ([
                     p.skill, p.hp, p.cap, p.attack, p.accuracy, p.defence, p.magic_defence, p.dodge, p.evasion, p.low,
@@ -90,7 +94,7 @@ test "sums above every piece of the catalogue fight with the real skill" {
     for (weapon, style) in [(0u32, 0u32), (1, 1), (2, 2)] {
         let each: [f64; 2] = [0.3, 0.2]
         let (mask, worn) = realm.shared.hand.packed(weapon, SUMS, [each[0], each[1]])
-        let cap = 100 + 5 * s.vitality + 138
+        let cap: u32 = 138
         assert realm.shared.hand.rewarded_maximum(s, mask, worn) == cap
         for room in [false, true] {
             assert (try realm.shared.hand.chosen(10, form, mask, worn, room)) == .Ok(style)
@@ -137,5 +141,31 @@ test "numbers of the catalogue and refusals stay" {
     for (hp, melee) in [(0u32, 10u32), (cap + 1, 10), (50, 0), (50, 101)] {
         assert (try realm.shared.hand.rewarded(s, hp, melee, mask, worn, form, false)).err().map({ move e => e.text }) == .Some("invalid combat stats")
     }
-    assert (try realm.shared.hand.awarded(20, worn)).is_err()
+    assert (try realm.shared.hand.awarded(24, worn)).is_err()
+}
+
+/// An earlier version left Vitality to the fight.
+test "a room that an earlier version saved keeps its health" {
+    let s = realm.attributes.starter()
+    let form = realm.styles.Form { ranged: 40, magic: 50, broken: 0 }
+    for weapon in 0u32..=3 {
+        let each: [f64; 2] = [0.3, 0.2]
+        let (mask, worn) = realm.shared.hand.packed(weapon, SUMS, [each[0], each[1]])
+        let older = mask - 4
+        assert older == 16 + weapon
+        assert realm.shared.hand.rewarded_maximum(s, older, worn) == 100 + 5 * s.vitality + 138
+        assert (try realm.shared.hand.chosen(10, form, older, worn, false)) == (try realm.shared.hand.chosen(10, form, mask, worn, false))
+        let all_of: [u32; 2] = [older, mask]
+        let list: [realm.damage.Player; 2] = [{
+            let mask = all_of[0]
+            realm.carry.sure((try realm.shared.hand.rewarded(s, 130, 10, mask, worn, form, false)).ok())
+        }, {
+            let mask = all_of[1]
+            realm.carry.sure((try realm.shared.hand.rewarded(s, 130, 10, mask, worn, form, false)).ok())
+        }]
+        let then = list[0].clone()
+        let now = list[1].clone()
+        assert (then.cap, now.cap) == (263, 138)
+        assert (then.skill, then.attack, then.defence, then.dodge) == (now.skill, now.attack, now.defence, now.dodge)
+    }
 }

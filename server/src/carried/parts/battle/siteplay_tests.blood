@@ -347,3 +347,163 @@ test "a template repeats and an empty one plays light attack" {
     realm.carry.sure((try realm.parts.battle.siteplay.round.resolve(mut f, [])).ok())
     assert f.rounds == before
 }
+
+/// The Eldritch Abomination stands for several rounds: as an ordinary monster, an elite and a mini-boss.
+fn tough(prefix: u32) -> [realm.dens.Slot; 3] {
+    let each: [u32; 3] = [0, 1, 2]
+    [{
+        let role = each[0]
+        realm.dens.Slot { mob: 106, role, prefix, room: 1 }
+    }, {
+        let role = each[1]
+        realm.dens.Slot { mob: 106, role, prefix, room: 1 }
+    }, {
+        let role = each[2]
+        realm.dens.Slot { mob: 106, role, prefix, room: 1 }
+    }]
+}
+
+fn enter(
+    evasion: u32, edge: realm.shared.stats.Edge, glancing: f64, party: [realm.dens.Slot], seed: u32,
+) -> realm.parts.battle.siteplay.round.Fight {
+    let vitality = std.num.min(160 - evasion, 104)
+    let stats = realm.attributes.Stats { vitality, strength: 0, dexterity: 0, intelligence: 0, luck: 0, evasion }
+    let form = realm.carry.sure((try realm.styles.award_snapshot(0, BARE, 97, 97, 0)).ok())
+    let scratch = realm.carry.sure((try realm.parts.battle.siteplay.round.hero(stats, 80 + 5 * vitality, 97, 0, BARE, form)).ok())
+    let h = scratch.gifted(edge, glancing)
+    let stamina = h.stamina
+    let mana = h.mana
+    realm.carry.sure((try realm.parts.battle.siteplay.round.open(move h, [], party, stamina, mana, [0; 17], seed, true)).ok())
+}
+
+fn chance(double: f64) -> realm.shared.stats.Edge { realm.shared.stats.Edge { double, ..realm.shared.stats.plain() } }
+
+test "without the later attributes a room is the same" {
+    for seed in 0u32..20 {
+        let h = someone(104, 600)
+        let stamina = h.stamina
+        let mana = h.mana
+        let old = realm.carry.sure((try realm.parts.battle.siteplay.round.open(move h, [], tough(8), stamina, mana, [0; 17], seed, true)).ok())
+        let new = enter(0, realm.shared.stats.plain(), 1.0, tough(8), seed)
+        for action in [0u32, 14, 3, 0, 14] {
+            if old.outcome != 0 { break }
+            {
+                realm.carry.sure((try realm.parts.battle.siteplay.round.round(mut old, realm.rotations.plain(action), 0)).ok())
+            }
+            {
+                realm.carry.sure((try realm.parts.battle.siteplay.round.round(mut new, realm.rotations.plain(action), 0)).ok())
+            }
+            assert old.seed == new.seed && old.hp == new.hp && old.stamina == new.stamina && old.mana == new.mana && realm.carry.same(old.damage, new.damage)
+            let a = realm.carry.sure(realm.carry.last(old.log).cloned())
+            let b = realm.carry.sure(realm.carry.last(new.log).cloned())
+            assert realm.carry.same(a.strikes, b.strikes) && realm.carry.same(a.replies, b.replies) && realm.carry.same(a.marks, b.marks)
+            assert std.slice.all(a.strikes, { s => s.aim.word.is_some() }) && std.slice.all(a.replies, { r => r.result < 4 })
+        }
+    }
+}
+
+test "a hit lands twice on an enemy that still stands" {
+    let seconds: i32 = 0
+    let felled: u32 = 0
+    let jumped: u32 = 0
+    for seed in 0u32..40 {
+        let party: [realm.dens.Slot; 3] = if seed < 20 { tough(0) } else { [RAT; 3] }
+        let f = enter(0, chance(1.0), 1.0, party, seed)
+        let dealt: u32 = 0
+        let hits: u32 = 0
+        for action in [0u32, 14, 0, 14, 0, 14] {
+            if f.outcome != 0 { break }
+            realm.carry.sure((try realm.parts.battle.siteplay.round.round(mut f, realm.rotations.plain(action), 0)).ok())
+            let row = realm.carry.sure(realm.carry.last(f.log).cloned())
+            for i in 0..row.strikes.len() {
+                let s = row.strikes[i]
+                dealt += s.damage
+                hits += (if !s.landed { 0 } else if s.jumped { 2 } else { 1 })
+                jumped += (if s.jumped && s.landed { 1 } else { 0 })
+                if s.aim.word.is_none() { continue }
+                let next = row.strikes.get_view(i + 1)
+                if s.landed && !s.jumped && s.after > 0 {
+                    let n = realm.carry.sure(next.cloned())
+                    assert n.foe == s.foe && n.landed == true && n.jumped == false && n.magic == s.magic && n.defence == s.defence
+                    assert (n.aim.word, n.after) == (.None, s.after.saturating_sub(n.damage))
+                    assert n.raw > 0 && n.damage > 0
+                    seconds += 1
+                    felled += (if n.after == 0 { 1 } else { 0 })
+                } else {
+                    assert match next {
+                        .Some(n) => n.aim.word.is_some()
+                        .None => true
+                    }
+                }
+            }
+            let sum: u32 = 0
+            for t in row.ticks { if t.foe > 0 && t.skill < 3 { sum += t.damage } }
+            dealt += sum
+        }
+        let total: u32 = 0
+        for x in f.damage { total += x }
+        assert (total, f.player_hits) == (dealt, hits)
+    }
+    assert seconds > 60 && felled > 0 && jumped > 0
+}
+
+test "a dodge softens a blow that always hits" {
+    let glanced: u32 = 0
+    let marked: u32 = 0
+    for seed in 0u32..40 {
+        let f = enter(100, realm.shared.stats.plain(), 0.5, tough(8), seed)
+        let hurt_by: u32 = 0
+        while f.outcome == 0 && f.rounds < 10 {
+            realm.carry.sure((try realm.parts.battle.siteplay.round.round(mut f, realm.rotations.plain(3), 0)).ok())
+            let row = realm.carry.sure(realm.carry.last(f.log).cloned())
+            for r in row.replies {
+                let role = f.foes[r.foe.to_u64() - 1].role
+                assert r.aim.word.is_some() == (r.result > 1)
+                match r.result {
+                    2 => assert (r.kind, r.damage) == (realm.parts.battle.siteplay.data.ATTACK, 0)
+                    3 | 4 => {
+                        hurt_by += 1
+                        let (power, share) = realm.parts.battle.siteplay.force(r.kind, role)
+                        let full = realm.parts.battle.siteplay.hurt(realm.arena.spike(r.raw, power, share), r.defence, false, true)
+                        assert r.damage == (if r.result == 3 { full } else { realm.shared.stats.glancing(full, 0.5) })
+                        glanced += (if r.result == 4 { 1 } else { 0 })
+                        if (match realm.parts.battle.siteplay.data.aftermath(r.kind, role == 2) {
+                            .Some(x) => if r.after > 0 { Option<realm.parts.battle.siteplay.round.Active>.Some(x.clone()) } else { Option<realm.parts.battle.siteplay.round.Active>.None }
+                            .None => Option<realm.parts.battle.siteplay.round.Active>.None
+                        }) is .Some(e) {
+                            assert f.hp == 0 || std.slice.any(row.marks, { m => m.foe == 0 && m.name == e.name })
+                            marked += (if r.result == 4 { 1 } else { 0 })
+                        }
+                    }
+                    _ => ()
+                }
+                assert r.result != 4 || r.kind != realm.parts.battle.siteplay.data.ATTACK
+            }
+        }
+        assert f.mob_hits == hurt_by
+    }
+    assert glanced > 50 && marked > 20
+}
+
+test "spirit gives a room larger pools that fill faster" {
+    let small = enter(0, realm.shared.stats.plain(), 1.0, [RAT], 7)
+    let large = enter(0, realm.shared.stats.Edge { pool: 50, regen: 4.5, ..realm.shared.stats.plain() }, 1.0, [RAT], 7)
+    assert (large.hero.stamina, large.hero.mana) == (small.hero.stamina + 50, small.hero.mana + 50)
+    let (stamina, mana): (f64, f64) = {
+        let f = move small
+        let next: (f64, f64) = (realm.parts.battle.siteplay.fp(20), realm.parts.battle.siteplay.fp(20))
+        f.stamina = next.0
+        f.mana = next.1
+        realm.carry.sure((try realm.parts.battle.siteplay.round.round(mut f, realm.rotations.plain(3), 0)).ok())
+        (f.stamina, f.mana)
+    }
+    let (more, magic): (f64, f64) = {
+        let f = move large
+        let both: (f64, f64) = (realm.parts.battle.siteplay.fp(20), realm.parts.battle.siteplay.fp(20))
+        f.stamina = both.0
+        f.mana = both.1
+        realm.carry.sure((try realm.parts.battle.siteplay.round.round(mut f, realm.rotations.plain(3), 0)).ok())
+        (f.stamina, f.mana)
+    }
+    assert more == stamina + 4.5 && magic == mana + 4.5
+}

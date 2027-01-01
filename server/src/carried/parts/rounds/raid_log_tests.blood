@@ -178,6 +178,140 @@ test "a warning tells what comes" {
     }
 }
 
+test "a glancing blow says so" {
+    // Impale always hits, a plain attack does not.
+    let sure: u32 = 3
+    let word: u32 = 1 << 31
+    let log: Vec<realm.shared.hand.raidfight.Line> = [
+        {
+            let kind = realm.shared.hand.raidfight.MOVE
+            let amount: u32 = 0
+            let word2: u32 = 0
+            let mark: u32 = 0
+            realm.shared.hand.raidfight.Line {
+                kind, who: 2, what: sure, whom: 0, amount, rolled: if amount > 0 { 9 } else { 0 }, word: word2,
+                score: 20, avoid: 3, mark,
+            }
+        },
+        {
+            let kind = realm.shared.hand.raidfight.STRUCK
+            let amount: u32 = 7
+            let mark = realm.shared.hand.raidfight.GLANCED
+            realm.shared.hand.raidfight.Line {
+                kind, who: 2, what: sure, whom: 0, amount, rolled: if amount > 0 { 9 } else { 0 }, word, score: 20,
+                avoid: 3, mark,
+            }
+        },
+        {
+            let kind = realm.shared.hand.raidfight.STRUCK
+            let amount: u32 = 7
+            let mark = realm.shared.hand.raidfight.GLANCED + realm.shared.hand.raidfight.FELLED
+            realm.shared.hand.raidfight.Line {
+                kind, who: 2, what: sure, whom: 0, amount, rolled: if amount > 0 { 9 } else { 0 }, word, score: 20,
+                avoid: 3, mark,
+            }
+        },
+        {
+            let kind = realm.shared.hand.raidfight.STRUCK
+            let amount: u32 = 7
+            let mark: u32 = 0
+            realm.shared.hand.raidfight.Line {
+                kind, who: 2, what: sure, whom: 0, amount, rolled: if amount > 0 { 9 } else { 0 }, word, score: 20,
+                avoid: 3, mark,
+            }
+        },
+        {
+            let kind = realm.shared.hand.raidfight.STRUCK
+            let amount: u32 = 7
+            let word2: u32 = 0
+            let mark: u32 = 0
+            realm.shared.hand.raidfight.Line {
+                kind, who: 2, what: sure, whom: 0, amount, rolled: if amount > 0 { 9 } else { 0 }, word: word2,
+                score: 20, avoid: 3, mark,
+            }
+        },
+        {
+            let kind = realm.shared.hand.raidfight.STRUCK
+            let amount: u32 = 0
+            let word2: u32 = 0
+            let mark = realm.shared.hand.raidfight.BLOCKED
+            realm.shared.hand.raidfight.Line {
+                kind, who: 2, what: sure, whom: 0, amount, rolled: if amount > 0 { 9 } else { 0 }, word: word2,
+                score: 20, avoid: 3, mark,
+            }
+        },
+        {
+            let kind = realm.shared.hand.raidfight.MOVE
+            let what: u32 = 0
+            let amount: u32 = 0
+            let word2: u32 = 0
+            let mark: u32 = 0
+            realm.shared.hand.raidfight.Line {
+                kind, who: 2, what, whom: 0, amount, rolled: if amount > 0 { 9 } else { 0 }, word: word2, score: 20,
+                avoid: 3, mark,
+            }
+        },
+        {
+            let kind = realm.shared.hand.raidfight.STRUCK
+            let what: u32 = 0
+            let amount: u32 = 0
+            let mark = realm.shared.hand.raidfight.DODGED
+            realm.shared.hand.raidfight.Line {
+                kind, who: 2, what, whom: 0, amount, rolled: if amount > 0 { 9 } else { 0 }, word, score: 20, avoid: 3,
+                mark,
+            }
+        },
+        {
+            let kind = realm.shared.hand.raidfight.OUTCOME
+            let what: u32 = 1
+            let amount: u32 = 2
+            let word2: u32 = 0
+            let mark: u32 = 0
+            realm.shared.hand.raidfight.Line {
+                kind, who: 2, what, whom: 0, amount, rolled: if amount > 0 { 9 } else { 0 }, word: word2, score: 20,
+                avoid: 3, mark,
+            }
+        },
+    ]
+    let told = realm.carry.sure((try logs(
+        realm.shared.hand.raidfight.Report { rounds: 1, seed: 0, log: move log }, 0, 0, 1, [("amber", "Amber")],
+        [],
+    )).ok())
+    let .Some(.List(moves)) = match told[0].get("phases") {
+        .Some(p) => match p.get("mobActions") {
+            .Some(x) => Option<realm.json.Json>.Some(x.to_owned())
+            .None => Option<realm.json.Json>.None
+        }
+        .None => Option<realm.json.Json>.None
+    } else { assert false }
+    let found: Vec<str> = []
+    for m in moves {
+        let .Some(.List(targets)) = m.get("targets") else { assert false }
+        for target in targets { found.push(realm.parts.encode(target)) }
+    }
+    let chance = realm.parts.encode(.Number(realm.parts.rounds.raid_log.chance({
+        let kind = realm.shared.hand.raidfight.STRUCK
+        let what: u32 = 0
+        let amount: u32 = 0
+        let mark: u32 = 0
+        realm.shared.hand.raidfight.Line {
+            kind, who: 2, what, whom: 0, amount, rolled: if amount > 0 { 9 } else { 0 }, word, score: 20, avoid: 3,
+            mark,
+        }
+    })))
+    let rolled = "\"hitChance\":$chance,\"hitRollValue\":0.5,"
+    let scores = "\"mobHitScore\":20,\"playerAvoidScore\":3"
+    let who = "\"playerId\":\"amber\",\"username\":\"Amber\",\"damageTaken\""
+    assert realm.carry.same(found, [
+        "{$who:7,\"blocked\":false,\"dodged\":false,\"glanced\":true,\"knockedOut\":false,$rolled$scores,\"damageRoll\":9}",
+        "{$who:7,\"blocked\":false,\"dodged\":false,\"glanced\":true,\"knockedOut\":true,$rolled$scores,\"damageRoll\":9}",
+        "{$who:7,\"blocked\":false,\"dodged\":false,\"knockedOut\":false,$rolled$scores,\"damageRoll\":9}",
+        "{$who:7,\"blocked\":false,\"dodged\":false,\"knockedOut\":false,$scores,\"damageRoll\":9}",
+        "{$who:0,\"blocked\":true,\"dodged\":false,\"knockedOut\":false,$scores}",
+        "{$who:0,\"blocked\":false,\"dodged\":true,\"knockedOut\":false,$rolled$scores}",
+    ])
+}
+
 test "each member drinks from the own bag" {
     // Two potions of one amount can have different names.
     let bags: [Vec<realm.shared.foes.Bottle>; 2] = [

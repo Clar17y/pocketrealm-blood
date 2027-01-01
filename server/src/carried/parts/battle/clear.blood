@@ -151,6 +151,7 @@ fn save(
 fn realm.parts.battle.Battle.decayed(
     me: realm.parts.battle.Battle, mut tx: realm.works.Tx,
     site: realm.rows.world.encounter_sites.EncounterSite, mobs: [realm.shared.ground.Mob], manual: bool,
+    numbers: realm.shared.numbers.table.Numbers,
 ) -> realm.works.Done
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
     let slots = (realm.shared.bag.state(mut tx, me.player)?).available_slots
@@ -169,17 +170,18 @@ fn realm.parts.battle.Battle.decayed(
         realm.shared.foes.put(mut reply, "byHand", .Flag(false))
     }
     let grant = deliver(mut tx, me.player, .Some(move reward), mut reply)?
-    me.room_updates(mut tx, mut reply, move grant, !manual, .None)?
+    me.room_updates(mut tx, mut reply, move grant, !manual, .None, numbers)?
     realm.parts.json(200, reply)
 }
 
 fn realm.parts.battle.Battle.room_updates(
     me: realm.parts.battle.Battle, mut tx: realm.works.Tx, mut reply: realm.json.Json,
     move grant: realm.shared.bag.Granted, full: bool, town: Option<realm.json.Json>,
+    numbers: realm.shared.numbers.table.Numbers,
 ) needs { realm.sql.Database } fails { realm.works.Fault } {
     let fields: [realm.shared.bag.Field; 5] = [.Hp, .Resources, .Buffs, .Skills, .CharacterProgression]
     let updates: realm.json.Json = if full {
-        realm.shared.bag.updates(mut tx, me.player, fields)?
+        realm.shared.bag.updates_at(mut tx, me.player, fields, numbers)?
     } else { .Object([]) }
     realm.shared.foes.put(mut updates, "activeEncounterSiteId", .Null)
     if !grant.new_item_ids.is_empty() || !grant.updated_item_ids.is_empty() {
@@ -194,6 +196,7 @@ fn realm.parts.battle.Battle.room_updates(
 fn realm.parts.battle.Battle.finish_room(
     me: realm.parts.battle.Battle, mut tx: realm.works.Tx, id: str, room: realm.parts.battle.session.Room,
     move reply: realm.json.Json, mut dues: realm.shared.settle.Dues,
+    numbers: realm.shared.numbers.table.Numbers,
 ) -> realm.works.Done
     needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     let player = me.player
@@ -321,14 +324,14 @@ fn realm.parts.battle.Battle.finish_room(
     if !progress.is_empty() { realm.shared.foes.put(mut reply, "questProgress", .List(move progress)) }
     let live: Vec<realm.works.Live> = []
     let (flee, town): (realm.json.Json, Option<realm.json.Json>) = if defeated {
-        let hp = realm.shared.pools.hp(mut tx, player)? ?? fail .BadRow
+        let hp = realm.shared.pools.hp(mut tx, player, numbers)? ?? fail .BadRow
         let p = realm.shared.growth.progression(mut tx, player)? ?? fail .BadRow
         me.defeat(mut tx, p.attributes.evasion, 1, hp.max, mut live)?
     } else { (.Null, .None) }
     realm.parts.battle.sites.lockout(mut tx, player, .None)?
     realm.shared.foes.put(mut reply, "fleeResult", move flee)
     realm.shared.foes.put(mut reply, "respawnedTo", town.clone() ?? .Null)
-    me.room_updates(mut tx, mut reply, move grant, true, town)?
+    me.room_updates(mut tx, mut reply, move grant, true, town, numbers)?
     // encounterSiteProgressService.ts:11. A site pays no experience to the guild.
     let killed = kills.len().to_u32()
     realm.carry.extend(mut dues.contracts, [("kill_count", killed), ("kill_family", killed)])

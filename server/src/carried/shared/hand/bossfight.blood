@@ -1,5 +1,5 @@
 // Carried over from the Rattle server by tools/carry. Change the rules there, not here.
-namespace realm.bossfight
+namespace realm.shared.hand.bossfight
 
 /// Everyone in a full local group can join the same fight.
 const ROSTER: u64 = 64
@@ -46,6 +46,7 @@ struct Fighter {
     mana: u32,
     energy: f64,
     magic: f64,
+    double: f64,
     slots: Vec<realm.rotations.Slot>,
 }
 
@@ -144,16 +145,16 @@ fn fighter(
     let magic = realm.resources.read_pool(2, form.magic, 0, 0, 0, 0, 0, 0)
     Fighter {
         stats: move stats, stamina: energy.maximum, mana: magic.maximum, energy: energy.combat,
-        magic: magic.combat, slots: move slots,
+        magic: magic.combat, double: fp(0), slots: move slots,
     }
 }
 
 /// The positions that a round accepts. A pool can start above a lowered
-/// maximum. Recovery brings it back down. Nobody has more health than 160
-/// Vitality and the healthiest equipment give.
+/// maximum. Recovery brings it back down. The numbers of a database can give
+/// more than the program knows.
 fn admitted(now: Carried) -> bool {
-    let limit = fp(1000)
-    now.hp <= 900 + realm.outfit.MAX_HEALTH && now.turn > 0 && now.turn < std.u32.MAX && fp(0) <= now.stamina && now.stamina <= limit && fp(0) <= now.mana && now.mana <= limit && -THREAT_LIMIT <= now.threat && now.threat <= THREAT_LIMIT
+    let limit = fp(MOST)
+    now.hp <= MOST && now.turn > 0 && now.turn < std.u32.MAX && fp(0) <= now.stamina && now.stamina <= limit && fp(0) <= now.mana && now.mana <= limit && -THREAT_LIMIT <= now.threat && now.threat <= THREAT_LIMIT
 }
 
 fn choose(f: Fighter, now: Carried) -> realm.tactics.Pick {
@@ -202,7 +203,7 @@ fn fortified(action: u32) -> u32 {
 }
 
 /// Resolve in sign-up order from the word before the round's first draw.
-fn resolve(boss: Boss, party: [Member], seed: u32) -> Round fails { realm.carry.Why } {
+fn resolve(boss: Boss, fury: Fury, party: [Member], seed: u32) -> Round fails { realm.carry.Why } {
     if boss.mob != ALPHA_WOLF && boss.mob != ANCIENT_SPIRIT {
         fail realm.carry.Why { text: "unknown boss" }
     }
@@ -231,10 +232,8 @@ fn resolve(boss: Boss, party: [Member], seed: u32) -> Round fails { realm.carry.
         let hero = m.fighter.stats
         let rule = realm.tactics.data.rule(turns[k].action)
         let armour: u32 = if rule.magic || hero.magical == 1 { foe.magic_defence } else { foe.defence }
-        let (hit, critical, end) = strike(
-            (hero.accuracy.saturating_add(rule.accuracy), foe.evasion, hero.low, hero.high, rule.power, armour, hero.crit_chance, hero.crit_damage),
-            seed,
-        )
+        let attack: (u32, u32, u32, u32, u32, u32, f64, f64) = (hero.accuracy.saturating_add(rule.accuracy), foe.evasion, hero.low, hero.high, rule.power, armour, hero.crit_chance, hero.crit_damage)
+        let (hit, critical, end) = twice(m.fighter.double, attack, strike(attack, seed))
         seed = end
         hp = hp.saturating_sub(hit)
         turns[k].damage = hit
@@ -285,7 +284,13 @@ fn resolve(boss: Boss, party: [Member], seed: u32) -> Round fails { realm.carry.
                 let own: u32 = if turns[i].action == RALLY { 0 } else { fortified(turns[i].action) }
                 stats.defence.saturating_add(rallied).saturating_add(own)
             }
-            let (hit, end) = blow(foe.low, foe.high, power, armour, flag(turns[i].action == DEFEND), seed)
+            let (dodged, word) = evaded(fury, foe.accuracy, stats.dodge.saturating_add(stats.evasion), seed)
+            seed = word
+            if dodged && kind < WEAKEN { continue }
+            let (hit, end) = blow(fury.low, fury.high, power, armour, flag(turns[i].action == DEFEND), seed)
+            let hit: u32 = if dodged {
+                realm.shared.stats.glancing(hit, fury.glancing)
+            } else { hit }
             seed = end
             hps[i] = hps[i].saturating_sub(hit)
             turns[i].taken = hit
@@ -306,4 +311,47 @@ fn resolve(boss: Boss, party: [Member], seed: u32) -> Round fails { realm.carry.
         }
     }
     Round { hp, kind, seed, turns: move turns }
+}
+
+/// The most health, stamina or mana that a round accepts.
+const MOST: u32 = 100_000
+
+/// The first move that always hits.
+const WEAKEN: u32 = 3
+
+/// How a boss hits: its damage, whether somebody can dodge it, and what a dodge leaves of a blow that always hits.
+@derive(Copy)
+struct Fury { low: u32, high: u32, misses: bool, glancing: f64 }
+
+/// What the later attributes of the character give.
+fn Fighter.gifted(move me: Fighter, edge: realm.shared.stats.Edge) -> Fighter {
+    me.stamina = me.stamina.saturating_add(edge.pool)
+    me.mana = me.mana.saturating_add(edge.pool)
+    me.energy = me.energy + edge.regen
+    me.magic = me.magic + edge.regen
+    me.double = edge.double
+    me
+}
+
+/// A hit can land once more, also on a boss that it has just felled. The second one has its own damage and its own chance
+/// of a critical hit. It needs no roll, and both count as one attack.
+fn twice(
+    chance: f64, a: (u32, u32, u32, u32, u32, u32, f64, f64), first: (u32, u32, u32),
+) -> (u32, u32, u32) {
+    let hit = first.0
+    let critical = first.1
+    let seed = first.2
+    if hit == 0 { return first }
+    let (lands, word) = realm.shared.stats.again(chance, seed)
+    if !lands { return (hit, critical, word) }
+    let (more, other, last) = land(a, word)
+    (hit.saturating_add(more), std.num.max(critical, other), last)
+}
+
+/// Whether somebody gets out of the way, and the last word drawn. Nobody draws one for a boss that never misses.
+fn evaded(fury: Fury, accuracy: u32, avoid: u32, seed: u32) -> (bool, u32) {
+    if !fury.misses { return (false, seed) }
+    let word = realm.wilds.next(seed)
+    let chance = realm.curves.chance(3, realm.power.key_bits(fp(accuracy)), realm.power.key_bits(fp(avoid))).value
+    (!(realm.wilds.draw(word) < chance), word)
 }

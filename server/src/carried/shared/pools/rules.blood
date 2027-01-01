@@ -1,36 +1,74 @@
 // Carried over from the Rattle server by tools/carry. Change the rules there, not here.
 namespace realm.shared.pools.rules
 
+/// What comes back in a turn of rest, and in a second.
+@derive(Copy)
+struct Rates { turn: f64, second: f64 }
+
 fn projected(stored: u32, cap: u32) -> u32 { if stored > cap { cap } else { stored } }
 
-fn hp(vitality: u32, gear: u32, stored: u32, age: u64, down: bool) -> Option<realm.resources.Pool> {
-    if vitality > 160 || gear > 65535 { return .None }
-    let cap = 100 + 5 * vitality + gear
-    let value = projected(stored, cap)
-    .Some(realm.resources.read_at_level(
-        0, vitality, gear, value, realm.shared.growth.rules.elapsed(age), if down { 1 } else { 0 },
-    ))
+/// What is there now. A whole point comes back once its time is over.
+fn regained(stored: u32, cap: u32, age: u64, rate: f64) -> u32 {
+    let passed: f64 = realm.shared.growth.rules.elapsed(age).to_f64()
+    let second: f64 = 1000.0
+    let gain: u32 = (passed / second * rate).to_u32()
+    projected(projected(stored, cap).saturating_add(gain), cap)
+}
+
+/// Without rates of their own health comes back by Vitality.
+fn hp(
+    vitality: u32, gear: u32, maximum: u32, rates: Option<Rates>, stored: u32, age: u64, down: bool,
+) -> Option<realm.resources.Pool> {
+    if vitality > 160 || gear > 65535 || maximum == 0 || maximum > 1_000_000 { return .None }
+    let original = realm.resources.read_at_level(0, vitality, gear, 0, 0, 0)
+    let rates: Rates = match rates {
+        .Some(own) => own
+        .None => Rates { turn: original.per_turn, second: original.passive }
+    }
+    let current: u32 = if down { projected(stored, maximum) } else {
+        regained(stored, maximum, age, rates.second)
+    }
+    .Some(realm.resources.Pool {
+        level: vitality, maximum, passive: rates.second, combat: original.combat, per_turn: rates.turn, current,
+        recovery_cost: maximum, exit_hp: maximum / 4,
+    })
+}
+
+/// A pool with more room, of which more comes back in each round and turn.
+fn raised(
+    move original: realm.resources.Pool, more: u32, faster: f64, stored: u32, age: u64,
+) -> realm.resources.Pool {
+    let maximum = original.maximum.saturating_add(more)
+    realm.resources.Pool {
+        level: original.level, maximum, passive: original.passive, combat: original.combat + faster,
+        per_turn: original.per_turn + faster, current: regained(stored, maximum, age, original.passive),
+        recovery_cost: original.recovery_cost, exit_hp: original.exit_hp,
+    }
 }
 
 fn energy(
-    melee: u32, ranged: u32, evasion: u32, magic: u32, stamina: u32, mana: u32, s_age: u64, m_age: u64,
+    melee: u32, ranged: u32, evasion: u32, magic: u32, more: u32, faster: f64, stamina: u32, mana: u32,
+    s_age: u64, m_age: u64,
 ) -> Option<(realm.resources.Pool, realm.resources.Pool)> {
     if melee == 0 || melee > 100 || ranged == 0 || ranged > 100 || evasion == 0 || evasion > 100 || magic == 0 || magic > 100 {
         return .None
     }
     let level = (melee + ranged + evasion) / 3
-    let s_cap = 100 + 3 * level
-    let m_cap = 50 + 3 * magic
-    let s = projected(stamina, s_cap)
-    let m = projected(mana, m_cap)
     .Some(
-        (realm.resources.read_at_level(1, level, 0, s, realm.shared.growth.rules.elapsed(s_age), 0), realm.resources.read_at_level(2, magic, 0, m, realm.shared.growth.rules.elapsed(m_age), 0)),
+        (raised(realm.resources.read_at_level(1, level, 0, 0, 0, 0), more, faster, stamina, s_age), raised(realm.resources.read_at_level(2, magic, 0, 0, 0, 0), more, faster, mana, m_age)),
     )
 }
 
-fn heal(kind: u32, level: u32, max: u32, current: u32, turns: u32) -> Option<realm.resources.Rest> {
-    if kind > 2 || level > 160 || kind > 0 && level > 100 || max == 0 || max > 1_000_000 || current > max || turns > 95_042 {
-        return .None
-    }
-    .Some(realm.resources.rest_at_level(kind, level, max, current, turns))
+/// A rest heals whole points, except the health of the original.
+fn heal(rate: f64, max: u32, current: u32, turns: u32, whole: bool) -> Option<realm.resources.Rest> {
+    if max == 0 || max > 1_000_000 || current > max || turns > 95_042 { return .None }
+    let missing: f64 = max.saturating_sub(current).to_f64()
+    let planned: f64 = turns.to_f64()
+    let before: f64 = current.to_f64()
+    let most: f64 = max.to_f64()
+    let exact = missing.min(rate * planned)
+    let credit: f64 = if whole { exact.floor() } else { exact }
+    let needed: u32 = (credit / rate).ceil().to_u32()
+    let least: u32 = if turns > 0 { 1 } else { 0 }
+    .Some(realm.resources.Rest { used: std.num.max(needed, least), credit, restored: (before + credit).min(most) })
 }

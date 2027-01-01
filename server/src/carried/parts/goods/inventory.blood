@@ -271,7 +271,8 @@ fn realm.parts.goods.Goods.use_consumable(
         _ => return me.error(400, "NO_EFFECT", "This consumable has no usable effect yet")
     }
 
-    let .Some(hp) = realm.shared.pools.hp(mut tx, p)? else { return me.error(404, "NOT_FOUND", "Player not found") }
+    let numbers = realm.shared.numbers.table.read(mut tx)?
+    let .Some(hp) = realm.shared.pools.hp(mut tx, p, numbers)? else { return me.error(404, "NOT_FOUND", "Player not found") }
     if hp.recovering { return me.error(400, "IS_RECOVERING", "Cannot use potions while knocked out") }
     if hp.current >= hp.max { return me.error(400, "FULL_HP", "Already at full HP") }
 
@@ -294,7 +295,7 @@ fn realm.parts.goods.Goods.use_consumable(
         .None
     }
 
-    let fields = realm.shared.bag.updates(mut tx, p, [.Hp, .Resources, .Buffs])?
+    let fields = realm.shared.bag.updates_at(mut tx, p, [.Hp, .Resources, .Buffs], numbers)?
     let totals = realm.shared.bag.material_totals(mut tx, p)?
     let state_updates: realm.json.Json = .Object([
         ("hp", fields.get("hp").cloned() ?? realm.json.Json.Null),
