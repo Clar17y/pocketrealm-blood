@@ -218,7 +218,9 @@ fn says(mut dice: realm.random.Dice, question: str) -> (str, Vec<u8>) {
             let people: Vec<realm.online.link.wire.Person> = [
                 realm.online.link.wire.Person { id: "s$i", player: "p$i", rooms: ["s$i", room(mut dice)] } for i in 0..dice.pick(6)
             ]
-            (realm.online.link.wire.answers("me"), realm.online.link.wire.people(question, move people).0)
+            // An original doesn't say its name.
+            let name: Option<str> = if dice.once_in(2) { .None } else { .Some(move who) }
+            (realm.online.link.wire.answers("me"), realm.online.link.wire.people(question, name, move people).0)
         }
         6 => {
             let own = realm.online.link.wire.Request { r#from: "me", id: question.clone(), rooms: move rooms, except: [], wish: .People }
@@ -247,15 +249,15 @@ fn World.works(mut me: World, mut dice: realm.random.Dice) {
                     me.step(move input)
                 }
                 .Read(room, players) => { let _ = me.others.members(me.elapsed, room, members(mut dice, players)) }
-                .Answer(request) => { let _ = realm.online.live.others.answer(me.hub, move request) }
+                .Answer(request) => { let _ = me.others.answer(me.hub, move request) }
                 .Ask { id, .. } => {
                     me.others.counted(id, if dice.once_in(4) { .None } else { .Some(1 + dice.pick(3)) })
                     me.questions.push(move id)
                     if me.questions.len() > 6 { let _ = me.questions.try_remove(0) }
                 }
                 .Look(_) => {
-                    let all = [realm.online.link.wire.answers("me"), realm.online.link.wire.answers("other1")]
-                    me.others.listening(me.elapsed, if dice.once_in(4) { .None } else { .Some(all[..dice.pick(3)].to_vec()) })
+                    let all = [realm.online.link.wire.answers(name) for name in ["me", "other1", "other2"]]
+                    me.others.listening(me.elapsed, if dice.once_in(4) { .None } else { .Some(all[..dice.pick(4)].to_vec()) })
                 }
                 .Full | .Late | .Say(_, _) => ()
             }

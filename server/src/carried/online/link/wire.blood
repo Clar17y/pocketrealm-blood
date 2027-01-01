@@ -241,12 +241,17 @@ fn all_rooms(id: str, move rooms: Vec<str>) -> Vec<u8> {
 }
 
 /// The handshake of the original holds the headers and the token of the player. Ours has only its shape.
+/// Ours also says who answers, which an original neither tells nor reads.
 /// False if there are more people than a server reads. Then the last ones are missing.
-fn people(id: str, move people: Vec<Person>) -> (Vec<u8>, bool) {
+fn people(id: str, r#from: Option<str>, move people: Vec<Person>) -> (Vec<u8>, bool) {
     let whole = people.len() <= CROWD
     people.truncate(CROWD)
     let out = realm.carry.list(b"{\"requestId\":")
     realm.json.push_value(mut out, .Text(id.clone()))
+    if r#from is .Some(name) {
+        realm.carry.extend(mut out, b",\"uid\":")
+        realm.json.push_value(mut out, .Text(name.clone()))
+    }
     realm.carry.extend(mut out, b",\"sockets\":[")
     let first = true
     for person in move people {
@@ -283,8 +288,8 @@ fn read_person(value: realm.json.Json) -> Option<Person> {
     .Some(Person { id: name(value.get("id").cloned())?, player: move player, rooms: texts(value.get("rooms")?)? })
 }
 
-/// The name of the question and who is there.
-fn read_people(body: [u8]) -> Option<(str, Vec<Person>)> {
+/// The name of the question, who is there, and the server that says it if it is none of the original.
+fn read_people(body: [u8]) -> Option<(str, Vec<Person>, Option<str>)> {
     let value = read_json(body, LONGEST_ANSWER)?
     let .List(sockets) = value.get("sockets")? else { return .None }
     if sockets.len() > CROWD { return .None }
@@ -294,7 +299,7 @@ fn read_people(body: [u8]) -> Option<(str, Vec<Person>)> {
         out.push(move it)
     } else { true }
     let people = (if complete { Option<Vec<Person>>.Some(move out) } else { Option<Vec<Person>>.None })?
-    .Some((name(value.get("requestId").cloned())?, move people))
+    .Some((name(value.get("requestId").cloned())?, move people, name(value.get("uid").cloned())))
 }
 
 /// The room and the message from a program without connections.

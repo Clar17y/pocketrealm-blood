@@ -1,0 +1,340 @@
+/// Random visitors of up to five servers with one Redis: new ones, older ones and the original. Some quiet time after all that
+/// has happened, whoever is on a server of ours has to see how many people there really are. And nobody asks for that too often.
+namespace realm.random.crowd
+
+/// An older one is like a new one, but doesn't say its name when it answers.
+@derive(Copy)
+enum Kind { New, Older, Original }
+
+/// What can go wrong: nothing, some messages get lost, or connections break as well.
+@derive(Copy)
+enum Weather { Calm, Lossy, Stormy }
+
+/// How long everything takes: nothing, a moment that is always shorter than others wait for an answer, or any time.
+@derive(Copy)
+enum Pace { AtOnce, Quick, Slow }
+
+struct Site {
+    name: str,
+    kind: Kind,
+    hub: realm.online.live.Hub,
+    others: realm.online.live.others.Others,
+    tickets: Vec<u64> = [],
+    /// How much it has heard of all that went through Redis. None as long as it has no connection that listens.
+    heard: Option<u64>,
+    /// When that connection comes back.
+    back: u64 = 0,
+    /// Until then it is dead, although Redis and the server don't know that yet.
+    deaf: bool = false,
+    /// Whether it has put off what it sends.
+    waits: bool = false,
+    /// What it sends, and what it asks Redis. Two tasks do that, each in its order.
+    says: std.VecDeque<(str, Vec<u8>)>,
+    asks: std.VecDeque<realm.online.live.others.Work>,
+    answers: Vec<Answer> = [],
+    /// How often it has asked the others for their people in the quiet time.
+    asked: u64 = 0,
+    /// What its people have heard last.
+    told: realm.online.live.others.Numbers,
+}
+
+/// What Redis has answered.
+enum Answer { Counted(str, Option<u64>), Listening(Option<Vec<str>>) }
+
+struct World {
+    now: u64 = 0,
+    sites: Vec<Site> = [],
+    /// Everything that has gone through Redis.
+    log: Vec<(str, Vec<u8>)> = [],
+    /// Where each player is.
+    places: realm.carry.TreeMap<str, str>,
+    serial: u64 = 0,
+    /// Until then Redis is away.
+    away: u64 = 0,
+    /// So many of the next things that somebody sends are lost.
+    lost: u64 = 0,
+}
+
+fn World.start(mut me: World, kind: Kind) {
+    let hub = realm.online.live.Hub.new(100, realm.carry.list(b"test"))
+    hub.share()
+    me.serial += 1
+    let name = "site${me.serial}"
+    let others = realm.online.live.others.Others.new(if kind is .Original { .None } else { .Some(name.clone()) })
+    me.sites.push(Site {
+        name: move name, kind: kind, hub: move hub, others: move others, heard: .None,
+        says: std.VecDeque.new(), asks: std.VecDeque.new(), told: realm.online.live.others.Numbers.default(),
+    })
+}
+
+/// What an original says about itself.
+fn report(name: str, numbers: realm.online.live.others.Numbers) -> (str, Vec<u8>) {
+    let (world, zones) = numbers.json()
+    realm.online.link.wire.message(realm.online.link.wire.Message {
+        r#from: name.clone(), rooms: ["chat:world"], except: [], event: "chat:presence",
+        values: [.Object([("worldOnline", move world), ("zoneOnline", move zones)])],
+    })
+}
+
+/// The server hears something from a browser or from itself.
+fn World.hub(mut me: World, site: u64, move input: realm.online.live.Input) {
+    let more: Vec<realm.online.live.Input> = []
+    for effect in move me.sites[site].hub.step(realm.online.live.tests.now(me.now), move input) {
+        match move effect {
+            // The browser answers each ping.
+            .Send(ticket, frame) => if frame.len() == 3 && frame[2] == '2' { more.push(realm.online.live.tests.ws(ticket, "3")) }
+            .Lookup { socket, serial, player } => {
+                let zone = me.places.get(player).cloned()
+                more.push(.Membership(move socket, serial, .Some(realm.online.live.Membership { zone: move zone, guild: .None })))
+            }
+            .Presence => if me.sites[site].kind is .Original {
+                let said = report(me.sites[site].name, me.sites[site].hub.numbers())
+                me.sites[site].says.push_back(move said)
+            } else { me.sites[site].others.due() }
+            .Close(_) => assert false
+            _ => ()
+        }
+    }
+    for it in move more { me.hub(site, move it) }
+}
+
+/// The answer to a question of another server.
+fn answer(site: Site, move request: realm.online.link.wire.Request) -> Option<(str, Vec<u8>)> {
+    if site.kind is .New {
+        let (channel, body, _) = site.others.answer(site.hub, move request)?
+        return .Some((move channel, move body))
+    }
+    if !(request.wish is .People) { return .None }
+    let to = realm.online.live.To.new(request.rooms.clone(), request.except.clone())
+    .Some((realm.online.link.wire.answers(request.r#from), realm.online.link.wire.people(request.id, .None, site.hub.people(to)).0))
+}
+
+/// One server does some of what it has to do. Says whether there was anything.
+fn World.works(mut me: World, site: u64, mut dice: realm.random.Dice, pace: Pace) -> bool {
+    let is_busy = false
+    me.hub(site, .Tick)
+    if me.sites[site].deaf {
+        me.sites[site].deaf = me.now < me.sites[site].back
+        me.sites[site].heard = if me.sites[site].deaf { .Some(me.log.len()) } else { .None }
+    }
+    if me.sites[site].heard is .None && me.now >= std.num.max(me.sites[site].back, me.away) {
+        me.sites[site].heard = .Some(me.log.len())
+        if !(me.sites[site].kind is .Original) { me.sites[site].others.joined(me.now) }
+    }
+    if me.sites[site].heard is .Some(at) {
+        let end = if pace is .Slow { std.num.min(at + dice.pick(4), me.log.len()) } else { me.log.len() }
+        me.sites[site].heard = .Some(end)
+        for i in at..end {
+            is_busy = true
+            let (channel, body) = me.log[i].clone()
+            match move realm.online.live.others.heard(me.sites[site].name, channel, body) {
+                .Some(.Request(request)) if me.sites[site].kind is .Original => {
+                    if answer(me.sites[site], request.clone()) is .Some(said) { me.sites[site].says.push_back(said.clone()) }
+                }
+                .Some(it) => if !(me.sites[site].kind is .Original) { me.sites[site].others.heard(me.now, move it) }
+                .None => ()
+            }
+        }
+    }
+    if me.sites[site].kind is .Original { return me.sends(site, mut dice, pace) || is_busy }
+    for it in move std.mem.take(mut me.sites[site].answers) {
+        is_busy = true
+        match move it {
+            .Counted(id, count) => me.sites[site].others.counted(id, count)
+            .Listening(names) => me.sites[site].others.listening(me.now, move names)
+        }
+    }
+    for work in move me.sites[site].others.step(me.now, me.sites[site].hub) {
+        is_busy = true
+        if work is .Ask { .. } || work is .Look(_) {
+            if work is .Ask { .. } { me.sites[site].asked += 1 }
+            me.sites[site].asks.push_back(move work)
+            continue
+        }
+        match move work {
+            .Give(input) => {
+                if input is .Publish { name, values, .. } && name == "chat:presence" {
+                    me.sites[site].told = realm.carry.sure(realm.online.live.others.Numbers.read(values[0], "worldOnline", "zoneOnline"))
+                }
+                me.hub(site, move input)
+            }
+            .Say(channel, body) => me.sites[site].says.push_back((move channel, move body))
+            .Answer(request) => if answer(me.sites[site], move request) is .Some(said) { me.sites[site].says.push_back(said.clone()) }
+            _ => assert false
+        }
+    }
+    me.sends(site, mut dice, pace) || is_busy
+}
+
+/// False if Redis is away or this one is lost.
+fn World.passes(mut me: World) -> bool {
+    if me.now < me.away { return false }
+    if me.lost == 0 { return true }
+    me.lost -= 1
+    false
+}
+
+/// Some of what a server has for Redis reaches it.
+fn World.sends(mut me: World, site: u64, mut dice: realm.random.Dice, pace: Pace) -> bool {
+    let is_busy = false
+    me.sites[site].waits = pace is .Quick && !me.sites[site].waits && dice.once_in(3)
+    let most: u64 = if me.sites[site].waits { 0 } else if pace is .Slow { dice.pick(3) } else { 1_000 }
+    for _ in 0..most {
+        let .Some(said) = me.sites[site].says.pop_front() else { break }
+        is_busy = true
+        if me.passes() { me.log.push(move said) }
+    }
+    for _ in 0..most {
+        let .Some(work) = me.sites[site].asks.pop_front() else { break }
+        is_busy = true
+        let gets = me.passes()
+        let listeners: Vec<str> = [realm.online.link.wire.answers(it.name) for it in me.sites if it.heard.is_some()]
+        match move work {
+            .Ask { id, channel, body, until } => {
+                let is_there = gets && me.now < until
+                if is_there { me.log.push((move channel, move body)) }
+                me.sites[site].answers.push(.Counted(move id, if is_there { .Some(listeners.len()) } else { .None }))
+            }
+            _ => me.sites[site].answers.push(.Listening(if gets { .Some(move listeners) } else { .None }))
+        }
+    }
+    is_busy
+}
+
+/// Somebody comes, goes or travels, or something happens to a server.
+fn World.happens(mut me: World, mut dice: realm.random.Dice, weather: Weather) {
+    let site = dice.pick(me.sites.len())
+    let zone = "z${dice.pick(3)}"
+    let kinds: u64 = match weather {
+        .Calm => 9
+        .Lossy => 10
+        .Stormy => 13
+    }
+    match dice.pick(kinds) {
+        0 | 1 | 2 | 3 => {
+            me.serial += 1
+            let (ticket, player) = (me.serial, "p${me.serial}")
+            let _ = me.places.insert(player.clone(), move zone)
+            me.sites[site].tickets.push(ticket)
+            me.hub(site, realm.online.live.tests.open(ticket, true))
+            me.hub(site, realm.online.live.tests.ws(ticket, realm.online.live.tests.auth(player, 900)))
+        }
+        4 | 5 => if !me.sites[site].tickets.is_empty() {
+            let at = dice.pick(me.sites[site].tickets.len())
+            let ticket = me.sites[site].tickets[at]
+            let _ = me.sites[site].tickets.try_remove(at)
+            me.hub(site, .Gone(ticket))
+        }
+        6 | 7 => if !me.sites[site].tickets.is_empty() {
+            let ticket = me.sites[site].tickets[dice.pick(me.sites[site].tickets.len())]
+            let _ = me.places.insert("p$ticket", move zone)
+            me.hub(site, realm.online.live.tests.ws(ticket, "42[\"chat:refresh-rooms\"]"))
+        }
+        // One server ends without a word, or another one starts.
+        8 => if me.sites.len() > 1 && dice.once_in(2) { let _ = me.sites.try_remove(site) } else if me.sites.len() < 5 { me.start(kind(mut dice)) }
+        9 => { me.lost += 1 + dice.pick(3) }
+        // One connection that listens breaks, or it is dead and nobody knows that for a while.
+        10 => {
+            me.sites[site].deaf = false
+            me.sites[site].heard = .None
+            me.sites[site].back = me.now + dice.pick(40_000)
+        }
+        11 => if me.sites[site].heard.is_some() {
+            me.sites[site].deaf = true
+            me.sites[site].back = me.now + dice.pick(80_000)
+        }
+        _ => if dice.once_in(4) {
+            me.away = me.now + dice.pick(30_000)
+            for it in mut me.sites {
+                it.deaf = false
+                it.heard = .None
+                it.back = me.away + dice.pick(4_000)
+            }
+        }
+    }
+}
+
+fn kind(mut dice: realm.random.Dice) -> Kind {
+    match dice.pick(4) {
+        0 => .Original
+        1 => .Older
+        _ => .New
+    }
+}
+
+/// Nothing happens any more for this time, and everybody gets everything at once.
+fn World.rests(mut me: World, mut dice: realm.random.Dice, time: u64) {
+    me.lost = 0
+    for site in mut me.sites { site.asked = 0 }
+    for _ in 0..time / 1_000 {
+        me.now += 1_000
+        let rounds: u64 = 0
+        loop {
+            let is_busy = false
+            for site in 0..me.sites.len() { if me.works(site, mut dice, .AtOnce) { is_busy = true } }
+            if !is_busy { break }
+            rounds += 1
+            assert rounds < 100
+        }
+    }
+}
+
+/// Everybody on a server of ours has heard the real numbers.
+fn World.is_right(me: World) -> bool {
+    let all = realm.online.live.others.Numbers.default()
+    for site in me.sites { all.add(site.hub.numbers()) }
+    for site in me.sites {
+        if site.kind is .Original || site.tickets.is_empty() { continue }
+        if site.told.distance(all) > 0 { return false }
+    }
+    true
+}
+
+/// Nobody has asked more often than it had to. Of two answers without a name nobody knows whose they are, so with two such servers
+/// the others ask twice a minute.
+fn World.asks_rarely(me: World, time: u64) -> bool {
+    for site in me.sites {
+        let nameless: u64 = 0
+        for other in me.sites { if !(other.kind is .New) && other.name != site.name { nameless += 1 } }
+        let most = if nameless > 1 { time / 30_000 + 2 } else { 5 }
+        if site.asked > most { return false }
+    }
+    true
+}
+
+/// Says how many people there were at the end.
+fn play(mut dice: realm.random.Dice, weather: Weather, rest: u64) -> u64 {
+    let world = World { places: realm.carry.TreeMap.new() }
+    let pace: Pace = if weather is .Stormy { .Slow } else { .Quick }
+    for _ in 0..1 + dice.pick(4) { world.start(kind(mut dice)) }
+    for _ in 0..200 + dice.pick(600) {
+        world.now += 200
+        if dice.once_in(6) { world.happens(mut dice, weather) }
+        // Each time another one begins.
+        let first = dice.pick(world.sites.len())
+        for i in 0..world.sites.len() { let _ = world.works((first + i) % world.sites.len(), mut dice, pace) }
+    }
+    world.rests(mut dice, rest)
+    assert world.is_right()
+    assert world.asks_rarely(rest)
+    let people: u64 = 0
+    for site in world.sites { people += site.tickets.len() }
+    people
+}
+
+/// Twelve worlds.
+fn plays(seed: u64, weather: Weather, rest: u64) {
+    let dice = realm.random.Dice { state: seed }
+    let people: u64 = 0
+    for _ in 0u64..12 { people += play(mut dice, weather, rest) }
+    assert people > 50
+}
+
+@timeout(ms: 60000)
+test "half a minute after the last change everybody sees how many people are online" (seed: u64) { plays(seed, .Calm, 35_000) }
+
+@timeout(ms: 60000)
+test "five and a half minutes after a lost message everybody sees how many people are online" (seed: u64) { plays(seed, .Lossy, 340_000) }
+
+@timeout(ms: 60000)
+test "six and a half minutes after broken connections everybody sees how many people are online" (seed: u64) { plays(seed, .Stormy, 390_000) }

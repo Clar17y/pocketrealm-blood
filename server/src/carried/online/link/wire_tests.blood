@@ -105,17 +105,19 @@ test "answers tell who is there and no secret" {
     let recorded = realm.online.link.wire.tests.recorded()
     let found: Option<(str, str, Vec<u8>)> = for it in recorded { if it.1 == realm.online.link.wire.ANSWERS { break .Some(it.clone()) } } else { .None }
     let (_, _, body) = realm.carry.sure(move found)
-    let (id, there) = realm.carry.sure(realm.online.link.wire.read_people(body))
+    let (id, there, r#from) = realm.carry.sure(realm.online.link.wire.read_people(body))
     let rooms = list(["SOCKET-ID-OF-SOMEBODY", "chat:zone:Z"])
     let anna = realm.online.link.wire.Person { id: "SOCKET-ID-OF-SOMEBODY", player: "P", rooms: move rooms }
-    assert id == "g3Xy_J" && realm.carry.same(there, [anna.clone()])
-    let (own, whole) = realm.online.link.wire.people("g3Xy_J", [move anna])
+    assert id == "g3Xy_J" && realm.carry.same(there, [anna.clone()]) && r#from.is_none()
+    let (own, whole) = realm.online.link.wire.people("g3Xy_J", .Some("aaaaaa"), [move anna])
     assert whole
-    assert realm.carry.sure((try std.text.from_utf8_slice(own.clone())).ok()) == "{\"requestId\":\"g3Xy_J\",\"sockets\":[{\"id\":\"SOCKET-ID-OF-SOMEBODY\",\"handshake\":{\"headers\":{},\"auth\":{}},\"rooms\":[\"SOCKET-ID-OF-SOMEBODY\",\"chat:zone:Z\"],\"data\":{\"playerId\":\"P\"}}]}"
-    assert realm.carry.sure(realm.online.link.wire.read_people(own)) == (move id, move there)
+    assert realm.carry.sure((try std.text.from_utf8_slice(own.clone())).ok()) == "{\"requestId\":\"g3Xy_J\",\"uid\":\"aaaaaa\",\"sockets\":[{\"id\":\"SOCKET-ID-OF-SOMEBODY\",\"handshake\":{\"headers\":{},\"auth\":{}},\"rooms\":[\"SOCKET-ID-OF-SOMEBODY\",\"chat:zone:Z\"],\"data\":{\"playerId\":\"P\"}}]}"
+    assert realm.carry.sure(realm.online.link.wire.read_people(own)) == (move id, move there, .Some("aaaaaa"))
     assert realm.carry.same(realm.online.link.wire.connections("q", list(["a", "b"])), b"{\"requestId\":\"q\",\"sockets\":[\"a\",\"b\"]}")
     assert realm.carry.same(realm.online.link.wire.all_rooms("q", list(["a"])), b"{\"requestId\":\"q\",\"rooms\":[\"a\"]}")
     assert realm.online.link.wire.answers("aaaaaa") == "socket.io-response#/#aaaaaa#"
+    // A name that no server has counts as none.
+    assert realm.online.link.wire.read_people(b"{\"requestId\":\"q\",\"uid\":\"a b\",\"sockets\":[]}") == .Some(("q", [], .None))
     // Somebody without a player is still a connection.
     assert realm.carry.sure(realm.online.link.wire.read_people(
         b"{\"requestId\":\"q\",\"sockets\":[{\"id\":\"a\",\"rooms\":[],\"data\":{}}]}",
@@ -207,12 +209,12 @@ test "the closing bytes of an answer count too" {
     let room = realm.online.link.wire.FULL - ({
         let size: u64 = 0
         realm.online.link.wire.people(
-            "q",
+            "q", .Some("a"),
             [realm.online.link.wire.Person { id: "a", player: "p", rooms: [std.text.repeat("x", size)] }],
         )
     }).0.len()
     let (body, whole) = realm.online.link.wire.people(
-        "q",
+        "q", .Some("a"),
         [realm.online.link.wire.Person { id: "a", player: "p", rooms: [std.text.repeat("x", room)] }],
     )
     assert whole && body.len() == realm.online.link.wire.FULL
@@ -220,10 +222,10 @@ test "the closing bytes of an answer count too" {
         assert ({
             let size = room + extra
             realm.online.link.wire.people(
-                "q",
+                "q", .Some("a"),
                 [realm.online.link.wire.Person { id: "a", player: "p", rooms: [std.text.repeat("x", size)] }],
             )
-        }) == (realm.online.link.wire.people("q", []).0.clone(), false)
+        }) == (realm.online.link.wire.people("q", .Some("a"), []).0.clone(), false)
     }
 }
 
@@ -291,19 +293,19 @@ test "an own answer ends before nobody reads it" {
         let count: u64 = 0
         let size: u64 = 0
         let person = realm.online.link.wire.Person { id: "a", player: "p", rooms: [std.text.repeat("r", size)] }
-        let (body, whole) = realm.online.link.wire.people("q", Vec.filled(count, move person))
+        let (body, whole) = realm.online.link.wire.people("q", .None, Vec.filled(count, move person))
         (realm.carry.sure(realm.online.link.wire.read_people(body)).1.len(), whole)
     }, {
         let count = realm.online.link.wire.CROWD
         let size: u64 = 500
         let person = realm.online.link.wire.Person { id: "a", player: "p", rooms: [std.text.repeat("r", size)] }
-        let (body, whole) = realm.online.link.wire.people("q", Vec.filled(count, move person))
+        let (body, whole) = realm.online.link.wire.people("q", .None, Vec.filled(count, move person))
         (realm.carry.sure(realm.online.link.wire.read_people(body)).1.len(), whole)
     }, {
         let count = realm.online.link.wire.CROWD + 1
         let size: u64 = 0
         let person = realm.online.link.wire.Person { id: "a", player: "p", rooms: [std.text.repeat("r", size)] }
-        let (body, whole) = realm.online.link.wire.people("q", Vec.filled(count, move person))
+        let (body, whole) = realm.online.link.wire.people("q", .None, Vec.filled(count, move person))
         (realm.carry.sure(realm.online.link.wire.read_people(body)).1.len(), whole)
     }) == ((0, true), (realm.online.link.wire.CROWD, true), (realm.online.link.wire.CROWD, false))
     // Together they would take over 9 MB. Whoever fits is told.
@@ -311,7 +313,7 @@ test "an own answer ends before nobody reads it" {
         let count = realm.online.link.wire.CROWD
         let size: u64 = 900
         let person = realm.online.link.wire.Person { id: "a", player: "p", rooms: [std.text.repeat("r", size)] }
-        let (body, whole) = realm.online.link.wire.people("q", Vec.filled(count, move person))
+        let (body, whole) = realm.online.link.wire.people("q", .None, Vec.filled(count, move person))
         (realm.carry.sure(realm.online.link.wire.read_people(body)).1.len(), whole)
     }
     assert !whole && count > 7_000 && count < realm.online.link.wire.CROWD
@@ -319,7 +321,7 @@ test "an own answer ends before nobody reads it" {
         let count: u64 = 2
         let size = realm.online.link.wire.LONGEST_ANSWER
         let person = realm.online.link.wire.Person { id: "a", player: "p", rooms: [std.text.repeat("r", size)] }
-        let (body, whole) = realm.online.link.wire.people("q", Vec.filled(count, move person))
+        let (body, whole) = realm.online.link.wire.people("q", .None, Vec.filled(count, move person))
         (realm.carry.sure(realm.online.link.wire.read_people(body)).1.len(), whole)
     }) == (0, false)
 }
