@@ -1,0 +1,83 @@
+/// What a statement can do to the answers that are already here.
+namespace realm.line
+
+fn known(statements: [str]) -> Line {
+    let line = Line.default()
+    for statement in statements { line.note(statement, []) }
+    let orders = std.mem.take(mut line.waiting)
+    let answers: Vec<realm.sql.Rows> = [realm.sql.Rows { list: [], tag: order.statement.clone() } for order in orders]
+    let _ = line.answered(move orders, move answers)
+    line
+}
+
+/// The questions that still have an answer.
+fn left(line: Line) -> str { std.text.join([answer.order.statement.clone() for answer in line.known], "; ") }
+
+test "what a statement changes" {
+    for (statement, effect) in [
+        ("SELECT id FROM players", Effect.Nothing), ("SELECT id FROM players FOR UPDATE", .Anything),
+        ("SELECT id FROM guilds ORDER BY id FOR NO KEY UPDATE", .Anything), ("SELECT pg_advisory_xact_lock(1)", .Anything),
+        ("SELECT set_config('a','b',false)", .Anything), ("SELECT nextval('a')", .Anything),
+        ("INSERT INTO public.items (id) VALUES ($1)", .Changes("items")), ("INSERT INTO items(id) VALUES ($1)", .Changes("items")),
+        ("INSERT INTO items", .Changes("items")), ("UPDATE public.turn_banks SET a=1", .Changes("turn_banks")),
+        ("INSERT INTO\n items\n(id) VALUES ($1)", .Changes("items")), ("UPDATE  items\nSET a=1", .Changes("items")),
+        ("SELECT id FROM players\nFOR\nSHARE", .Anything), ("SELECT\nid, 'FORT' FROM players", .Nothing),
+        ("UPDATE ONLY items SET a=1", .Anything), ("DELETE FROM items", .Anything),
+        ("WITH a AS (SELECT 1) SELECT 1", .Anything), ("SAVEPOINT optional_step", .Anything), ("COMMIT", .Anything), ("", .Anything),
+        ("select 1", .Anything), ("INSERT INTO ", .Anything),
+    ] { assert realm.line.effect(statement) == effect }
+}
+
+const ITEMS: str = "SELECT id FROM items"
+const BOTH: str = "SELECT i.id FROM public.items i JOIN players p ON true"
+const BANK: str = "SELECT turns FROM turn_banks"
+
+test "a change makes only answers about its table untrue" {
+    for (statement, expected) in [
+        ("SELECT id FROM players", "$ITEMS; $BOTH; $BANK"), ("UPDATE public.items SET a=1", "$BANK"),
+        ("INSERT INTO players(id) VALUES ('a')", "$ITEMS; $BANK"), ("UPDATE turn_banks SET a=1", "$ITEMS; $BOTH"),
+        ("DELETE FROM quests", ""), ("SELECT id FROM guilds FOR UPDATE", ""),
+    ] {
+        let line = known([ITEMS, BOTH, BANK])
+        line.said(statement)
+        assert left(line) == expected
+        // The same for questions that still wait. Everything else goes out in any case.
+        let line = Line.default()
+        line.put("BEGIN", [], .Tell)
+        for question in [ITEMS, BOTH, BANK] { line.note(question, []) }
+        line.put(statement, [], .Asked)
+        let rest = if expected.is_empty() { "" } else { "$expected; " }
+        assert std.text.join([order.statement.clone() for order in line.waiting], "; ") == "BEGIN; $rest$statement"
+    }
+}
+
+test "only the same question with the same values has an answer" {
+    let line = Line.default()
+    line.note("SELECT $1", [.Some("a")])
+    line.note("SELECT $1", [.Some("a")])
+    line.note("SELECT $1", [.None])
+    line.note("UPDATE items SET a=1", [])
+    assert line.waiting.len() == 2 && line.waits("SELECT $1", [.None]) && !line.waits("SELECT $1", [.Some("b")]) && !line.waits("SELECT $1", [])
+    assert line.find("SELECT $1", [.None]) is .None
+    let orders = std.mem.take(mut line.waiting)
+    let answers: Vec<realm.sql.Rows> = [realm.sql.Rows { list: [], tag: "first" }, realm.sql.Rows { list: [], tag: "second" }]
+    assert line.answered(move orders, move answers) is .None
+    assert !line.waits("SELECT $1", [.None])
+    assert line.find("SELECT $1", [.None]) is .Some(rows) && rows.tag == "second"
+    assert line.find("SELECT $1", [.Some("a")]) is .Some(rows) && rows.tag == "first"
+    assert line.find("SELECT $1", []) is .None
+}
+
+test "each answer goes where it belongs" {
+    let line = Line.default()
+    line.put("BEGIN", [], .Tell)
+    line.put("hold", [], .Keep)
+    line.note("SELECT 1", [])
+    line.put("one", [], .One)
+    line.put("SELECT 2", [], .Asked)
+    let orders = std.mem.take(mut line.waiting)
+    let answers: Vec<realm.sql.Rows> = [realm.sql.Rows { list: [], tag: order.statement.clone() } for order in orders]
+    assert line.answered(move orders, move answers) is .Some(rows) && rows.tag == "SELECT 2"
+    assert line.kept is .Some(rows) && rows.tag == "hold"
+    assert left(line) == "SELECT 1" && line.find("SELECT 1", []) is .Some(rows) && rows.tag == "SELECT 1"
+}

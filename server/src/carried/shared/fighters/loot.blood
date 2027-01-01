@@ -93,53 +93,69 @@ fn drop_json(item: realm.shared.bag.Pending) -> realm.json.Json {
 }
 
 /// Rolled drops. What found no place waits in the pending session.
+@derive(Default)
 struct Loot {
     drops: Vec<realm.json.Json>,
+    /// What each of the drops is called.
+    names: Vec<str>,
     overflow: Vec<realm.shared.bag.Pending>,
     pending_session: Option<str>,
     granted: realm.shared.bag.Granted,
 }
 
+fn Loot.add(mut me: Loot, item: realm.shared.bag.Pending) {
+    me.drops.push(drop_json(item))
+    me.names.push(item.template_name.clone())
+}
+
+/// The stacks in the bag that these monsters can add to. Template and item.
 fn stacks(
-    mut tx: realm.works.Tx, player: str, mob: str,
+    mut tx: realm.works.Tx, player: str, prey: realm.shared.fighters.hunt.Prey,
 ) -> realm.carry.TreeMap<str, str> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let (mobs, id) = prey.mobs()
+    let sql = "SELECT id,template_id FROM items WHERE owner_id=$2::text AND NOT in_stash\n        AND template_id IN (SELECT item_template_id FROM drop_tables WHERE mob_template_id IN ($mobs))"
     let result: realm.carry.TreeMap<str, str> = realm.carry.TreeMap.new()
-    for row in (tx.ask(
-        "SELECT id,template_id FROM items WHERE owner_id=$1::text AND NOT in_stash\n        AND template_id IN (SELECT item_template_id FROM drop_tables WHERE mob_template_id=$2::text)",
-        [.Some(player.clone()), .Some(mob.clone())],
-    )?).list {
+    for row in (tx.ask(sql, [.Some(id.clone()), .Some(player.clone())])?).list {
         let _ = result.insert(realm.rows.common.text(row, 1)? ?? fail .BadRow, realm.rows.common.text(row, 0)? ?? fail .BadRow)
     }
     result
 }
 
-/// lootService.ts:24,36. Bosses and expeditions are not `limited` by the bag.
+/// Where a row of the drop tables names its monster.
+const MOB: u64 = 19
+
+/// The drop tables of these monsters. Keep their heap order even when the join starts from item_templates.
+fn tables(
+    mut tx: realm.works.Tx, prey: realm.shared.fighters.hunt.Prey,
+) -> realm.sql.Rows needs { realm.sql.Database } fails { realm.works.Fault } {
+    let (mobs, id) = prey.mobs()
+    let sql = "SELECT d.drop_chance::text,d.min_quantity,d.max_quantity,\n        t.id,t.name,t.season_id,t.item_type,t.weight_class,t.set_id,t.slot,t.tier,t.base_stats::text,\n        t.required_skill,t.required_level,t.max_durability,t.stackable,t.consumable_effect::text,t.sell_price,t.flavor_text,\n        d.mob_template_id FROM drop_tables d JOIN item_templates t ON t.id=d.item_template_id\n        WHERE d.mob_template_id IN ($mobs) ORDER BY d.ctid"
+    tx.ask(sql, [.Some(id.clone())])?
+}
+
+/// lootService.ts:24,36. Bosses and expeditions are not `limited` by the bag. Saved at once.
 fn loot(
     mut tx: realm.works.Tx, player: str, mob: str, level: i32, multiplier: f64, limited: bool,
 ) -> Loot
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
-    // Keep the drop table's heap order even when the join starts from item_templates.
-    let entries = tx.ask(
-        "SELECT d.drop_chance::text,d.min_quantity,d.max_quantity,\n        t.id,t.name,t.season_id,t.item_type,t.weight_class,t.set_id,t.slot,t.tier,t.base_stats::text,\n        t.required_skill,t.required_level,t.max_durability,t.stackable,t.consumable_effect::text,t.sell_price,t.flavor_text\n        FROM drop_tables d JOIN item_templates t ON t.id=d.item_template_id WHERE d.mob_template_id=$1::text ORDER BY d.ctid",
-        [.Some(mob.clone())],
-    )?
-    if entries.is_empty() {
-        return Loot { drops: [], overflow: [], pending_session: .None, granted: realm.shared.bag.Granted.default() }
-    }
-    let free: u32 = if limited {
-        (realm.shared.bag.state(mut tx, player)?).available_slots
-    } else { std.u32.MAX }
-    let existing = stacks(mut tx, player, mob)?
-    let granted: realm.shared.bag.Granted = realm.shared.bag.Granted.default()
-    let drops: Vec<realm.json.Json> = []
-    let overflow: Vec<realm.shared.bag.Pending> = []
-    let singles: Vec<realm.shared.bag.Pending> = []
-    for row in entries.list {
+    let hunt = realm.shared.fighters.hunt.Hunt.new(.Mob(mob.clone()))
+    let loot = hunt.loot(mut tx, player, mob, level, multiplier, limited)?
+    hunt.save(mut tx, player)?
+    loot
+}
+
+/// Every draw for the loot of one monster. The flag marks a drop that joins a stack.
+fn roll(
+    mut rng: realm.works.Draw, tables: realm.sql.Rows, mob: str, level: i32, multiplier: f64,
+) -> Vec<(realm.shared.bag.Pending, bool)> fails { realm.works.Fault } {
+    let drops: Vec<(realm.shared.bag.Pending, bool)> = []
+    for row in tables.list {
+        if realm.rows.common.text(row, MOB)? != .Some(mob.clone()) { continue }
         let chance = realm.carry.parse_f64(realm.rows.common.text(row, 0)? ?? fail .BadRow) ?? fail .BadRow
-        if chance <= 0.0 || tx.rng.unit() >= chance.min(1.0) { continue }
+        if chance <= 0.0 || rng.unit() >= chance.min(1.0) { continue }
         let min = (realm.rows.common.int(row, 1)? ?? fail .BadRow).to_f64()
         let max = (realm.rows.common.int(row, 2)? ?? fail .BadRow).to_f64()
-        let count = ((tx.rng.unit() * (max - min + 1.0)).floor() + min).to_i32()
+        let count = ((rng.unit() * (max - min + 1.0)).floor() + min).to_i32()
         if count <= 0 { continue }
         let template = realm.shared.bag.read_template(row, 3)?
         let equipment = !template.stackable && template.item_type is "weapon" | "armor"
@@ -147,47 +163,14 @@ fn loot(
         let units: i32 = if template.stackable { 1 } else { count }
         if units > 100_000 { fail .BadRow }
         for x in 0..units {
-            let (name, picks): (str, u64) = if equipment { rarity(mut tx.rng, level, multiplier) } else { ("common", 0) }
-            let bonus_stats = bonus(mut tx.rng, template.item_type == "weapon", template.slot, template.base_stats, picks)?
-            let item = realm.shared.bag.Pending {
+            let (name, picks): (str, u64) = if equipment { rarity(mut rng, level, multiplier) } else { ("common", 0) }
+            let bonus_stats = bonus(mut rng, template.item_type == "weapon", template.slot, template.base_stats, picks)?
+            drops.push((realm.shared.bag.Pending {
                 template_id: template.id.clone(), template_name: template.name.clone(), rarity: name.clone(),
                 quantity: if template.stackable { count } else { 1 }, bonus_stats: move bonus_stats,
                 current_durability: durability, max_durability: durability,
-            }
-            if template.stackable {
-                if existing.get(template.id) is .Some(id) {
-                    let rows = tx.ask(
-                        "UPDATE items SET quantity=quantity+$2::integer WHERE id=$1::text",
-                        [.Some(id.to_owned()), .Some("$count")],
-                    )?
-                    if rows.rows_affected() != .Some(1) { fail .BadRow }
-                    if !granted.updated_item_ids.contains(id) { granted.updated_item_ids.push(id.to_owned()) }
-                    drops.push(drop_json(item))
-                    continue
-                }
-            }
-            if free == 0 {
-                overflow.push(move item)
-                continue
-            }
-            free = free.saturating_sub(1)
-            if template.stackable {
-                let id = realm.shared.bag.keep(mut tx, player, item)?
-                let _ = existing.insert(template.id.clone(), id.clone())
-                granted.new_item_ids.push(move id)
-                drops.push(drop_json(item))
-            } else { singles.push(move item) }
+            }, template.stackable))
         }
     }
-    for item in move singles {
-        granted.new_item_ids.push(realm.shared.bag.keep(mut tx, player, item)?)
-        drops.push(drop_json(item))
-    }
-    let pending_session: Option<str> = if overflow.is_empty() { .None } else {
-        .Some(realm.shared.bag.store_pending(mut tx, player, overflow)?)
-    }
-    Loot {
-        drops: move drops, overflow: move overflow, pending_session: move pending_session,
-        granted: move granted,
-    }
+    drops
 }

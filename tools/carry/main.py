@@ -362,7 +362,7 @@ def write_tests(a, writer, rules, theirs, mods, strange, stuck, helpers):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--rattle", default="C:/dev/PocketRealm-Rattle/public")
+    ap.add_argument("--rattle", default="C:/dev/PocketRealm-Rattle/public", help="Rattle's source, a folder named public")
     ap.add_argument("--made", default=os.path.join(HERE, "../../deps/made"))
     ap.add_argument("--out", default=os.path.join(SERVER, "carried"))
     ap.add_argument("--list", help="a file for the pieces that need a person")
@@ -375,6 +375,8 @@ def main():
     ap.add_argument("--seen", action="store_true", help="what is written by hand fits to this Rattle")
     ap.add_argument("names", nargs="*")
     a = ap.parse_args()
+    if os.path.basename(os.path.abspath(a.rattle)) != "public":
+        ap.error("--rattle needs a folder named public. Our edits are found by what follows this name")
     ours = [SERVER, HELPER] if a.trials else [SERVER]
     if a.trials and os.path.abspath(a.out) == os.path.abspath(os.path.join(SERVER, "carried")):
         ap.error("--trials needs a folder of its own, --out")

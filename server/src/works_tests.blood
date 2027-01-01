@@ -35,10 +35,19 @@ fn play(move act: realm.acts.Act, move scene: Scene) -> (str, Result<u16, Why>)
         realm.pretend.Diary, realm.memory.Memory, realm.names.Names, realm.post.Post, realm.push.Push, crypto.Crypto, tls.Tls, std.sys.Clock,
         std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks,
     } fails { std.sys.IoError } {
+    let end = finish(move act, move scene)?
+    (realm.pretend.told(), end)
+}
+
+fn finish(move act: realm.acts.Act, move scene: Scene) -> Result<u16, Why>
+    needs {
+        realm.pretend.Diary, realm.memory.Memory, realm.names.Names, realm.post.Post, realm.push.Push, crypto.Crypto, tls.Tls, std.sys.Clock,
+        std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks,
+    } fails { std.sys.IoError } {
     let listener = realm.pretend.port()?
     defer std.sys.Net.close_quiet(move listener)
     let Scene { rules, away, taken, since } = move scene
-    let end: Result<u16, Why> = provide { realm.sql.Database.Live(realm.pretend.way(listener)?), realm.pretend.Redis(away, taken) } {
+    provide { realm.sql.Database.Live(realm.pretend.way(listener)?), realm.pretend.Redis(away, taken) } {
         scope {
             let database: std.tasks.Task<(), std.tasks.NoError> = fork { realm.pretend.serve(listener, rules.clone()) }
             let tx = Tx.new()
@@ -51,7 +60,6 @@ fn play(move act: realm.acts.Act, move scene: Scene) -> (str, Result<u16, Why>)
             }
         }
     }
-    (realm.pretend.told(), end)
 }
 
 // Actions
@@ -299,14 +307,14 @@ test "a step that may be refused is undone alone" {
                 assert (try tx.ask(realm.sql.BEGIN, [])).is_ok()
                 tx.after_commit(.Say("first"))
                 assert (try tx.aside({ mut tx => step(mut tx, "good") })) == .Ok(.Some(1))
-                assert realm.pretend.told() == "BEGIN, SAVEPOINT optional_step, good, RELEASE SAVEPOINT optional_step"
+                assert realm.pretend.told() == "BEGIN, SAVEPOINT optional_step, good"
                 // What it wanted to do after the COMMIT is undone too, and the log says why.
                 assert (try tx.aside({ mut tx => step(mut tx, "bad") })) == .Ok(.None)
-                assert realm.pretend.told() == "SAVEPOINT optional_step, bad, optional step refused 23505 bad, ROLLBACK TO SAVEPOINT optional_step, RELEASE SAVEPOINT optional_step"
+                assert realm.pretend.told() == "RELEASE SAVEPOINT optional_step, SAVEPOINT optional_step, bad, optional step refused 23505 bad, ROLLBACK TO SAVEPOINT optional_step"
                 assert tx.later.len() == 2
                 // This one is about the whole transaction.
                 assert (try tx.aside({ mut tx => step(mut tx, "again") })) == .Err(.Db(.Refused("40001")))
-                assert realm.pretend.told() == "SAVEPOINT optional_step, again"
+                assert realm.pretend.told() == "RELEASE SAVEPOINT optional_step, SAVEPOINT optional_step, again"
                 tx.close()
                 database.cancel()
             }
@@ -323,6 +331,221 @@ fn step(mut tx: Tx, statement: str) -> Result<u64, Fault> needs { realm.sql.Data
     }
 }
 
+// Packets
+
+/// What an action does with the tables a and b, which have one number each.
+enum Step {
+    /// The answer stands in the diary.
+    Ask(str),
+    Tell(str),
+    One(str),
+    Soon(Vec<Step>),
+    Aside(Vec<Step>),
+    Draw,
+    Later,
+    Forget,
+    /// So many seconds.
+    Rest(i64),
+}
+
+fn walk(mut tx: Tx, steps: [Step]) needs {
+    realm.pretend.Diary, realm.sql.Database, realm.parts.rounds.orders.Book, realm.parts.office.wheel.Drawn, Log, std.sys.Clock,
+    std.sys.Stdio,
+} fails { Fault } {
+    for step in steps {
+        match step {
+            .Ask(what) => {
+                let rows = tx.ask("SELECT $what", [])?
+                let cell: Option<str> = if rows.get(0) is .Some(row) { row.cells[0].clone() } else { .None }
+                realm.pretend.Diary.note("$what=${cell ?? "-"}")
+            }
+            .Tell(what) => tx.tell("UPDATE $what", [])?
+            .One(what) => tx.one("UPDATE $what", [])?
+            .Soon(steps) => tx.soon({ mut tx => try { walk(mut tx, steps)? } })
+            .Aside(steps) => {
+                let done = tx.aside({ mut tx => try { walk(mut tx, steps)? } })?
+                realm.pretend.Diary.note(if done is .None { "undone" } else { "done" })
+            }
+            .Draw => { let _ = tx.rng.unit() }
+            .Later => tx.after_commit(.Say("later"))
+            .Forget => tx.forget("key")
+            .Rest(seconds) => std.sys.Clock.sleep(std.time.seconds(seconds))
+        }
+    }
+}
+
+/// Does this in a transaction that writes, and saves it. Gives the diary, with a bar wherever it has waited for the database,
+/// and why it has failed. With `again` each answer that is there already is compared with a new one.
+fn packets(steps: [Step], again: bool) -> (str, str)
+    needs {
+        realm.pretend.Diary, realm.memory.Memory, realm.names.Names, crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll,
+        std.sys.Random, std.sys.Stdio, std.tasks.Tasks,
+    } fails { std.sys.IoError } {
+    let listener = realm.pretend.port()?
+    defer std.sys.Net.close_quiet(move listener)
+    let rules: Vec<realm.pretend.Rule> = [
+        // The second time it has another number.
+        once("SELECT a", realm.pretend.one("0")), rule("SELECT a", realm.pretend.one("1")), rule("SELECT b", realm.pretend.one("5")),
+        rule("UPDATE a", .Done("UPDATE 1")), rule("UPDATE wrong", .Refused("23514")), rule("UPDATE cut", .Cut), named("one a", "${HIT}UPDATE a ", realm.pretend.one("1")),
+        named("one nobody", "${HIT}UPDATE nobody ", .Refused("22012")),
+        once("SELECT two", .Rows([[.Some("1")], [.Some("2")]])), rule("SELECT two", .Rows([[.Some("2")], [.Some("1")]])),
+        named("SAVEPOINT", "SAVEPOINT", .Done("SAVEPOINT")), named("RELEASE", "RELEASE", .Done("RELEASE")),
+    ]
+    let source = realm.pretend.way(listener)?
+    source.again = again
+    provide { realm.sql.Database.Live(source) } {
+        scope {
+            let database: std.tasks.Task<(), std.tasks.NoError> = fork { realm.pretend.serve(listener, rules.clone()) }
+            let tx = Tx.new()
+            tx.end = std.sys.Clock.now() + BUDGET
+            assert (try tx.connect()).is_ok()
+            tx.outside = false
+            tx.packs = true
+            tx.rng = Draw { x: 7, count: 0 }
+            tx.line.put(realm.sql.BEGIN, [], .Tell)
+            let end: Result<(), Fault> = try {
+                walk(mut tx, steps)?
+                let _ = tx.ask(realm.sql.COMMIT, [])?
+            }
+            // What a look ahead has drawn is there again.
+            let rng = Draw { x: 7, count: 0 }
+            for _ in 0..tx.rng.count { let _ = rng.unit() }
+            assert tx.rng.x == rng.x
+            let why = match end {
+                .Ok(()) => "${tx.rng.count} ${tx.later.len()} ${tx.copies.len()}"
+                .Err(fault) => "${heard(fault).1} ${tx.last()}"
+            }
+            tx.undo()
+            tx.close()
+            database.cancel()
+            (std.text.join(realm.pretend.Diary.read_all(), " "), why)
+        }
+    }
+}
+
+const MISSED: str = "replan ${HIT}UPDATE nobody RETURNING 1) SELECT 1/(count(*)=1)::int FROM hit"
+
+test "statements travel together" {
+    let a: Vec<Step> = [.Ask("a")]
+    let b: Vec<Step> = [.Ask("b")]
+    let cases: Vec<(str, Vec<Step>, str, str)> = [
+        (
+            "questions", [.Soon(a.clone()), .Soon(b.clone()), .Soon(a.clone()), .Ask("a"), .Ask("b"), .Ask("a")],
+            "BEGIN SELECT a SELECT b | a=0 b=5 a=0 COMMIT |", "0 0 0",
+        ),
+        ("each alone", [.Ask("a"), .Ask("b"), .Ask("a")], "BEGIN SELECT a | a=0 SELECT b | b=5 SELECT a | a=1 COMMIT |", "0 0 0"),
+        // The answer about b stays true.
+        (
+            "an own change", [.Soon(a.clone()), .Soon(b.clone()), .Ask("a"), .Tell("a"), .Ask("b"), .Ask("a")],
+            "BEGIN SELECT a SELECT b | a=0 b=5 UPDATE a SELECT a | a=1 COMMIT |", "0 0 0",
+        ),
+        (
+            "a question on its way", [.Soon(a.clone()), .Soon(b.clone()), .One("a"), .Soon(a.clone()), .Ask("a"), .Ask("b")],
+            "BEGIN SELECT b one a SELECT a | a=0 b=5 COMMIT |", "0 0 0",
+        ),
+        // It can have waited for somebody else, so nothing before it counts any more.
+        (
+            "a lock", [.Soon(a.clone()), .Ask("b"), .Ask("c FOR UPDATE"), .Ask("a")],
+            "BEGIN SELECT a SELECT b | b=5 SELECT c FOR UPDATE | c FOR UPDATE=- SELECT a | a=1 COMMIT |", "0 0 0",
+        ),
+        ("changes", [.Tell("a"), .One("a")], "BEGIN UPDATE a one a COMMIT |", "0 0 0"),
+        ("the first failure", [.Tell("a"), .Tell("wrong"), .One("nobody")], "BEGIN UPDATE a UPDATE wrong | ROLLBACK |", "23514 UPDATE wrong"),
+        ("a failure before", [.Tell("wrong"), .Ask("a")], "BEGIN UPDATE wrong | ROLLBACK |", "23514 UPDATE wrong"),
+        // The row isn't there any more, so the action starts again.
+        ("nobody", [.One("nobody"), .Tell("a")], "BEGIN one nobody | ROLLBACK |", MISSED),
+        ("nobody in a step", [.Aside([.One("nobody")]), .Tell("a")], "BEGIN SAVEPOINT | one nobody | ROLLBACK |", MISSED),
+        (
+            "a step", [.Tell("a"), .Aside([.Tell("a")]), .Ask("b")],
+            "BEGIN UPDATE a SAVEPOINT | UPDATE a | done RELEASE SELECT b | b=5 COMMIT |", "0 0 0",
+        ),
+        (
+            "a refused step", [.Soon(a.clone()), .Aside([.Later, .Tell("wrong")]), .Ask("a")],
+            "BEGIN SAVEPOINT | UPDATE wrong | optional step refused 23514 UPDATE wrong ROLLBACK TO SAVEPOINT optional_step | undone RELEASE SELECT a | a=0 COMMIT |",
+            "0 0 0",
+        ),
+        ("a failure before a step", [.Tell("wrong"), .Aside(a.clone())], "BEGIN UPDATE wrong | ROLLBACK |", "23514 UPDATE wrong"),
+        // Nothing of a look ahead stays, and each finds one question at most.
+        (
+            "draws", [.Soon([.Draw, .Ask("a"), .Draw, .Ask("c")]), .Draw, .Ask("b")], "BEGIN SELECT a SELECT b | b=5 COMMIT |", "1 0 0",
+        ),
+        (
+            "nothing before the question",
+            [
+                .Soon([.Tell("a"), .Ask("b")]), .Soon([.One("a"), .Ask("b")]), .Soon([.Later, .Ask("b")]), .Soon([.Forget, .Ask("b")]),
+                .Soon([.Aside([]), .Ask("b")]), .Soon([.Ask("c FOR UPDATE"), .Ask("b")]), .Ask("c"),
+            ],
+            "BEGIN SELECT c | c=- COMMIT |", "0 0 0",
+        ),
+        (
+            "a look inside", [.Soon([.Soon(b.clone()), .Ask("a"), .Ask("c")]), .Ask("b"), .Soon([.Ask("a"), .Ask("c")]), .Ask("c")],
+            "BEGIN SELECT b SELECT a | b=5 a=0 SELECT c | c=- COMMIT |", "0 0 0",
+        ),
+        ("what is for later", [.Later, .Forget, .Draw], "BEGIN COMMIT |", "1 1 1"),
+        // Nobody knows whether it is saved.
+        ("a broken connection", [.Ask("a"), .Tell("a"), .Tell("cut")], "BEGIN SELECT a | a=0 UPDATE a UPDATE cut", "lost COMMIT"),
+        // A packet needs the time for a whole wait, or it stays here with its COMMIT.
+        ("enough time", [.Ask("a"), .Tell("a"), .Rest(9)], "BEGIN SELECT a | a=0 UPDATE a COMMIT |", "0 0 0"),
+        ("too late", [.Ask("a"), .Tell("a"), .Rest(10)], "BEGIN SELECT a | a=0", "57014 COMMIT"),
+    ]
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World, realm.push.Push.Live(.None) } {
+        for (name, steps, said, why) in cases {
+            let found = packets(steps, false)?
+            if found.0 != said || found.1 != why { assert "$name: ${found.0} / ${found.1}" == "$name: $said / $why" }
+        }
+        assert packets([.Soon(b.clone()), .Ask("b"), .Ask("b")], true)? ==
+            ("BEGIN SELECT b | SELECT b | b=5 SELECT b | b=5 COMMIT |", "0 0 0")
+        assert packets([.Soon(a.clone()), .Ask("a")], true)? == ("BEGIN SELECT a | SELECT a | ROLLBACK |", "ahead SELECT a")
+        // The second answer has the same rows the other way round.
+        assert packets([.Soon([.Ask("two")]), .Ask("two")], true)? == ("BEGIN SELECT two | SELECT two | two=2 COMMIT |", "0 0 0")
+        assert packets([.Soon([.Ask("two ORDER BY n")]), .Ask("two ORDER BY n")], true)?.1 == "ahead SELECT two ORDER BY n"
+    }
+}
+
+test "a change that waits is saved once, or the action starts again" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World, realm.push.Push.Live(.None) } {
+        let bank = named("bank", realm.online.turns.READ, .Rows([[.Some("100"), .Some("0"), .Some("0"), .Some("f"), .None]]))
+        let spend = named("spend", "${HIT}UPDATE turn_banks ", realm.pretend.one("1"))
+        let missed = realm.pretend.Rule { reply: .Refused("22012"), ..spend.clone() }
+        // The connection ends behind the refusal, and nobody knows which statement it was.
+        let ended = realm.pretend.Rule { reply: .Ends("22012"), times: 1, ..spend.clone() }
+        let free = rule(FIND, realm.pretend.one("free"))
+        let all = "BEGIN, hold, bank, spend, COMMIT"
+        let look = "BEGIN, receipt?, ROLLBACK"
+        let once_all = "BEGIN, hold, bank, spend, ROLLBACK"
+        let cases: Vec<(str, Vec<realm.pretend.Rule>, str, Result<u16, Why>)> = [
+            ("saved", [], "$all, DEL $MINE", .Ok(200)),
+            ("no such row", [move missed], "$once_all, $once_all, $once_all", .Err(.Busy)),
+            ("saved without an answer", [once(realm.sql.COMMIT, .Cut)], "$all, $look, DEL $MINE", .Ok(200)),
+            ("saved before a shutdown", [once(realm.sql.COMMIT, .Last("COMMIT"))], "$all, $look, DEL $MINE", .Ok(200)),
+            ("lost", [once(realm.sql.COMMIT, .Cut), free.clone()], "$all, $look, $all, DEL $MINE", .Ok(200)),
+            ("lost behind a refusal", [move ended, move free], "BEGIN, hold, bank, spend, $look, $all, DEL $MINE", .Ok(200)),
+        ]
+        for (name, rules, said, end) in cases {
+            let rules = rules.clone()
+            rules.push(bank.clone())
+            rules.push(spend.clone())
+            let act = realm.acts.Act.Hero(realm.parts.hero.Hero { player: "me", request: "r", seed: 7, action: .Spend(5) })
+            let found = play(move act, with(move rules))?
+            if found.0 != said || found.1 != end { assert "$name: ${found.0}" == "$name: $said" }
+        }
+    }
+}
+
+test "an exploration asks for most of it in its first packet" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, World, realm.push.Push.Live(.None) } {
+        let action = realm.parts.world.Action.Explore(realm.parts.world.explore.Request {
+            zone: "forest", turns: 100.0, tier: .None, tracking: .Some("rats"), prospect: .None,
+        })
+        let act = realm.acts.Act.World(realm.parts.world.World { player: "me", username: "Me", request: "r", seed: 7, action: move action })
+        // There is no such player, which the first answers say.
+        assert finish(move act, with([]))? == .Ok(404)
+        let said = realm.pretend.Diary.read_all()
+        let first = std.slice.find_index(said, { line => line == realm.pretend.WAIT }) ?? { assert false }
+        assert said[..2] == ["BEGIN", "hold"] && first > 25
+        assert said[first + 1..] == ["ROLLBACK", realm.pretend.WAIT]
+    }
+}
+
 test "a question outside of a transaction finds its way back" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, World, realm.push.Push.Live(.None) } {
         let listener = realm.pretend.port()?
@@ -330,7 +553,10 @@ test "a question outside of a transaction finds its way back" {
         provide { realm.sql.Database.Live(realm.pretend.way(listener)?), realm.pretend.Redis(false, false) } {
             scope {
                 let database: std.tasks.Task<(), std.tasks.NoError> = fork {
-                    realm.pretend.serve(listener, [once("one", .Cut), once("two", .Cut), once("two", .Cut), rule("three", .Refused("42601"))])
+                    realm.pretend.serve(listener, [
+                        once("one", .Cut), once("two", .Cut), once("two", .Cut), rule("three", .Refused("42601")),
+                        named("nobody", "${HIT}UPDATE nobody ", .Refused("22012")),
+                    ])
                 }
                 let tx = Tx.new()
                 tx.end = BUDGET
@@ -341,6 +567,8 @@ test "a question outside of a transaction finds its way back" {
                 assert realm.pretend.told() == "two, two"
                 assert (try tx.ask("three", [])) is .Err(.Db(.Refused("42601")))
                 assert realm.pretend.told() == "three"
+                assert (try tx.one("UPDATE nobody", [])) is .Err(.Replan)
+                assert realm.pretend.told() == "nobody"
                 tx.outside = false
                 assert (try tx.ask("two", [])).is_ok()
                 tx.close()
@@ -350,8 +578,9 @@ test "a question outside of a transaction finds its way back" {
     }
 }
 
-/// Asks the database one question. Gives the number of rows, or `.None` if the connection is lost.
-fn count(move reply: realm.pretend.Reply) -> Option<u64>
+/// Asks the database a question so many times in one packet, and then the same once more. Gives the number of rows of the
+/// first packet, or `.None` if the connection is lost.
+fn count(move reply: realm.pretend.Reply, times: u64) -> Option<u64>
     needs {
         realm.pretend.Diary, realm.names.Names, crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random,
         std.tasks.Tasks,
@@ -362,11 +591,18 @@ fn count(move reply: realm.pretend.Reply) -> Option<u64>
         scope {
             let database: std.tasks.Task<(), std.tasks.NoError> = fork { realm.pretend.serve(listener, [rule("all", reply.clone())]) }
             let link = realm.sql.Database.open(.None) ?? { assert false }
-            let result = try realm.sql.Database.ask(mut link, "all", [])
+            let orders: Vec<realm.line.Order> = []
+            for _ in 0u64..times { orders.push(realm.line.Order { statement: "all", values: [], role: .Keep }) }
+            let first = try realm.sql.Database.together(mut link, orders)
+            if first.is_ok() { assert (try realm.sql.Database.together(mut link, orders)).is_ok() }
             realm.sql.Database.close(move link)
             database.cancel()
-            match result {
-                .Ok(rows) => Option<u64>.Some(rows.list.len())
+            match first {
+                .Ok(answers) => {
+                    let rows: u64 = 0
+                    for answer in answers { rows += answer.list.len() }
+                    Option<u64>.Some(rows)
+                }
                 .Err(why) => {
                     assert why is .Lost
                     .None
@@ -376,12 +612,15 @@ fn count(move reply: realm.pretend.Reply) -> Option<u64>
     }
 }
 
-test "an answer that is too large or has too many rows ends the connection" {
+test "a packet with too many bytes or an answer with too many rows ends the connection" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, World } {
         let row: Vec<Option<str>> = [.Some("x")]
-        assert count(.Rows(Vec.filled(realm.sql.MOST_ROWS, row.clone())))? == .Some(realm.sql.MOST_ROWS)
-        assert count(.Rows(Vec.filled(realm.sql.MOST_ROWS + 1, row.clone())))? == .None
-        assert count(realm.pretend.one(std.text.repeat("x", realm.sql.LARGEST - 1_000)))? == .Some(1)
-        assert count(realm.pretend.one(std.text.repeat("x", realm.sql.LARGEST)))? == .None
+        assert count(.Rows(Vec.filled(realm.sql.MOST_ROWS, row.clone())), 1)? == .Some(realm.sql.MOST_ROWS)
+        assert count(.Rows(Vec.filled(realm.sql.MOST_ROWS + 1, row.clone())), 1)? == .None
+        assert count(realm.pretend.one(std.text.repeat("x", realm.sql.LARGEST - 1_000)), 1)? == .Some(1)
+        assert count(realm.pretend.one(std.text.repeat("x", realm.sql.LARGEST)), 1)? == .None
+        let half = realm.pretend.one(std.text.repeat("x", realm.sql.LARGEST / 2 - 1_000))
+        assert count(half.clone(), 2)? == .Some(2)
+        assert count(move half, 3)? == .None
     }
 }

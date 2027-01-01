@@ -103,14 +103,27 @@ fn used_slots(mut tx: realm.works.Tx, player: str) -> u32
     realm.carry.i64_to_u32(used) ?? fail .BadRow
 }
 
-fn state(mut tx: realm.works.Tx, player: str) -> Inventory
+fn pockets(mut tx: realm.works.Tx, player: str) -> realm.sql.Rows
     needs { realm.sql.Database } fails { realm.works.Fault } {
-    let used_slots = realm.shared.bag.used_slots(mut tx, player)?
-    let is_champion = realm.shared.growth.premium(mut tx, player)?
-    let eq_rows = tx.ask(
+    tx.ask(
         "SELECT e.slot, i.rarity, i.bonus_stats::text, t.tier FROM public.player_equipment e JOIN public.items i ON i.id = e.item_id JOIN public.item_templates t ON t.id = i.template_id WHERE e.player_id = $1::text AND e.slot IN ('backpack', 'belt') AND e.item_id IS NOT NULL",
         [.Some(player.clone())],
     )?
+}
+
+/// Names the questions of `state`, so that they travel together.
+fn state_ahead(mut tx: realm.works.Tx, player: str) needs { realm.sql.Database } {
+    tx.soon({ mut tx => try { used_slots(mut tx, player)? } })
+    tx.soon({ mut tx => try { realm.shared.growth.premium(mut tx, player)? } })
+    tx.soon({ mut tx => try { pockets(mut tx, player)? } })
+}
+
+fn state(mut tx: realm.works.Tx, player: str) -> Inventory
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    state_ahead(mut tx, player)
+    let used_slots = realm.shared.bag.used_slots(mut tx, player)?
+    let is_champion = realm.shared.growth.premium(mut tx, player)?
+    let eq_rows = pockets(mut tx, player)?
     let backpack_tier: i64 = 0
     let backpack_rarity: u32 = 0
     let belt_slot_bonus: i64 = 0
@@ -233,16 +246,18 @@ fn deduct(
     if require_all && plan.missing > 0 { return false }
     for index in 0..plan.committed_deletes {
         let id = realm.rows.common.text(rows.get_view(index) ?? fail .BadRow, 0)? ?? fail .BadRow
-        if (tx.ask("DELETE FROM items WHERE id=$1::text", [.Some(id.clone())])?).rows_affected() != .Some(1) {
-            fail .BadRow
-        }
+        let held = sizes.get_view(index) ?? fail .BadRow
+        tx.one("DELETE FROM items WHERE id=$1::text AND quantity=$2::integer", [.Some(id.clone()), .Some("$held")])?
         result.fully_consumed_ids.push(move id)
     }
     if plan.partial_left > 0 {
         let id = realm.rows.common.text(rows.get_view(plan.deleted) ?? fail .BadRow, 0)? ?? fail .BadRow
+        let held = sizes.get_view(plan.deleted) ?? fail .BadRow
         let left = realm.carry.u32_to_i32(plan.partial_left) ?? fail .BadRow
-        let changed = tx.ask("UPDATE items SET quantity=$2::integer WHERE id=$1::text", [.Some(id.clone()), .Some("$left")])?
-        if changed.rows_affected() != .Some(1) { fail .BadRow }
+        tx.one(
+            "UPDATE items SET quantity=$2::integer WHERE id=$1::text AND quantity=$3::integer",
+            [.Some(id.clone()), .Some("$left"), .Some("$held")],
+        )?
         result.partially_consumed_ids.push(move id)
     }
     true
@@ -355,9 +370,8 @@ fn parse_pending_json(raw: str) -> Vec<Pending> fails { realm.works.Fault } {
 }
 
 /// Turn a rolled drop into an item of the player. Sums of fractions are stored as the original's driver writes them.
-fn keep(mut tx: realm.works.Tx, player: str, loot: Pending) -> str
-    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
-    let item = realm.rows.items.items.Item {
+fn item(player: str, loot: Pending) -> realm.rows.items.items.Item fails { realm.works.Fault } {
+    realm.rows.items.items.Item {
         owner_id: player.clone(), template_id: loot.template_id.clone(), rarity: loot.rarity.clone(),
         quantity: loot.quantity,
         bonus_stats: match loot.bonus_stats {
@@ -371,10 +385,74 @@ fn keep(mut tx: realm.works.Tx, player: str, loot: Pending) -> str
         },
         ..realm.rows.items.items.Item.default(),
     }
+}
+
+fn keep(mut tx: realm.works.Tx, player: str, loot: Pending) -> str
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
     (realm.rows.common.create(
-        item, mut tx, [realm.rows.items.items.RARITY.clone(), realm.rows.items.items.QUANTITY.clone()],
+        item(player, loot)?, mut tx,
+        [realm.rows.items.items.RARITY.clone(), realm.rows.items.items.QUANTITY.clone()],
     )?).id.clone()
 }
+
+/// New items and larger stacks of one player until their only write.
+@derive(Default)
+struct Haul {
+    fresh: Vec<realm.rows.items.items.Item>,
+    /// The stacks that the table has already, and by how much they grow.
+    grown: Vec<(str, i32)>,
+    /// Every changed item once, the last change at the end.
+    order: Vec<str>,
+}
+
+/// Gives the ID of the new item.
+fn Haul.keep(mut me: Haul, player: str, loot: Pending) -> str
+    needs { std.sys.Random } fails { realm.works.Fault } {
+    let id = realm.shared.news.fresh_uuid()?
+    let new = item(player, loot)?
+    new.id = id.clone()
+    me.fresh.push(move new)
+    me.order.push(id.clone())
+    id
+}
+
+fn Haul.grow(mut me: Haul, id: str, more: i32) fails { realm.works.Fault } {
+    me.touch(id)
+    if me.fresh.find_index({ item => item.id == id }) is .Some(at) {
+        me.fresh[at].quantity = me.fresh[at].quantity.checked_add(more) ?? fail .BadRow
+    } else if me.grown.find_index({ it => it.0 == id }) is .Some(place) {
+        me.grown[place].1 = me.grown[place].1.checked_add(more) ?? fail .BadRow
+    } else { me.grown.push((id.clone(), more)) }
+}
+
+/// Notes the last change of an item, also of one that somebody else writes.
+fn Haul.touch(mut me: Haul, id: str) {
+    me.order.retain({ known => known != id })
+    me.order.push(id.clone())
+}
+
+fn Haul.order(me: Haul) -> Vec<str> { me.order.clone() }
+
+/// False if somebody else has to write this item.
+fn Haul.write(me: Haul, mut tx: realm.works.Tx, id: str) -> bool
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let found: Option<view realm.rows.items.items.Item> = for item in me.fresh { if item.id == id { break .Some(item) } } else { .None }
+    if found is .Some(item) {
+        let _ = realm.rows.common.place<realm.rows.items.items.Item>(item, mut tx, [
+            realm.rows.items.items.ID.clone(), realm.rows.items.items.RARITY.clone(),
+            realm.rows.items.items.QUANTITY.clone(),
+        ])?
+    } else {
+        let found2: Option<(str, i32)> = for (known, other) in me.grown { if known == id { break .Some((known.clone(), other)) } } else { .None }
+        if found2 is .Some((_, more)) {
+            tx.one("UPDATE items SET quantity=quantity+$2::integer WHERE id=$1::text", [.Some(id.clone()), .Some("$more")])?
+        } else { return false }
+    }
+    true
+}
+
+fn Haul.save(me: Haul, mut tx: realm.works.Tx)
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } { for id in me.order { if !me.write(mut tx, id)? { fail .BadRow } } }
 
 /// pendingLootService.ts:47 Aggregate stackable overflow. Return the opaque session ID.
 fn store_pending(mut tx: realm.works.Tx, player: str, items: [Pending]) -> str
@@ -383,11 +461,10 @@ fn store_pending(mut tx: realm.works.Tx, player: str, items: [Pending]) -> str
     let payload = realm.parts.encode(pending_to_json(aggregated))
     let session_id = realm.shared.news.fresh_uuid()?
     let expires_at = realm.carry.u64_to_i64(tx.now.saturating_add(PENDING_LOOT_TTL_MS)) ?? fail .BadRow
-    let res = tx.ask(
+    tx.tell(
         "INSERT INTO rattle.pending_loot (player_id, session_id, items, expires_at) VALUES ($1::text, $2::text, $3::jsonb, $4::bigint)",
         [.Some(player.clone()), .Some(session_id.clone()), .Some(payload.clone()), .Some("$expires_at")],
     )?
-    if res.rows_affected() != .Some(1) { fail .BadRow }
     session_id
 }
 
@@ -476,26 +553,47 @@ fn item_dto(
     ])
 }
 
+// The original reads the items alone, so they come in the order of their own table.
+fn owned_rows(mut tx: realm.works.Tx, ids: [str]) -> realm.sql.Rows
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let sql = "${realm.rows.items.items.TABLE.select()} WHERE id = ANY($1::text[])"
+    tx.ask(sql, [.Some(realm.sql.array_of_text(realm.carry.list(ids)))])?
+}
+
+fn template_rows(mut tx: realm.works.Tx, ids: [str]) -> realm.sql.Rows
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let sql = "${realm.rows.items.item_templates.TABLE.select()} WHERE id IN (SELECT template_id FROM public.items WHERE id = ANY($1::text[]))"
+    tx.ask(sql, [.Some(realm.sql.array_of_text(realm.carry.list(ids)))])?
+}
+
+fn slot_rows(mut tx: realm.works.Tx, ids: [str]) -> realm.sql.Rows
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    tx.ask(
+        "SELECT item_id, slot FROM public.player_equipment WHERE item_id = ANY($1::text[])",
+        [.Some(realm.sql.array_of_text(realm.carry.list(ids)))],
+    )?
+}
+
+/// Names the questions of `items`, so that they travel together.
+fn items_ahead(mut tx: realm.works.Tx, ids: [str], slots: bool) needs { realm.sql.Database } {
+    tx.soon({ mut tx => try { owned_rows(mut tx, ids)? } })
+    tx.soon({ mut tx => try { template_rows(mut tx, ids)? } })
+    if slots { tx.soon({ mut tx => try { slot_rows(mut tx, ids)? } }) }
+}
+
 /// stateUpdateHelpers.ts:114 Slot pairs are item ID then slot.
 fn items(
     mut tx: realm.works.Tx, ids: [str], slots: Option<Vec<(str, str)>>,
 ) -> Vec<realm.json.Json> needs { realm.sql.Database } fails { realm.works.Fault } {
     if ids.is_empty() { return [] }
-    let id_vec = realm.carry.list(ids)
-    // The original reads the items alone, so they come in the order of their own table.
-    let sql = "${realm.rows.items.items.TABLE.select()} WHERE id = ANY($1::text[])"
+    items_ahead(mut tx, ids, slots.is_none())
     let owned: Vec<realm.rows.items.items.Item> = []
-    for x in (tx.ask(sql, [.Some(realm.sql.array_of_text(id_vec))])?).list { owned.push(realm.rows.items.items.Item.read(x)?) }
-    let keys: Vec<str> = [item.template_id.clone() for item in owned]
-    let sql = "${realm.rows.items.item_templates.TABLE.select()} WHERE id = ANY($1::text[])"
+    for x in (owned_rows(mut tx, ids)?).list { owned.push(realm.rows.items.items.Item.read(x)?) }
     let templates: Vec<realm.rows.items.item_templates.ItemTemplate> = []
-    for it in (tx.ask(sql, [.Some(realm.sql.array_of_text(keys))])?).list { templates.push(realm.rows.items.item_templates.ItemTemplate.read(it)?) }
+    for it in (template_rows(mut tx, ids)?).list { templates.push(realm.rows.items.item_templates.ItemTemplate.read(it)?) }
     let owned_slots: Vec<(str, str)> = []
     let slot_pairs: Vec<(str, str)> = if slots is .Some(pairs) { realm.carry.list(pairs) } else {
-        let eq_rows = tx.ask(
-            "SELECT item_id, slot FROM public.player_equipment WHERE item_id = ANY($1::text[])",
-            [.Some(realm.sql.array_of_text(id_vec))],
-        )?
+        let eq_rows = slot_rows(mut tx, ids)?
         let pairs: Vec<(str, str)> = []
         for row in eq_rows.list {
             let items = realm.rows.common.text(row, 0)?
@@ -577,10 +675,64 @@ fn fetch_skills(
     (.List(move skills), levels)
 }
 
+/// Names the questions of `updates`, so that they travel together.
+fn updates_ahead(mut tx: realm.works.Tx, player: str, fields: [Field]) needs { realm.sql.Database } {
+    if ({
+        let f: Field = .Skills
+        realm.carry.contains(fields, f)
+    }) { tx.soon({ mut tx => try { fetch_skills(mut tx, player)? } }) }
+    if ({
+        let f: Field = .Hp
+        realm.carry.contains(fields, f)
+    }) || ({
+        let f: Field = .Resources
+        realm.carry.contains(fields, f)
+    }) || ({
+        let f: Field = .CharacterProgression
+        realm.carry.contains(fields, f)
+    }) || ({
+        let f: Field = .Gold
+        realm.carry.contains(fields, f)
+    }) {
+        realm.shared.pools.ahead(
+            mut tx, player,
+            {
+                let f: Field = .Hp
+                realm.carry.contains(fields, f)
+            },
+            ({
+                let f: Field = .Resources
+                realm.carry.contains(fields, f)
+            }) && !({
+                let f: Field = .Skills
+                realm.carry.contains(fields, f)
+            }),
+        )
+    }
+    if ({
+        let f: Field = .Buffs
+        realm.carry.contains(fields, f)
+    }) { tx.soon({ mut tx => try { realm.shared.growth.buffs(mut tx, player)? } }) }
+    if ({
+        let f: Field = .InventoryCapacity
+        realm.carry.contains(fields, f)
+    }) { state_ahead(mut tx, player) } else if ({
+        let f: Field = .InventoryUsedSlots
+        realm.carry.contains(fields, f)
+    }) {
+        tx.soon({ mut tx => try { used_slots(mut tx, player)? } })
+    }
+    if ({
+        let f: Field = .MaterialTotals
+        realm.carry.contains(fields, f)
+    }) { tx.soon({ mut tx => try { material_totals(mut tx, player)? } }) }
+}
+
 /// stateUpdateHelpers.ts:372 (154,178,204,218,302) Only requested fields.
 fn updates(
     mut tx: realm.works.Tx, player: str, fields: [Field],
 ) -> realm.json.Json needs { realm.sql.Database } fails { realm.works.Fault } {
+    updates_ahead(mut tx, player, fields)
     let result: realm.json.Json = .Object([])
     let preloaded_levels: Option<realm.shared.pools.Levels> = .None
 
@@ -701,26 +853,33 @@ fn updates(
     result
 }
 
-/// stateUpdateHelpers.ts:442 New IDs take precedence over updated IDs.
+/// Every ID once, the new ones first. New IDs take precedence over updated IDs.
+fn Granted.unique(me: Granted) -> Vec<str> {
+    let ids: Vec<str> = []
+    let items: Vec<str> = []
+    for x in me.new_item_ids { items.push(x.clone()) }
+    for it in me.updated_item_ids { items.push(it.clone()) }
+    for id in items { if !ids.contains(id) { ids.push(id.clone()) } }
+    ids
+}
+
+/// Names the questions of `merge_loot`, so that they travel together.
+fn merge_loot_ahead(mut tx: realm.works.Tx, player: str, granted: Granted) needs { realm.sql.Database } {
+    let ids = granted.unique()
+    if ids.is_empty() { return }
+    items_ahead(mut tx, ids, true)
+    tx.soon({ mut tx => try { used_slots(mut tx, player)? } })
+    tx.soon({ mut tx => try { material_totals(mut tx, player)? } })
+}
+
+/// stateUpdateHelpers.ts:442
 fn merge_loot(
     mut tx: realm.works.Tx, player: str, granted: Granted, mut updates: realm.json.Json,
 ) needs { realm.sql.Database } fails { realm.works.Fault } {
-    let unique_new: Vec<str> = []
-    for id in granted.new_item_ids {
-        if (!std.slice.any(unique_new, { x => x == id })) { unique_new.push(id.clone()) }
-    }
-    let unique_updated: Vec<str> = []
-    for id in granted.updated_item_ids {
-        if (!std.slice.any(unique_new, { x => x == id }) && !std.slice.any(unique_updated, { x => x == id })) {
-            unique_updated.push(id.clone())
-        }
-    }
-    if unique_new.is_empty() && unique_updated.is_empty() { return }
-    let all_ids: Vec<str> = []
-    realm.carry.extend(mut all_ids, unique_new)
-    realm.carry.extend(mut all_ids, unique_updated)
-
-    let all_dtos = items(mut tx, all_ids, .None)?
+    let ids = granted.unique()
+    if ids.is_empty() { return }
+    merge_loot_ahead(mut tx, player, granted)
+    let all_dtos = items(mut tx, ids, .None)?
     let used = used_slots(mut tx, player)?
     let totals = material_totals(mut tx, player)?
 
@@ -728,7 +887,7 @@ fn merge_loot(
     let updated_dtos: Vec<realm.json.Json> = []
     for dto in move all_dtos {
         let is_new: bool = match dto.get("id") {
-            .Some(.Text(id)) => std.slice.any(unique_new, { x => x == id })
+            .Some(.Text(id)) => granted.new_item_ids.contains(id)
             _ => false
         }
         if is_new { new_dtos.push(move dto) } else { updated_dtos.push(move dto) }

@@ -81,61 +81,136 @@ fn ensure_slots(mut tx: realm.works.Tx, player: str)
     }
 }
 
-/// durabilityService.ts:48,64 Count non-evaded hits with defined damage. Update each item once.
-fn degrade(
-    mut tx: realm.works.Tx, player: str, landed: u32, received: u32, multiplier: f64,
-) -> Vec<Loss> needs { realm.sql.Database } fails { realm.works.Fault } {
+/// What one fight takes from a weapon and from each piece of armor.
+@derive(Copy)
+struct Strain { weapon: f64, armor: f64 }
+
+/// durabilityService.ts:48 Count non-evaded hits with defined damage.
+fn Strain.new(landed: u32, received: u32, multiplier: f64) -> Strain fails { realm.works.Fault } {
     if !multiplier.is_finite() || multiplier < 0.0 { fail .BadRow }
-    let weapon_deg = round2(landed.to_f64() * 0.03 * multiplier)
-    let armor_deg = round2(received.to_f64() * 0.03 * multiplier)
-    if !weapon_deg.is_finite() || !armor_deg.is_finite() { fail .BadRow }
-    if weapon_deg <= 0.0 && armor_deg <= 0.0 { return [] }
+    let weapon = round2(landed.to_f64() * 0.03 * multiplier)
+    let armor = round2(received.to_f64() * 0.03 * multiplier)
+    if !weapon.is_finite() || !armor.is_finite() { fail .BadRow }
+    Strain { weapon, armor }
+}
+
+fn Strain.is_none(me: Strain) -> bool { me.weapon <= 0.0 && me.armor <= 0.0 }
+
+/// A worn weapon or piece of armor. A new item has neither number, and its first hit writes both.
+struct Piece {
+    id: str,
+    name: str,
+    weapon: bool,
+    /// From the template.
+    limit: Option<i32>,
+    current: Option<f64>,
+    max: Option<i32>,
+    /// How both numbers stand in the table.
+    saved: (Option<f64>, Option<i32>),
+}
+
+/// Every weapon and piece of armor once, in the order of the slots.
+fn worn(mut tx: realm.works.Tx, player: str) -> Vec<Piece>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
     let rows = tx.ask(
         "SELECT i.id, t.name, t.item_type, i.current_durability, i.max_durability, t.max_durability FROM public.player_equipment e JOIN public.items i ON i.id = e.item_id JOIN public.item_templates t ON t.id = i.template_id WHERE e.player_id = $1::text AND e.item_id IS NOT NULL ORDER BY e.ctid",
         [.Some(player.clone())],
     )?
-    let seen: Vec<str> = []
-    let losses: Vec<Loss> = []
+    let pieces: Vec<Piece> = []
     for row in rows.list {
         let id = realm.rows.common.text(row, 0)? ?? fail .BadRow
-        if (std.slice.any(seen, { s => s == id })) { continue }
-        seen.push(id.clone())
+        if (std.slice.any(pieces, { piece => piece.id == id })) { continue }
         let name = realm.rows.common.text(row, 1)? ?? fail .BadRow
         let item_type = realm.rows.common.text(row, 2)? ?? fail .BadRow
-        let amount: f64 = match item_type {
-            "weapon" => weapon_deg
-            "armor" => armor_deg
+        let weapon: bool = match item_type {
+            "weapon" => true
+            "armor" => false
             _ => continue
         }
-        if amount <= 0.0 { continue }
-        let cur_opt = realm.rows.common.real(row, 3)?
-        let max_opt = realm.rows.common.int(row, 4)?
-        let tpl_max = realm.rows.common.int(row, 5)? ?? fail .BadRow
-        let max_dur = max_opt ?? tpl_max
-        let cur_dur = cur_opt ?? max_dur.to_f64()
-        let new_cur = round2((cur_dur - amount).max(0.0))
-        let was_broken = cur_dur <= 0.0
-        let now_broken = new_cur <= 0.0
-        let warning_threshold = max_dur.to_f64() * 0.10
-        let crossed_warning = realm.shared.gear.rules.warning(now_broken, cur_dur > warning_threshold, new_cur <= warning_threshold)
-        losses.push(Loss {
-            item_id: id.clone(), item_name: move name, amount: round2(amount), new_durability: new_cur,
-            max_durability: max_dur.to_f64(), is_broken: now_broken && !was_broken,
-            crossed_warning_threshold: crossed_warning,
+        let saved: (Option<f64>, Option<i32>) = (realm.rows.common.real(row, 3)?, realm.rows.common.int(row, 4)?)
+        pieces.push(Piece {
+            id: move id, name: move name, weapon, limit: realm.rows.common.int(row, 5)?, current: saved.0,
+            max: saved.1, saved,
         })
-        if max_opt.is_none() || cur_opt.is_none() {
-            let res = tx.ask(
-                "UPDATE public.items SET max_durability=$2::integer, current_durability=$3::double precision WHERE id=$1::text",
-                [.Some(id.clone()), .Some("$max_dur"), .Some(realm.sql.real(new_cur))],
-            )?
-            if res.rows_affected() != .Some(1) { fail .BadRow }
-        } else if new_cur != cur_dur {
-            let res = tx.ask(
-                "UPDATE public.items SET current_durability=$2::double precision WHERE id=$1::text",
-                [.Some(id.clone()), .Some(realm.sql.real(new_cur))],
-            )?
-            if res.rows_affected() != .Some(1) { fail .BadRow }
-        }
+    }
+    pieces
+}
+
+/// durabilityService.ts:64 The flag says whether the item changes.
+fn Piece.wear(mut me: Piece, strain: Strain) -> Option<(Loss, bool)> fails { realm.works.Fault } {
+    let amount: f64 = if me.weapon { strain.weapon } else { strain.armor }
+    if amount <= 0.0 { return .None }
+    let limit = me.limit ?? fail .BadRow
+    let max_dur = me.max ?? limit
+    let cur_dur = me.current ?? max_dur.to_f64()
+    let new_cur = round2((cur_dur - amount).max(0.0))
+    let was_broken = cur_dur <= 0.0
+    let now_broken = new_cur <= 0.0
+    let warning_threshold = max_dur.to_f64() * 0.10
+    let crossed_warning = realm.shared.gear.rules.warning(now_broken, cur_dur > warning_threshold, new_cur <= warning_threshold)
+    let changed = me.max.is_none() || me.current.is_none() || new_cur != cur_dur
+    me.max = .Some(max_dur)
+    me.current = .Some(new_cur)
+    .Some((Loss {
+        item_id: me.id.clone(), item_name: me.name.clone(), amount: round2(amount), new_durability: new_cur,
+        max_durability: max_dur.to_f64(), is_broken: now_broken && !was_broken,
+        crossed_warning_threshold: crossed_warning,
+    }, changed))
+}
+
+/// Writes what has been worn off since the piece was read.
+fn Piece.save(me: Piece, mut tx: realm.works.Tx) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let current = me.saved.0
+    let max = me.saved.1
+    if current.is_none() || max.is_none() {
+        tx.one(
+            "UPDATE public.items SET max_durability=$2::integer, current_durability=$3::double precision\n                WHERE id=$1::text AND current_durability IS NOT DISTINCT FROM $4::double precision",
+            [
+                .Some(me.id.clone()),
+                match me.max {
+                    .Some(x) => .Some("$x")
+                    .None => .None
+                },
+                match me.current {
+                    .Some(it) => .Some(realm.sql.real(it))
+                    .None => .None
+                },
+                match current {
+                    .Some(item) => .Some(realm.sql.real(item))
+                    .None => .None
+                },
+            ],
+        )?
+    } else {
+        tx.one(
+            "UPDATE public.items SET current_durability=$2::double precision\n                WHERE id=$1::text AND current_durability=$3::double precision",
+            [
+                .Some(me.id.clone()),
+                match me.current {
+                    .Some(x2) => .Some(realm.sql.real(x2))
+                    .None => .None
+                },
+                match current {
+                    .Some(x3) => .Some(realm.sql.real(x3))
+                    .None => .None
+                },
+            ],
+        )?
+    }
+}
+
+/// The wear of one fight, saved at once.
+fn degrade(
+    mut tx: realm.works.Tx, player: str, landed: u32, received: u32, multiplier: f64,
+) -> Vec<Loss> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let strain = Strain.new(landed, received, multiplier)?
+    if strain.is_none() { return [] }
+    let losses: Vec<Loss> = []
+    for piece in move worn(mut tx, player)? {
+        let piece = move piece
+        let .Some((loss, changed)) = piece.wear(strain)? else { continue }
+        losses.push(move loss)
+        if changed { piece.save(mut tx)? }
     }
     losses
 }

@@ -19,29 +19,46 @@ struct Candidate {
     weight: f64,
 }
 
+// A road knows every family of a monster, an exploration only those that live in the zone.
+fn homes(mut tx: realm.works.Tx, zone: str, road: bool) -> realm.sql.Rows
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    tx.ask(
+        "SELECT f.mob_template_id,f.mob_family_id FROM mob_family_members f JOIN mob_templates m\n        ON m.id=f.mob_template_id WHERE m.zone_id=$1::text AND ($2::boolean OR EXISTS\n        (SELECT 1 FROM zone_mob_families z WHERE z.zone_id=$1::text AND z.mob_family_id=f.mob_family_id))",
+        [.Some(zone.clone()), .Some(if road { "t" } else { "f" })],
+    )?
+}
+
+fn mobs(mut tx: realm.works.Tx, zone: str) -> realm.sql.Rows
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let sql = "${realm.rows.world.mob_templates.TABLE.select()} WHERE zone_id=$1::text"
+    tx.ask(sql, [.Some(zone.clone())])?
+}
+
+/// Names the questions of all ambushes in this zone, so that they travel together.
+fn ahead(mut tx: realm.works.Tx, player: str, zone: str, road: bool) needs { realm.sql.Database } {
+    tx.soon({ mut tx => try { homes(mut tx, zone, road)? } })
+    tx.soon({ mut tx => try { mobs(mut tx, zone)? } })
+    realm.shared.fighters.hunt.Hunt.ahead(mut tx, player, .Zone(zone.clone()))
+}
+
 fn Context.pool(me: Context, mut tx: realm.works.Tx) -> Vec<Candidate>
     needs { realm.sql.Database } fails { realm.works.Fault } {
     let r#all: Vec<Candidate> = []
-    let sql = "${realm.rows.world.mob_templates.TABLE.select()} WHERE zone_id=$1::text"
     let families: realm.carry.TreeMap<str, str> = realm.carry.TreeMap.new()
-    // A road knows every family of a monster, an exploration only those that live in the zone.
-    for r in (tx.ask(
-        "SELECT f.mob_template_id,f.mob_family_id FROM mob_family_members f JOIN mob_templates m\n            ON m.id=f.mob_template_id WHERE m.zone_id=$1::text AND ($2::boolean OR EXISTS\n            (SELECT 1 FROM zone_mob_families z WHERE z.zone_id=$1::text AND z.mob_family_id=f.mob_family_id))",
-        [.Some(me.zone.id.clone()), .Some(if me.road { "t" } else { "f" })],
-    )?).list {
+    for r in (homes(mut tx, me.zone.id, me.road)?).list {
         let _ = families.insert(realm.parts.world.string(r, 0)?, realm.parts.world.string(r, 1)?)
     }
     let rates = realm.shared.events.manage.spawn_rate_modifiers(me.here, me.global)?
     let unlocked: Vec<u32> = [p.0 for p in me.tiers if me.progress >= p.1]
     let highest = realm.carry.last(unlocked).cloned() ?? 0
-    let mobs: Vec<(realm.rows.world.mob_templates.MobTemplate, u32)> = []
-    for r in (tx.ask(sql, [.Some(me.zone.id.clone())])?).list {
+    let open: Vec<(realm.rows.world.mob_templates.MobTemplate, u32)> = []
+    for r in (mobs(mut tx, me.zone.id)?).list {
         let mob = realm.rows.world.mob_templates.MobTemplate.read(r)?
         let tier = std.num.max(mob.exploration_tier, 0).to_u32()
-        if me.guided || unlocked.contains(tier) { mobs.push((move mob, tier)) }
+        if me.guided || unlocked.contains(tier) { open.push((move mob, tier)) }
     }
-    let several = realm.carry.first(mobs) is .Some(first) && std.slice.any(mobs, { m => m.1 != first.1 })
-    for (mob, tier) in move mobs {
+    let several = realm.carry.first(open) is .Some(first) && std.slice.any(open, { m => m.1 != first.1 })
+    for (mob, tier) in move open {
         let family = families.remove(mob.id)
         let raw = mob.encounter_weight.to_f64()
         let weight = realm.spawns.weight(tier, highest, if several { 1 } else { 0 }, raw)
@@ -127,7 +144,10 @@ struct Party {
     stamina: f64,
     mana: f64,
     buffs: realm.shared.growth.CombatBuffs,
+    /// The scrolls as they were read.
+    scrolls: realm.shared.growth.CombatBuffs,
     shield: f64,
+    hunt: realm.shared.fighters.hunt.Hunt,
     pool: Option<Vec<Candidate>>,
     potions: Vec<str>,
     history: Vec<(u64, realm.json.Json)>,
@@ -181,26 +201,36 @@ fn injury(
 
 fn Party.new(
     move prep: realm.shared.fighters.Prepared, hp: realm.shared.pools.Hp,
-    buffs: Option<realm.shared.growth.CombatBuffs>,
+    buffs: Option<realm.shared.growth.CombatBuffs>, zone: str,
 ) -> Party {
     let buffs = buffs ?? realm.shared.growth.CombatBuffs.default()
     Party {
         stamina: prep.resources.stamina.current.to_f64(), mana: prep.resources.mana.current.to_f64(),
-        prep: move prep, max: hp.max, hp: hp.current, shield: buffs.durability.bonus, buffs, pool: .None,
-        potions: [], history: [], stopped: .None, respawn: .None, kills: 0,
-        granted: realm.shared.bag.Granted.default(), sessions: [], overflow: [], quests: [], families: [],
+        prep: move prep, max: hp.max, hp: hp.current, shield: buffs.durability.bonus, buffs, scrolls: buffs,
+        hunt: realm.shared.fighters.hunt.Hunt.new(.Zone(zone.clone())), pool: .None, potions: [], history: [],
+        stopped: .None, respawn: .None, kills: 0, granted: realm.shared.bag.Granted.default(), sessions: [],
+        overflow: [], quests: [], families: [],
     }
 }
 
 fn Party.luck(me: Party) -> f64 { me.prep.progression.attributes.luck.to_f64() }
 
+/// Everything but the quests and the logs. Those of an exploration wait for its other finds.
 fn Party.save(me: Party, mut tx: realm.works.Tx, player: str)
-    needs { realm.sql.Database } fails { realm.works.Fault } {
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    me.fights(mut tx, player)?
+    // After the loot, because its stack is in the bag by now.
     if !me.potions.is_empty() { let _ = realm.shared.bag.deduct_potions(mut tx, player, me.potions)? }
     realm.shared.pools.set_all(
         mut tx, player, me.hp.to_f64(), std.f64.from_bits(me.stamina.to_bits()),
         std.f64.from_bits(me.mana.to_bits()),
     )?
+}
+
+fn Party.fights(me: Party, mut tx: realm.works.Tx, player: str)
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    me.hunt.save(mut tx, player)?
+    me.buffs.save(mut tx, player, me.scrolls)?
 }
 
 // Only exploration puts the individual log IDs into the response.
@@ -223,8 +253,7 @@ fn Party.logs(
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
     let ids: Vec<(u64, str)> = []
     for (index, record) in me.history {
-        let log = realm.shared.progress.log(mut tx, player, "combat", 0, record)?
-        ids.push((index, move log.id))
+        ids.push((index, realm.shared.progress.note(mut tx, player, "combat", 0, record)?))
     }
     ids
 }
@@ -295,14 +324,14 @@ fn Party.fight(
     let badges: Vec<realm.json.Json> = if family.is_some() { effects.badges } else { [] }
     let wear: Vec<realm.shared.gear.Loss> = if me.buffs.durability.uses > 0 { [] } else {
         let rate: f64 = if prefix != 0 || elite == 1 { 1.5 } else { 1.0 }
-        realm.shared.gear.degrade(mut tx, player, fight.player_hits, fight.mob_hits, rate)?
+        me.hunt.wear(mut tx, player, fight.player_hits, fight.mob_hits, rate)?
     }
     if !area.road {
         // A used up shield stays on show as long as nothing wears out.
         let shown = me.buffs
         shown.durability.bonus = if wear.is_empty() { me.shield } else { 0.0 }
         badges.append_move(realm.shared.growth.badges(shown)?)
-        realm.shared.growth.consume_combat(mut tx, player, mut me.buffs, true)?
+        me.buffs.spend(true)
     }
     for l in wear { me.granted.updated_item_ids.push(l.item_id.clone()) }
     let wear2: Vec<realm.json.Json> = [realm.shared.gear.loss(x) for x in wear]
@@ -335,7 +364,7 @@ fn Party.fight(
     let xp: u32 = if win { stats.xp } else { 0 }
     let description: str = if win {
         me.hp = fight.hp
-        let rewards = realm.shared.fighters.victory(
+        let rewards = me.hunt.win(
             mut tx, player,
             realm.shared.fighters.Victory {
                 mob_id: mob.id.clone(), level: mob.level, drop_multiplier: std.f64.from_bits(stats.drop_rate.to_bits()),
@@ -344,7 +373,6 @@ fn Party.fight(
                 cost: .Some(by_skill(result.battle.cost)), guild_xp_boost: .Some(me.prep.guild.xp_boost),
                 include_bestiary: true,
             },
-            mut live,
         )?
         me.kills = me.kills.saturating_add(1)
         if family is .Some(id) {
@@ -358,7 +386,10 @@ fn Party.fight(
         loot = move rewards.loot
         if !area.road {
             let named = loot.clone()
-            realm.shared.bag.names(mut tx, mut named)?
+            for k in 0..std.num.min(named.len(), rewards.names.len()) {
+                let name = rewards.names[k].clone()
+                realm.shared.foes.put(mut named[k], "itemName", .Text(move name))
+            }
             realm.shared.news.rare_loot(mut tx, world.player, world.username, area.zone.id, named, mut live)?
         }
         let gain: u32 = 0
@@ -414,4 +445,10 @@ fn Party.fight(
         ("turn", .Number(turn.to_f64())), ("type", .Text(kind.clone())),
         ("description", .Text(move description)), ("details", details),
     ]))
+    if realm.parts.world.singly() {
+        me.fights(mut tx, player)?
+        me.hunt.quests.save(mut tx)?
+        me.scrolls = me.buffs
+        me.hunt = realm.shared.fighters.hunt.Hunt.new(.Zone(area.zone.id.clone()))
+    }
 }

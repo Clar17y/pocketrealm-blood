@@ -24,6 +24,27 @@ test "aggregate merges only stackable overflow" {
     assert agg[1].template_id == "iron_sword"
 }
 
+test "a haul has the last change at the end" {
+    provide { std.sys.Random.Live } {
+        let ore = realm.shared.bag.Pending {
+            template_id: "ore", template_name: "Ore", rarity: "common", quantity: 2, bonus_stats: .None,
+            current_durability: .None, max_durability: .None,
+        }
+        let haul: realm.shared.bag.Haul = realm.shared.bag.Haul.default()
+        let first = realm.carry.sure((try haul.keep("p", ore)).ok())
+        let second = realm.carry.sure((try haul.keep("p", ore)).ok())
+        realm.carry.sure((try haul.grow("mine", 2)).ok())
+        realm.carry.sure((try haul.grow(first, 3)).ok())
+        haul.touch("sword")
+        realm.carry.sure((try haul.grow("mine", 4)).ok())
+        assert realm.carry.same(haul.order(), [move second, first.clone(), "sword", "mine"])
+        let out: Vec<i32> = [item.quantity for item in haul.fresh]
+        assert realm.carry.same(out, [5, 2])
+        assert realm.carry.same(haul.grown, [("mine", 6)])
+        assert (try haul.grow("mine", std.i32.MAX)).is_err() && (try haul.grow(first, std.i32.MAX)).is_err()
+    }
+}
+
 test "inventory updates omits empty arrays" {
     let empty = realm.carry.sure((try realm.shared.bag.inventory_updates([], [], [], 5, .None)).ok())
     assert empty.get("inventoryUsedSlots").cloned() == .Some(.Number(5.0))
