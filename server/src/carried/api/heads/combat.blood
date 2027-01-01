@@ -77,8 +77,9 @@ fn site(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal
 fn post_sites_id_round(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
     let id = site_id(call)?
     let body = realm.api.check.Fields.new(call.body)
+    // A later original takes any move here. Without its tables the game refuses all but "template".
     let action: Option<str> = match body.at("action").given() {
-        .Some(it) => .Some(it.one_of(mut body, ["template"]))
+        .Some(it) => .Some(it.text(mut body).least(mut body, 1).most(mut body, 64).get())
         .None => .None
     }
     let target_mob_slot: Option<f64> = match body.at("targetMobSlot").given() {

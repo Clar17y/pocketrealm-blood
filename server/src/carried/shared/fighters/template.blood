@@ -162,6 +162,41 @@ fn Template.show(me: Template, mut answer: realm.json.Json) {
     }
 }
 
+/// What it does, without the IDs of its parts. Whoever saves a template again without a change gets new ones.
+fn Template.content(me: Template) -> realm.json.Json {
+    let content: realm.json.Json = .Object([])
+    me.show(mut content)
+    if content is .Object(_) {
+        let .Object(lists) = std.mem.replace(mut content, .Null) else { assert false }
+        for (_, list) in mut lists {
+            if !(list is .List(_)) { continue }
+            let .List(parts) = std.mem.replace(mut list, .Null) else { assert false }
+            for part in mut parts {
+                if part is .Object(_) {
+                    let .Object(fields) = std.mem.replace(mut part, .Null) else { assert false }
+                    fields.retain({ it => it.0 != "id" })
+                    part = .Object(move fields)
+                }
+            }
+            list = .List(move parts)
+        }
+        content = .Object(move lists)
+    }
+    content
+}
+
+/// Whether a step or a reaction plays this action.
+fn Template.names(me: Template, id: str) -> bool {
+    std.slice.any(me.slots, { s => s.action_id == id || s.then_action_id == .Some(id.clone()) }) || ({
+        let items: Vec<realm.json.Json> = []
+        if me.reactions is .Some(x) { for it in x { items.push(it.clone()) } }
+        let found: bool = for r in items {
+            if realm.shared.fighters.wire.text(r, "actionId") == .Some(id.clone()) { break true }
+        } else { false }
+        found
+    })
+}
+
 fn Template.drinks(me: Template) -> bool {
     let found: bool = for s in me.slots {
         if potion_action(s.action_id) || s.condition_type.is_some() && (s.then_action_id is .Some(x) && potion_action(x)) { break true }

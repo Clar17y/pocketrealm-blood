@@ -52,78 +52,78 @@ fn split(
 }
 
 test "templates choose as in the original" {
-    let choices = realm.shared.plans.examples.list("choices")
+    let choices = realm.shared.plans.examples.reader.list("choices")
     assert choices.len() == 22
     for case in choices {
         let (slots, wits) = split(
-            realm.shared.plans.examples.template(case, "slots"),
-            realm.shared.plans.examples.template(case, "reactions"),
+            realm.shared.plans.examples.reader.template(case, "slots"),
+            realm.shared.plans.examples.reader.template(case, "reactions"),
         )
         let foes: Vec<realm.shared.plans.Foe> = []
-        let items2 = realm.shared.plans.examples.items(case, "enemies")
+        let items2 = realm.shared.plans.examples.reader.items(case, "enemies")
         for i in 0..items2.len() {
             let foe = items2[i]
             let place = i.to_u32()
-            let n = realm.shared.plans.examples.numbers(foe)
+            let n = realm.shared.plans.examples.reader.numbers(foe)
             foes.push(realm.shared.plans.Foe { place, hp: n[0], cap: n[1], high: n[2] })
         }
         let warnings: Vec<realm.shared.plans.Warning> = []
-        for w in realm.shared.plans.examples.items(case, "announced") {
-            let w = realm.shared.plans.examples.rows(w)
+        for w in realm.shared.plans.examples.reader.items(case, "announced") {
+            let w = realm.shared.plans.examples.reader.rows(w)
             warnings.push(blow(
-                realm.carry.sure(realm.shared.plans.examples.number(w[0])).to_u32(),
-                realm.shared.plans.examples.word(w[1]) == "magic",
-                realm.carry.sure(realm.shared.plans.examples.number(w[2])).to_u32(),
+                realm.carry.sure(realm.shared.plans.examples.reader.number(w[0])).to_u32(),
+                realm.shared.plans.examples.reader.word(w[1]) == "magic",
+                realm.carry.sure(realm.shared.plans.examples.reader.number(w[2])).to_u32(),
             ))
         }
         let effects: Vec<str> = []
-        for x in realm.shared.plans.examples.items(case, "effects") { effects.push(realm.shared.plans.examples.word(x)) }
+        for x in realm.shared.plans.examples.reader.items(case, "effects") { effects.push(realm.shared.plans.examples.reader.word(x)) }
         let sick = effects.contains("potionSickness")
-        let has_bottle = std.slice.any(realm.shared.plans.examples.items(case, "potions"), { p => realm.shared.plans.examples.word(p) == "health" })
+        let has_bottle = std.slice.any(realm.shared.plans.examples.reader.items(case, "potions"), { p => realm.shared.plans.examples.reader.word(p) == "health" })
         let me = realm.shared.plans.Me {
-            hp: realm.shared.plans.examples.whole(case, "hp") ?? HP,
-            stamina: realm.shared.plans.fp(realm.shared.plans.examples.whole(case, "stamina") ?? STAMINA),
-            mana: realm.shared.plans.fp(realm.shared.plans.examples.whole(case, "mana") ?? MANA),
+            hp: realm.shared.plans.examples.reader.whole(case, "hp") ?? HP,
+            stamina: realm.shared.plans.fp(realm.shared.plans.examples.reader.whole(case, "stamina") ?? STAMINA),
+            mana: realm.shared.plans.fp(realm.shared.plans.examples.reader.whole(case, "mana") ?? MANA),
             potions: if has_bottle && !sick { 1 << 6 } else { 0 }, bound: effects.contains("pinned"), ..hero(),
         }
-        let chosen = realm.shared.plans.examples.whole(case, "targetByHand")
+        let chosen = realm.shared.plans.examples.reader.whole(case, "targetByHand")
         let choice = realm.shared.plans.decide(
-            slots, wits, realm.shared.plans.examples.whole(case, "round") ?? 1, me,
+            slots, wits, realm.shared.plans.examples.reader.whole(case, "round") ?? 1, me,
             realm.shared.plans.Sight { foes: move foes, warnings: move warnings, chosen },
         )
 
         let pick = realm.tactics.pick(realm.rotations.plain(choice.action), me.book, 0, me.bound, me.stamina, me.mana)
         let played = realm.carry.sure(realm.rotations.data.action(pick.action)).id
         let is_tired = case.get("tooTired").cloned() == .Some(.Flag(true))
-        assert (played.clone(), pick.reason != 0) == (realm.shared.plans.examples.text(case, "action"), is_tired)
+        assert (played.clone(), pick.reason != 0) == (realm.shared.plans.examples.reader.text(case, "action"), is_tired)
         if case.get("aim").is_some() {
-            assert realm.shared.plans.examples.text(case, "aim") == ["weakest", "strongest", "announcing"][choice.aim.to_u64()]
+            assert realm.shared.plans.examples.reader.text(case, "aim") == ["weakest", "strongest", "announcing"][choice.aim.to_u64()]
         }
     }
 }
 
 test "warnings tell the damage of the original" {
-    let cases = realm.shared.plans.examples.list("expectedDamage")
+    let cases = realm.shared.plans.examples.reader.list("expectedDamage")
     assert cases.len() == 5
     for case in cases {
-        let power = (realm.carry.sure(realm.shared.plans.examples.field(case, "multiplier")) * 100.0).round().to_u32()
+        let power = (realm.carry.sure(realm.shared.plans.examples.reader.field(case, "multiplier")) * 100.0).round().to_u32()
         assert realm.shared.plans.expected(
             {
                 let name = "damageMin"
-                realm.carry.sure(realm.shared.plans.examples.whole(case, name))
+                realm.carry.sure(realm.shared.plans.examples.reader.whole(case, name))
             },
             {
                 let name = "damageMax"
-                realm.carry.sure(realm.shared.plans.examples.whole(case, name))
+                realm.carry.sure(realm.shared.plans.examples.reader.whole(case, name))
             },
             power, 100,
             {
                 let name = "defence"
-                realm.carry.sure(realm.shared.plans.examples.whole(case, name))
+                realm.carry.sure(realm.shared.plans.examples.reader.whole(case, name))
             },
         ) == ({
             let name = "expectedDamage"
-            realm.carry.sure(realm.shared.plans.examples.whole(case, name))
+            realm.carry.sure(realm.shared.plans.examples.reader.whole(case, name))
         })
     }
 }

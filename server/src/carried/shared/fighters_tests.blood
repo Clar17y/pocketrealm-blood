@@ -62,13 +62,16 @@ test "guild rounding and potion percent" {
 }
 
 test "a plan brings its own actions" {
-    let plan: [realm.rows.quests.combat_template_slots.CombatTemplateSlot; 1] = [realm.rows.quests.combat_template_slots.CombatTemplateSlot {
+    let slot = realm.rows.quests.combat_template_slots.CombatTemplateSlot {
         action_id: "power_strike", then_action_id: .Some("fire_bolt"),
         ..realm.rows.quests.combat_template_slots.CombatTemplateSlot.default(),
-    }]
-    let actions = realm.carry.sure((try realm.shared.fighters.wire.usable(["cleave"], plan)).ok())
-    assert std.slice.all(["defend", "cleave", "power_strike", "fire_bolt"], { id => actions.get(id).is_some() })
+    }
+    let plan = realm.shared.fighters.template.Template {
+        slots: [move slot], aims: [.None], reactions: .Some([.Object([("actionId", .Text("frost_nova"))])]),
+    }
+    let actions = realm.carry.sure((try realm.shared.fighters.wire.usable(["cleave"], .Some(plan.clone()))).ok())
+    assert std.slice.all(["defend", "cleave", "power_strike", "fire_bolt", "frost_nova"], { id => actions.get(id).is_some() })
     assert actions.get("meteor_strike").is_none()
-    let other = realm.carry.sure((try realm.shared.fighters.wire.usable([], [])).ok())
+    let other = realm.carry.sure((try realm.shared.fighters.wire.usable([], .None)).ok())
     assert other.get("defend").is_some() && other.get("cleave").is_none() && other.get("power_strike").is_none()
 }

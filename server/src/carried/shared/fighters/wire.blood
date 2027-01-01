@@ -192,18 +192,11 @@ fn map_log(entries: [realm.json.Json]) -> Vec<realm.json.Json> fails { realm.wor
 
 // By hand, from tools/carry/by_hand.
 
-/// The common actions, the unlocked ones and those that the plan names.
+/// The common actions, the unlocked ones and those that the template names.
 fn usable(
-    unlocked: [str], plan: [realm.rows.quests.combat_template_slots.CombatTemplateSlot],
+    unlocked: [str], template: Option<realm.shared.fighters.template.Template>,
 ) -> realm.json.Json fails { realm.works.Fault } {
     let .Some(.Object(actions)) = realm.json.read(realm.shared.fighters.actions.ACTIONS) else { fail .BadRow }
-    actions.retain({ action => available(action.0) || realm.carry.contains(unlocked, action.0) || named(plan, action.0) })
+    actions.retain({ action => available(action.0) || realm.carry.contains(unlocked, action.0) || template is .Some(own) && own.names(action.0) })
     .Object(move actions)
-}
-
-fn named(plan: [realm.rows.quests.combat_template_slots.CombatTemplateSlot], id: str) -> bool {
-    for slot in plan {
-        if slot.action_id == id || slot.then_action_id is .Some(then) && then == id { return true }
-    }
-    false
 }
