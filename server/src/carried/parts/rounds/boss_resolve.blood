@@ -46,7 +46,7 @@ fn Awards.round(mut me: Awards, mut tx: realm.works.Tx, move ids: Vec<str>)
     for row in guilds.list {
         let guild = realm.rows.common.text(row, 0)? ?? fail .BadRow
         let player = realm.rows.common.text(row, 1)? ?? fail .BadRow
-        let at = me.guilds.slot(move guild, (move player, realm.shared.settle.Dues.default()))
+        let at = me.guilds.slot(guild.clone(), (move player, realm.shared.settle.Dues { guild: .Some(move guild), ..realm.shared.settle.Dues.default() }))
         me.guilds.vals[at].1.xp = me.guilds.vals[at].1.xp.saturating_add(XP_PER_BOSS_ROUND)
     }
 }
@@ -384,7 +384,7 @@ fn renew_one(
 ) needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
     match try realm.shared.pools.debit(mut tx, next.player_id, next.turns_committed.to_u32()) {
         .Ok(.Ok(_)) => {
-            let _ = realm.rows.common.create(
+            let _ = realm.rows.common.create<realm.rows.events.boss_participants.BossParticipant>(
                 next, mut tx, ["current_stamina", "current_mana", "threat", "template_round", "auto_sign_up"],
             )?
             ()

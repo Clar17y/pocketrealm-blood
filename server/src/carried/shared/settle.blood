@@ -7,6 +7,8 @@ struct Dues {
     /// The assessed tax of the debit, from `onlinetax::spend` or `onlinetax::assess`.
     tax: Option<realm.shared.tax.Tax>,
     xp: u32,
+    /// The guild for which the action chose this player. If the player is no longer there, the action starts over.
+    guild: Option<str>,
     /// One entry for every call of trackProgress in the original, in its order. Never add entries up, because a
     /// contract stops counting at the entry that finishes it.
     contracts: Vec<(str, u32)>,
@@ -33,9 +35,8 @@ fn Dues.is_empty(me: Dues) -> bool {
 
 struct Member { player: str, dues: Dues, credit: u32 }
 
-// The guild comes last in the lock order. The contracts are read after its lock, so nobody else can count meanwhile.
-const HOLD: str = "SELECT m.player_id,g.id,g.level,g.xp,g.treasury_turns,g.renown FROM guild_members m JOIN guilds g ON g.id=m.guild_id WHERE m.player_id=ANY($1::text[]) ORDER BY g.id COLLATE \"C\",m.player_id COLLATE \"C\" FOR NO KEY UPDATE OF g"
-
+const GUILDS: str = "SELECT m.player_id,g.id,g.level,g.xp,g.treasury_turns,g.renown FROM guild_members m JOIN guilds g ON g.id=m.guild_id WHERE m.player_id=ANY($1::text[]) ORDER BY g.id COLLATE \"C\",m.player_id COLLATE \"C\""
+const HOLD: str = "SELECT 1 FROM guilds WHERE id=ANY($1::text[]) ORDER BY id COLLATE \"C\" FOR NO KEY UPDATE"
 const CONTRACTS: str = "SELECT guild_id,id,contract_key,target_value,current_value,reward_guild_xp,reward_treasury_turns,reward_renown FROM guild_contracts WHERE guild_id=ANY($1::text[]) AND contract_key=ANY($2::text[]) AND status='active' AND week_started_at>=(TIMESTAMP 'epoch'+($3::bigint/86400000)*INTERVAL '1 day'+($3::bigint%86400000)*INTERVAL '1 ms') AND expires_at>(TIMESTAMP 'epoch'+($4::bigint/86400000)*INTERVAL '1 day'+($4::bigint%86400000)*INTERVAL '1 ms') ORDER BY ctid"
 
 // All members of all guilds at once. The names of the statistics are those of the original.
@@ -67,6 +68,12 @@ fn settle_expeditions(mut tx: realm.works.Tx, awards: [(str, u32)])
     }
 }
 
+/// Names the question for the player's guild. Without one `settle` has nothing else to ask.
+fn ahead(mut tx: realm.works.Tx, player: str) needs { realm.sql.Database } {
+    let players: [str; 1] = [player.clone()]
+    tx.soon({ mut tx => try { guilds(mut tx, players)? } })
+}
+
 /// Write what one player owes. This is the last call of `run`, after pools, bank, log and the player's own unlocks.
 fn settle(
     mut tx: realm.works.Tx, player: str, dues: Dues, mut live: Vec<realm.works.Live>,
@@ -81,8 +88,20 @@ fn settle_all(
     needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     let owed: Vec<(str, Dues)> = [x.clone() for x in dues if !x.1.is_empty()]
     if owed.is_empty() { return }
-    let books = hold(mut tx, owed)?
-    contracts(mut tx, owed, mut books)?
+    let kinds = realm.shared.settle.kinds(owed)?
+    let players: Vec<str> = [player.clone() for (player, _) in owed]
+    let free = open(guilds(mut tx, players)?, owed)?
+    if free.is_empty() { return }
+    let ids: Vec<str> = [book.id.clone() for (book, _) in free]
+    // The guild comes last in the lock order. It is read again after its lock, and its contracts too, so nobody else
+    // can count meanwhile. Whoever has moved to another guild needs the lock of that one.
+    tx.tell(HOLD, [.Some(realm.sql.array_of_text(ids))])?
+    if !kinds.is_empty() { tx.soon({ mut tx => try { contracts(mut tx, ids, kinds)? } }) }
+    let books = open(guilds(mut tx, players)?, owed)?
+    let items: Vec<str> = [book.id.clone() for (book, _) in books]
+    let list: Vec<str> = [it.clone() for it in ids]
+    if !(items == list) { fail .Replan }
+    if !kinds.is_empty() { enter(contracts(mut tx, ids, kinds)?, mut books)? }
     for i in 0..books.len() {
         let before = books[i].0.sums.clone()
         for member in mut books[i].1 {
@@ -108,15 +127,14 @@ fn settle_all(
     unlock(mut tx, books, mut live)?
 }
 
-// A tax for a guild that the player has left meanwhile starts the action over. The next attempt reads the new rate.
-fn hold(
-    mut tx: realm.works.Tx, owed: [(str, Dues)],
-) -> Vec<(realm.shared.settle.book.Book, Vec<Member>)>
-    needs { realm.sql.Database } fails { realm.works.Fault } {
-    let players: Vec<str> = [player.clone() for (player, _) in owed]
+// A player may have left the guild of the tax, or the one for which the action chose this player. Then the action starts
+// over. The next attempt reads the new rate, and chooses again.
+fn open(
+    rows: realm.sql.Rows, owed: [(str, Dues)],
+) -> Vec<(realm.shared.settle.book.Book, Vec<Member>)> fails { realm.works.Fault } {
     let books: Vec<(realm.shared.settle.book.Book, Vec<Member>)> = []
     let guilds: Vec<(str, str)> = []
-    for row in (tx.ask(HOLD, [.Some(realm.sql.array_of_text(players))])?).list {
+    for row in rows.list {
         let player = word(row, 0)?
         let guild = word(row, 1)?
         if !(realm.carry.last(books) is .Some(x) && x.0.id == guild) {
@@ -142,6 +160,7 @@ fn hold(
             .None => .None
         }
         if dues.paid() is .Some(tax) && tax.rate.guild_id != guild { fail .Replan }
+        if dues.guild.is_some() && dues.guild != guild { fail .Replan }
         if books.find_index({ item => Option<str>.Some(item.0.id.clone()) == guild }) is .Some(at) {
             books[at].1.push(Member { player: player.clone(), dues: dues.clone(), credit: 0 })
         }
@@ -149,9 +168,13 @@ fn hold(
     books
 }
 
-fn contracts(
-    mut tx: realm.works.Tx, owed: [(str, Dues)], mut books: [(realm.shared.settle.book.Book, Vec<Member>)],
-) needs { realm.sql.Database } fails { realm.works.Fault } {
+fn guilds(mut tx: realm.works.Tx, players: [str]) -> realm.sql.Rows
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let players = realm.carry.list(players)
+    tx.ask(GUILDS, [.Some(realm.sql.array_of_text(players))])?
+}
+
+fn kinds(owed: [(str, Dues)]) -> Vec<str> fails { realm.works.Fault } {
     let kinds: realm.carry.TreeSet<str> = realm.carry.TreeSet.new()
     for (_, dues) in owed {
         for (kind, _) in dues.contracts { let _ = kinds.insert(kind.clone()) }
@@ -159,15 +182,27 @@ fn contracts(
     if (std.slice.any(kinds.items, { kind => realm.shared.settle.book.title(kind).is_none() })) {
         fail .BadRow
     }
-    if kinds.items.is_empty() || books.is_empty() { return }
-    let kinds2: Vec<str> = [x.clone() for x in kinds.items]
-    let guilds: Vec<str> = [book.id.clone() for (book, _) in books]
+    let out: Vec<str> = [x.clone() for x in kinds.items]
+    out
+}
+
+fn contracts(
+    mut tx: realm.works.Tx, guilds: [str], kinds: [str],
+) -> realm.sql.Rows needs { realm.sql.Database } fails { realm.works.Fault } {
+    let guilds = realm.carry.list(guilds)
+    let kinds = realm.carry.list(kinds)
     let now = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
     let week = realm.carry.u64_to_i64(realm.quests.week(tx.now)) ?? fail .BadRow
-    for row in (tx.ask(
+    tx.ask(
         CONTRACTS,
-        [.Some(realm.sql.array_of_text(guilds)), .Some(realm.sql.array_of_text(kinds2)), .Some("$week"), .Some("$now")],
-    )?).list {
+        [.Some(realm.sql.array_of_text(guilds)), .Some(realm.sql.array_of_text(kinds)), .Some("$week"), .Some("$now")],
+    )?
+}
+
+fn enter(
+    rows: realm.sql.Rows, mut books: [(realm.shared.settle.book.Book, Vec<Member>)],
+) fails { realm.works.Fault } {
+    for row in rows.list {
         let guild = word(row, 0)?
         let contract = realm.shared.settle.book.Contract {
             id: word(row, 1)?, key: word(row, 2)?, target: number(row, 3)?, current: number(row, 4)?,
@@ -187,13 +222,13 @@ fn write(
 ) needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
     if book.sums != before {
         let xp = realm.carry.u64_to_i64(book.sums.xp) ?? fail .BadRow
-        one(tx.ask(
+        tx.one(
             "UPDATE guilds SET level=$2::integer,xp=$3::bigint,treasury_turns=$4::integer,renown=$5::integer WHERE id=$1::text",
             [
                 .Some(book.id.clone()), .Some("${small(book.sums.level)?}"), .Some("$xp"),
                 .Some("${small(book.sums.treasury)?}"), .Some("${small(book.sums.renown)?}"),
             ],
-        )?)?
+        )?
     }
     // A higher level has better bonuses, and other servers remember them for each member.
     if book.risen && tx.shared() {
@@ -202,21 +237,19 @@ fn write(
     let now = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
     for member in members {
         if member.credit > 0 {
-            let changed = tx.ask(
+            tx.one(
                 "UPDATE guild_members SET total_turns_contributed=total_turns_contributed+$3::integer,weekly_turns_contributed=weekly_turns_contributed+$3::integer,last_active_at=TIMESTAMP 'epoch'+($4::bigint/86400000)*INTERVAL '1 day'+($4::bigint%86400000)*INTERVAL '1 ms' WHERE guild_id=$1::text AND player_id=$2::text",
                 [.Some(book.id.clone()), .Some(member.player.clone()), .Some("${small(member.credit)?}"), .Some("$now")],
             )?
-            // The member was removed while this action waited for the guild.
-            if changed.rows_affected() != .Some(1) { fail .Replan }
         }
     }
     for place in book.changed {
         if book.contracts.get_view(place) is .Some(contract) {
             let status: str = if contract.completed { "completed" } else { "active" }
-            one(tx.ask(
+            tx.one(
                 "UPDATE guild_contracts SET current_value=$2::integer,status=$3::text WHERE id=$1::text",
                 [.Some(contract.id.clone()), .Some("${contract.current}"), .Some(status.clone())],
-            )?)?
+            )?
         }
     }
     for line in book.log {

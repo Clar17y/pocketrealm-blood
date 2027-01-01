@@ -50,15 +50,19 @@ fn realm.parts.world.World.refund(
     ])
 }
 
+/// Names the questions of `combat_updates`. Before this every change to the hero and the bag has to be told.
+fn realm.parts.world.World.combat_updates_ahead(
+    me: realm.parts.world.World, mut tx: realm.works.Tx, kills: u32, grants: realm.shared.bag.Granted,
+) needs { realm.sql.Database } {
+    realm.shared.bag.updates_ahead(mut tx, me.player, fields(kills))
+    realm.shared.bag.merge_loot_ahead(mut tx, me.player, grants)
+}
+
 fn realm.parts.world.World.combat_updates(
     me: realm.parts.world.World, mut tx: realm.works.Tx, kills: u32,
     grants: Option<realm.shared.bag.Granted>,
 ) -> realm.json.Json needs { realm.sql.Database } fails { realm.works.Fault } {
-    let fields: Vec<realm.shared.bag.Field> = [.Hp, .Resources]
-    if kills > 0 {
-        realm.carry.extend(mut fields, [realm.shared.bag.Field.Skills, .CharacterProgression])
-    }
-    let data = realm.shared.bag.updates(mut tx, me.player, fields)?
+    let data = realm.shared.bag.updates(mut tx, me.player, realm.parts.world.action.fields(kills))?
     if grants is .Some(ids) {
         realm.shared.bag.merge_loot(mut tx, me.player, ids, mut data)?
         // The item/template join can return a different order from the grants.
@@ -73,4 +77,12 @@ fn realm.parts.world.World.combat_updates(
         }
     }
     data
+}
+
+fn fields(kills: u32) -> Vec<realm.shared.bag.Field> {
+    let fields: Vec<realm.shared.bag.Field> = [.Hp, .Resources]
+    if kills > 0 {
+        realm.carry.extend(mut fields, [realm.shared.bag.Field.Skills, .CharacterProgression])
+    }
+    fields
 }

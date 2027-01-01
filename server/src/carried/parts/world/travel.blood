@@ -125,8 +125,9 @@ fn realm.parts.world.World.depart(
             road(mut tx.rng, numbers, fare)
         }
         if !hits.is_empty() {
+            realm.parts.world.ambush.ahead(mut tx, me.player, r#from, true)
             let prepared = realm.shared.fighters.prepare(mut tx, me.player, .None, hp)?
-            let party = realm.parts.world.ambush.Party.new(move prepared, hp, .None)
+            let party = realm.parts.world.ambush.Party.new(move prepared, hp, .None, r#from)
             let progress = realm.shared.ground.exploration(mut tx, me.player, r#from)?
             let tiers = realm.parts.world.site.tiers(origin)?
             let here = realm.shared.events.active(mut tx, .Some(r#from.clone()))?
@@ -146,6 +147,7 @@ fn realm.parts.world.World.depart(
                 }
             }
             party.save(mut tx, me.player)?
+            party.hunt.quests.save(mut tx)?
             party.travel_logs(mut tx, me.player)?
             grants = move party.granted
             kills = party.kills
