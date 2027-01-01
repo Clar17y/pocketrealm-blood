@@ -83,9 +83,11 @@ What we saw on 31 December 2026:
   `ALLOW_UNBOUND_DATABASE=1`.
 - The server asks the database something twice a second. So a database at Neon doesn't go to sleep while the server runs.
 
-While somebody is online, each server asks the others twice a minute how many people they have. If that is always the case, two
-servers send Redis about 520,000 commands in a month, and three with the TypeScript server about 690,000. The free plan of
-Upstash ends at 500,000, and after that commands fail.
+While somebody is online, this server and a Rattle one look twice a minute which others there are, and ask them every five minutes
+how many people they have. If somebody is always online, that makes about 250,000 Redis commands in a month, or 270,000 with the
+TypeScript server as the third one. What people do comes on top. The free plan of Upstash ends at 500,000, and after that commands
+fail. So update this server and the Rattle one together: beside the TypeScript server both ask twice a minute as long as one of
+them is from before 1 January 2027, and then the three need about 690,000.
 
 ## What it keeps for itself
 

@@ -16,7 +16,8 @@ const WAIT: u64 = 800
 const LOOK: u64 = 30_000
 
 /// An original with very many people gives an answer that ends the connection. Then the same question waits so long.
-/// It also does if somebody listens and never answers.
+/// It also does if somebody listens and never answers. After a count without a doubt, the same servers are asked again
+/// at the first look after this time.
 const REST: u64 = 300_000
 
 /// After so many counts in a row in which an answer was missing, those that came have to be enough.
@@ -37,7 +38,8 @@ enum Heard {
     Request(realm.online.link.wire.Request),
     /// This server's own question. Now it has reached everybody.
     Echo(str),
-    People(str, Vec<realm.online.link.wire.Person>),
+    /// The answer to this question, and whose it is. An original or an older server doesn't say its name.
+    People(str, Vec<realm.online.link.wire.Person>, Option<str>),
 }
 
 /// What a server with this name listens to: a pattern, and whole names. Nothing fits two of them.
@@ -63,8 +65,10 @@ fn heard(name: str, channel: str, body: [u8]) -> Option<Heard> {
         }))
     }
     if channel.starts_with(realm.online.link.wire.ANSWERS) {
-        let (id, people) = realm.online.link.wire.read_people(body)?
-        return if id.starts_with(name) { .Some(.People(move id, move people)) } else { .None }
+        let (id, people, r#from) = realm.online.link.wire.read_people(body)?
+        return if id.starts_with(name) {
+            .Some(.People(move id, move people, move r#from))
+        } else { .None }
     }
     if !channel.starts_with(realm.online.link.wire.MESSAGES) { return .None }
     let message = realm.online.link.wire.read_message(body)?
@@ -86,25 +90,6 @@ enum Work {
     /// For the log: a room was full, or its messages have waited too long.
     Full,
     Late,
-}
-
-/// The channel and the body for a server that has asked. False if people are missing, because it would be too long.
-fn answer(
-    hub: realm.online.live.Hub, move request: realm.online.link.wire.Request,
-) -> Option<(str, Vec<u8>, bool)> {
-    let r#from = move request.r#from
-    let to = realm.online.live.To.new(move request.rooms, move request.except)
-    let (body, whole): (Vec<u8>, bool) = match request.wish {
-        .Connections => {
-            let out: Vec<str> = []
-            for person in move hub.people(to) { out.push(person.id.clone()) }
-            (realm.online.link.wire.connections(request.id, move out), true)
-        }
-        .Rooms => (realm.online.link.wire.all_rooms(request.id, hub.rooms()), true)
-        .People => realm.online.link.wire.people(request.id, hub.people(to))
-        _ => return .None
-    }
-    .Some((realm.online.link.wire.answers(r#from), move body, whole))
 }
 
 @derive(Default)
@@ -213,11 +198,14 @@ fn Room.forget(mut me: Room, now: u64) -> bool {
 /// Who is in this room on the other servers?
 struct Question {
     room: str,
+    /// Who was there to answer, if it is a count of everybody.
+    servers: Vec<str>,
     since: u64,
     /// Everybody who listens answers once. This server listens too, and hears itself.
     listeners: Option<u64>,
     echo: bool,
-    answers: Vec<Vec<realm.online.link.wire.Person>>,
+    /// Whose it is, and who is there. The name is empty if it comes from an original or an older server.
+    answers: Vec<(str, Vec<realm.online.link.wire.Person>)>,
 }
 
 fn Question.came(me: Question) -> u64 { me.answers.len().saturating_add(if me.echo { 1 } else { 0 }) }
@@ -231,7 +219,17 @@ fn Question.is_heard(me: Question) -> bool { me.echo && (me.listeners is .Some(r
 
 fn Question.is_complete(me: Question) -> bool { me.is_heard() && (me.listeners is .Some(r#all) && me.came() >= r#all) }
 
-/// The people of another server. Answers don't say who gives them, so at first a part has no name.
+/// Everybody on the list has answered and nobody else. A single one without a name must be the server that is left.
+fn Question.is_sure(me: Question) -> bool {
+    let nameless: u64 = 0
+    for x in me.answers { if x.0.is_empty() { nameless += 1 } }
+    nameless <= 1 && me.came() == me.servers.len() && std.slice.all(me.answers, { it => it.0.is_empty() || is_listed(me.servers, it.0) })
+}
+
+/// The list names the channels for answers, one for each server.
+fn is_listed(servers: [str], name: str) -> bool { realm.carry.contains(servers, realm.online.link.wire.answers(name)) }
+
+/// The people of another server. The part of an original or an older server has no name before it tells its numbers.
 struct Part { name: str, numbers: Numbers, since: u64 }
 
 struct Others {
@@ -240,8 +238,14 @@ struct Others {
     rooms: realm.carry.TreeMap<str, Room>,
     questions: realm.carry.TreeMap<str, Question>,
     parts: Vec<Part>,
+    /// The channels for answers of the servers that were asked for these parts, in the order of their names.
+    servers: Vec<str>,
+    /// From then on the next look asks them again, even if they are the same.
+    again: u64,
     /// Even an idle server counts once after joining.
     counted: bool,
+    /// What this server said last may be lost. It says its numbers again after the next count.
+    back: bool,
     /// When to look again who is there. None before this server listens.
     look: Option<u64>,
     /// A new connection counts nobody before this time, because the last count may have ended the one before.
@@ -270,8 +274,8 @@ fn checked(to: realm.online.live.To) -> Option<str> {
 fn Others.new(move name: Option<str>) -> Others {
     Others {
         name: move name, serial: 0, rooms: realm.carry.TreeMap.new(), questions: realm.carry.TreeMap.new(),
-        parts: [], counted: false, look: .None, rest: .None, missed: 0, due: false, changed: false, seen: [],
-        told: Numbers.default(), work: [],
+        parts: [], servers: [], again: 0, counted: false, back: false, look: .None, rest: .None, missed: 0,
+        due: false, changed: false, seen: [], told: Numbers.default(), work: [],
     }
 }
 
@@ -362,6 +366,26 @@ fn Others.place(mut me: Others, now: u64, own: bool, move input: realm.online.li
 }
 
 // ---- In
+
+/// The channel and the body for a server that has asked. False if people are missing, because it would be too long.
+fn Others.answer(
+    me: Others, hub: realm.online.live.Hub, move request: realm.online.link.wire.Request,
+) -> Option<(str, Vec<u8>, bool)> {
+    let r#from = move request.r#from
+    let to = realm.online.live.To.new(move request.rooms, move request.except)
+    let (body, whole): (Vec<u8>, bool) = match request.wish {
+        .Connections => {
+            let out: Vec<str> = []
+            for person in move hub.people(to) { out.push(person.id.clone()) }
+            (realm.online.link.wire.connections(request.id, move out), true)
+        }
+        .Rooms => (realm.online.link.wire.all_rooms(request.id, hub.rooms()), true)
+        .People => realm.online.link.wire.people(request.id, me.name, hub.people(to))
+        _ => return .None
+    }
+    .Some((realm.online.link.wire.answers(r#from), move body, whole))
+}
+
 fn Others.heard(mut me: Others, now: u64, move heard: Heard) {
     match move heard {
         .Event(message) => {
@@ -392,9 +416,9 @@ fn Others.heard(mut me: Others, now: u64, move heard: Heard) {
             me.work.push(.Give(move input))
         }
         .Echo(id) => if me.questions.spot(id) is .Some(at) { me.questions.vals[at].echo = true }
-        .People(id, people) => if me.questions.spot(id) is .Some(place) {
+        .People(id, people, r#from) => if me.questions.spot(id) is .Some(place) {
             if me.questions.vals[place].answers.len() < SERVERS {
-                me.questions.vals[place].answers.push(move people)
+                me.questions.vals[place].answers.push((move r#from ?? "", move people))
             }
         }
     }
@@ -405,14 +429,14 @@ fn Others.heard(mut me: Others, now: u64, move heard: Heard) {
 /// A local message still needs a reply from another server or a membership read.
 fn Others.pending(me: Others) -> bool { std.slice.any(me.rooms.vals, { room => own(room.waiting) }) }
 
-fn Others.question(mut me: Others, now: u64, room: str) {
+fn Others.question(mut me: Others, now: u64, room: str, move servers: Vec<str>) {
     let .Some(r#from) = me.name.clone() else { return }
     me.serial = me.serial.wrapping_add(1)
     let id = "${r#from}-${me.serial}"
     let body = realm.online.link.wire.request(realm.online.link.wire.Request {
         r#from: move r#from, id: id.clone(), rooms: [room.clone()], except: [], wish: .People,
     })
-    let question = Question { room: room.clone(), since: now, listeners: .None, echo: false, answers: [] }
+    let question = Question { room: room.clone(), servers: move servers, since: now, listeners: .None, echo: false, answers: [] }
     let _ = me.questions.insert(id.clone(), move question)
     me.work.push(.Ask {
         id: move id, channel: realm.online.link.wire.REQUESTS.clone(), body: move body,
@@ -512,7 +536,7 @@ fn Others.ask(mut me: Others, now: u64, hub: realm.online.live.Hub) {
         let is_ours = own(me.rooms.vals[i].waiting)
         if is_ours && me.name.is_some() { questions.push(name.clone()) } else { reads.push(name.clone()) }
     }
-    for name in move questions { me.question(now, name) }
+    for name in move questions { me.question(now, name, []) }
     for name in move reads { me.read(now, hub, move name, []) }
     me.rooms.retain({ _, room => !room.waiting.is_empty() })
 }
@@ -538,9 +562,12 @@ fn Others.numbers(mut me: Others, now: u64, move r#from: str, value: realm.json.
     }
 }
 
-// The first time it is most likely the part without a name that is nearest.
+fn Others.was_asked(me: Others, name: str) -> bool { is_listed(me.servers, name) }
+
+// The first time it is most likely the part without a name that is nearest. Whoever was not asked has none.
 fn Others.learn(mut me: Others, now: u64, move name: str, move numbers: Numbers) -> bool {
     me.changed = true
+    let was_asked = me.was_asked(name)
     let new = Part { name: move name, numbers: move numbers, since: now }
     let known = std.slice.find_index(me.parts, { part => part.name == new.name })
     if (match known {
@@ -549,7 +576,7 @@ fn Others.learn(mut me: Others, now: u64, move name: str, move numbers: Numbers)
             let items: Vec<(u64, Part)> = []
             for k in 0..me.parts.len() {
                 let part = me.parts[k]
-                if part.name.is_empty() { items.push((k, me.parts[k].clone())) }
+                if was_asked && part.name.is_empty() { items.push((k, me.parts[k].clone())) }
             }
             match (realm.carry.min_by_key(items, { it => it.1.numbers.distance(new.numbers) })) {
                 .Some(item) => {
@@ -564,6 +591,8 @@ fn Others.learn(mut me: Others, now: u64, move name: str, move numbers: Numbers)
         me.parts[i] = move new
         return changed
     }
+    // It can be gone before the next look, and then the same servers are there as before.
+    me.again = now
     if me.parts.len() >= SERVERS { return false }
     let changed = new.numbers.world > 0 || !new.numbers.zones.is_empty()
     me.parts.push(move new)
@@ -573,6 +602,7 @@ fn Others.learn(mut me: Others, now: u64, move name: str, move numbers: Numbers)
 /// The connection that listens is there again. What was said before is lost.
 fn Others.joined(mut me: Others, now: u64) {
     me.counted = false
+    me.back = true
     me.look = .Some(match me.rest {
         .Some(at) => std.num.max(now, at)
         .None => now
@@ -592,20 +622,23 @@ fn Others.look(mut me: Others, now: u64, hub: realm.online.live.Hub) {
 fn Others.listening(mut me: Others, now: u64, move channels: Option<Vec<str>>) {
     if channels.is_none() && !me.counted { me.look = .Some(now.saturating_add(2_000)) }
     let (.Some(name), .Some(servers)) = (me.name.clone(), move channels) else { return }
+    let servers = move servers
     // Without this server among them it doesn't hear the others at the moment, and `joined` comes later.
-    if !servers.contains(realm.online.link.wire.answers(name)) { return }
-    // A publish can be lost and a whole server can come and go between two identical lists.
+    if !is_listed(servers, name) { return }
     if me.counted && servers.len() == 1 && me.parts.is_empty() { return }
+    servers.sort_unstable()
+    // Each server says when its numbers change. Another count finds what was lost on the way.
+    if me.counted && realm.carry.same(servers, me.servers) && now < me.again { return }
     me.rest = .Some(now.saturating_add(REST))
-    me.question(now, realm.online.live.chat.WORLD)
+    me.question(now, realm.online.live.chat.WORLD, move servers)
 }
 
-// All parts are counted again, even if nobody seems to have come or gone.
 fn Others.recount(mut me: Others, move question: Question) {
     if question.is_complete() {
         me.counted = true
         me.missed = 0
         me.rest = .Some(question.since.saturating_add(LOOK))
+        me.again = question.since.saturating_add(if question.is_sure() { REST } else { 0 })
     } else {
         me.counted = false
         if question.is_heard() { me.missed = me.missed.saturating_add(1) }
@@ -617,14 +650,19 @@ fn Others.recount(mut me: Others, move question: Question) {
             return
         }
     }
+    let asked = question.since
+    me.servers = move question.servers
     let before = std.mem.take(mut me.parts)
-    for people in question.answers {
-        me.parts.push(Part { name: "", numbers: Numbers.of(people), since: question.since })
+    for (name, people) in move question.answers {
+        me.parts.push(Part { name: move name, numbers: Numbers.of(people), since: asked })
     }
-    // Whoever said nothing meanwhile and has not changed keeps its name. Newer reports get the nearest of the rest below.
+    // Whoever answered without a name keeps its old one, if it said nothing meanwhile and has not changed. Newer reports
+    // get the nearest of the rest below.
     if me.counted {
         for old in before {
-            if old.name.is_empty() || old.since >= question.since { continue }
+            if (old.since >= asked || !me.was_asked(old.name) || std.slice.any(me.parts, { p => p.name == old.name })) {
+                continue
+            }
             if me.parts.find_index({ p => p.name.is_empty() && p.numbers.world == old.numbers.world && p.numbers.distance(old.numbers) == 0 }) is .Some(at) {
                 me.parts[at].name = old.name.clone()
             }
@@ -633,11 +671,10 @@ fn Others.recount(mut me: Others, move question: Question) {
     // Whoever has told its numbers in the meantime knows them better.
     for x in move before {
         let since = x.since
-        if since >= question.since && !x.name.is_empty() {
-            let _ = me.learn(since, move x.name, move x.numbers)
-        }
+        if since >= asked && !x.name.is_empty() { let _ = me.learn(since, move x.name, move x.numbers) }
     }
     me.changed = true
+    if std.mem.take(mut me.back) { me.due = true }
     if me.seen.len() < SERVERS { me.seen.push(me.told.clone()) }
 }
 
@@ -680,7 +717,7 @@ fn Others.step(mut me: Others, now: u64, hub: realm.online.live.Hub) -> Vec<Work
         let .Some(question) = me.questions.remove(id) else { continue }
         if question.room == realm.online.live.chat.WORLD { me.recount(move question) } else {
             let out: Vec<realm.online.link.wire.Person> = []
-            for x in move question.answers { for it in move x { out.push(move it) } }
+            for (_, people) in move question.answers { for x in move people { out.push(move x) } }
             me.read(now, hub, move question.room, move out)
         }
     }

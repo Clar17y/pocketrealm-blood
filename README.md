@@ -88,8 +88,8 @@ This takes about a minute. Most of these tests are Rattle's own, with the number
 rules are translated like the rules. Those for the parts that are written by hand are written by hand too, and stand beside
 them. If such a test has another name here, a line above it names the one of Rattle. `pretend_tests.blood` and `src/pretend`
 have a database, a Redis and a web service that only pretend, and a diary of everything that the server says to them.
-`random_tests.blood` sends broken requests and random fields to every route. `letters_tests.blood` compares the mails with those
-that the original's own code has written.
+`random_tests.blood` sends broken requests and random fields to every route. In `src/random` are random visitors, of one server
+and of up to five with one Redis. `letters_tests.blood` compares the mails with those that the original's own code has written.
 
 The large tests come from the Rattle repository too. They compare this server with the original:
 

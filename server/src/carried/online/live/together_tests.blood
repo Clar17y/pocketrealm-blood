@@ -161,7 +161,9 @@ fn World.perform(mut me: World, site: u64, move work: realm.online.live.others.W
             me.sites[site].others.counted(id, count)
         }
         .Answer(request) => {
-            let (channel, body, _) = realm.carry.sure(realm.online.live.others.answer(me.sites[site].hub, move request))
+            let hub = me.sites[site].hub
+            let others = me.sites[site].others
+            let (channel, body, _) = realm.carry.sure(others.answer(hub, move request))
             if me.sites[site].answers && !me.away { let _ = me.redis((move channel, move body)) }
         }
         .Read(room, players) => {
@@ -189,6 +191,8 @@ fn World.perform(mut me: World, site: u64, move work: realm.online.live.others.W
                     }
                 }
             }
+            // Its order means nothing and can change.
+            if me.now / 30_000 % 2 == 1 { listening.reverse() }
             me.sites[site].others.listening(me.now, if me.away { .None } else { .Some(move listening) })
         }
         .Full | .Late => {
@@ -357,7 +361,9 @@ test "a server without an answer costs a second" {
     world.wait(800)
     assert (world.got(1), world.got(3)) == ("42[\"b\",null]", "")
     // An answer that comes too late is for nobody.
-    let (late, _) = realm.online.link.wire.people("one-1", world.sites[1].hub.people(realm.online.live.To.room("chat:zone:z")))
+    let (late, _) = realm.online.link.wire.people(
+        "one-1", .Some("two"), world.sites[1].hub.people(realm.online.live.To.room("chat:zone:z")),
+    )
     world.heard((realm.online.link.wire.ANSWERS.clone(), move late))
     assert world.got(3) == ""
 }
@@ -485,10 +491,10 @@ test "orders reach only the named connections" {
     assert (world.players(0, "other"), world.players(0, "chat:guild:g")) == ("", "q")
     world.heard(order(["p"], .Leave(["chat:casino"])))
     assert world.players(0, "chat:casino") == ""
-    // Who is there, in the words of the original.
+    // Who is there, in the words of the original. Only the name of the server is new.
     assert realm.carry.same(world.answers([order(["n1"], .People)]), [
-        "{\"requestId\":\"q\",\"sockets\":[{\"id\":\"n1\",\"handshake\":{\"headers\":{},\"auth\":{}},\"rooms\":[\"n1\",\"account\",\"p\",\"chat:world\",\"chat:zone:y\",\"chat:guild:h\"],\"data\":{\"playerId\":\"p\"}}]}",
-        "{\"requestId\":\"q\",\"sockets\":[]}",
+        "{\"requestId\":\"q\",\"uid\":\"one\",\"sockets\":[{\"id\":\"n1\",\"handshake\":{\"headers\":{},\"auth\":{}},\"rooms\":[\"n1\",\"account\",\"p\",\"chat:world\",\"chat:zone:y\",\"chat:guild:h\"],\"data\":{\"playerId\":\"p\"}}]}",
+        "{\"requestId\":\"q\",\"uid\":\"two\",\"sockets\":[]}",
     ])
     let answers = world.answers([order(["chat:zone:z"], .Connections), order(["n1"], .Rooms)])
     for answer in [
@@ -655,7 +661,7 @@ fn told(world: u32, zone: u32, own: u32, own_zone: u32) -> str {
     "42[\"chat:presence\",{\"worldOnline\":$world,\"zoneOnline\":$part,\"ownWorldOnline\":$own,\"ownZoneOnline\":$piece}]"
 }
 
-test "a lost update is corrected even with the same listeners" {
+test "a lost update is corrected after five minutes" {
     let world = World.new(["one", "two"])
     world.arrive(0, 1, "p", "z", "")
     world.arrive(1, 2, "q", "z", "")
@@ -663,9 +669,156 @@ test "a lost update is corrected even with the same listeners" {
     world.hub(1, .Gone(2))
     world.wait(1000)
     world.away = false
+    // Until then the same servers are there, and nobody is asked. The first count was at the start.
+    for x in 0i32..29 { world.wait(10_000) }
     assert world.got(1) == ""
+    world.wait(10_000)
+    assert world.got(1) == online(1, 1)
+}
+
+test "a change during a break is told right after it" {
+    let world = World.new(["one", "two"])
+    world.arrive(0, 1, "p", "z", "")
+    world.arrive(1, 2, "q", "z", "")
+    world.now += 30_000
+    world.run()
+    world.away = true
+    world.hub(1, .Gone(2))
+    world.wait(1000)
+    world.away = false
+    assert world.got(1) == ""
+    // Only the second server has lost its connection. The first one never asks.
+    world.said.clear()
+    world.sites[1].others.joined(world.now)
     world.wait(30_000)
     assert world.got(1) == online(1, 1)
+    let items: Vec<realm.online.link.wire.Request> = []
+    for (_, body) in move std.mem.take(mut world.said) {
+        if realm.online.link.wire.read_request(body) is .Some(x) { items.push(move x) }
+    }
+    let questions = realm.carry.walk(move items)
+    let out: Vec<str> = []
+    while questions.next() is .Some(it) { out.push(move it.r#from) }
+    assert realm.carry.same(out, ["two"])
+}
+
+test "a server that has come takes no place of a quiet one" {
+    let world = World.new([])
+    world.add_original()
+    world.arrive(0, 2, "q", "z", "")
+    world.add("one")
+    world.run()
+    world.arrive(1, 1, "p", "z", "")
+    // The original has said nothing since this server is there, so its people have no name. The third server has nobody.
+    world.add("three")
+    world.run()
+    assert world.got(1) == ""
+    world.arrive(2, 3, "r", "z", "")
+    world.hub(2, .Gone(3))
+    world.wait(1000)
+    assert world.got(1) == online(2, 2)
+}
+
+/// This server asks who is there. It hears itself and these answers: whose each is, and how many people it names.
+/// An original doesn't say its name. Redis tells how many have heard the question, if it does.
+fn count(
+    mut others: realm.online.live.others.Others, now: u64, servers: [str], answers: [(str, u64)],
+    listeners: Option<u64>,
+) -> Vec<realm.online.live.others.Work> {
+    let hub = realm.online.live.Hub.new(9, realm.carry.list(b"test"))
+    others.listening(now, .Some(list(servers)))
+    let work = others.step(now, hub)
+    let found: Option<view realm.online.live.others.Work> = for it in work { if (it is .Ask { .. }) { break .Some(it) } } else { .None }
+    let .Some(.Ask { id, .. }) = found else { assert false }
+    others.heard(now, .Echo(id.clone()))
+    let anna = realm.online.link.wire.Person { id: "n1", player: "p", rooms: [] }
+    for (name, people) in answers {
+        let r#from: Option<str> = if name.is_empty() { .None } else { .Some(name.clone()) }
+        others.heard(now, .People(id.clone(), Vec.filled(people, anna.clone()), move r#from))
+    }
+    others.counted(id, listeners)
+    others.step(now, hub)
+}
+
+/// The channels for answers of the server `one` and these.
+fn list(servers: [str]) -> Vec<str> {
+    let items: Vec<str> = []
+    for x in ["one"] { items.push(x.clone()) }
+    for item in servers { items.push(item.clone()) }
+    let out: Vec<str> = [realm.online.link.wire.answers(it) for it in items]
+    out
+}
+
+/// Another server says how many people it has.
+fn tell(mut others: realm.online.live.others.Others, now: u64, name: str, people: u32) {
+    let (channel, body) = realm.online.link.wire.message(realm.online.link.wire.Message {
+        r#from: name.clone(), rooms: ["chat:world"], except: [], event: "chat:presence",
+        values: [.Object([("worldOnline", .Number(people.to_f64())), ("zoneOnline", .Object([]))])],
+    })
+    others.heard(now, realm.carry.sure(realm.online.live.others.heard("one", channel, body)))
+}
+
+/// What this server tells its own people at last.
+fn total(work: [realm.online.live.others.Work]) -> Option<realm.json.Json> {
+    let .Some(.Give(.Publish { values, .. })) = realm.carry.last(work) else { return .None }
+    realm.carry.first(values)?.get("worldOnline").cloned()
+}
+
+test "only a count without a doubt lasts for five minutes" {
+    let hub = realm.online.live.Hub.new(9, realm.carry.list(b"test"))
+    let items: Vec<(Vec<str>, bool)> = [
+        (["two", "three"], true), (["two", ""], true), (["", ""], false), (["three"], false),
+        (["two", "four"], false), (["two", "three", ""], false),
+    ]
+    for (answers, lasts) in move items {
+        let others = realm.online.live.others.Others.new(.Some("one"))
+        let answers2: Vec<(str, u64)> = [(name.clone(), 1) for name in answers]
+        let _ = count(mut others, 1_000, ["two", "three"], answers2, .Some(answers2.len() + 1))
+        assert ({
+            let now: u64 = 31_000
+            others.listening(now, .Some(list(["two", "three"])))
+            std.slice.any(others.step(now, hub), { it => it is .Ask { .. } })
+        }) == !lasts
+        if lasts {
+            assert !({
+                let now: u64 = 300_999
+                others.listening(now, .Some(list(["two", "three"])))
+                std.slice.any(others.step(now, hub), { it => it is .Ask { .. } })
+            }) && ({
+                let now: u64 = 301_000
+                others.listening(now, .Some(list(["two", "three"])))
+                std.slice.any(others.step(now, hub), { it => it is .Ask { .. } })
+            })
+        }
+    }
+}
+
+test "whoever comes during a count is counted once" {
+    for is_original in [false, true] {
+        let world = World.new(["one", "two"])
+        if is_original { world.add_original() } else { world.add("three") }
+        world.arrive(0, 1, "p", "z", "")
+        world.arrive(1, 2, "q", "z", "")
+        world.arrive(2, 3, "r", "z", "")
+        if is_original {
+            world.heard(presence(.Object([("worldOnline", .Number(1.0)), ("zoneOnline", .Object([("z", .Number(1.0))]))])))
+        }
+        world.wait(30_000)
+        world.got.clear()
+        // The other two have told the same numbers. In the moment of the next count somebody comes to the second server.
+        // Its answer has the new number, and its report leaves a second later.
+        world.now += 300_000
+        let _ = world.places.insert("s", ("z", ""))
+        world.hub(1, realm.online.live.tests.open(4, true))
+        world.hub(1, realm.online.live.tests.ws(4, realm.online.live.tests.auth("s", 900)))
+        world.run()
+        assert world.got(1) == online(4, 4)
+        world.wait(1_000)
+        assert world.got(1) == ""
+    }
+}
+
+test "whoever has only spoken is forgotten" {
     // A server can start, speak once and die between two identical lists of one.
     let world = World.new(["one"])
     world.arrive(0, 1, "p", "z", "")
@@ -801,7 +954,7 @@ test "a count that nobody has heard changes nothing" {
     // As long as this server isn't in the list, it hears nobody, and asks nothing.
     others.listening(500, .Some([realm.online.link.wire.answers("orig")]))
     assert others.step(500, hub).is_empty()
-    others.listening(1_000, .Some([realm.online.link.wire.answers("one"), realm.online.link.wire.answers("orig")]))
+    others.listening(1_000, .Some(list(["orig"])))
     let work = others.step(1_000, hub)
     if !(work.len() == 1) { assert false }
     let .Ask { id, .. } = work[0] else { assert false }
@@ -879,105 +1032,48 @@ test "one that never answers keeps nobody who is gone" {
     assert std.slice.any(world.channels(), { it => it == realm.online.link.wire.REQUESTS })
 }
 
-/// This server asks who is there and hears itself and one answer, but Redis doesn't say who else has heard the question.
-fn half_a_count(
-    mut others: realm.online.live.others.Others, now: u64, people: u64,
-) -> Vec<realm.online.live.others.Work> {
-    let hub = realm.online.live.Hub.new(9, realm.carry.list(b"test"))
-    others.listening(now, .Some([realm.online.link.wire.answers("one"), realm.online.link.wire.answers("orig")]))
-    let work = others.step(now, hub)
-    if !(work.len() == 1) { assert false }
-    let .Ask { id, .. } = work[0] else { assert false }
-    others.heard(now, .Echo(id.clone()))
-    let anna = realm.online.link.wire.Person { id: "n1", player: "p", rooms: [] }
-    others.heard(now, .People(id.clone(), Vec.filled(people, move anna)))
-    others.counted(id, .None)
-    others.step(now, hub)
-}
-
 test "half a count is better than none and worse than an old one" {
     let others = realm.online.live.others.Others.new(.Some("one"))
-    let work = half_a_count(mut others, 1_000, 3)
-    let .Some(.Give(.Publish { values, .. })) = realm.carry.last(work) else { assert false }
-    assert values[0].get("worldOnline").cloned() == .Some(.Number(3.0))
+    let work = count(mut others, 1_000, ["orig"], [("", 3)], .None)
+    assert total(work) == .Some(.Number(3.0))
     // It is made again, although the same servers are there. Now the three are known.
-    assert half_a_count(mut others, 31_000, 1).is_empty()
+    assert count(mut others, 31_000, ["orig"], [("", 1)], .None).is_empty()
 }
 
 test "numbers that come during a count are newer than it" {
     let hub = realm.online.live.Hub.new(9, realm.carry.list(b"test"))
     let others = realm.online.live.others.Others.new(.Some("one"))
-    others.listening(1_000, .Some([realm.online.link.wire.answers("one"), realm.online.link.wire.answers("orig")]))
+    others.listening(1_000, .Some(list(["orig"])))
     let work = others.step(1_000, hub)
     if !(work.len() == 1) { assert false }
     let .Ask { id, .. } = work[0] else { assert false }
     others.heard(1_000, .Echo(id.clone()))
     let anna = realm.online.link.wire.Person { id: "n1", player: "p", rooms: [] }
-    others.heard(1_000, .People(id.clone(), [move anna]))
+    others.heard(1_000, .People(id.clone(), [move anna], .None))
     // One was there when it answered. Two more have come before the count ends.
     let (channel, body) = presence(.Object([("worldOnline", .Number(3.0)), ("zoneOnline", .Object([]))]))
     others.heard(1_001, realm.carry.sure(realm.online.live.others.heard("one", channel, body)))
     others.counted(id, .Some(2))
-    let work = others.step(1_002, hub)
-    let .Some(.Give(.Publish { values, .. })) = realm.carry.last(work) else { assert false }
-    assert values[0].get("worldOnline").cloned() == .Some(.Number(3.0))
+    assert total(others.step(1_002, hub)) == .Some(.Number(3.0))
 }
 
 test "a report during a count takes no answer from a quiet server" {
     let hub = realm.online.live.Hub.new(9, realm.carry.list(b"test"))
     let others = realm.online.live.others.Others.new(.Some("one"))
-    {
-        let now: u64 = 0
-        let name = "two"
-        let count: u32 = 2
-        let (channel, body) = realm.online.link.wire.message(realm.online.link.wire.Message {
-            r#from: name.clone(), rooms: ["chat:world"], except: [], event: "chat:presence",
-            values: [.Object([("worldOnline", .Number(count.to_f64())), ("zoneOnline", .Object([]))])],
-        })
-        others.heard(now, realm.carry.sure(realm.online.live.others.heard("one", channel, body)))
-        ()
-    }
-    {
-        let now: u64 = 0
-        let name = "three"
-        let count: u32 = 3
-        let (channel, body) = realm.online.link.wire.message(realm.online.link.wire.Message {
-            r#from: name.clone(), rooms: ["chat:world"], except: [], event: "chat:presence",
-            values: [.Object([("worldOnline", .Number(count.to_f64())), ("zoneOnline", .Object([]))])],
-        })
-        others.heard(now, realm.carry.sure(realm.online.live.others.heard("one", channel, body)))
-        ()
-    }
-    others.listening(
-        1_000,
-        .Some([
-            realm.online.link.wire.answers("one"), realm.online.link.wire.answers("two"),
-            realm.online.link.wire.answers("three"),
-        ]),
-    )
+    tell(mut others, 0, "two", 2)
+    tell(mut others, 0, "three", 3)
+    others.listening(1_000, .Some(list(["two", "three"])))
     let work = others.step(1_000, hub)
     let found: Option<view realm.online.live.others.Work> = for it in work { if (it is .Ask { .. }) { break .Some(it) } } else { .None }
     let .Some(.Ask { id, .. }) = found else { assert false }
     others.heard(1_000, .Echo(id.clone()))
     let anna = realm.online.link.wire.Person { id: "n1", player: "p", rooms: [] }
-    others.heard(1_000, .People(id.clone(), Vec.filled(2, anna.clone())))
+    others.heard(1_000, .People(id.clone(), Vec.filled(2, anna.clone()), .None))
     // Somebody comes to `two`. Now it has as many people as `three`, which has not answered yet.
-    {
-        let now: u64 = 1_001
-        let name = "two"
-        let count: u32 = 3
-        let (channel, body) = realm.online.link.wire.message(realm.online.link.wire.Message {
-            r#from: name.clone(), rooms: ["chat:world"], except: [], event: "chat:presence",
-            values: [.Object([("worldOnline", .Number(count.to_f64())), ("zoneOnline", .Object([]))])],
-        })
-        others.heard(now, realm.carry.sure(realm.online.live.others.heard("one", channel, body)))
-        ()
-    }
-    others.heard(1_002, .People(id.clone(), Vec.filled(3, move anna)))
+    tell(mut others, 1_001, "two", 3)
+    others.heard(1_002, .People(id.clone(), Vec.filled(3, move anna), .None))
     others.counted(id, .Some(3))
-    let work = others.step(1_003, hub)
-    let .Some(.Give(.Publish { values, .. })) = realm.carry.last(work) else { assert false }
-    assert values[0].get("worldOnline").cloned() == .Some(.Number(6.0))
+    assert total(others.step(1_003, hub)) == .Some(.Number(6.0))
 }
 
 test "a sum has only so many servers and zones" {
@@ -1066,7 +1162,7 @@ test "a message names only so many connections" {
     for i in 0i32..5_001 {
         people.push(realm.online.link.wire.Person { id: "n$i", player: "p", rooms: [] })
     }
-    others.heard(0, .People(id.clone(), move people))
+    others.heard(0, .People(id.clone(), move people, .None))
     assert ({
         let items = others.step(0, hub)
         items.len() == 1 && items[0] is .Read(_, players) && realm.carry.same(players, ["p"])
@@ -1100,6 +1196,7 @@ test "a server that is gone is forgotten" {
 }
 
 test "an answer tells about everybody whom a server reads" {
+    let others = realm.online.live.others.Others.new(.Some("one"))
     let hub = realm.online.live.Hub.new(2_000, realm.carry.list(b"test"))
     let long = "0123456789-abcdef-0123456789-abcdef-0123456789-abcdef-0123456789"
     for ticket in 0u64..1_600 {
@@ -1116,7 +1213,7 @@ test "an answer tells about everybody whom a server reads" {
         let place = realm.online.live.Membership { zone: .Some(long.clone()), guild: .Some(long.clone()) }
         let _ = hub.step(realm.online.live.tests.now(0), .Membership(move socket, 1, .Some(move place)))
     }
-    let (_, body, whole) = realm.carry.sure(realm.online.live.others.answer(
+    let (_, body, whole) = realm.carry.sure(others.answer(
         hub,
         realm.online.link.wire.Request { r#from: "orig", id: "q", rooms: ["chat:world"], except: [], wish: .People },
     ))
@@ -1128,7 +1225,7 @@ test "an answer tells about everybody whom a server reads" {
         let place = realm.online.live.Membership { zone: .Some(std.text.repeat("z", 1 << 20)), guild: .None }
         let _ = hub.step(realm.online.live.tests.now(0), .Membership("n$ticket", 1, .Some(move place)))
     }
-    let (_, body, whole) = realm.carry.sure(realm.online.live.others.answer(
+    let (_, body, whole) = realm.carry.sure(others.answer(
         hub,
         realm.online.link.wire.Request { r#from: "orig", id: "q", rooms: ["chat:world"], except: [], wish: .People },
     ))
@@ -1155,26 +1252,19 @@ test "a connection that breaks again and again asks for nobody" {
     assert realm.carry.same(world.channels(), ["socket.io-request#/#", "socket.io-response#/#one#", "socket.io#/#chat:world#"])
 }
 
-test "a count keeps the names of unchanged servers" {
-    for (neighbours, here, arrivals, total) in [(1u64, 0i32, 1u64, 3u32), (4, 1, 2, 8), (1, 1, 1, 4)] {
-        let world = World.new(["one", "two", "three"])
-        world.arrive(0, 1, "p", "z", "")
-        for i in 0..neighbours { world.arrive(1, 2 + i, "q$i", "z", "") }
-        world.arrive(2, 6, "r", "z", "")
-        if here == 0 {
-            world.hub(2, .Gone(6))
-            world.wait(1_000)
-        }
-        world.wait(30_000)
-        world.got.clear()
-        for i in 0..arrivals {
-            let player = "new$i"
-            let _ = world.places.insert(player.clone(), ("z", ""))
-            world.hub(2, realm.online.live.tests.open(7 + i, true))
-            world.hub(2, realm.online.live.tests.ws(7 + i, realm.online.live.tests.auth(player, 900)))
-        }
-        world.wait(1_000)
-        assert world.got(1) == online(total, total)
+test "a count keeps the names of unchanged originals" {
+    let hub = realm.online.live.Hub.new(9, realm.carry.list(b"test"))
+    let items: Vec<(Vec<(str, u32)>, Vec<str>, Vec<(str, u64)>, Vec<(str, u32)>, u32)> = [
+        ([("old", 4), ("new", 1)], ["old", "new"], [("", 1), ("", 4)], [("new", 3)], 7u32),
+        ([("two", 1), ("orig", 1)], ["two", "orig"], [("", 1), ("two", 1)], [("two", 2), ("orig", 2)], 4),
+        ([("gone", 1), ("orig", 1)], ["orig"], [("", 1)], [("orig", 2)], 2),
+    ]
+    for (known, servers, answers, reports, sum) in move items {
+        let others = realm.online.live.others.Others.new(.Some("one"))
+        for (name, people) in known { tell(mut others, 0, name, people) }
+        let _ = count(mut others, 1_000, servers, answers, .Some(servers.len() + 1))
+        for (name, people) in reports { tell(mut others, 2_000, name, people) }
+        assert total(others.step(2_000, hub)) == .Some(.Number(sum.to_f64()))
     }
 }
 
@@ -1207,7 +1297,8 @@ test "an idle server is silent" {
     assert std.mem.take(mut world.looks) == 2
     for x in 0i32..100 { world.wait(10_000) }
     assert world.said.is_empty() && world.looks == 0
-    // With somebody online each recounts every 30 seconds. An unchanged sum needs no broadcast.
+    // With somebody online each looks every 30 seconds who is there, and counts them every five minutes.
+    // An unchanged sum needs no broadcast.
     world.arrive(0, 1, "p", "z", "g")
     world.looks = 0
     for it in 0i32..60 { world.wait(10_000) }
@@ -1215,11 +1306,11 @@ test "an idle server is silent" {
     let channels = world.channels()
     let count: u64 = 0
     for c in channels { if c == realm.online.link.wire.REQUESTS { count += 1 } }
-    assert count == 40
+    assert count == 4
     let total: u64 = 0
     for c in channels { if c.starts_with(realm.online.link.wire.ANSWERS) { total += 1 } }
-    assert total == 40
-    assert channels.len() == 80
+    assert total == 4
+    assert channels.len() == 8
 }
 
 test "nonsense changes nothing" {
