@@ -392,6 +392,12 @@ pub fn area(room: &Json, theme: u32, callable: &[Json]) -> Work<raid::Room> {
     word
 """),
     ],
+    # The program for comparisons says this together with its database, because nothing here belongs to the whole program.
+    ONLINE + "parts/world/src/lib.rt": [
+        ("pub static SINGLY: AtomicBool = AtomicBool::new(false);", "fn singly() -> bool { false }"),
+    ],
+    ONLINE + "parts/world/src/ambush.rt": [("if SINGLY.load(Ordering::Relaxed) {", "if singly() {")],
+    ONLINE + "parts/world/src/cache.rt": [("if SINGLY.load(Ordering::Relaxed) {", "if singly() {")],
     ONLINE + "parts/world/src/site.rt": [
         ("""    let mut roles = vec![0u32; n];
     let (pre, end) = roles.split_at_mut(early);
@@ -399,6 +405,10 @@ pub fn area(room: &Json, theme: u32, callable: &[Json]) -> Work<raid::Room> {
     let mut end = vec![0u32; n - early];
 """),
         ("first, final_room, pre, end);\n", "first, final_room, &mut roles, &mut end);\n    roles.extend(end);\n"),
+    ],
+    # `tx` may keep what it is asked with, so a piece of something borrowed is copied first.
+    ONLINE + "parts/world/src/scenes.rt": [
+        ("onlinegrowth::skill_level(tx, player, skill)?", "onlinegrowth::skill_level(tx, player, &skill.clone())?"),
     ],
     ONLINE + "parts/rounds/src/admin.rt": [
         ("""onlineworks::Root::Run(id) => Some(id), _ => None });
@@ -460,6 +470,13 @@ impl Session for Trial {
 fn asked(_: &Trial) -> usize { 0 }
 """),
         ("db.writes", "asked(db)", 8),
+    ],
+    ONLINE + "works/trials/src/main.rt": [
+        ('tx.one(ADD, &[&if self.name == "packet-hidden" { -5 } else { -4 }, &1])?;',
+         'let rest: i32 = if self.name == "packet-hidden" { -5 } else { -4 };\n        tx.one(ADD, &[&rest, &1])?;'),
+    ],
+    ONLINE + "works/trials/src/random.rt": [
+        ('format!("{:?}{:?}", row.get_i32(0).unwrap(), row.get_i32(1).unwrap())', 'format!("{}={}", row.get_i32(0).unwrap().unwrap(), row.get_i32(1).unwrap().unwrap())'),
     ],
     # Blood doesn't walk through a list while something still looks at an item of it.
     "made/realm_online_shared_hand_pvp/src/fight_tests.rt": [("for e in &shots {", "for e in &own(&f, false) {")],

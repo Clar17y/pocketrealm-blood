@@ -1,6 +1,6 @@
 """Runs Rattle's trials of a running server (realm/online/trial) with our programs.
 
-    python -B tools/lab/trials.py BLOOD STANDSTILL OUT [--helper TRIAL_PROGRAM] [-w BOXES] [--unchanged] [TRIAL...]
+    python -B tools/lab/trials.py BLOOD STANDSTILL OUT [--helper TRIAL_PROGRAM] [--rival PROGRAM] [-w BOXES] [--unchanged] [TRIAL...]
 
 BLOOD is the program of `realm.main` and STANDSTILL that of `realm.standstill.main`. The trials play many players at once,
 cut connections at a COMMIT, refuse writes, and then look into the tables. A TRIAL is a script with its arguments in quotes,
@@ -8,6 +8,7 @@ such as "world.py lost" or "hall.py ./online race". Without any, all of Rattle's
 
 Many trials also start small programs that play one job of the server's clock or try a single part of the rules. TRIAL_PROGRAM,
 the program that tools/lab/helper.py builds, stands in for all of them but `load`, `door-probe` and those with built-in faults.
+A trial that compares two programs finds the other one as `./rival`, for instance "trips.py ./online 3 1 ./rival".
 
 Rattle's server can also be alone in its world. A few scripts begin with a part for that and end there. CHANGES leaves such
 parts out, so that the others run. `--unchanged` takes the scripts as they are.
@@ -79,9 +80,9 @@ def inside(words):
     sys.path.insert(0, "/given")
     import closed
 
-    shutil.copytree("/given", WORK, ignore=shutil.ignore_patterns("blood", "clock", "helper"))
+    shutil.copytree("/given", WORK, ignore=shutil.ignore_patterns("blood", "clock", "helper", "rival"))
     (WORK / "bin").mkdir()
-    texts = {"online": LAUNCHER.format("blood"), "standstill": LAUNCHER.format("clock")}
+    texts = {"online": LAUNCHER.format("blood"), "standstill": LAUNCHER.format("clock"), "rival": LAUNCHER.format("rival")}
     if os.path.exists("/given/helper"):
         texts.update({f"bin/{name}": HELPER.format(word) for name, word in HELPERS.items()})
     for name, text in texts.items():
@@ -128,6 +129,7 @@ parser.add_argument("standstill", type=pathlib.Path)
 parser.add_argument("out", type=pathlib.Path)
 parser.add_argument("trials", nargs="*")
 parser.add_argument("--helper", type=pathlib.Path)
+parser.add_argument("--rival", type=pathlib.Path)
 parser.add_argument("-w", type=int, default=2)
 parser.add_argument("--unchanged", action="store_true")
 parser.add_argument("--public", type=pathlib.Path, default=pathlib.Path("C:/dev/PocketRealm-Rattle/public"))
@@ -156,6 +158,8 @@ shutil.copy(args.blood, given / "blood")
 shutil.copy(args.standstill, given / "clock")
 if args.helper:
     shutil.copy(args.helper, given / "helper")
+if args.rival:
+    shutil.copy(args.rival, given / "rival")
 
 
 def known():

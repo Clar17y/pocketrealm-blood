@@ -40,10 +40,51 @@ layer Aloud: realm.trial.board.Clients needs { std.sys.Clock, std.sys.Stdio } {
 
 fn no_names() -> std.sync.Shared<std.sync.Mutex<std.Map<u64, str>>> { std.sync.Shared.new_mutex(std.Map.new()) }
 
+/// The answer of every action, or the reason and the code of its failure.
+shareable service Ends { fn all() -> std.Map<u64, str> }
+
+layer Ends.Live: realm.trial.board.Clients, Ends {
+    let ends: std.sync.Shared<std.sync.Mutex<std.Map<u64, str>>> = no_names()
+
+    fn answer(number: u64, status: u16, body: str) { ends.with_mutex({ mut all => all.insert(number, "$status $body") }) }
+    fn failed(number: u64, what: str) {
+        let words = realm.carry.words(what)
+        ends.with_mutex({ mut all => all.insert(number, "${words[0]} ${words[1]}") })
+    }
+    fn live(events: [realm.works.Live]) {}
+    fn all() -> std.Map<u64, str> { ends.with_mutex({ mut all => std.mem.take(mut all) }) }
+}
+
+/// Many lists of random steps, each once with a wait after every statement and once as the rules may write them. Both have to
+/// hear and leave the same.
+fn random()
+    needs { realm.trial.Around, realm.link.Redis, realm.sql.Database, realm.push.Push, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let acts: Vec<realm.acts.Act> = []
+    for seed in 0u64..200 {
+        for plain in [true, false] { acts.push(.Steps(realm.online.works.trials.random.Steps { seed: seed * 7919, plain })) }
+    }
+    let ends = provide { Ends.Live } {
+        realm.trial.board.work(2, .None, move acts)
+        Ends.all()
+    }
+    let whole: u64 = 0
+    for seed in 0u64..200 {
+        let plain = ends.get_cloned(2 * seed) ?? { assert false }
+        let packed = ends.get_cloned(2 * seed + 1) ?? { assert false }
+        if plain != packed { assert "$seed: $packed" == "$seed: $plain" }
+        if plain.starts_with("409 ") { whole += 1 }
+    }
+    realm.carry.print("random $whole ${200 - whole}")
+}
+
 fn run(name: str)
     needs { realm.trial.Around, realm.link.Redis, realm.sql.Database, realm.push.Push, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
-    let acts: Vec<realm.acts.Act> = if name == "pair" { [example("alice", ALICE), example("bob", BOB)] } else {
-        [example(name, if name == "roster" { BOB } else { "" })]
+    if name == "random" { return random() }
+    let acts: Vec<realm.acts.Act> = match name {
+        "pair" => [example("alice", ALICE), example("bob", BOB)]
+        "roster" => [example(name, BOB)]
+        "packet-wait" => [example(name, ALICE)]
+        _ => [example(name, "")]
     }
     // This one has already waited for most of its time.
     let since = std.sys.Clock.now() - (if name == "kept-late" { 6_600_000_000 } else { 0 })

@@ -144,13 +144,7 @@ fn skill_level(mut tx: realm.works.Tx, player: str, skill: str) -> i32
 fn skill_points(mut tx: realm.works.Tx, player: str) -> Points
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
     let levels = realm.shared.growth.levels(mut tx, player)?
-    let found = tx.ask(
-        "SELECT allocations::text FROM skill_point_allocations WHERE player_id=$1::text",
-        [.Some(player.clone())],
-    )?
-    let raw: str = if found.get(0) is .Some(row) {
-        realm.rows.common.text(row, 0)? ?? fail .BadRow
-    } else {
+    let raw: str = if allocations(mut tx, player)? is .Some(text) { text.clone() } else {
         let first = realm.rows.quests.skill_point_allocations.SkillPointAllocation {
             player_id: player.clone(), ..realm.rows.quests.skill_point_allocations.SkillPointAllocation.default(),
         }
@@ -159,50 +153,149 @@ fn skill_points(mut tx: realm.works.Tx, player: str) -> Points
     points(levels, raw)?
 }
 
-/// xpService.ts:26 Consumes one XP buff per grant. None loads guild modifiers.
-fn grant_skill_xp(
-    mut tx: realm.works.Tx, player: str, skill: str, raw: u32, guild_boost: Option<f64>,
-) -> Grant needs { realm.sql.Database } fails { realm.works.Fault } {
+/// Names the questions of `skill_points`, so that they travel together.
+fn skill_points_ahead(mut tx: realm.works.Tx, player: str) needs { realm.sql.Database } {
+    tx.soon({ mut tx => try { levels(mut tx, player)? } })
+    tx.soon({ mut tx => try { allocations(mut tx, player)? } })
+}
+
+fn allocations(mut tx: realm.works.Tx, player: str) -> Option<str>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let found = tx.ask(
+        "SELECT allocations::text FROM skill_point_allocations WHERE player_id=$1::text",
+        [.Some(player.clone())],
+    )?
+    match found.get(0) {
+        .Some(row) => .Some(realm.rows.common.text(row, 0)? ?? fail .BadRow)
+        .None => .None
+    }
+}
+
+fn skill_row(
+    mut tx: realm.works.Tx, player: str, skill: str,
+) -> realm.rows.items.player_skills.PlayerSkill needs { realm.sql.Database } fails { realm.works.Fault } {
     let query = "${realm.rows.items.player_skills.TABLE.select()} WHERE player_id=$1::text AND skill_type=$2::text"
-    let found = tx.ask(query, [.Some(player.clone()), .Some(skill.clone())])?
-    let before = realm.rows.items.player_skills.PlayerSkill.read(found.get(0) ?? fail .BadRow)?
-    let p = progression(mut tx, player)? ?? fail .BadRow
+    realm.rows.items.player_skills.PlayerSkill.read(
+        (tx.ask(query, [.Some(player.clone()), .Some(skill.clone())])?).get(0) ?? fail .BadRow,
+    )?
+}
+
+struct Practice {
+    saved: realm.rows.items.player_skills.PlayerSkill,
+    now: realm.rows.items.player_skills.PlayerSkill,
+}
+
+/// The XP of one player between the first grant and the only write. Each row is read once, when it is needed.
+@derive(Default)
+struct Training {
+    /// The last change at the end.
+    skills: Vec<Practice>,
+    hero: Option<Progression>,
+    /// The XP scroll that is left. None inside if there is none or no more.
+    scroll: Option<Option<Charge>>,
+    /// The uses of the scroll when it was read, and how many of them are gone.
+    uses: i32,
+    spent: i32,
+}
+
+/// Names the questions of a first grant for each of these skills.
+fn Training.ahead(mut tx: realm.works.Tx, player: str, skills: [str]) needs { realm.sql.Database } {
+    for skill in skills { tx.soon({ mut tx => try { skill_row(mut tx, player, skill)? } }) }
+    tx.soon({ mut tx => try { progression(mut tx, player)? } })
+    tx.soon({ mut tx => try { buff(mut tx, player, "xp_boost")? } })
+}
+
+/// xpService.ts:26 Consumes one XP buff per grant. None loads guild modifiers.
+fn Training.grant(
+    mut me: Training, mut tx: realm.works.Tx, player: str, skill: str, raw: u32, guild_boost: Option<f64>,
+) -> Grant needs { realm.sql.Database } fails { realm.works.Fault } {
+    if (!std.slice.any(me.skills, { known => known.now.skill_type == skill })) {
+        let row = skill_row(mut tx, player, skill)?
+        me.skills.push(Practice { saved: row.clone(), now: move row })
+    }
+    if me.hero.is_none() { me.hero = .Some(progression(mut tx, player)? ?? fail .BadRow) }
     let guild: f64 = match guild_boost {
         .Some(value) => value
         .None => (realm.shared.tax.modifiers(mut tx, player)?).xp_boost
     }
-    let shop = buff(mut tx, player, "xp_boost")?
+    if me.scroll.is_none() {
+        let found = buff(mut tx, player, "xp_boost")?
+        me.uses = match found {
+            .Some(b) => b.uses
+            .None => 0
+        }
+        me.scroll = .Some(found)
+    }
+    me.step(skill, raw, guild, tx.now)?
+}
+
+/// The same once everything is read.
+fn Training.step(
+    mut me: Training, skill: str, raw: u32, guild: f64, now: u64,
+) -> Grant fails { realm.works.Fault } {
+    let place = std.slice.find_index(me.skills, { known => known.now.skill_type == skill }) ?? fail .BadRow
+    let known = realm.carry.remove(mut me.skills, place)
+    let p = me.hero.take() ?? fail .BadRow
+    let shop = me.scroll ?? fail .BadRow
     let (grant, reset) = award(
-        before, p, raw,
+        known.now, p, raw,
         guild + (match shop {
             .Some(b) => b.bonus
             .None => 0.0
         }),
-        tx.now,
+        now,
     )?
-    let next = before.clone()
+    let next = move known.now
     next.xp = grant.new_total_xp
     next.level = grant.new_level.to_i32()
     next.daily_xp_gained = grant.new_daily_xp_gained
-    if reset { next.last_xp_reset_at = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow }
-    if shop is .Some(charge) { spend_buff(mut tx, player, "xp_boost", charge.uses)? }
-    realm.rows.common.patch(
-        before, mut tx, next,
+    if reset { next.last_xp_reset_at = realm.carry.u64_to_i64(now) ?? fail .BadRow }
+    me.skills.push(Practice { saved: move known.saved, now: move next })
+    me.hero = .Some(Progression {
+        character_xp: grant.character_xp_after, character_level: grant.character_level_after.to_i32(),
+        attribute_points: grant.attribute_points_after, attributes: p.attributes,
+    })
+    if shop.is_some() { me.spent = me.spent.saturating_add(1) }
+    me.scroll = .Some(match shop {
+        .Some(b) => if b.uses > 1 {
+            .Some(Charge { bonus: b.bonus, uses: b.uses - 1 })
+        } else { .None }
+        .None => .None
+    })
+    grant
+}
+
+fn Training.save(me: Training, mut tx: realm.works.Tx, player: str)
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some(p) = me.hero else { return }
+    if me.spent > 0 { spend_buff(mut tx, player, "xp_boost", me.uses, me.spent)? }
+    for skill in me.skills {
+        realm.rows.common.amend(
+            skill.saved, mut tx, skill.now,
+            [
+                realm.rows.items.player_skills.XP.clone(), realm.rows.items.player_skills.LEVEL.clone(),
+                realm.rows.items.player_skills.DAILY_XP_GAINED.clone(),
+                realm.rows.items.player_skills.LAST_XP_RESET_AT.clone(),
+            ],
+            true,
+        )?
+    }
+    tx.one(
+        "UPDATE players SET character_xp=$2::bigint,character_level=$3::integer,attribute_points=$4::integer\n            WHERE id=$1::text",
         [
-            realm.rows.items.player_skills.XP.clone(), realm.rows.items.player_skills.LEVEL.clone(),
-            realm.rows.items.player_skills.DAILY_XP_GAINED.clone(),
-            realm.rows.items.player_skills.LAST_XP_RESET_AT.clone(),
-        ],
-        true,
-    )?
-    let saved = tx.ask(
-        "UPDATE players SET character_xp=$2::bigint,character_level=$3::integer,attribute_points=$4::integer\n        WHERE id=$1::text",
-        [
-            .Some(player.clone()), .Some("${grant.character_xp_after}"), .Some("${grant.character_level_after}"),
-            .Some("${grant.attribute_points_after}"),
+            .Some(player.clone()), .Some("${p.character_xp}"), .Some("${p.character_level}"),
+            .Some("${p.attribute_points}"),
         ],
     )?
-    if saved.rows_affected() != .Some(1) { fail .BadRow }
+}
+
+/// One grant, saved at once.
+fn grant_skill_xp(
+    mut tx: realm.works.Tx, player: str, skill: str, raw: u32, guild_boost: Option<f64>,
+) -> Grant needs { realm.sql.Database } fails { realm.works.Fault } {
+    let training: Training = Training.default()
+    let grant = training.grant(mut tx, player, skill, raw, guild_boost)?
+    training.save(mut tx, player)?
     grant
 }
 
@@ -263,20 +356,23 @@ fn buff(mut tx: realm.works.Tx, player: str, kind: str) -> Option<Charge>
 fn consume_buff(mut tx: realm.works.Tx, player: str, kind: str) -> f64
     needs { realm.sql.Database } fails { realm.works.Fault } {
     let .Some(charge) = buff(mut tx, player, kind)? else { return 0.0 }
-    spend_buff(mut tx, player, kind, charge.uses)?
+    spend_buff(mut tx, player, kind, charge.uses, 1)?
     charge.bonus
 }
 
-fn spend_buff(mut tx: realm.works.Tx, player: str, kind: str, uses: i32)
-    needs { realm.sql.Database } fails { realm.works.Fault } {
-    let sql: str = if uses <= 1 {
-        "DELETE FROM player_buffs WHERE player_id=$1::text AND buff_type=$2::text"
-    } else {
-        "UPDATE player_buffs SET remaining_uses=remaining_uses-1 WHERE player_id=$1::text AND buff_type=$2::text"
+fn spend_buff(
+    mut tx: realm.works.Tx, player: str, kind: str, uses: i32, spent: i32,
+) needs { realm.sql.Database } fails { realm.works.Fault } {
+    if uses <= spent {
+        return tx.one(
+            "DELETE FROM player_buffs WHERE player_id=$1::text AND buff_type=$2::text AND remaining_uses=$3::integer",
+            [.Some(player.clone()), .Some(kind.clone()), .Some("$uses")],
+        )?
     }
-    if (tx.ask(sql, [.Some(player.clone()), .Some(kind.clone())])?).rows_affected() != .Some(1) {
-        fail .BadRow
-    }
+    tx.one(
+        "UPDATE player_buffs SET remaining_uses=remaining_uses-$4::integer\n        WHERE player_id=$1::text AND buff_type=$2::text AND remaining_uses=$3::integer",
+        [.Some(player.clone()), .Some(kind.clone()), .Some("$uses"), .Some("$spent")],
+    )?
 }
 
 /// buffService.ts:80,100
@@ -302,37 +398,41 @@ fn combat_buffs(mut tx: realm.works.Tx, player: str) -> CombatBuffs
     result
 }
 
+fn Charge.spend(mut me: Charge, per_mob: bool) {
+    let active: bool = if per_mob { me.uses > 0 } else { me.bonus > 0.0 }
+    if active {
+        me.uses = me.uses.saturating_sub(1)
+        if me.uses <= 0 { me.bonus = 0.0 }
+    }
+}
+
 /// buffService.ts:116,141 Use positive counts per mob or positive bonuses per fight.
+fn CombatBuffs.spend(mut me: CombatBuffs, per_mob: bool) {
+    me.damage.spend(per_mob)
+    me.defence.spend(per_mob)
+    me.durability.spend(per_mob)
+}
+
+/// Writes the charges that are gone since `before` was read.
+fn CombatBuffs.save(
+    me: CombatBuffs, mut tx: realm.works.Tx, player: str, before: CombatBuffs,
+) needs { realm.sql.Database } fails { realm.works.Fault } {
+    for (name, old, new) in [
+        ("combat_damage", before.damage, me.damage), ("combat_defence", before.defence, me.defence),
+        ("durability_shield", before.durability, me.durability),
+    ] {
+        let spent = old.uses.saturating_sub(new.uses)
+        if spent > 0 { spend_buff(mut tx, player, name, old.uses, spent)? }
+    }
+}
+
+/// The charges of one fight, saved at once.
 fn consume_combat(
     mut tx: realm.works.Tx, player: str, mut buffs: CombatBuffs, per_mob: bool,
 ) needs { realm.sql.Database } fails { realm.works.Fault } {
-    {
-        let name = "combat_damage"
-        let active: bool = if per_mob { buffs.damage.uses > 0 } else { buffs.damage.bonus > 0.0 }
-        if active {
-            spend_buff(mut tx, player, name, buffs.damage.uses)?
-            buffs.damage.uses = buffs.damage.uses.saturating_sub(1)
-            if buffs.damage.uses <= 0 { buffs.damage.bonus = 0.0 }
-        }
-    }
-    {
-        let name = "combat_defence"
-        let active: bool = if per_mob { buffs.defence.uses > 0 } else { buffs.defence.bonus > 0.0 }
-        if active {
-            spend_buff(mut tx, player, name, buffs.defence.uses)?
-            buffs.defence.uses = buffs.defence.uses.saturating_sub(1)
-            if buffs.defence.uses <= 0 { buffs.defence.bonus = 0.0 }
-        }
-    }
-    {
-        let name = "durability_shield"
-        let active: bool = if per_mob { buffs.durability.uses > 0 } else { buffs.durability.bonus > 0.0 }
-        if active {
-            spend_buff(mut tx, player, name, buffs.durability.uses)?
-            buffs.durability.uses = buffs.durability.uses.saturating_sub(1)
-            if buffs.durability.uses <= 0 { buffs.durability.bonus = 0.0 }
-        }
-    }
+    let before = buffs
+    buffs.spend(per_mob)
+    buffs.save(mut tx, player, before)?
 }
 
 /// buffService.ts:127

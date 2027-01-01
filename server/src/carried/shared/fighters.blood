@@ -41,6 +41,8 @@ struct Victory {
 
 struct Rewards {
     loot: Vec<realm.json.Json>,
+    /// What each of the drops is called.
+    names: Vec<str>,
     overflow: Vec<realm.shared.bag.Pending>,
     pending_session: Option<str>,
     granted: realm.shared.bag.Granted,
@@ -73,7 +75,7 @@ fn active_template(
     mut tx: realm.works.Tx, player: str,
 ) -> Vec<realm.rows.quests.combat_template_slots.CombatTemplateSlot>
     needs { realm.sql.Database } fails { realm.works.Fault } {
-    let sql = "WITH active AS (SELECT id AS plan FROM combat_templates WHERE player_id=$1::text AND is_active LIMIT 1)\n        SELECT ${realm.rows.quests.combat_template_slots.TABLE.projection} FROM active LEFT JOIN combat_template_slots ON template_id=plan ORDER BY sort_order"
+    let sql = "SELECT ${realm.rows.quests.combat_template_slots.TABLE.projection} FROM (SELECT id AS plan FROM combat_templates WHERE player_id=$1::text AND is_active LIMIT 1) active\n        LEFT JOIN combat_template_slots ON template_id=plan ORDER BY sort_order"
     let found = tx.ask(sql, [.Some(player.clone())])?
     if found.is_empty() {
         return [realm.rows.quests.combat_template_slots.CombatTemplateSlot {
@@ -155,6 +157,26 @@ fn prepare(
     mut tx: realm.works.Tx, player: str, requested_skill: Option<str>, hp: realm.shared.pools.Hp,
 ) -> Prepared
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } { load(mut tx, player, requested_skill, hp.gear, .Some(hp.max))? }
+
+/// Names the questions of `prepare`, so that they travel together. Some depend on the answer to another one. They are
+/// named as soon as that one is here.
+fn prepare_ahead(mut tx: realm.works.Tx, player: str) needs { realm.sql.Database } {
+    tx.soon({ mut tx => try { main_hand(mut tx, player)? } })
+    tx.soon({ mut tx => try { realm.shared.growth.progression(mut tx, player)? } })
+    tx.soon({ mut tx => try { realm.shared.tax.modifiers(mut tx, player)? } })
+    tx.soon({ mut tx => try { active_template(mut tx, player)? } })
+    realm.shared.growth.skill_points_ahead(mut tx, player)
+}
+
+/// Names the question for the potions, which only a plan with potions asks.
+fn potions_ahead(mut tx: realm.works.Tx, player: str, max_hp: u32) needs { realm.sql.Database } {
+    tx.soon({ mut tx =>
+        try {
+            let template = active_template(mut tx, player)?
+            potions(mut tx, player, max_hp, template)?
+        }
+    })
+}
 
 /// trainingService.ts. Town practice excludes potions and guild bonuses.
 fn practice(
@@ -298,47 +320,37 @@ fn split(
 fn bestiary(
     mut tx: realm.works.Tx, player: str, mob: str, prefix: Option<str>,
 ) needs { realm.sql.Database } fails { realm.works.Fault } {
-    let now = tx.now
-    let _ = tx.ask(
-        "INSERT INTO player_bestiary(player_id,mob_template_id,kills,first_encountered_at)\n        VALUES($1::text,$2::text,1,timestamp 'epoch'+$3::bigint*interval '1 ms')\n        ON CONFLICT(player_id,mob_template_id) DO UPDATE SET kills=player_bestiary.kills+1",
-        [.Some(player.clone()), .Some(mob.clone()), .Some("$now")],
-    )?
+    sighted(mut tx, player, mob, "", 1)?
     if (match prefix {
         .Some(s) => if !s.is_empty() { Option<str>.Some(s.clone()) } else { Option<str>.None }
         .None => Option<str>.None
-    }) is .Some(name) {
-        let _ = tx.ask(
-            "INSERT INTO player_bestiary_prefixes(player_id,mob_template_id,prefix,kills,first_seen_at)\n            VALUES($1::text,$2::text,$3::text,1,timestamp 'epoch'+$4::bigint*interval '1 ms')\n            ON CONFLICT(player_id,mob_template_id,prefix) DO UPDATE SET kills=player_bestiary_prefixes.kills+1",
-            [.Some(player.clone()), .Some(mob.clone()), .Some(name.clone()), .Some("$now")],
-        )?
-    }
+    }) is .Some(name) { sighted(mut tx, player, mob, name, 1)? }
 }
 
-/// combatOrchestrationService.ts:238. A failed write aborts the entire settlement.
-/// Nothing is announced here since the guild is settled at the end. `_live` stays until no caller passes it any more.
-fn victory(
-    mut tx: realm.works.Tx, player: str, v: Victory, mut _live: Vec<realm.works.Live>,
-) -> Rewards
+// Without a prefix it is the page of the monster itself.
+fn sighted(
+    mut tx: realm.works.Tx, player: str, mob: str, prefix: str, kills: i32,
+) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let now = tx.now
+    if prefix.is_empty() {
+        return tx.tell(
+            "INSERT INTO player_bestiary(player_id,mob_template_id,kills,first_encountered_at)\n            VALUES($1::text,$2::text,$4::integer,timestamp 'epoch'+$3::bigint*interval '1 ms')\n            ON CONFLICT(player_id,mob_template_id) DO UPDATE SET kills=player_bestiary.kills+excluded.kills",
+            [.Some(player.clone()), .Some(mob.clone()), .Some("$now"), .Some("$kills")],
+        )?
+    }
+    tx.tell(
+        "INSERT INTO player_bestiary_prefixes(player_id,mob_template_id,prefix,kills,first_seen_at)\n        VALUES($1::text,$2::text,$3::text,$5::integer,timestamp 'epoch'+$4::bigint*interval '1 ms')\n        ON CONFLICT(player_id,mob_template_id,prefix) DO UPDATE SET kills=player_bestiary_prefixes.kills+excluded.kills",
+        [.Some(player.clone()), .Some(mob.clone()), .Some(prefix.clone()), .Some("$now"), .Some("$kills")],
+    )?
+}
+
+/// The victory of a single fight, saved at once.
+fn victory(mut tx: realm.works.Tx, player: str, v: Victory) -> Rewards
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
-    let whole = realm.shared.fighters.loot.loot(mut tx, player, v.mob_id, v.level, v.drop_multiplier, true)?
-    let rewards = Rewards {
-        loot: move whole.drops, overflow: move whole.overflow, pending_session: move whole.pending_session,
-        granted: move whole.granted, xp: [], quest_progress: [], dues: realm.shared.settle.Dues.default(),
-    }
-    for (skill, amount) in grants(v)? {
-        rewards.xp.push(realm.shared.growth.grant_skill_xp(mut tx, player, skill, amount, v.guild_xp_boost)?)
-    }
-    if v.include_bestiary { bestiary(mut tx, player, v.mob_id, v.prefix)? }
-    rewards.dues.kill()
-    let meta: realm.shared.progress.Metadata = realm.shared.progress.Metadata.default()
-    rewards.quest_progress = realm.shared.progress.track(mut tx, player, "kill_count", 1, meta)?
-    if (match v.prefix {
-        .Some(s) => if !s.is_empty() { Option<str>.Some(s.clone()) } else { Option<str>.None }
-        .None => Option<str>.None
-    }) is .Some(prefix) {
-        meta.prefix = .Some(prefix.clone())
-        rewards.quest_progress.append_move(realm.shared.progress.track(mut tx, player, "kill_prefix", 1, meta)?)
-    }
+    let hunt = realm.shared.fighters.hunt.Hunt.new(.Mob(v.mob_id.clone()))
+    let rewards = hunt.win(mut tx, player, v)?
+    hunt.save(mut tx, player)?
+    hunt.quests.save(mut tx)?
     rewards
 }
 
@@ -347,22 +359,28 @@ fn victory(
 fn defeat(
     mut tx: realm.works.Tx, player: str, evasion: u32, mob_level: u32, max_hp: u32, home: bool,
 ) -> Defeat needs { realm.sql.Database } fails { realm.works.Fault } {
-    let rows = tx.ask("SELECT gold FROM players WHERE id=$1::text", [.Some(player.clone())])?
-    let gold = std.num.max(realm.rows.common.int(rows.get(0) ?? fail .BadRow, 0)? ?? fail .BadRow, 0).to_u32()
+    let gold = purse(mut tx, player)?
     let end = realm.escape.defeat(evasion, mob_level, max_hp, gold, tx.rng.unit())
+    let fallen = end.outcome == 0
+    // Read everything before the first write, so that no answer is asked for twice.
+    let town: Option<(str, str)> = if fallen && home { .Some(shelter(mut tx, player)?) } else { .None }
     if end.lost > 0 {
-        let _ = tx.ask(
+        tx.tell(
             "UPDATE players SET gold=gold-$2::integer WHERE id=$1::text",
             [.Some(player.clone()), .Some("${end.lost}")],
         )?
     }
-    let fallen = end.outcome == 0
     if fallen {
         realm.shared.pools.enter_recovering(mut tx, player, max_hp)?
     } else {
         realm.shared.pools.set_hp(mut tx, player, end.hp.to_f64())?
     }
-    let town: Option<(str, str)> = if fallen && home { .Some(respawn(mut tx, player)?) } else { .None }
+    if town is .Some((id, _)) {
+        tx.tell(
+            "UPDATE players SET current_zone_id=$2::text,last_travelled_from_zone_id=NULL WHERE id=$1::text",
+            [.Some(player.clone()), .Some(id.clone())],
+        )?
+    }
     let outcome: str = match end.outcome {
         0 => "knockout"
         1 => "wounded_escape"
@@ -374,18 +392,19 @@ fn defeat(
     }
 }
 
-/// zoneDiscoveryService.ts:230
-fn respawn(mut tx: realm.works.Tx, player: str) -> (str, str)
+fn purse(mut tx: realm.works.Tx, player: str) -> u32
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask("SELECT gold FROM players WHERE id=$1::text", [.Some(player.clone())])?
+    std.num.max(realm.rows.common.int(rows.get(0) ?? fail .BadRow, 0)? ?? fail .BadRow, 0).to_u32()
+}
+
+/// zoneDiscoveryService.ts:230. ID and name of the town where a knocked out player wakes up.
+fn shelter(mut tx: realm.works.Tx, player: str) -> (str, str)
     needs { realm.sql.Database } fails { realm.works.Fault } {
     let zones = tx.ask(
         "SELECT z.id,z.name FROM players p JOIN zones z ON z.id=p.home_town_id\n        OR (p.home_town_id IS NULL AND z.is_starter) WHERE p.id=$1::text LIMIT 1",
         [.Some(player.clone())],
     )?
     let town = zones.get(0) ?? fail .BadRow
-    let id = realm.rows.common.text(town, 0)? ?? fail .BadRow
-    let _ = tx.ask(
-        "UPDATE players SET current_zone_id=$2::text,last_travelled_from_zone_id=NULL WHERE id=$1::text",
-        [.Some(player.clone()), .Some(id.clone())],
-    )?
-    (move id, realm.rows.common.text(town, 1)? ?? fail .BadRow)
+    (realm.rows.common.text(town, 0)? ?? fail .BadRow, realm.rows.common.text(town, 1)? ?? fail .BadRow)
 }

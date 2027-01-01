@@ -78,26 +78,44 @@ trait Record {
     fn values(me: Self) -> Vec<Option<str>>;
 }
 
-/// Supply required fields and the listed overrides. This fills the remaining defaults.
-fn create<T: Record + std.Default>(me: T, mut tx: realm.works.Tx, overrides: [str]) -> T
-    needs { realm.sql.Database, realm.rows.common.write.Ids, std.sys.Random } fails { realm.works.Fault } {
-    let table = Record.table<T>()
-    let values = me.values()
-    let new: T = std.Default.default<T>()
-    let defaults = new.values()
+// In place of Rattle's fresh.
+
+/// A new row may only set the fields that have to be given and the listed ones. The rest is filled by itself.
+fn check(table: Table, values: [Option<str>], defaults: [Option<str>], overrides: [str]) fails { realm.works.Fault } {
     if defaults.len() != values.len() { fail .BadRow }
     for i in 0..std.num.min(table.columns.len(), values.len()) {
         let column = table.columns[i]
         if column.fill != .Required && !realm.carry.contains(overrides, column.name) && values[i] != defaults[i] { fail .BadRow }
     }
-    let rows = realm.rows.common.write.insert(mut tx, table, move values, .Some(overrides.to_vec()))?
+}
+
+/// Supply required fields and the listed overrides. This fills the remaining defaults.
+fn create<T: Record + std.Default>(me: T, mut tx: realm.works.Tx, overrides: [str]) -> T
+    needs { realm.sql.Database, realm.rows.common.write.Ids, std.sys.Random } fails { realm.works.Fault } {
+    let new: T = std.Default.default<T>()
+    check(Record.table<T>(), me.values(), new.values(), overrides)?
+    let rows = realm.rows.common.write.insert(mut tx, Record.table<T>(), me.values(), .Some(overrides.to_vec()))?
     Record.read<T>(rows.get(0) ?? fail .BadRow)?
+}
+
+/// The same row, but nobody waits for the database. Gives the ID.
+fn place<T: Record + std.Default>(me: T, mut tx: realm.works.Tx, overrides: [str]) -> str
+    needs { realm.sql.Database, realm.rows.common.write.Ids, std.sys.Random } fails { realm.works.Fault } {
+    let new: T = std.Default.default<T>()
+    check(Record.table<T>(), me.values(), new.values(), overrides)?
+    realm.rows.common.write.place(mut tx, Record.table<T>(), me.values(), overrides)?
 }
 
 /// Writes the listed fields that are different, or all of them if they are forced.
 fn patch<T: Record>(me: T, mut tx: realm.works.Tx, next: T, mask: [str], force: bool)
     needs { realm.sql.Database } fails { realm.works.Fault } {
     realm.rows.common.write.patch(mut tx, Record.table<T>(), me.values(), next.values(), mask, force)?
+}
+
+/// The same change, but nobody waits for the database. A miss starts the action again.
+fn amend<T: Record>(me: T, mut tx: realm.works.Tx, next: T, mask: [str], force: bool)
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    realm.rows.common.write.amend(mut tx, Record.table<T>(), me.values(), next.values(), mask, force)?
 }
 
 fn delete<T: Record>(me: T, mut tx: realm.works.Tx) needs { realm.sql.Database } fails { realm.works.Fault } {

@@ -77,6 +77,10 @@ class Library:
             return self.bounded(n)
         if name in ("eq", "ne", "lt", "le", "gt", "ge") and len(n.args) == 1:
             op = {"eq": "==", "ne": "!=", "lt": "<", "le": "<=", "gt": ">", "ge": ">="}[name]
+            if c == "iter":
+                # Two walks are equal if their lists are.
+                a, b = [self.gather(x, self.item_type(x), "items", "list") for x in (n.e, n.args[0])]
+                return V(f"{a} {op} {b}", "temp", n.ty, 3)
             return self.x_binary_of(op, n)
         if c == "opt":
             return self.m_opt(n, name)

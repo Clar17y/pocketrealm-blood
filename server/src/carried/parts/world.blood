@@ -80,6 +80,9 @@ fn World.mode(me: World) -> realm.works.Mode {
 
 fn World.seed(me: World) -> u32 { me.seed }
 
+fn World.ahead(me: World, mut tx: realm.works.Tx)
+    needs { realm.sql.Database } { if me.action is .Explore(req) { me.explore_ahead(mut tx, req) } }
+
 fn World.run(me: World, mut tx: realm.works.Tx) -> realm.works.Done
     needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     let dues: realm.shared.settle.Dues = realm.shared.settle.Dues.default()
@@ -120,3 +123,11 @@ fn raw(value: Option<str>) -> realm.json.Json fails { realm.works.Fault } {
         .Some(text) => realm.json.read(realm.carry.bytes(text)) ?? fail .BadRow
     }
 }
+
+// By hand, from tools/carry/by_hand.
+
+// In place of Rattle's SINGLY.
+
+/// Whether each fight and each cache of a trip is saved before the next one begins. It has to leave the same as saving all
+/// of them at the end.
+fn singly() -> bool needs { realm.sql.Database } { realm.sql.Database.singly() }
