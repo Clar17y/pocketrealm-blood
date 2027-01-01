@@ -7,6 +7,8 @@ struct Dues {
     /// The assessed tax of the debit, from `onlinetax::spend` or `onlinetax::assess`.
     tax: Option<realm.shared.tax.Tax>,
     xp: u32,
+    /// The guild for which the action chose this player. If the player is no longer there, the action starts over.
+    guild: Option<str>,
     /// One entry for every call of trackProgress in the original, in its order. Never add entries up, because a
     /// contract stops counting at the entry that finishes it.
     contracts: Vec<(str, u32)>,
@@ -34,7 +36,7 @@ fn Dues.is_empty(me: Dues) -> bool {
 struct Member { player: str, dues: Dues, credit: u32 }
 
 const GUILDS: str = "SELECT m.player_id,g.id,g.level,g.xp,g.treasury_turns,g.renown FROM guild_members m JOIN guilds g ON g.id=m.guild_id WHERE m.player_id=ANY($1::text[]) ORDER BY g.id COLLATE \"C\",m.player_id COLLATE \"C\""
-const HOLD: str = "SELECT 1 FROM guild_members m JOIN guilds g ON g.id=m.guild_id WHERE m.player_id=ANY($1::text[]) ORDER BY g.id COLLATE \"C\",m.player_id COLLATE \"C\" FOR NO KEY UPDATE OF g"
+const HOLD: str = "SELECT 1 FROM guilds WHERE id=ANY($1::text[]) ORDER BY id COLLATE \"C\" FOR NO KEY UPDATE"
 const CONTRACTS: str = "SELECT guild_id,id,contract_key,target_value,current_value,reward_guild_xp,reward_treasury_turns,reward_renown FROM guild_contracts WHERE guild_id=ANY($1::text[]) AND contract_key=ANY($2::text[]) AND status='active' AND week_started_at>=(TIMESTAMP 'epoch'+($3::bigint/86400000)*INTERVAL '1 day'+($3::bigint%86400000)*INTERVAL '1 ms') AND expires_at>(TIMESTAMP 'epoch'+($4::bigint/86400000)*INTERVAL '1 day'+($4::bigint%86400000)*INTERVAL '1 ms') ORDER BY ctid"
 
 // All members of all guilds at once. The names of the statistics are those of the original.
@@ -92,11 +94,13 @@ fn settle_all(
     if free.is_empty() { return }
     let ids: Vec<str> = [book.id.clone() for (book, _) in free]
     // The guild comes last in the lock order. It is read again after its lock, and its contracts too, so nobody else
-    // can count meanwhile. Somebody may have left it or joined it, and then another player may have to owe the experience.
-    tx.tell(HOLD, [.Some(realm.sql.array_of_text(players))])?
+    // can count meanwhile. Whoever has moved to another guild needs the lock of that one.
+    tx.tell(HOLD, [.Some(realm.sql.array_of_text(ids))])?
     if !kinds.is_empty() { tx.soon({ mut tx => try { contracts(mut tx, ids, kinds)? } }) }
     let books = open(guilds(mut tx, players)?, owed)?
-    if !realm.carry.same(seats(books), seats(free)) { fail .Replan }
+    let items: Vec<str> = [book.id.clone() for (book, _) in books]
+    let list: Vec<str> = [it.clone() for it in ids]
+    if !(items == list) { fail .Replan }
     if !kinds.is_empty() { enter(contracts(mut tx, ids, kinds)?, mut books)? }
     for i in 0..books.len() {
         let before = books[i].0.sums.clone()
@@ -123,7 +127,8 @@ fn settle_all(
     unlock(mut tx, books, mut live)?
 }
 
-// A tax for a guild that the player has left meanwhile starts the action over. The next attempt reads the new rate.
+// A player may have left the guild of the tax, or the one for which the action chose this player. Then the action starts
+// over. The next attempt reads the new rate, and chooses again.
 fn open(
     rows: realm.sql.Rows, owed: [(str, Dues)],
 ) -> Vec<(realm.shared.settle.book.Book, Vec<Member>)> fails { realm.works.Fault } {
@@ -155,21 +160,12 @@ fn open(
             .None => .None
         }
         if dues.paid() is .Some(tax) && tax.rate.guild_id != guild { fail .Replan }
+        if dues.guild.is_some() && dues.guild != guild { fail .Replan }
         if books.find_index({ item => Option<str>.Some(item.0.id.clone()) == guild }) is .Some(at) {
             books[at].1.push(Member { player: player.clone(), dues: dues.clone(), credit: 0 })
         }
     }
     books
-}
-
-/// Who of them belongs to which guild.
-fn seats(books: [(realm.shared.settle.book.Book, Vec<Member>)]) -> Vec<(str, Vec<str>)> {
-    let out: Vec<(str, Vec<str>)> = []
-    for (book, members) in books {
-        let list: Vec<str> = [member.player.clone() for member in members]
-        out.push((book.id.clone(), move list))
-    }
-    out
 }
 
 fn guilds(mut tx: realm.works.Tx, players: [str]) -> realm.sql.Rows

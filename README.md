@@ -108,7 +108,7 @@ A step is right if it equals the original, or if it differs exactly where the Ra
 only a later version of the original could record: a raid with bonuses for sets of gear, and everything that costs turns at
 other prices.
 
-Rattle also has 74 trials of a running server: many players at once, connections that break at a `COMMIT`, refused writes, a
+Rattle also has 75 trials of a running server: many players at once, connections that break at a `COMMIT`, refused writes, a
 Redis with every kind of bad day. Many of them need a small second program, which the first line builds:
 
 ```bash
@@ -117,8 +117,8 @@ python -B tools/lab/helper.py HELPER
 python -B tools/lab/trials.py server/realm server/standstill OUT --helper HELPER/helper
 ```
 
-Some of them expect a server that is alone in its world, so `trials.py` changes a few lines of theirs and says why. 64 of the 74
-pass, and the same 64 pass in the same box with Rattle's own programs in place of ours. The other ten fail with both:
+Some of them expect a server that is alone in its world, so `trials.py` changes a few lines of theirs and says why. 65 of the 75
+pass, and the same 65 pass in the same box with Rattle's own programs in place of ours. The other ten fail with both:
 
 - `measure.py` (twice), `discord_tools.py` and `faults.py` need programs that exist only for Rattle.
 - `check.py`, `link.py`, `rounds.py` and `storm.py` (twice) have parts that can't pass in a shared world.

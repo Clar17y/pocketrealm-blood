@@ -95,6 +95,8 @@ enum Reply {
     Refused(str),
     /// The same, and then the connection ends.
     Ends(str),
+    /// This word at the end, and then the database shuts down.
+    Last(str),
     /// The connection ends without an answer.
     Cut,
     /// The same, and from now on nobody gets a connection.
@@ -250,6 +252,12 @@ fn converse(fd: std.os.Fd, mut rules: Vec<Rule>) -> Option<bool> needs { Diary, 
                     }
                     .Ends(code) => {
                         out.append_move(message('E', realm.carry.bytes("SERROR\0C$code\0Mno\0\0")))
+                        tell(fd, out)?
+                        return .None
+                    }
+                    .Last(tag) => {
+                        out.append_move(message('C', realm.carry.bytes("$tag\0")))
+                        out.append_move(message('E', realm.carry.bytes("SFATAL\0VFATAL\0C57P01\0Mno\0\0")))
                         tell(fd, out)?
                         return .None
                     }
