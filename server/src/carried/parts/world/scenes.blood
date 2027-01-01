@@ -1,0 +1,579 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.world.scenes
+
+/// Without the drop rate, because no server applies it.
+const EFFECTS: [str; 8] = ["spawn_rate_up", "spawn_rate_down", "damage_up", "damage_down", "hp_up", "hp_down", "yield_up", "yield_down"]
+
+/// The fields of an object, all of which this server knows.
+struct Fields { a: Vec<(str, realm.json.Json)> }
+
+fn Fields.of(value: realm.json.Json, known: [str]) -> Option<Fields> {
+    let .Object(fields) = value else { return .None }
+    if (std.slice.all(fields, { it => realm.carry.contains(known, it.0) })) { .Some(Fields { a: fields.clone() }) } else { .None }
+}
+
+/// None if the field is wrong. A missing one is `Some(None)`.
+fn Fields.may<T: std.Clone>(
+    me: Fields, key: str, read: (realm.json.Json) -> Option<T>,
+) -> Option<Option<T>> {
+    let found: Option<(str, realm.json.Json)> = for (name, other) in me.a { if name == key { break .Some((name.clone(), other.clone())) } } else { .None }
+    match found {
+        .Some((_, value)) => match read(value) {
+            .Some(x) => .Some(.Some(move x))
+            .None => .None
+        }
+        .None => .Some(.None)
+    }
+}
+
+fn Fields.must<T: std.Clone>(me: Fields, key: str, read: (realm.json.Json) -> Option<T>) -> Option<T> {
+    match me.may(key, read) {
+        .Some(x) => x
+        .None => .None
+    }
+}
+
+fn word(value: realm.json.Json) -> Option<str> {
+    match value {
+        .Text(text) if !text.is_empty() => .Some(text.clone())
+        _ => .None
+    }
+}
+
+/// As long as a column allows.
+fn short(value: realm.json.Json, most: u64) -> Option<str> {
+    match word(value) {
+        .Some(text) => {
+            let count: u64 = 0
+            for x in text.chars() { count += 1 }
+            if count <= most { .Some(move text) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+fn within(value: realm.json.Json, lowest: f64, highest: f64) -> Option<f64> {
+    match value {
+        .Number(n) if n >= lowest && n <= highest => .Some(n)
+        _ => .None
+    }
+}
+
+fn positive(value: realm.json.Json, highest: f64) -> Option<f64> {
+    match within(value, 0.0, highest) {
+        .Some(n) => if n > 0.0 { .Some(n) } else { .None }
+        .None => .None
+    }
+}
+
+fn amount(value: realm.json.Json) -> Option<u32> {
+    match within(value, 1.0, 1e9) {
+        .Some(n) => if n.fract() == 0.0 { .Some(n.to_u32()) } else { .None }
+        .None => .None
+    }
+}
+
+fn yes(value: realm.json.Json) -> Option<()> { if value == .Flag(true) { .Some(()) } else { .None } }
+
+fn list<T: std.Clone>(value: realm.json.Json, read: (realm.json.Json) -> Option<T>) -> Option<Vec<T>> {
+    match value {
+        .List(items) => {
+            let out: Vec<T> = []
+            let complete = for x in items[..] {
+                let .Some(it) = read(x) else { break false }
+                out.push(move it)
+            } else { true }
+            if complete { .Some(move out) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// What changes in the zone of the scene for some hours, only for this player.
+struct Effect {
+    title: str,
+    kind: str,
+    value: f64,
+    family: Option<str>,
+    resource: Option<str>,
+    hours: f64,
+}
+
+fn Effect.read(value: realm.json.Json) -> Option<Effect> {
+    let it = Fields.of(value, ["title", "type", "value", "family", "resource", "hours"])?
+    .Some(Effect {
+        title: it.must("title", { v => short(v, 128) })?,
+        kind: (match it.must("type", word) {
+            .Some(kind) => if realm.carry.contains(EFFECTS, kind) { Option<str>.Some(move kind) } else { Option<str>.None }
+            .None => Option<str>.None
+        })?,
+        value: it.must("value", { v => positive(v, 1.0) })?, family: it.may("family", word)?,
+        resource: it.may("resource", word)?, hours: it.must("hours", { v => positive(v, 1e6) })?,
+    })
+}
+
+/// What an option can lead to. Players see all of it before they choose, except how it is told.
+struct Outcome {
+    /// Percent. Those of an option add up to 100.
+    chance: u32,
+    text: str,
+    gold: u32,
+    turns: u32,
+    /// Share of the maximum health, lost if it is negative.
+    health: f64,
+    cache: bool,
+    /// The family whose camp the player finds.
+    camp: Option<str>,
+    effect: Option<Effect>,
+}
+
+fn Outcome.read(value: realm.json.Json) -> Option<Outcome> {
+    let it = Fields.of(value, ["chance", "text", "gold", "turns", "health", "cache", "camp", "effect"])?
+    .Some(Outcome {
+        chance: it.must("chance", amount)?, text: it.must("text", word)?, gold: it.may("gold", amount)? ?? 0,
+        turns: it.may("turns", amount)? ?? 0, health: it.may("health", { v => within(v, -1.0, 1.0) })? ?? 0.0,
+        cache: it.may("cache", yes)?.is_some(), camp: it.may("camp", word)?,
+        effect: it.may("effect", Effect.read)?,
+    })
+}
+
+struct Choice {
+    key: str,
+    /// The price, paid in any case. The guild tax comes on top of the turns.
+    gold: u32,
+    turns: u32,
+    r#needs: Option<(str, u32)>,
+    outcomes: Vec<Outcome>,
+}
+
+fn Choice.read(value: realm.json.Json) -> Option<Choice> {
+    let it = Fields.of(value, ["key", "label", "cost", "needs", "later", "outcomes"])?
+    let _ = it.must("label", word)?
+    let _ = it.may("later", yes)?
+    let (gold, turns) = it.may("cost", { v =>
+        let cost = Fields.of(v, ["gold", "turns"])?
+        .Some((cost.may("gold", amount)? ?? 0, cost.may("turns", amount)? ?? 0))
+    })? ?? (0, 0)
+    let r#needs = it.may("needs", { v =>
+        let r#needs = Fields.of(v, ["skill", "level"])?
+        let skill = (match r#needs.must("skill", word) {
+            .Some(skill) => if realm.carry.contains(realm.shared.growth.SKILLS, skill) { Option<str>.Some(move skill) } else { Option<str>.None }
+            .None => Option<str>.None
+        })?
+        .Some((move skill, r#needs.must("level", amount)?))
+    })?
+    let outcomes = it.must("outcomes", { v => list(v, Outcome.read) })?
+    let sum: u64 = 0
+    for outcome in outcomes { sum += outcome.chance.to_u64() }
+    if sum != 100 { return .None }
+    .Some(Choice {
+        key: it.must("key", { v => short(v, 32) })?, gold, turns, r#needs: move r#needs,
+        outcomes: move outcomes,
+    })
+}
+
+fn Choice.is_free(me: Choice) -> bool { me.gold == 0 && me.turns == 0 && me.r#needs.is_none() }
+
+struct Scene {
+    key: str,
+    title: str,
+    text: str,
+    /// Both places without one.
+    place: Option<str>,
+    /// The names of the zones where it can happen. Every wild zone without any.
+    zones: Vec<str>,
+    /// The scene and the option that this one follows from.
+    after: Option<(str, str)>,
+    choices: Vec<Choice>,
+    /// The options as the player sees them.
+    shown: realm.json.Json,
+}
+
+const COLUMNS: str = "s.key,s.title,s.text,s.place,s.zones::text,s.after_scene,s.after_option,s.options::text"
+
+fn without(value: realm.json.Json, field: str) -> Option<realm.json.Json> {
+    let .Object(fields) = value else { return .None }
+    let out: Vec<(str, realm.json.Json)> = [x.clone() for x in fields if x.0 != field]
+    .Some(.Object(move out))
+}
+
+/// An option without how its outcomes are told. That comes only after the choice.
+fn untold(option: realm.json.Json) -> Option<realm.json.Json> {
+    let outcomes = list(option.get("outcomes")?, { outcome => without(outcome, "text") })?
+    let shown = without(option, "outcomes")?
+    realm.shared.foes.put(mut shown, "outcomes", .List(move outcomes))
+    .Some(move shown)
+}
+
+fn Scene.new(
+    move key: str, move title: str, move text: str, move place: Option<str>, zones: realm.json.Json,
+    move after: Option<(str, str)>, options: realm.json.Json,
+) -> Option<Scene> {
+    if place is .Some(place) && !(place is "explore" | "travel") { return .None }
+    let choices = list(options, Choice.read)?
+    // It waits for a choice, so one option has to be open to everybody.
+    if (choices.len() < 2 || !std.slice.any(choices, { it => Choice.is_free(it) })) { return .None }
+    .Some(Scene {
+        key: move key, title: move title, text: move text, place: move place, zones: list(zones, word)?,
+        after: move after, choices: move choices, shown: .List(list(options, untold)?),
+    })
+}
+
+/// None for a scene with something in it that this server doesn't know, because another server can be newer.
+fn Scene.read(row: realm.sql.Row) -> Option<Scene>
+    needs { realm.works.Log, std.sys.Stdio } fails { realm.works.Fault } {
+    let key = realm.parts.world.string(row, 0)?
+    let zones = realm.parts.world.raw(realm.rows.common.text(row, 4)?)?
+    let options = realm.parts.world.raw(realm.rows.common.text(row, 7)?)?
+    let after: Option<(str, str)> = match realm.rows.common.text(row, 5)? {
+        .Some(x) => match realm.rows.common.text(row, 6)? {
+            .Some(it) => .Some((move x, move it))
+            .None => .None
+        }
+        .None => .None
+    }
+    let scene = Scene.new(
+        key.clone(), realm.parts.world.string(row, 1)?, realm.parts.world.string(row, 2)?,
+        realm.rows.common.text(row, 3)?, zones, move after, options,
+    )
+    if scene.is_none() && realm.works.enabled(realm.works.WARN) {
+        realm.carry.say("This server does not understand the road scene ${realm.works.public_id(key)}")
+    }
+    scene
+}
+
+fn Scene.card(me: Scene, given: (str, str)) -> realm.json.Json {
+    .Object([
+        ("key", .Text(me.key.clone())), ("title", .Text(me.title.clone())), ("text", .Text(me.text.clone())),
+        ("zone", .Object([("id", .Text(given.0.clone())), ("name", .Text(given.1.clone()))])),
+        ("options", me.shown.clone()),
+    ])
+}
+
+/// A scene that the player already knows, with the choice of the last time.
+struct Met { key: str, times: i32, at: i64, choice: Option<str>, chosen: Option<i64> }
+
+/// The scenes that this player can meet here now. What follows from an earlier decision comes before everything else, and
+/// only once for each decision. Of the others, those come first that the player has met least often.
+fn possible(scenes: [Scene], met: [Met], place: str, zone: str) -> Vec<Scene> {
+    let fitting: Vec<Scene> = []
+    for scene in scenes {
+        if (match scene.place {
+            .Some(wanted) => wanted == place
+            .None => true
+        }) && (scene.zones.is_empty() || std.slice.any(scene.zones, { name => name == zone })) { fitting.push(scene.clone()) }
+    }
+    let consequences: Vec<Scene> = []
+    for scene in fitting {
+        if (realm.carry.now<bool>({ =>
+            let .Some((before, option)) = scene.after else { return false }
+            let .Some(decision) = match ({
+                let found: Option<view Met> = for scene2 in met { if scene2.key == before { break .Some(scene2) } } else { .None }
+                found.cloned()
+            }) {
+                .Some(decision) => if decision.choice == .Some(option.clone()) { Option<Met>.Some(decision.clone()) } else { Option<Met>.None }
+                .None => Option<Met>.None
+            } else { return false }
+            decision.chosen is .Some(chosen) && (match ({
+                let hit: Option<view Met> = for scene2 in met { if scene2.key == scene.key { break .Some(scene2) } } else { .None }
+                hit.cloned()
+            }) {
+                .Some(last) => last.at < chosen
+                .None => true
+            })
+        })) { consequences.push(scene.clone()) }
+    }
+    if !consequences.is_empty() { return consequences }
+    let independent: Vec<Scene> = [scene.clone() for scene in fitting if scene.after.is_none()]
+    let fewest: Option<i32> = .None
+    for scene in independent {
+        let x = match ({
+            let found2: Option<view Met> = for scene2 in met { if scene2.key == scene.key { break .Some(scene2) } } else { .None }
+            found2.cloned()
+        }) {
+            .Some(last) => last.times
+            .None => 0
+        }
+        if fewest is .Some(b) && !(x < b) { continue }
+        fewest = .Some(x)
+    }
+    let out: Vec<Scene> = []
+    for scene in independent {
+        if (Option<i32>.Some(match ({
+            let found3: Option<view Met> = for scene2 in met { if scene2.key == scene.key { break .Some(scene2) } } else { .None }
+            found3.cloned()
+        }) {
+            .Some(last) => last.times
+            .None => 0
+        }) == fewest) { out.push(scene.clone()) }
+    }
+    out
+}
+
+/// The chance that at least one of these turns brings a scene.
+fn chance(each: f64, turns: u32) -> f64 { 1.0 - (1.0 - each).pow(turns.to_f64()) }
+
+/// A database that only the pinned original has migrated has no scenes. Nor has a server whose role got no rights to them.
+fn are_there(mut tx: realm.works.Tx) -> bool needs { realm.sql.Database } fails { realm.works.Fault } {
+    !(tx.ask("SELECT 1 WHERE has_table_privilege(to_regclass('public.player_road_scenes'),'INSERT')", [])?).is_empty()
+}
+
+struct Waiting { scene: Scene, zone: str, name: str }
+
+/// The scene that waits for this player's choice, or only if it is this one.
+fn realm.parts.world.World.waiting(
+    me: realm.parts.world.World, mut tx: realm.works.Tx, key: Option<str>,
+) -> Option<Waiting>
+    needs { realm.sql.Database, realm.works.Log, std.sys.Stdio } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT ${COLUMNS},z.id,z.name FROM player_road_scenes p JOIN road_scenes s ON s.key=p.scene_key\n            JOIN zones z ON z.id=p.zone_id WHERE p.player_id=$1::text AND p.choice IS NULL\n            AND ($2::text IS NULL OR p.scene_key=$2::text) ORDER BY p.met_at",
+        [.Some(me.player.clone()), key.clone()],
+    )?
+    for row in rows.list {
+        if Scene.read(row)? is .Some(scene) {
+            return .Some(Waiting {
+                scene: scene.clone(), zone: realm.parts.world.string(row, 8)?, name: realm.parts.world.string(row, 9)?,
+            })
+        }
+    }
+    .None
+}
+
+fn realm.parts.world.World.scene(
+    me: realm.parts.world.World, mut tx: realm.works.Tx,
+) -> realm.works.Done
+    needs { realm.sql.Database, realm.works.Log, std.sys.Stdio } fails { realm.works.Fault } {
+    let waiting: Option<Waiting> = if are_there(mut tx)? { me.waiting(mut tx, .None)? } else { .None }
+    realm.parts.json(
+        200,
+        .Object([("scene", match move waiting {
+            .Some(it) => it.scene.card((it.zone.clone(), it.name.clone()))
+            .None => .Null
+        })]),
+    )
+}
+
+/// Lets the player meet a scene at the end of a trip, if chance has it. It waits until the player has chosen, and until
+/// then there is no other one. Call it after all other draws of the trip.
+fn realm.parts.world.World.meet(
+    me: realm.parts.world.World, mut tx: realm.works.Tx, place: str, zone: realm.rows.items.zones.Zone,
+    each: f64, turns: u32,
+) -> Option<realm.json.Json>
+    needs { realm.sql.Database, realm.works.Log, std.sys.Stdio } fails { realm.works.Fault } {
+    let chance = realm.parts.world.scenes.chance(each, turns)
+    if chance == 0.0 || tx.rng.unit() >= chance || !are_there(mut tx)? { return .None }
+    let player = tx.ask("SELECT tutorial_step FROM players WHERE id=$1::text", [.Some(me.player.clone())])?
+    // The tutorial shows its own things. It was skipped at -1 and is over from 12 on.
+    let x: i32 = realm.parts.world.integer(player.get(0) ?? fail .BadRow, 0)?
+    if x >= 0 && x < 12 { return .None }
+    if me.waiting(mut tx, .None)? is .Some(it) {
+        return .Some(it.scene.card((it.zone.clone(), it.name.clone())))
+    }
+
+    let scenes: Vec<Scene> = []
+    for row in (tx.ask("SELECT ${COLUMNS} FROM road_scenes s ORDER BY s.key", [])?).list { if Scene.read(row)? is .Some(item) { scenes.push(move item) } }
+    let met: Vec<Met> = []
+    for row in (tx.ask(
+        "SELECT scene_key,times,(extract(epoch FROM met_at)*1000)::bigint,choice,\n            (extract(epoch FROM chosen_at)*1000)::bigint FROM player_road_scenes WHERE player_id=$1::text",
+        [.Some(me.player.clone())],
+    )?).list {
+        met.push(Met {
+            key: realm.parts.world.string(row, 0)?, times: realm.parts.world.integer(row, 1)?,
+            at: realm.rows.common.ms(row, 2)? ?? fail .BadRow, choice: realm.rows.common.text(row, 3)?,
+            chosen: realm.rows.common.ms(row, 4)?,
+        })
+    }
+    let options = possible(scenes, met, place, zone.name)
+    let .Some(scene) = match (realm.parts.world.site.pick(mut tx.rng, options, { _ => 1.0 })) {
+        .Some(i) => match options.get_view(i) {
+            .Some(x2) => Option<Scene>.Some(x2.to_owned())
+            .None => Option<Scene>.None
+        }
+        .None => Option<Scene>.None
+    } else { return .None }
+    let now = tx.now
+    let _ = tx.ask(
+        "INSERT INTO player_road_scenes(player_id,scene_key,zone_id,met_at)\n            VALUES($1::text,$2::text,$3::text,TIMESTAMP 'epoch'+$4::bigint*INTERVAL '1 ms')\n            ON CONFLICT(player_id,scene_key) DO UPDATE SET zone_id=excluded.zone_id,times=player_road_scenes.times+1,\n                met_at=excluded.met_at,choice=NULL,chosen_at=NULL",
+        [.Some(me.player.clone()), .Some(scene.key.clone()), .Some(zone.id.clone()), .Some("$now")],
+    )?
+    .Some(scene.card((zone.id.clone(), zone.name.clone())))
+}
+
+/// A camp as the player could have found it by exploring.
+fn realm.parts.world.World.camp(
+    me: realm.parts.world.World, mut tx: realm.works.Tx, family: realm.parts.world.site.Family,
+    zone_id: str,
+) -> Option<realm.parts.world.site.Site> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let zone = realm.shared.ground.zone(mut tx, .Id(zone_id.clone()))? ?? fail .BadRow
+    let percent = (realm.shared.ground.exploration(mut tx, me.player, zone_id)?).percent
+    let tiers = realm.parts.world.site.tiers(zone)?
+    let items: Vec<u32> = [tier.0 for tier in tiers if percent >= tier.1]
+    let tier = realm.carry.last(items) ?? 0
+    family.build(mut tx.rng, tier, tiers, 0)?
+}
+
+fn realm.parts.world.World.choose(
+    me: realm.parts.world.World, mut tx: realm.works.Tx, key: str, option: str,
+    mut dues: realm.shared.settle.Dues,
+) -> realm.works.Done
+    needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
+    let player = me.player
+    let .Some(hp) = realm.shared.pools.hp(mut tx, player)? else { return me.error(404, "NOT_FOUND", "Player not found") }
+    if hp.recovering { return me.error(400, "IS_RECOVERING", "Cannot perform action while recovering") }
+    if realm.shared.bag.assert_not_over_encumbered(mut tx, player)? is .Err(error) {
+        return realm.parts.refused(error, me.request)
+    }
+    let waiting: Option<Waiting> = if are_there(mut tx)? { me.waiting(mut tx, .Some(key.clone()))? } else { .None }
+    let .Some(Waiting { scene, zone, name }) = move waiting else {
+        return me.error(409, "SCENE_IS_OVER", "This scene does not wait for you any more")
+    }
+    let found: Option<view Choice> = for choice in scene.choices { if choice.key == option { break .Some(choice) } } else { .None }
+    let .Some(choice) = found else { return me.error(400, "INVALID_OPTION", "This scene has no such option") }
+    if choice.r#needs is .Some((skill, level)) {
+        if (realm.shared.growth.skill_level(mut tx, player, skill)?).to_i64() < level.to_i64() {
+            return me.error(400, "INSUFFICIENT_LEVEL", "Insufficient skill level for this option")
+        }
+    }
+
+    let outcome: Outcome = match (realm.parts.world.site.pick(mut tx.rng, choice.outcomes, { outcome => outcome.chance.to_f64() })) {
+        .Some(i) => match choice.outcomes.get_view(i) {
+            .Some(x) => x.to_owned()
+            .None => fail .BadRow
+        }
+        .None => fail .BadRow
+    }
+    let families = realm.parts.world.site.load(mut tx, zone)?
+    let camp: Option<realm.parts.world.site.Site> = match (match outcome.camp {
+        .Some(name) => {
+            let hit: Option<view realm.parts.world.site.Family> = for family in families { if family.name == name { break .Some(family) } } else { .None }
+            match hit {
+                .Some(it) => Option<realm.parts.world.site.Family>.Some(it.to_owned())
+                .None => Option<realm.parts.world.site.Family>.None
+            }
+        }
+        .None => Option<realm.parts.world.site.Family>.None
+    }) {
+        .Some(family) => me.camp(mut tx, family, zone)?
+        .None => .None
+    }
+    let hoard: Option<realm.parts.world.site.Family> = if outcome.cache {
+        match (realm.parts.world.site.pick(mut tx.rng, families, { family => family.weight })) {
+            .Some(i) => match families.get_view(i) {
+                .Some(item) => .Some(item.to_owned())
+                .None => .None
+            }
+            .None => .None
+        }
+    } else { .None }
+
+    let paid: realm.shared.tax.Spend = match realm.shared.tax.spend(mut tx, player, choice.turns)? {
+        .Ok(paid) => paid
+        .Err(error) => return realm.parts.refused(error, me.request)
+    }
+    let now = tx.now
+    let _ = tx.ask(
+        "UPDATE player_road_scenes SET choice=$3::text,chosen_at=TIMESTAMP 'epoch'+$4::bigint*INTERVAL '1 ms'\n            WHERE player_id=$1::text AND scene_key=$2::text",
+        [.Some(player.clone()), .Some(key.clone()), .Some(choice.key.clone()), .Some("$now")],
+    )?
+    if (tx.ask(
+        "UPDATE players SET gold=gold-$2::integer+$3::integer WHERE id=$1::text AND gold>=$2::integer",
+        [.Some(player.clone()), .Some("${choice.gold}"), .Some("${outcome.gold}")],
+    )?).rows_affected() != .Some(1) { return me.error(400, "INSUFFICIENT_GOLD", "Not enough gold") }
+    let health: f64 = 0.0
+    if outcome.health != 0.0 {
+        let old = hp.current.to_f64()
+        let most = hp.max.to_f64()
+        // Nobody is knocked out by a scene.
+        let new = (old + outcome.health * most).min(most).max(1.0).round()
+        realm.shared.pools.set_hp(mut tx, player, new)?
+        health = new - old
+    }
+    let balance = paid.current
+    let last = paid.last
+    let wait = paid.wait
+    let won: u64 = 0
+    if outcome.turns > 0 {
+        let .Saved(step) = realm.online.turns.change(mut tx, player, outcome.turns, true)? else { fail .BadRow }
+        let next: (u64, u64, Option<u64>, u64) = (step.balance, tx.now, step.wait, step.balance.saturating_sub(step.previous))
+        balance = next.0
+        last = next.1
+        wait = next.2
+        won = next.3
+    }
+    let granted: realm.shared.bag.Granted = realm.shared.bag.Granted.default()
+    let sessions: Vec<str> = []
+    let loot: realm.json.Json = .Null
+    let quests: Vec<realm.json.Json> = []
+    if hoard is .Some(family) {
+        let luck = (realm.shared.growth.progression(mut tx, player)? ?? fail .BadRow).attributes.luck
+        let premium = realm.shared.growth.premium(mut tx, player)?
+        let events: [realm.json.Json; 1] = [.Null]
+        let _ = realm.parts.world.cache.open(
+            mut tx, player, zone, luck.to_f64(), premium,
+            [realm.parts.world.cache.Cache { turn: 0, family: .Some(family.id.clone()), index: 0 }],
+            mut events, mut granted, mut sessions,
+        )?
+        let found2: Option<realm.json.Json> = for event in events { if event.get("details").cloned() is .Some(got) { break .Some(move got) } } else { .None }
+        loot = found2.clone() ?? fail .BadRow
+        quests = realm.shared.progress.track(mut tx, player, "chest_open", 1, realm.shared.progress.Metadata.default())?
+    }
+    let camp: realm.json.Json = match move camp {
+        .Some(site) => .Object([
+            ("encounterSiteId", .Text(site.save(mut tx, player, zone)?)),
+            ("mobFamilyId", .Text(site.family.clone())), ("siteName", .Text(site.name.clone())),
+            ("size", .Text(site.size.clone())), ("totalMobs", .Number(site.mobs.len().to_f64())),
+        ])
+        .None => .Null
+    }
+    let effect: realm.json.Json = match outcome.effect {
+        .Some(effect) => {
+            let row = realm.rows.events.world_events.WorldEvent {
+                title: effect.title.clone(), description: outcome.text.clone(), effect_type: effect.kind.clone(),
+                effect_value: effect.value, target_resource: effect.resource.clone(),
+                target_family: match effect.family {
+                    .Some(name) => .Some(match ({
+                        let found3: Option<view realm.parts.world.site.Family> = for family in families { if family.name == name { break .Some(family) } } else { .None }
+                        found3.cloned()
+                    }) {
+                        .Some(family) => family.id.clone()
+                        .None => name.clone()
+                    })
+                    .None => .None
+                },
+                ..realm.rows.events.world_events.WorldEvent.default(),
+            }
+            realm.shared.events.manage.to_json(realm.shared.events.personal.start_personal(
+                mut tx, player, (zone.clone(), name.clone()), key, effect.hours, move row,
+            )?)?
+        }
+        .None => .Null
+    }
+
+    let live: Vec<realm.works.Live> = []
+    if paid.spent > 0 {
+        realm.shared.progress.achieve(mut tx, player, [("totalTurnsSpent", paid.spent)], .None, [], mut live)?
+    }
+    let updates = realm.shared.bag.updates(mut tx, player, [.Hp, .Gold])?
+    realm.shared.bag.merge_loot(mut tx, player, granted, mut updates)?
+    let body: realm.json.Json = .Object([
+        ("text", .Text(outcome.text.clone())), ("gold", .Number(outcome.gold.to_f64())),
+        ("turnsWon", .Number(won.to_f64())), ("health", .Number(health)), ("cache", loot), ("camp", camp),
+        ("effect", effect),
+        ("turns", .Object([
+            ("currentTurns", .Number(balance.to_f64())),
+            ("timeToCapMs", match wait {
+                .Some(x2) => .Number(x2.to_f64())
+                .None => .Null
+            }),
+            ("lastRegenAt", .Text(realm.online.turns.iso(last))),
+        ])),
+        ("tax", realm.shared.tax.info(paid.tax)?),
+    ])
+    if !quests.is_empty() { realm.shared.foes.put(mut body, "questProgress", .List(move quests)) }
+    if sessions.try_pop() is .Some(id) {
+        realm.shared.foes.put(mut body, "pendingLootSessionId", .Text(id.clone()))
+    }
+    realm.shared.foes.put(mut body, "stateUpdates", move updates)
+    dues.tax = .Some(move paid.tax)
+    realm.works.Done { live: move live, ..realm.parts.json(200, body) }
+}

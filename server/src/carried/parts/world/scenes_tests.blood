@@ -1,0 +1,148 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.world.scenes.tests
+
+fn read(text: str) -> realm.json.Json { realm.carry.sure(realm.json.read(realm.carry.bytes(text))) }
+
+const OPTIONS: str = "[{\"key\":\"pay\",\"label\":\"Pay\",\"cost\":{\"gold\":60,\"turns\":5},\"needs\":{\"skill\":\"melee\",\"level\":7},\"later\":true,\"outcomes\":[\n        {\"chance\":60,\"gold\":160,\"turns\":330,\"health\":-0.4,\"cache\":true,\"camp\":\"Goblins\",\"text\":\"Won.\",\n         \"effect\":{\"title\":\"Paid\",\"type\":\"hp_down\",\"value\":0.4,\"family\":\"Goblins\",\"hours\":24}},{\"chance\":40,\"text\":\"Lost.\"}]},\n        {\"key\":\"go\",\"label\":\"Go\",\"outcomes\":[{\"chance\":100,\"text\":\"Gone.\"}]}]"
+
+fn scene(
+    key: str, place: Option<str>, zones: str, after: Option<(str, str)>, options: str,
+) -> Option<realm.parts.world.scenes.Scene> {
+    realm.parts.world.scenes.Scene.new(
+        key.clone(), "T", "Text",
+        match place {
+            .Some(x) => .Some(x.clone())
+            .None => .None
+        },
+        read(zones),
+        match after {
+            .Some((scene, option)) => .Some((scene.clone(), option.clone()))
+            .None => .None
+        },
+        read(options),
+    )
+}
+
+test "a scene holds what it says and keeps the ending to itself" {
+    let scene = realm.carry.sure(realm.parts.world.scenes.tests.scene("toll", .None, "[]", .None, OPTIONS))
+    if !(scene.choices.len() == 2) { assert false }
+    let pay = scene.choices[0]
+    let go = scene.choices[1]
+    assert (pay.gold, pay.turns, pay.r#needs.clone()) == (60, 5, .Some(("melee", 7)))
+    let won = pay.outcomes[0]
+    assert won.chance == 60 && won.gold == 160 && won.turns == 330 && won.health == -0.4 && won.cache == true
+    let effect = realm.carry.sure(won.effect.clone())
+    assert (effect.kind.clone(), effect.value, effect.hours, effect.family.clone()) == ("hp_down", 0.4, 24.0, .Some("Goblins"))
+    assert go.is_free() && !pay.is_free()
+    let card = realm.parts.encode(scene.card(("z", "Woods")))
+    assert card.contains("\"zone\":{\"id\":\"z\",\"name\":\"Woods\"}") && card.contains("\"later\":true")
+    for told in ["Won.", "Lost.", "Gone."] { assert !card.contains(told) }
+}
+
+test "a scene with something unknown stays out" {
+    for (r#from, to) in [
+        ("\"later\":true", "\"later\":false"), ("\"gold\":160", "\"gold\":-160"),
+        ("\"gold\":160", "\"gold\":1.5"), ("\"gold\":160", "\"silver\":160"), ("\"gold\":60", "\"gems\":60"),
+        ("hp_down", "drop_rate_up"), ("\"value\":0.4", "\"value\":1.4"), ("\"hours\":24", "\"hours\":0"),
+        ("melee", "cooking"), ("\"chance\":40", "\"chance\":39"), ("\"health\":-0.4", "\"health\":-1.5"),
+        ("\"label\":\"Go\",", ""), ("\"text\":\"Lost.\"", "\"text\":\"\""),
+        ("\"label\":\"Go\"", "\"label\":\"Go\",\"cost\":{\"gold\":1}"), ("\"cache\":true", "\"cache\":1"),
+        ("\"level\":7", "\"level\":\"7\""),
+    ] {
+        assert OPTIONS.contains(r#from)
+        assert scene("toll", .None, "[]", .None, realm.carry.replacen(OPTIONS, r#from, to, 1)).is_none()
+    }
+    assert scene("toll", .Some("swim"), "[]", .None, OPTIONS).is_none()
+    assert scene("toll", .None, "[7]", .None, OPTIONS).is_none()
+    assert scene("toll", .None, "[]", .None, "[]").is_none()
+}
+
+fn met(key: str, times: i32, at: i64, choice: Option<(str, i64)>) -> realm.parts.world.scenes.Met {
+    realm.parts.world.scenes.Met {
+        key: key.clone(), times, at,
+        choice: match choice {
+            .Some((option, _)) => .Some(option.clone())
+            .None => .None
+        },
+        chosen: match choice {
+            .Some((_, at)) => .Some(at)
+            .None => .None
+        },
+    }
+}
+
+test "consequences come first and then what was met least" {
+    let items: Vec<Option<realm.parts.world.scenes.Scene>> = [
+        scene("road", .Some("travel"), "[]", .None, OPTIONS),
+        scene("woods", .None, "[\"Woods\",\"Hills\"]", .None, OPTIONS),
+        scene("any", .None, "[]", .None, OPTIONS),
+        scene("revenge", .None, "[]", .Some(("any", "pay")), OPTIONS),
+    ]
+    let r#all: Vec<realm.parts.world.scenes.Scene> = []
+    for x in move items { if move x is .Some(item) { r#all.push(move item) } }
+    assert ({
+        let known: Vec<realm.parts.world.scenes.Met> = []
+        let place = "explore"
+        let zone = "Woods"
+        let out: Vec<str> = [it.key.clone() for it in realm.parts.world.scenes.possible(r#all, known, place, zone)]
+        std.text.join(out, " ")
+    }) == "woods any"
+    assert ({
+        let known: Vec<realm.parts.world.scenes.Met> = []
+        let place = "travel"
+        let zone = "Cave"
+        let list: Vec<str> = [it.key.clone() for it in realm.parts.world.scenes.possible(r#all, known, place, zone)]
+        std.text.join(list, " ")
+    }) == "road any"
+    assert ({
+        let known: Vec<realm.parts.world.scenes.Met> = [met("any", 1, 5, .Some(("go", 6)))]
+        let place = "explore"
+        let zone = "Hills"
+        let all_of: Vec<str> = [it.key.clone() for it in realm.parts.world.scenes.possible(r#all, known, place, zone)]
+        std.text.join(all_of, " ")
+    }) == "woods"
+    assert ({
+        let known: Vec<realm.parts.world.scenes.Met> = [met("any", 2, 5, .Some(("go", 6))), met("woods", 2, 5, .None)]
+        let place = "explore"
+        let zone = "Woods"
+        let out2: Vec<str> = [it.key.clone() for it in realm.parts.world.scenes.possible(r#all, known, place, zone)]
+        std.text.join(out2, " ")
+    }) == "woods any"
+    assert ({
+        let known: Vec<realm.parts.world.scenes.Met> = [met("any", 1, 5, .Some(("pay", 6)))]
+        let place = "explore"
+        let zone = "Woods"
+        let out3: Vec<str> = [it.key.clone() for it in realm.parts.world.scenes.possible(r#all, known, place, zone)]
+        std.text.join(out3, " ")
+    }) == "revenge"
+    // Once for each decision, and again after the next one.
+    assert ({
+        let known: Vec<realm.parts.world.scenes.Met> = [met("any", 1, 5, .Some(("pay", 6))), met("revenge", 1, 7, .Some(("go", 8)))]
+        let place = "explore"
+        let zone = "Cave"
+        let out4: Vec<str> = [it.key.clone() for it in realm.parts.world.scenes.possible(r#all, known, place, zone)]
+        std.text.join(out4, " ")
+    }) == "any"
+    assert ({
+        let known: Vec<realm.parts.world.scenes.Met> = [met("any", 2, 9, .Some(("pay", 10))), met("revenge", 1, 7, .Some(("go", 8)))]
+        let place = "explore"
+        let zone = "Cave"
+        let out5: Vec<str> = [it.key.clone() for it in realm.parts.world.scenes.possible(r#all, known, place, zone)]
+        std.text.join(out5, " ")
+    }) == "revenge"
+    assert ({
+        let known: Vec<realm.parts.world.scenes.Met> = [met("any", 2, 9, .None), met("revenge", 1, 7, .Some(("go", 8)))]
+        let place = "explore"
+        let zone = "Cave"
+        let out6: Vec<str> = [it.key.clone() for it in realm.parts.world.scenes.possible(r#all, known, place, zone)]
+        std.text.join(out6, " ")
+    }) == "any"
+}
+
+test "more turns bring more scenes" {
+    assert realm.carry.same([
+        realm.parts.world.scenes.chance(0.0, 2500), realm.parts.world.scenes.chance(0.01, 0),
+        realm.parts.world.scenes.chance(0.25, 1),
+    ], [0.0, 0.0, 0.25])
+    assert (realm.parts.world.scenes.chance(0.0002, 2500) - 0.3935).abs() < 1e-4
+}
