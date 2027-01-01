@@ -141,8 +141,9 @@ same server differed from its other one by up to 7%.
 
 So half a processor is enough for 1,200 such people and full with 1,400. In the slower one of this server's two runs 43 of the
 23,199 requests were still waiting for the answer before them when the minute was over. PostgreSQL had no limit here and kept its
-data in memory, so a real host can be slower. This server spends three quarters of its processor time on the conversation with
-PostgreSQL, about 16 statements per request. The Rattle server sends as many.
+data in memory, so a real host can be slower. This server spent three quarters of its processor time on the conversation with
+PostgreSQL, about 16 statements per request, as many as the Rattle server. Since 1 January 2027 a request of this test costs it
+about 30% less processor time than in these numbers, because [explorations](#explorations) send their statements together.
 
 ```bash
 # RATTLE_STANDSTILL is the Rattle repository's program //realm/online/app:standstill. Nothing else should run meanwhile.
