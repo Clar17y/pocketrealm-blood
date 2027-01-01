@@ -2431,11 +2431,14 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
     def saving(self, n):
         """What every record can do with the database. Blood's traits can't reach it, so these are functions."""
         trait = n.impl.trait.segs[-1][0] if n.impl is not None and n.impl.trait is not None else None
-        if trait != "Record" or n.fn.name not in ("insert", "create", "patch", "delete"):
+        if trait != "Record" or n.fn.name not in ("insert", "create", "place", "patch", "amend", "delete"):
             return None
         name = f"{ROOT}.rows.common.{n.fn.name}"
         self.call(name)
-        return self.outcome(group(name + "(", [self.arg(self.ex(n.e))] + self.arguments(n.args, n.params, n.fn), ")"), n.ty)
+        me = self.ex(n.e)
+        # Otherwise Blood would take a borrowed row for a type of its own, and that has no default values.
+        kind = f"<{self.ty(strip(n.e.ty))}>" if me.how in ("view", "lent") and n.fn.name in ("create", "place") else ""
+        return self.outcome(group(f"{name}{kind}(", [self.arg(me)] + self.arguments(n.args, n.params, n.fn), ")"), n.ty)
 
     # -- whole modules -------------------------------------------------------------------------------------------------------
 

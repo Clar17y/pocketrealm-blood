@@ -80,15 +80,33 @@ fn size(key: str, fallback: u32) -> u32 {
     }
 }
 
-fn load(mut tx: realm.works.Tx, zone: str) -> Vec<Family>
+// The original names no order. PostgreSQL answers it as stored, so with this order the same draw means the same family.
+fn families(mut tx: realm.works.Tx, zone: str) -> realm.sql.Rows
     needs { realm.sql.Database } fails { realm.works.Fault } {
-    let result: Vec<Family> = []
-    // The original names no order. PostgreSQL answers it as stored, so with this order the same draw means the same family.
-    let rows = tx.ask(
+    tx.ask(
         "SELECT z.mob_family_id,f.name,z.discovery_weight,z.min_size,z.max_size,\n            f.site_noun_small,f.site_noun_medium,f.site_noun_large\n        FROM zone_mob_families z JOIN mob_families f ON f.id=z.mob_family_id WHERE z.zone_id=$1::text ORDER BY z.ctid",
         [.Some(zone.clone())],
     )?
-    for row in rows.list {
+}
+
+fn members(mut tx: realm.works.Tx, zone: str) -> realm.sql.Rows
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    tx.ask(
+        "SELECT f.mob_family_id,f.mob_template_id,f.role,m.exploration_tier\n        FROM mob_family_members f JOIN mob_templates m ON m.id=f.mob_template_id WHERE m.zone_id=$1::text",
+        [.Some(zone.clone())],
+    )?
+}
+
+/// Names the questions of `load`, so that they travel together.
+fn ahead(mut tx: realm.works.Tx, zone: str) needs { realm.sql.Database } {
+    tx.soon({ mut tx => try { families(mut tx, zone)? } })
+    tx.soon({ mut tx => try { members(mut tx, zone)? } })
+}
+
+fn load(mut tx: realm.works.Tx, zone: str) -> Vec<Family>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let result: Vec<Family> = []
+    for row in (families(mut tx, zone)?).list {
         let low = size(realm.parts.world.string(row, 3)?, 0)
         let high = size(realm.parts.world.string(row, 4)?, 2)
         let weight = (realm.parts.world.integer(row, 2)?).to_f64()
@@ -99,10 +117,7 @@ fn load(mut tx: realm.works.Tx, zone: str) -> Vec<Family>
             large: realm.parts.world.string(row, 7)?, members: [],
         })
     }
-    for row in (tx.ask(
-        "SELECT f.mob_family_id,f.mob_template_id,f.role,m.exploration_tier\n        FROM mob_family_members f JOIN mob_templates m ON m.id=f.mob_template_id WHERE m.zone_id=$1::text",
-        [.Some(zone.clone())],
-    )?).list {
+    for row in (members(mut tx, zone)?).list {
         let id = realm.parts.world.string(row, 0)?
         if result.find_index({ f => f.id == id }) is .Some(at) {
             result[at].members.push(Member {

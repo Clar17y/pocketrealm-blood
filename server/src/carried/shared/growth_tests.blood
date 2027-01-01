@@ -22,3 +22,85 @@ test "stored rank is not a grant" {
     assert second.new_daily_xp_gained == 152
     assert realm.carry.sure((try realm.shared.growth.award(s, p, 152, 0.25, 43_199_999)).ok()).0.at_daily_cap
 }
+
+const NOW: u64 = 50_000_000
+
+/// A hero who starts with melee, has nearly done enough magic for today, and has an XP scroll for so many grants.
+fn training(uses: i32) -> realm.shared.growth.Training {
+    let skills: Vec<realm.shared.growth.Practice> = []
+    for (name, daily) in [("melee", 0i32), ("magic", 6_900)] {
+        let row = realm.rows.items.player_skills.PlayerSkill {
+            skill_type: name.clone(), level: 1, daily_xp_gained: daily, last_xp_reset_at: NOW.to_i64(),
+            ..realm.rows.items.player_skills.PlayerSkill.default(),
+        }
+        skills.push(realm.shared.growth.Practice { saved: row.clone(), now: move row })
+    }
+    let hero = realm.shared.growth.Progression {
+        character_xp: 0, character_level: 1, attribute_points: 0,
+        attributes: realm.carry.sure((try realm.shared.growth.normalize(.Null)).ok()),
+    }
+    realm.shared.growth.Training {
+        skills: move skills, hero: .Some(move hero), scroll: .Some(scroll(uses)), uses, spent: 0,
+    }
+}
+
+fn scroll(uses: i32) -> Option<realm.shared.growth.Charge> {
+    if uses > 0 {
+        .Some(realm.shared.growth.Charge { bonus: 0.25, uses })
+    } else { .None }
+}
+
+/// What the next action reads once this is saved.
+fn read_again(move saved: realm.shared.growth.Training) -> realm.shared.growth.Training {
+    let left = saved.uses.saturating_sub(saved.spent)
+    let skills: Vec<realm.shared.growth.Practice> = []
+    for skill in saved.skills {
+        skills.push(realm.shared.growth.Practice { saved: skill.now.clone(), now: skill.now.clone() })
+    }
+    realm.shared.growth.Training {
+        skills: move skills, hero: move saved.hero, scroll: .Some(scroll(left)), uses: left, spent: 0,
+    }
+}
+
+test "grants of one trip count like single ones" {
+    let grants: [(str, u32); 5] = [("melee", 80), ("magic", 300), ("melee", 152), ("magic", 300), ("melee", 2_000)]
+    for uses in 0i32..7 {
+        let trip = training(uses)
+        let single = training(uses)
+        let levels: u32 = 0
+        for (skill, raw) in grants {
+            let grant = realm.carry.sure((try trip.step(skill, raw, 0.1, NOW)).ok())
+            assert realm.shared.growth.grant_json(grant) == realm.shared.growth.grant_json(realm.carry.sure((try single.step(skill, raw, 0.1, NOW)).ok()))
+            levels += grant.skill_points_gained
+            single = read_again(move single)
+        }
+        assert levels > 2
+        assert trip.spent == std.num.min(uses, 5)
+        assert single.uses == std.num.max(uses.saturating_sub(5), 0)
+        // The last change stands at the end, and the state of the table stays known.
+        let items: [str; 2] = ["magic", "melee"]
+        for place in 0..items.len() {
+            let name = items[place]
+            let ours = trip.skills[place]
+            let theirs = single.skills[place].now
+            assert (ours.now.skill_type.clone(), theirs.skill_type.clone()) == (name.clone(), name.clone())
+            assert (ours.now.xp, ours.now.level, ours.now.daily_xp_gained) == (theirs.xp, theirs.level, theirs.daily_xp_gained)
+            assert (ours.saved.xp, ours.saved.level) == (0, 1)
+        }
+        assert realm.carry.sure(move trip.hero).character_xp == realm.carry.sure(move single.hero).character_xp
+    }
+}
+
+test "charges of one trip count like single ones" {
+    for per_mob in [false, true] {
+        for uses in 1i32..5 {
+            let buffs = realm.shared.growth.CombatBuffs {
+                damage: realm.shared.growth.Charge { bonus: 0.2, uses }, ..realm.shared.growth.CombatBuffs.default(),
+            }
+            for x in 0i32..3 { buffs.spend(per_mob) }
+            assert buffs.damage.uses == std.num.max(uses.saturating_sub(3), 0)
+            assert (buffs.damage.bonus > 0.0) == (uses > 3)
+            assert (buffs.defence.uses, buffs.durability.uses) == (0, 0)
+        }
+    }
+}
