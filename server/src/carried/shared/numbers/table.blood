@@ -2,8 +2,9 @@
 namespace realm.shared.numbers.table
 
 /// The ambushes of a road, the levels for the raids of tier 1 to 3, the points that gear asks for, the percentages of
-/// the raid sets, the finds of an exploration, the costs in the order of `Cost`, and the K-factor of the Arena.
-const KEYS: [str; 24] = [
+/// the raid sets, the finds of an exploration, the costs in the order of `Cost`, the K-factor of the Arena, and the road
+/// scenes of explorations and journeys.
+const KEYS: [str; 26] = [
     "EXPLORATION_CONSTANTS.TRAVEL_AMBUSH_CHANCE_PER_TURN",
     "EXPEDITION_CONSTANTS.LEVEL_REQUIREMENT_BY_TIER.1", "EXPEDITION_CONSTANTS.LEVEL_REQUIREMENT_BY_TIER.2",
     "EXPEDITION_CONSTANTS.LEVEL_REQUIREMENT_BY_TIER.3", "EQUIPMENT_CONSTANTS.ARMOR_ATTRIBUTE_PER_LEVEL",
@@ -17,6 +18,7 @@ const KEYS: [str; 24] = [
     "GATHERING_CONSTANTS.BASE_TURN_COST", "WORLD_EVENT_CONSTANTS.BOSS_SIGNUP_TURN_COST",
     "EXPEDITION_CONSTANTS.SIGNUP_TURN_COST", "SPAR_CONSTANTS.TURN_COST", "PVP_CONSTANTS.SCOUT_TURN_COST",
     "PVP_CONSTANTS.CHALLENGE_TURN_COST", "PVP_CONSTANTS.REVENGE_TURN_COST", "PVP_CONSTANTS.K_FACTOR",
+    "EXPLORATION_CONSTANTS.SCENE_CHANCE_PER_TURN", "EXPLORATION_CONSTANTS.TRAVEL_SCENE_CHANCE_PER_TURN",
 ]
 
 const THERE: str = "SELECT 1 WHERE to_regclass('public.game_numbers') IS NOT NULL"
@@ -40,6 +42,7 @@ struct Numbers {
     finds: [f64; 4],
     costs: [u32; 8],
     k: u32,
+    scenes: [f64; 2],
 }
 
 impl std.Default for Numbers {
@@ -49,7 +52,7 @@ impl std.Default for Numbers {
             chance: 0.04, bar: 171_798_692,
             levels: [realm.raids.least_level(each[0]), realm.raids.least_level(each[1]), realm.raids.least_level(each[2])],
             armor: 0.0, weapon: 0.0, percents: [10, 10, 15, 15, 30], finds: [0.005, 0.0015, 0.0005, 0.0002],
-            costs: [50, 30, 200, 300, 200, 100, 500, 250], k: 32,
+            costs: [50, 30, 200, 300, 200, 100, 500, 250], k: 32, scenes: [0.0; 2],
         }
     }
 }
@@ -112,6 +115,10 @@ fn Numbers.set(mut me: Numbers, key: str, value: f64) -> bool {
             }
             .None => Option<()>.None
         }).is_some()
+        .Some(at) if at >= 24 && at <= 25 && value >= 0.0 && value <= 0.01 => {
+            me.scenes[at - 24] = value
+            true
+        }
         _ => false
     }
 }
@@ -133,6 +140,9 @@ fn Numbers.finds(me: Numbers, spawn: f64, prospector: bool, champion: bool) -> [
     let (rarer, richer): (f64, f64) = if prospector { (1.0 / 3.0, 3.0) } else { (1.0, 1.0) }
     [ambush * spawn, site * spawn * rarer, node * richer, cache * (if champion { 1.1 } else { 1.0 })]
 }
+
+/// The chances of one turn that an exploration ends with a road scene, and that a journey does.
+fn Numbers.scenes(me: Numbers) -> [f64; 2] { me.scenes }
 
 /// The turns that this action costs.
 fn Numbers.cost(me: Numbers, action: Cost) -> u32 {
@@ -187,5 +197,6 @@ fn Numbers.shown(me: Numbers) -> realm.json.Json {
     for chance in me.finds { values.push(chance) }
     for turns in me.costs { values.push(turns.to_f64()) }
     values.push(me.k.to_f64())
+    for chance in me.scenes { values.push(chance) }
     .Object([(KEYS[i].clone(), .Number(values[i])) for i in 0..KEYS.len()])
 }

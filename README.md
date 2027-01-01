@@ -105,10 +105,10 @@ python -B tools/lab/trials.py server/realm server/standstill OUT --rival RATTLE_
 ```
 
 A step is right if it equals the original, or if it differs exactly where the Rattle server differs on purpose. `later` is what
-only a later version of the original could record: a raid with bonuses for sets of gear, everything that costs turns at other
-prices, and five raids that one player fights with hired companions.
+only later versions of the original could record: a raid with bonuses for sets of gear, everything that costs turns at other
+prices, five raids that one player fights with hired companions, and scenes on the road that ask for a decision.
 
-Rattle also has 76 trials of a running server: many players at once, connections that break at a `COMMIT`, refused writes, a
+Rattle also has 77 trials of a running server: many players at once, connections that break at a `COMMIT`, refused writes, a
 Redis with every kind of bad day. Many of them need a small second program, which the first line builds:
 
 ```bash
@@ -117,8 +117,8 @@ python -B tools/lab/helper.py HELPER
 python -B tools/lab/trials.py server/realm server/standstill OUT --helper HELPER/helper
 ```
 
-Some of them expect a server that is alone in its world, so `trials.py` changes a few lines of theirs and says why. 66 of the 76
-pass, and the same 66 pass with Rattle's own programs in place of ours. The other ten fail with both:
+Some of them expect a server that is alone in its world, so `trials.py` changes a few lines of theirs and says why. 67 of the 77
+pass, and the same 67 pass with Rattle's own programs in place of ours. The other ten fail with both:
 
 - `measure.py` (twice), `discord_tools.py` and `faults.py` need programs that exist only for Rattle.
 - `check.py`, `link.py`, `rounds.py` and `storm.py` (twice) have parts that can't pass in a shared world.

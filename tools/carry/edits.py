@@ -406,6 +406,10 @@ pub fn area(room: &Json, theme: u32, callable: &[Json]) -> Work<raid::Room> {
 """),
         ("first, final_room, pre, end);\n", "first, final_room, &mut roles, &mut end);\n    roles.extend(end);\n"),
     ],
+    # `tx` may keep what it is asked with, so a piece of something borrowed is copied first.
+    ONLINE + "parts/world/src/scenes.rt": [
+        ("onlinegrowth::skill_level(tx, player, skill)?", "onlinegrowth::skill_level(tx, player, &skill.clone())?"),
+    ],
     ONLINE + "parts/rounds/src/admin.rt": [
         ("""onlineworks::Root::Run(id) => Some(id), _ => None });
     if planned.ne(ids.iter()) {""", """onlineworks::Root::Run(id) => Some(id.clone()), _ => None }).collect::<Vec<String>>();

@@ -100,7 +100,10 @@ fn realm.parts.world.World.depart(
     let grants: realm.shared.bag.Granted = realm.shared.bag.Granted.default()
     let events: Vec<realm.json.Json> = []
     let pending: Option<str> = .None
+    // The chance of a turn for a road scene, and the turns. The free way back has none.
+    let scenes: (f64, u32) = (0.0, 0)
     if !free {
+        let numbers = realm.shared.numbers.table.read(mut tx)?
         let town = origin.zone_type == "town"
         let base: i32 = if town { destination.travel_cost } else { origin.travel_cost }
         let discount = (realm.shared.tax.modifiers(mut tx, me.player)?).travel_cost_reduction
@@ -120,17 +123,17 @@ fn realm.parts.world.World.depart(
             return me.error(404, "NOT_FOUND", "Turn bank not found")
         }
         spent = cost
-        let hits: Vec<u32> = if town { [] } else {
-            let numbers = realm.shared.numbers.table.read(mut tx)?
-            road(mut tx.rng, numbers, fare)
-        }
+        let list = numbers.scenes()
+        let each = list[1]
+        scenes = (each, fare)
+        let hits: Vec<u32> = if town { [] } else { road(mut tx.rng, numbers, fare) }
         if !hits.is_empty() {
             realm.parts.world.ambush.ahead(mut tx, me.player, r#from, true)
             let prepared = realm.shared.fighters.prepare(mut tx, me.player, .None, hp)?
             let party = realm.parts.world.ambush.Party.new(move prepared, hp, .None, r#from)
             let progress = realm.shared.ground.exploration(mut tx, me.player, r#from)?
             let tiers = realm.parts.world.site.tiers(origin)?
-            let here = realm.shared.events.active(mut tx, .Some(r#from.clone()))?
+            let here = realm.shared.events.personal.noticed(mut tx, me.player, r#from)?
             let global = realm.shared.events.active(mut tx, .None)?
             let context = realm.parts.world.ambush.Context {
                 zone: origin.clone(), progress: progress.percent, tiers: tiers.clone(), selected: 0, tracking: .None,
@@ -190,6 +193,13 @@ fn realm.parts.world.World.depart(
     ])
     if pending is .Some(id) {
         realm.shared.foes.put(mut body, "pendingLootSessionId", .Text(id.clone()))
+    }
+    // It happens in the wild: where the journey ends, or else where it began.
+    let found: Option<realm.rows.items.zones.Zone> = for zone in [destination.clone(), origin.clone()] { if zone.zone_type == "wild" { break .Some(zone.clone()) } } else { .None }
+    if aborted == false && found is .Some(wild) {
+        if me.meet(mut tx, "travel", wild, scenes.0, scenes.1)? is .Some(scene) {
+            realm.shared.foes.put(mut body, "roadScene", scene.clone())
+        }
     }
     let done = realm.parts.json(200, body)
     for x in 0..kills { dues.kill() }

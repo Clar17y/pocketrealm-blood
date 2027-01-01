@@ -1,0 +1,120 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.events.personal
+
+/// One row with the word `has`, and none without the table or without the right to read it.
+const HAS: str = "SELECT true AS has WHERE has_table_privilege(to_regclass('public.player_zone_effects'),'SELECT')"
+
+fn personal(
+    move zone: str, move zone_name: str, source: str, move row: realm.rows.events.world_events.WorldEvent,
+) -> realm.shared.events.Event {
+    let kind: str = if row.effect_type.starts_with("yield") { "resource" } else { "mob" }
+    realm.shared.events.Event {
+        zone_name: .Some(move zone_name), personal: true,
+        row: realm.rows.events.world_events.WorldEvent {
+            id: "$zone:$source", kind: kind.clone(), zone_id: .Some(move zone), status: "active",
+            created_by: "player_discovery", ..row,
+        },
+    }
+}
+
+/// The player's own effects, in one zone or in all.
+fn own(
+    mut tx: realm.works.Tx, player: str, zone: Option<str>,
+) -> Vec<realm.shared.events.Event> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let now = tx.now
+    let rows = tx.ask(
+        "SELECT e.zone_id,z.name,e.source,e.title,e.description,e.effect_type,e.effect_value,e.target_family,\n            e.target_resource,(extract(epoch FROM e.started_at)*1000)::bigint,(extract(epoch FROM e.expires_at)*1000)::bigint\n        FROM public.player_zone_effects e JOIN zones z ON z.id=e.zone_id WHERE e.player_id=$1::text\n        AND ($2::text IS NULL OR e.zone_id=$2::text) AND e.expires_at>TIMESTAMP 'epoch'+$3::bigint*INTERVAL '1 ms'\n        ORDER BY e.started_at DESC",
+        [.Some(player.clone()), zone.clone(), .Some("$now")],
+    )?
+    let out: Vec<realm.shared.events.Event> = []
+    for row in rows.list {
+        out.push(personal(
+            {
+                let i: u64 = 0
+                realm.rows.common.text(row, i)? ?? fail .BadRow
+            },
+            {
+                let i: u64 = 1
+                realm.rows.common.text(row, i)? ?? fail .BadRow
+            },
+            {
+                let i: u64 = 2
+                realm.rows.common.text(row, i)? ?? fail .BadRow
+            },
+            realm.rows.events.world_events.WorldEvent {
+                title: {
+                    let i: u64 = 3
+                    realm.rows.common.text(row, i)? ?? fail .BadRow
+                },
+                description: {
+                    let i: u64 = 4
+                    realm.rows.common.text(row, i)? ?? fail .BadRow
+                },
+                effect_type: {
+                    let i: u64 = 5
+                    realm.rows.common.text(row, i)? ?? fail .BadRow
+                },
+                effect_value: realm.rows.common.real(row, 6)? ?? fail .BadRow,
+                target_family: realm.rows.common.text(row, 7)?, target_resource: realm.rows.common.text(row, 8)?,
+                started_at: realm.rows.common.ms(row, 9)? ?? fail .BadRow, expires_at: realm.rows.common.ms(row, 10)?,
+                ..realm.rows.events.world_events.WorldEvent.default(),
+            },
+        ))
+    }
+    out
+}
+
+/// worldEventService.ts:106. What this player notices in a zone: its events, then the player's own effects.
+fn noticed(
+    mut tx: realm.works.Tx, player: str, zone: str,
+) -> Vec<realm.shared.events.Event> needs { realm.sql.Database } fails { realm.works.Fault } {
+    // One statement also looks for the other table, so without it there is no second one. A row without an event says yes.
+    let select = "SELECT ${realm.rows.events.world_events.TABLE.projection} FROM (SELECT false AS has UNION ALL ${HAS}) AS effects\n        LEFT JOIN public.world_events ON NOT has AND status='active' AND zone_id=$1::text\n        WHERE has OR world_events.id IS NOT NULL ORDER BY world_events.started_at DESC"
+    let found: Vec<realm.rows.events.world_events.WorldEvent> = []
+    let has = false
+    for row in (tx.ask(select, [.Some(zone.clone())])?).list {
+        if (realm.rows.common.text(row, 0)?).is_some() {
+            found.push(realm.rows.events.world_events.WorldEvent.read(row)?)
+        } else { has = true }
+    }
+    // Both questions that can follow travel together.
+    if has { tx.soon({ mut tx => try { own(mut tx, player, .Some(zone.clone()))? } }) }
+    let events = realm.shared.events.named(mut tx, .Some(zone.clone()), move found)?
+    if has { events.append_move(own(mut tx, player, .Some(zone.clone()))?) }
+    events
+}
+
+/// worldEventService.ts:291. All active events, then the player's own effects in every zone.
+fn all_noticed(
+    mut tx: realm.works.Tx, player: str,
+) -> Vec<realm.shared.events.Event> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let events = realm.shared.events.manage.all_active(mut tx)?
+    if !(tx.ask(HAS, [])?).is_empty() { events.append_move(own(mut tx, player, .None)?) }
+    events
+}
+
+/// worldEventService.ts:89. Starts an effect, in the place of an earlier one from the same source. `zone` is its id and
+/// its name. Of `row` only the words, the effect and its targets count.
+fn start_personal(
+    mut tx: realm.works.Tx, player: str, zone: (str, str), source: str, hours: f64,
+    move row: realm.rows.events.world_events.WorldEvent,
+) -> realm.shared.events.Event needs { realm.sql.Database } fails { realm.works.Fault } {
+    let now = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
+    let until = now.saturating_add((hours * 3_600_000.0).to_i64())
+    let _ = tx.ask(
+        "DELETE FROM public.player_zone_effects WHERE player_id=$1::text\n        AND expires_at<=TIMESTAMP 'epoch'+$2::bigint*INTERVAL '1 ms'",
+        [.Some(player.clone()), .Some("$now")],
+    )?
+    let _ = tx.ask(
+        "INSERT INTO public.player_zone_effects(player_id,zone_id,source,title,description,effect_type,effect_value,\n            target_family,target_resource,started_at,expires_at)\n        VALUES($1::text,$2::text,$3::text,$4::text,$5::text,$6::text,$7::double precision,$8::text,$9::text,\n            TIMESTAMP 'epoch'+$10::bigint*INTERVAL '1 ms',TIMESTAMP 'epoch'+$11::bigint*INTERVAL '1 ms')\n        ON CONFLICT(player_id,zone_id,source) DO UPDATE SET title=excluded.title,description=excluded.description,\n            effect_type=excluded.effect_type,effect_value=excluded.effect_value,target_family=excluded.target_family,\n            target_resource=excluded.target_resource,started_at=excluded.started_at,expires_at=excluded.expires_at",
+        [
+            .Some(player.clone()), .Some(zone.0.clone()), .Some(source.clone()), .Some(row.title.clone()),
+            .Some(row.description.clone()), .Some(row.effect_type.clone()), .Some(realm.sql.real(row.effect_value)),
+            row.target_family.clone(), row.target_resource.clone(), .Some("$now"), .Some("$until"),
+        ],
+    )?
+    personal(
+        zone.0.clone(), zone.1.clone(), source,
+        realm.rows.events.world_events.WorldEvent { started_at: now, expires_at: .Some(until), ..row },
+    )
+}

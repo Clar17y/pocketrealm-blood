@@ -1,9 +1,10 @@
 // Carried over from the Rattle server by tools/carry. Change the rules there, not here.
 namespace realm.parts.rounds.events
 
-fn by_zone(mut tx: realm.works.Tx, zone_id: str) -> realm.works.Done
-    needs { realm.sql.Database } fails { realm.works.Fault } {
-    let active = realm.shared.events.active(mut tx, .Some(zone_id.clone()))?
+fn by_zone(
+    mut tx: realm.works.Tx, player: str, zone_id: str,
+) -> realm.works.Done needs { realm.sql.Database } fails { realm.works.Fault } {
+    let active = realm.shared.events.personal.noticed(mut tx, player, zone_id)?
     let items: Vec<realm.json.Json> = []
     for ev in active { items.push(realm.shared.events.manage.to_json(ev)?) }
     realm.parts.json(200, .Object([("events", .List(move items))]))
@@ -26,7 +27,9 @@ fn tick(mut tx: realm.works.Tx) -> realm.works.Done
     done
 }
 
-fn page(mut tx: realm.works.Tx, mut saved: bool) -> realm.works.Done
+fn page(
+    mut tx: realm.works.Tx, player: str, mut saved: bool,
+) -> realm.works.Done
     needs { realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     let live: Vec<realm.works.Live> = []
     if !saved {
@@ -41,7 +44,7 @@ fn page(mut tx: realm.works.Tx, mut saved: bool) -> realm.works.Done
             }
         }
     }
-    let rows = realm.shared.events.manage.all_active(mut tx)?
+    let rows = realm.shared.events.personal.all_noticed(mut tx, player)?
     let events: Vec<realm.json.Json> = []
     for x in rows { events.push(realm.shared.events.manage.to_json(x)?) }
     let done = realm.parts.json(200, .Object([("events", .List(move events))]))
