@@ -527,3 +527,112 @@ test "a heal reaches the weakest other member" {
     ]
     for (hps, action, ally, alone, after, told) in move items { assert healing(hps, action, ally, alone) == (after, move told) }
 }
+
+test "a room in one call goes like a room at once" {
+    for theme in 0u32..4 {
+        for seed in 0u32..12 {
+            let room = realm.shared.hand.raidfight.Room { theme, hazard: false, calls: calls(theme) }
+            let foes: Vec<realm.shared.hand.raidfight.Foe> = [realm.carry.sure((try foe(theme, 0)).ok()), realm.carry.sure((try foe(theme, 9)).ok())]
+            let party: [realm.shared.hand.raidfight.Member; 3] = [member(125), member(125), member(125)]
+            let others: Vec<realm.shared.hand.raidfight.Foe> = [realm.carry.sure((try foe(theme, 0)).ok()), realm.carry.sure((try foe(theme, 9)).ok())]
+            let again: [realm.shared.hand.raidfight.Member; 3] = [member(125), member(125), member(125)]
+            let first = realm.carry.sure((try realm.shared.hand.raidfight.sweep(room, mut foes, mut party, seed)).ok())
+            let second = realm.carry.sure((try {
+                let scratch: Vec<u32> = []
+                realm.shared.hand.raidfight.resume(room, 0, 100, mut others, mut again, seed, mut scratch)?
+            }).ok())
+            assert (second.rounds, second.seed, second.log.len()) == (first.rounds, first.seed, first.log.len())
+            let out: Vec<(u32, u32)> = [(f.id, f.hp) for f in others]
+            let list: Vec<(u32, u32)> = [(f.id, f.hp) for f in foes]
+            assert realm.carry.same(out, list)
+            let all_of: Vec<(u32, i64, u32)> = [(m.hp, m.threat, m.turn) for m in again]
+            let out2: Vec<(u32, i64, u32)> = [(m.hp, m.threat, m.turn) for m in party]
+            assert realm.carry.same(all_of, out2)
+        }
+    }
+}
+
+test "a taunt lasts into the next call" {
+    let room = realm.shared.hand.raidfight.Room { theme: 0, hazard: false, calls: calls(0) }
+    let party: [realm.shared.hand.raidfight.Member; 2] = [member(500), member(500)]
+    party[0].slots = [realm.rotations.plain(realm.shared.hand.raidfight.DEFEND)]
+    party[1].slots = [
+        realm.rotations.plain(realm.rotations.data.lookup("taunt")),
+        realm.rotations.plain(realm.shared.hand.raidfight.DEFEND),
+    ]
+    let foes: Vec<realm.shared.hand.raidfight.Foe> = [rock()]
+    for (last, left) in [(0u32, 1u32), (1, 0)] {
+        let report = realm.carry.sure((try {
+            let scratch: Vec<u32> = []
+            realm.shared.hand.raidfight.resume(room, last, 1, mut foes, mut party, 9, mut scratch)?
+        }).ok())
+        let targets: Vec<u32> = [l.whom for l in report.log if l.kind == realm.shared.hand.raidfight.STRUCK]
+        assert (report.rounds, move targets, party[1].taunt) == (1, [1], left)
+    }
+}
+
+test "a boss goes on with the number of the round" {
+    let room = realm.shared.hand.raidfight.Room { theme: 0, hazard: false, calls: calls(0) }
+    let foes: Vec<realm.shared.hand.raidfight.Foe> = [realm.shared.hand.raidfight.foe(
+        FINAL,
+        realm.shared.hand.raidfight.Enemy {
+            cap: 100_000, ..realm.carry.sure(realm.shared.hand.raidfight.enemy(0, FINAL)),
+        },
+    )]
+    let party: [realm.shared.hand.raidfight.Member; 1] = [member(1_000_000)]
+    let report = realm.carry.sure((try {
+        let scratch: Vec<u32> = []
+        realm.shared.hand.raidfight.resume(room, 2, 3, mut foes, mut party, 9, mut scratch)?
+    }).ok())
+    let moves: Vec<u32> = []
+    for l in report.log {
+        if l.kind == realm.shared.hand.raidfight.MOVE && l.who == FINAL { moves.push(l.what) }
+    }
+    assert (report.rounds, move moves) == (3, [9, 0, 5])
+    assert realm.carry.sure((try {
+        let scratch2: Vec<u32> = []
+        realm.shared.hand.raidfight.resume(room, 5, 0, mut foes, mut party, 9, mut scratch2)?
+    }).ok()).rounds == 0
+    assert (try {
+        let scratch3: Vec<u32> = []
+        realm.shared.hand.raidfight.resume(room, std.u32.MAX, 1, mut foes, mut party, 9, mut scratch3)?
+    }).is_err()
+}
+
+test "everybody who came is named once" {
+    let each: [realm.shared.hand.raidfight.Enemy; 2] = calls(0)
+    let room = realm.shared.hand.raidfight.Room {
+        theme: 0, hazard: false,
+        calls: [{
+            let own = each[0].clone()
+            realm.shared.hand.raidfight.Enemy { cap: 1, ..own.clone() }
+        }, {
+            let own = each[1].clone()
+            realm.shared.hand.raidfight.Enemy { cap: 1, ..own.clone() }
+        }],
+    }
+    let foes: Vec<realm.shared.hand.raidfight.Foe> = [realm.shared.hand.raidfight.foe(
+        FINAL,
+        realm.shared.hand.raidfight.Enemy {
+            cap: 1_000_000, ..realm.carry.sure(realm.shared.hand.raidfight.enemy(0, FINAL)),
+        },
+    )]
+    let party: [realm.shared.hand.raidfight.Member; 2] = [member(1_000_000), member(1_000_000)]
+    let called: Vec<u32> = []
+    let _ = realm.carry.sure((try realm.shared.hand.raidfight.resume(room, 0, 30, mut foes, mut party, 9, mut called)).ok())
+    let standing: Vec<u32> = []
+    for f in foes {
+        let id = f.id
+        if id >= realm.shared.hand.raidfight.SUMMONED { standing.push(f.id) }
+    }
+    assert std.slice.all(standing, { id => called.contains(id) }) && called.len() > standing.len()
+    let found: bool = for at in 0..called.len() {
+        let id = called[at]
+        let x: u32 = id / realm.shared.hand.raidfight.SUMMONED
+        if !(x >= 1 && x <= 30 && !realm.carry.contains(called[..at], id)) { break false }
+    } else { true }
+    assert found
+    let later: Vec<u32> = []
+    let _ = realm.carry.sure((try realm.shared.hand.raidfight.resume(room, 30, 9, mut foes, mut party, 9, mut later)).ok())
+    assert std.slice.all(later, { id => id / realm.shared.hand.raidfight.SUMMONED > 30 }) && later.len() > 0
+}

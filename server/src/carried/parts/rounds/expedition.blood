@@ -32,6 +32,25 @@ fn mobs(room: realm.json.Json) -> Vec<realm.json.Json> {
 
 fn alive(mob: realm.json.Json) -> bool { match mob.get("hp") { .Some(.Number(n)) if n > 0.0 => true, _ => false } }
 
+/// The enemies that still stand, as a page shows them.
+fn enemies(list: [realm.json.Json]) -> Vec<realm.json.Json> {
+    let enemies: Vec<realm.json.Json> = []
+    for m in list {
+        if alive(m) {
+            let fields: Vec<(str, realm.json.Json)> = []
+            for key in ["id", "name", "prefix", "hp", "maxHp", "activeEffects"] {
+                if m.get(key) is .Some(v) {
+                    fields.push((key.clone(), v.to_owned()))
+                } else if key == "activeEffects" {
+                    fields.push((key.clone(), .List([])))
+                }
+            }
+            enemies.push(.Object(move fields))
+        }
+    }
+    enemies
+}
+
 fn status(e: realm.rows.guilds.guild_expeditions.GuildExpedition) -> str {
     match e.status {
         "recruiting" | "in_progress" | "completed" => e.status.clone()
@@ -44,21 +63,9 @@ fn r#view(
 ) -> realm.json.Json fails { realm.works.Fault } {
     let rooms = array(.Some(e.room_definitions.clone()))
     let room = rooms.get_view(e.current_room.to_u64())
-    let enemies: Vec<realm.json.Json> = []
-    if room is .Some(r) {
-        for m in mobs(r) {
-            if alive(m) {
-                let fields: Vec<(str, realm.json.Json)> = []
-                for key in ["id", "name", "prefix", "hp", "maxHp", "activeEffects"] {
-                    if m.get(key) is .Some(v) {
-                        fields.push((key.clone(), v.to_owned()))
-                    } else if key == "activeEffects" {
-                        fields.push((key.clone(), .List([])))
-                    }
-                }
-                enemies.push(.Object(move fields))
-            }
-        }
+    let enemies: Vec<realm.json.Json> = match room {
+        .Some(r) => realm.parts.rounds.expedition.enemies(mobs(r))
+        .None => []
     }
     .Object([
         ("id", .Text(e.id.clone())), ("guildId", .Text(e.guild_id.clone())), ("tier", .Number(e.tier.to_f64())),

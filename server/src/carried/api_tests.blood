@@ -22,7 +22,7 @@ fn error(move checked: Result<realm.api.input.Input, realm.api.Refusal>) -> Opti
 }
 
 test "no route hides another" {
-    assert realm.api.routes.ROUTES.len() == 278
+    assert realm.api.routes.ROUTES.len() == 282
     for route in realm.api.routes.ROUTES {
         let path = route.path.replace(":", "")
         let (found, _) = realm.carry.sure(realm.api.routes.find(route.method, path))
@@ -164,6 +164,30 @@ test "pagination and filter order" {
     assert match nodes { .Ok(.Nodes { resource_type: .Some(a), skill_required: .Some(b), .. }) if a == "ore" && b == "mining" => true, _ => false }
 }
 
+test "a raid names each companion once and an order its round" {
+    let start = try request(.Post, "raids", "{}", "{\"themeId\":\"wolf_pack\",\"companionIds\":[\"torvin\",\"ysolde\"]}")
+    assert start is .Ok(.NewRaid { theme_id, companion_ids }) && theme_id == "wolf_pack" && realm.carry.same(companion_ids, ["torvin", "ysolde"])
+    invalid(
+        .Post, "raids", "{}", "{\"themeId\":\"wolf_pack\",\"companionIds\":[\"nim\",\"ragna\",\"nim\"]}",
+        "companionIds: A companion can only join once",
+    )
+    invalid(
+        .Post, "raids", "{}", "{\"companionIds\":[\"a\",\"b\",\"c\",\"d\",\"e\"]}",
+        "themeId: Required; companionIds: Array must contain at most 4 element(s)",
+    )
+    let order = try request(
+        .Post, "raids/fight", "{}",
+        "{\"mode\":\"room\",\"id\":\"r\",\"attempt\":1,\"currentRoom\":2,\"roundNumber\":3,\"targetMobId\":\"m\"}",
+    )
+    assert match order { .Ok(.RaidFight { mode, id, attempt: n, current_room: at, round_number: n2, target_mob_id: .Some(mob), heal_target_id: .None }) if n == 1.0 && at == 2.0 && n2 == 3.0 && mode == "room" && id == "r" && mob == "m" => true, _ => false }
+    invalid(
+        .Post, "raids/fight", "{}", "{\"mode\":\"raid\",\"attempt\":1.5,\"currentRoom\":0}",
+        "mode: Invalid enum value. Expected 'round' | 'room', received 'raid'; id: Required; attempt: Expected integer, received float; roundNumber: Required",
+    )
+    assert match (try request(.Post, "raids/abandon", "{}", "{\"id\":\"r\"}")) { .Ok(.Id { id }) if id == "r" => true, _ => false }
+    invalid(.Post, "raids/abandon", "{}", "{}", "id: Required")
+}
+
 test "analytics periods and nested records" {
     invalid(
         .Get, "admin/analytics/balance", "{\"period\":\"6h\"}", "{}",
@@ -303,6 +327,25 @@ test "reactions know more conditions than steps" {
         "{\"slots\":[{\"actionId\":\"a\",\"sortOrder\":0,\"condition\":{\"type\":\"target_hp_below\",\"threshold\":5},\"thenActionId\":\"b\"}]}",
     )
     assert realm.carry.sure(error(move step)).message.starts_with("slots.0.condition.type: Invalid enum value.")
+}
+
+test "a round takes any move of up to 64 characters" {
+    let path = "combat/sites/49b2bb4e-0000-4000-8000-000000000002/round"
+    for action in ["template", "ward", std.text.repeat("x", 64)] {
+        let valid: Result<realm.api.input.Input, realm.api.Refusal> = {
+            let body = "{\"action\":\"$action\",\"targetMobSlot\":1}"
+            try request(.Post, path, "{}", body)
+        }
+        assert match valid { .Ok(.SiteRound { action: .Some(given), target_mob_slot: .Some(n), .. }) if n == 1.0 && given == action => true, _ => false }
+    }
+    assert (try {
+        let body = "{}"
+        request(.Post, path, "{}", body)?
+    }) is .Ok(.SiteRound { action: .None, target_mob_slot: .None, .. })
+    invalid(.Post, path, "{}", "{\"action\":\"\"}", "action: String must contain at least 1 character(s)")
+    let part: str = std.text.repeat("x", 65)
+    invalid(.Post, path, "{}", "{\"action\":\"$part\"}", "action: String must contain at most 64 character(s)")
+    invalid(.Post, path, "{}", "{\"action\":1}", "action: Expected string, received number")
 }
 
 test "support urls and strict attachments" {

@@ -60,7 +60,7 @@ fn active_template(mut tx: realm.works.Tx, player: str) -> Template
     let (aim, reactions): (str, str) = if has_parts {
         (AIM.clone(), realm.shared.fighters.template.reactions("plan"))
     } else { ("NULL::text", "NULL") }
-    let sql = "WITH active AS (SELECT id AS plan FROM combat_templates WHERE player_id=$1::text AND is_active LIMIT 1)\n        SELECT ${realm.rows.quests.combat_template_slots.TABLE.projection},$aim,$reactions::text FROM active LEFT JOIN combat_template_slots ON template_id=plan ORDER BY sort_order"
+    let sql = "SELECT ${realm.rows.quests.combat_template_slots.TABLE.projection},$aim,$reactions::text\n        FROM (SELECT id AS plan FROM combat_templates WHERE player_id=$1::text AND is_active LIMIT 1) active\n        LEFT JOIN combat_template_slots ON template_id=plan ORDER BY sort_order"
     let found = tx.ask(sql, [.Some(player.clone())])?
     let .Some(first) = found.get(0) else {
         let attack = realm.rows.quests.combat_template_slots.CombatTemplateSlot {

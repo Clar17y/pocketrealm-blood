@@ -265,34 +265,11 @@ fn worn(
     (bonuses, most.saturating_add(realm.shared.sets.part(most, bonuses.health)))
 }
 
-/// Reuse the plan and supplies loaded with fresh stats. Only the stats survive a round.
-fn fighter(
-    mut tx: realm.works.Tx, id: str, e: realm.rows.guilds.guild_expeditions.GuildExpedition, first: bool,
-    numbers: realm.shared.numbers.table.Numbers,
+/// A fighter at this moment, with plan and supplies.
+fn fresh(
+    mut tx: realm.works.Tx, id: str, numbers: realm.shared.numbers.table.Numbers,
 ) -> (realm.shared.hand.raidfight.Fighter, realm.shared.fighters.template.Template, Vec<realm.json.Json>)
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
-    let now = tx.now
-    let room = e.current_room.to_u32()
-    // An original that ends an attempt leaves our row. So in a shared world a row names its attempt and counts only for that one.
-    let attempt: Option<realm.json.Json> = if tx.shared() { .Some(.Number(e.wipe_count.to_f64())) } else { .None }
-    if !first {
-        let rows = tx.ask(
-            "SELECT state::text FROM rattle.expedition_fights\n            WHERE expedition_id=$1::text AND player_id=$2::text AND room=$3::integer AND expires_ms>$4::bigint",
-            [.Some(e.id.clone()), .Some(id.clone()), .Some("$room"), .Some("$now")],
-        )?
-        if rows.get(0) is .Some(row) {
-            if (match realm.rows.common.text(row, 0)? {
-                .Some(raw) => match unpack(raw, attempt) {
-                    .Some(x) => Option<realm.shared.hand.raidfight.Fighter>.Some(move x)
-                    .None => Option<realm.shared.hand.raidfight.Fighter>.None
-                }
-                .None => Option<realm.shared.hand.raidfight.Fighter>.None
-            }) is .Some(f) {
-                let current = realm.shared.fighters.fresh(mut tx, id, f.stats.cap)?
-                return (f.clone(), move current.template, move current.potions)
-            }
-        }
-    }
     let whole = realm.shared.pools.hp(mut tx, id)? ?? fail .BadRow
     let (sets, hp) = worn(mut tx, id, numbers, whole.max)?
     whole.max = hp
@@ -341,6 +318,38 @@ fn fighter(
         energy: p.resources.stamina.regen_per_round, magic: mana + mana * sets.mana.to_f64() / 100.0,
         taunts: sets.taunts, double: sets.double, splash: sets.splash,
     }
+    (move f, move p.template, move p.potions)
+}
+
+/// Reuse the plan and supplies loaded with fresh stats. Only the stats survive a round.
+fn fighter(
+    mut tx: realm.works.Tx, id: str, e: realm.rows.guilds.guild_expeditions.GuildExpedition, first: bool,
+    numbers: realm.shared.numbers.table.Numbers,
+) -> (realm.shared.hand.raidfight.Fighter, realm.shared.fighters.template.Template, Vec<realm.json.Json>)
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let now = tx.now
+    let room = e.current_room.to_u32()
+    // An original that ends an attempt leaves our row. So in a shared world a row names its attempt and counts only for that one.
+    let attempt: Option<realm.json.Json> = if tx.shared() { .Some(.Number(e.wipe_count.to_f64())) } else { .None }
+    if !first {
+        let rows = tx.ask(
+            "SELECT state::text FROM rattle.expedition_fights\n            WHERE expedition_id=$1::text AND player_id=$2::text AND room=$3::integer AND expires_ms>$4::bigint",
+            [.Some(e.id.clone()), .Some(id.clone()), .Some("$room"), .Some("$now")],
+        )?
+        if rows.get(0) is .Some(row) {
+            if (match realm.rows.common.text(row, 0)? {
+                .Some(raw) => match unpack(raw, attempt) {
+                    .Some(x) => Option<realm.shared.hand.raidfight.Fighter>.Some(move x)
+                    .None => Option<realm.shared.hand.raidfight.Fighter>.None
+                }
+                .None => Option<realm.shared.hand.raidfight.Fighter>.None
+            }) is .Some(f) {
+                let current = realm.shared.fighters.fresh(mut tx, id, f.stats.cap)?
+                return (f.clone(), move current.template, move current.potions)
+            }
+        }
+    }
+    let (f, template, potions) = fresh(mut tx, id, numbers)?
     if first {
         // No original has played a round of this attempt, so what one keeps is from an earlier attempt. The key can
         // outlive that one if a server stopped before it was deleted.
@@ -360,5 +369,5 @@ fn fighter(
             ],
         )?
     }
-    (move f, move p.template, move p.potions)
+    (move f, move template, move potions)
 }

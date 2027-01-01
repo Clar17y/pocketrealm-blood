@@ -920,7 +920,7 @@ fn resolve(
     for foe in foes {
         if foe.id < SUMMONED { original = original.saturating_add(1) }
         let step = pattern_of(theme, foe, round.saturating_add(1))?
-        if warning(foe, step, party) is .Some(entry) { report.log.push(entry) }
+        if warning(foe, step, party, turns) is .Some(entry) { report.log.push(entry) }
     }
     // The original counts summoned enemies as fallen while they still stand.
     report.log.push(Line {
@@ -1041,6 +1041,29 @@ fn splash(
     log.push(Line { whom: small(target - 1), amount: gain, mark: SECOND, ..line(HELP, small(who), action) })
 }
 
+/// Fight on behind round `last` until one side is down, but at most this many rounds. This is for the raids of one
+/// player. There a taunt lasts from call to call, and only the caller forgets it after the room. `called` gets all enemies
+/// that came in these rounds, also those that have fallen again.
+fn resume(
+    room: Room, last: u32, most: u32, mut foes: Vec<Foe>, mut party: [Member], seed: u32,
+    mut called: Vec<u32>,
+) -> Report fails { realm.carry.Why } {
+    admit(room, last.saturating_add(1), foes, mut party)?
+    let report = Report { rounds: 0, seed, log: [] }
+    while report.rounds < most && foes.len() > 0 && standing(party) {
+        report.rounds = report.rounds.saturating_add(1)
+        let round = last.saturating_add(report.rounds)
+        resolve(room, round, mut foes, mut party, mut report)?
+        for foe in foes { if foe.id / SUMMONED == round { called.push(foe.id) } }
+    }
+    for foe in mut foes { foe.linked = false }
+    for m in mut party {
+        m.stamina = stored(m.stamina)
+        m.mana = stored(m.mana)
+    }
+    report
+}
+
 /// Whether an attack is magic. None for deeds that hurt nobody.
 fn magical(what: u32) -> Option<bool> {
     match realm.shared.hand.raidfight.data.deed(what) {
@@ -1142,15 +1165,23 @@ fn aimed(foes: [Foe], m: Member) -> u64 {
 /// Mark of a warning that says what kind of attack it is.
 const TOLD: u32 = 1
 
-// Everyone reads the same log. So it only says how much damage to expect if there is just one member.
-fn warning(foe: Foe, step: Step, party: [Member]) -> Option<Line> {
+// Everyone reads the same log. So it only says how much damage to expect if just one member still stood when the round began.
+fn warning(foe: Foe, step: Step, party: [Member], turns: [Turn]) -> Option<Line> {
     if !step.announced { return .None }
     let entry = line(WARNING, foe.id, step.deed)
     if (std.slice.any(party, { m => m.wits.is_some() })) {
         // It can't move.
         if has(foe.active, "pinned") { return .None }
         entry.mark = TOLD
-        if party.len() == 1 { entry.amount = expected(foe, step.deed, party[0]) ?? 0 }
+        let items: Vec<(Member, Turn)> = []
+        for i in 0..std.num.min(party.len(), turns.len()) {
+            let t = turns[i]
+            if t.standing { items.push((party[i].clone(), turns[i].clone())) }
+        }
+        let fighting = realm.carry.walk(move items)
+        let list = fighting.next()
+        let part = fighting.next()
+        if list is .Some((m, _)) && part is .None { entry.amount = expected(foe, step.deed, m) ?? 0 }
     }
     .Some(entry)
 }

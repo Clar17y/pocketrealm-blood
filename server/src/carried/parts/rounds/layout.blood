@@ -149,23 +149,23 @@ fn choose(mut tx: realm.works.Tx) -> str fails { realm.works.Fault } {
     realm.carry.at(THEMES, realm.raids.theme(tx.rng.x).to_u64()).cloned() ?? fail .BadRow
 }
 
-/// The raid monsters that this guild meets. Of two with the same name the first one counts: that of the guild's season,
-/// or the permanent one if the season has none.
+/// The raid monsters that this guild meets, or a player who fights with companions. Of two with the same name the first
+/// one counts: that of the owner's season, or the permanent one if the season has none.
 fn templates(
-    mut tx: realm.works.Tx, guild: str,
+    mut tx: realm.works.Tx, owner: str,
 ) -> Vec<realm.rows.world.mob_templates.MobTemplate>
     needs { realm.sql.Database } fails { realm.works.Fault } {
-    let sql = "${realm.rows.world.mob_templates.TABLE.select()} WHERE is_expedition_mob\n        AND (season_id IS NULL OR season_id=(SELECT season_id FROM guilds WHERE id=$1::text)) ORDER BY season_id NULLS LAST,id"
+    let sql = "${realm.rows.world.mob_templates.TABLE.select()} WHERE is_expedition_mob\n        AND (season_id IS NULL OR season_id=(SELECT season_id FROM guilds WHERE id=$1::text\n            UNION ALL SELECT season_id FROM players WHERE id=$1::text)) ORDER BY season_id NULLS LAST,id"
     let out: Vec<realm.rows.world.mob_templates.MobTemplate> = []
-    for x in (tx.ask(sql, [.Some(guild.clone())])?).list { out.push(realm.rows.world.mob_templates.MobTemplate.read(x)?) }
+    for x in (tx.ask(sql, [.Some(owner.clone())])?).list { out.push(realm.rows.world.mob_templates.MobTemplate.read(x)?) }
     out
 }
 
 fn generate(
-    mut tx: realm.works.Tx, guild: str, theme: u32, tier: u32,
+    mut tx: realm.works.Tx, owner: str, theme: u32, tier: u32,
 ) -> Vec<realm.json.Json> needs { realm.sql.Database } fails { realm.works.Fault } {
     if tier < 1 || tier > 3 || realm.raids.themes(tier) == 0 { fail .BadRow }
-    let templates = realm.parts.rounds.layout.templates(mut tx, guild)?
+    let templates = realm.parts.rounds.layout.templates(mut tx, owner)?
     let frames: [(u32, u32, u32, (u32, u32, u32), (u32, u32, u32), (u32, u32, u32), (u32, u32, u32), (u32, u32, u32)); 8] = [(0, 0, 0, (0, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0)); 8]
     let (count, seed) = realm.raids.generate(tier, tx.rng.x, mut frames)
     tx.rng.x = seed
