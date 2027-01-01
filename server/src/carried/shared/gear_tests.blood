@@ -10,6 +10,35 @@ test "stats from the actual template" {
     assert stats.crit_chance == 0.05
 }
 
+fn piece(weapon: bool, current: Option<f64>, max: Option<i32>) -> realm.shared.gear.Piece {
+    realm.shared.gear.Piece {
+        id: "i", name: "Thing", weapon, limit: .Some(10), current, max, saved: (current, max),
+    }
+}
+
+test "a new piece gets both numbers" {
+    let new = piece(true, .None, .None)
+    let (loss, changed) = realm.carry.sure(realm.carry.sure((try new.wear(realm.carry.sure((try realm.shared.gear.Strain.new(10, 50, 1.0)).ok()))).ok()))
+    assert changed && !loss.is_broken && !loss.crossed_warning_threshold
+    assert (loss.amount, loss.new_durability, loss.max_durability) == (0.3, 9.7, 10.0)
+    assert (new.current, new.max, new.saved) == (.Some(9.7), .Some(10), (.None, .None))
+    assert realm.carry.sure((try new.wear(realm.carry.sure((try realm.shared.gear.Strain.new(0, 50, 1.0)).ok()))).ok()).is_none()
+}
+
+test "a piece breaks once and stays at zero" {
+    let old = piece(false, .Some(1.5), .Some(10))
+    let strain = realm.carry.sure((try realm.shared.gear.Strain.new(0, 20, 1.0)).ok())
+    let (first, changed) = realm.carry.sure(realm.carry.sure((try old.wear(strain)).ok()))
+    assert changed && first.crossed_warning_threshold && !first.is_broken
+    assert first.new_durability == 0.9
+    let (second, changed) = realm.carry.sure(realm.carry.sure((try old.wear(strain)).ok()))
+    assert changed && !second.crossed_warning_threshold && !second.is_broken
+    let (third, changed) = realm.carry.sure(realm.carry.sure((try old.wear(strain)).ok()))
+    assert changed && third.is_broken && third.new_durability == 0.0
+    let (fourth, changed) = realm.carry.sure(realm.carry.sure((try old.wear(strain)).ok()))
+    assert !changed && !fourth.is_broken && fourth.amount == 0.6
+}
+
 test "wear rounding keeps service order" {
     assert realm.shared.gear.round2(11.0 * 0.03 * 1.5) == 0.49
     assert realm.shared.gear.round2(10.0 * 0.03 * 1.0) == 0.3

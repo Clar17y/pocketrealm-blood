@@ -1,0 +1,124 @@
+/// What waits for the next packet to the database, and the answers that came ahead. The rules are those of the Rattle
+/// server, `realm/online/base/src/line.rt`.
+///
+/// An answer may be used as long as nothing that was said after its question can have changed it. This looks only at the
+/// texts, and in doubt it forgets. So the text of a question has to name every table that it reads.
+namespace realm.line
+
+/// What becomes of the answer to a statement.
+@derive(Copy, Eq)
+enum Role {
+    /// Nobody needs it.
+    Tell,
+    /// The same for a change that has to hit exactly one row.
+    One,
+    /// Somebody will ask this soon.
+    Question,
+    /// Somebody asks this now, and the packet goes out.
+    Asked,
+    /// It stays in `kept` until somebody takes it.
+    Keep,
+}
+
+/// A statement with its values, on its way to the database.
+struct Order { statement: str, values: Vec<Option<str>>, role: Role }
+
+struct Answer { order: Order, rows: realm.sql.Rows }
+
+@derive(Default)
+struct Line { waiting: Vec<Order>, known: Vec<Answer>, kept: Option<realm.sql.Rows> }
+
+/// What a statement can do to the answers of earlier questions.
+@derive(Eq, Show)
+enum Effect {
+    Nothing,
+    /// It writes only into this table.
+    Changes(str),
+    /// It deletes, which can empty other tables too, it takes a lock, or nobody has thought about it.
+    Anything,
+}
+
+/// A SELECT with one of these, or with the word FOR, can wait for somebody else or change something.
+const MORE: [str; 3] = ["pg_", "set_config", "nextval"]
+
+fn effect(statement: str) -> Effect {
+    let at: u64 = 0
+    match word(statement, mut at) {
+        "SELECT" => {
+            if std.slice.any(MORE, { more => statement.contains(more) }) { return .Anything }
+            while at < statement.len() { if word(statement, mut at) == "FOR" { return .Anything } }
+            return .Nothing
+        }
+        "INSERT" => { let _ = word(statement, mut at) }
+        "UPDATE" => ()
+        _ => return .Anything
+    }
+    let table = word(statement, mut at)
+    let end = table.find("(") ?? table.len()
+    // Another statement can say the name without the schema.
+    let start: u64 = if (try table[..end].rfind(".")) is .Ok(dot) { dot + 1 } else { 0 }
+    let name = table[start..end]
+    if name.is_empty() || name == "ONLY" { .Anything } else { .Changes(name.clone()) }
+}
+
+/// The next word from here on.
+fn word(statement: str, mut at: u64) -> str {
+    let bytes: [u8] = statement
+    while at < bytes.len() && std.text.is_ascii_space(bytes[at]) { at += 1 }
+    let start = at
+    while at < bytes.len() && !std.text.is_ascii_space(bytes[at]) { at += 1 }
+    statement[start..at]
+}
+
+fn Order.is(me: Order, statement: str, values: [Option<str>]) -> bool { me.statement == statement && me.values == values }
+
+/// Forgets every answer, here or on its way, that this statement can make untrue.
+fn Line.said(mut me: Line, statement: str) {
+    if me.waiting.is_empty() && me.known.is_empty() { return }
+    let table = match effect(statement) {
+        .Nothing => return
+        // Every text contains the empty one.
+        .Anything => ""
+        .Changes(table) => table
+    }
+    me.known.retain({ answer => !answer.order.statement.contains(table) })
+    me.waiting.retain({ order => order.role != .Question || !order.statement.contains(table) })
+}
+
+fn Line.put(mut me: Line, statement: str, values: [Option<str>], role: Role) {
+    // The text of `One` is ours. Its caller has said what is inside.
+    if role != .One { me.said(statement) }
+    me.waiting.push(Order { statement: statement.clone(), values: values.to_vec(), role })
+}
+
+/// The same for a question that somebody will ask soon. Anything else doesn't get ahead.
+fn Line.note(mut me: Line, statement: str, values: [Option<str>]) {
+    if effect(statement) == .Nothing && !me.waits(statement, values) { me.put(statement, values, .Question) }
+}
+
+fn Line.waits(me: Line, statement: str, values: [Option<str>]) -> bool {
+    std.slice.any(me.waiting, { order => order.role == .Question && order.is(statement, values) })
+}
+
+/// The answer of a question that was asked ahead, if it is here and still true.
+fn Line.find(me: Line, statement: str, values: [Option<str>]) -> Option<view realm.sql.Rows> {
+    for answer in me.known { if answer.order.is(statement, values) { return .Some(answer.rows) } }
+    .None
+}
+
+/// Takes all answers of a packet. Gives the one that somebody waits for.
+fn Line.answered(mut me: Line, move orders: Vec<Order>, move answers: Vec<realm.sql.Rows>) -> Option<realm.sql.Rows> {
+    let asked: Option<realm.sql.Rows> = .None
+    let at: u64 = 0
+    for order in move orders {
+        let rows = answers.take(at) ?? break
+        at += 1
+        match order.role {
+            .Question => me.known.push(Answer { order: move order, rows: move rows })
+            .Asked => asked = .Some(move rows)
+            .Keep => me.kept = .Some(move rows)
+            .Tell | .One => ()
+        }
+    }
+    asked
+}

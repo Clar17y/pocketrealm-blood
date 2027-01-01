@@ -392,6 +392,12 @@ pub fn area(room: &Json, theme: u32, callable: &[Json]) -> Work<raid::Room> {
     word
 """),
     ],
+    # The program for comparisons says this together with its database, because nothing here belongs to the whole program.
+    ONLINE + "parts/world/src/lib.rt": [
+        ("pub static SINGLY: AtomicBool = AtomicBool::new(false);", "fn singly() -> bool { false }"),
+    ],
+    ONLINE + "parts/world/src/ambush.rt": [("if SINGLY.load(Ordering::Relaxed) {", "if singly() {")],
+    ONLINE + "parts/world/src/cache.rt": [("if SINGLY.load(Ordering::Relaxed) {", "if singly() {")],
     ONLINE + "parts/world/src/site.rt": [
         ("""    let mut roles = vec![0u32; n];
     let (pre, end) = roles.split_at_mut(early);

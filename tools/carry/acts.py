@@ -16,6 +16,7 @@ FUNCTIONS = [
     ("seed", "", "u32", None, None),
     ("locks", TX + ", as_of: u64", f"{ROOT}.works.Locks", FAULT, f"{ROOT}.works.Locks.default()"),
     ("roster", TX + f", roots: [{ROOT}.works.Root]", "Vec<str>", FAULT, "x.players()"),
+    ("ahead", TX, None, None, "()"),
     ("guilds", TX + ", ids: [str]", "Vec<str>", FAULT, "[]"),
     ("as_saved", "", "bool", None, "false"),
     ("enter", TX, f"Option<{ROOT}.works.Done>", f"{ROOT}.works.Failure", ".None"),

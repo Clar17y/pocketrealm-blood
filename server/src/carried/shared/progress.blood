@@ -38,49 +38,120 @@ fn quest_template(key: str) -> Option<(str, str, bool)> {
     }
 }
 
+struct Quest {
+    id: str,
+    kind: str,
+    name: str,
+    /// Only this prefix counts.
+    prefix: Option<str>,
+    target: i32,
+    saved: i32,
+    current: i32,
+    changed: bool,
+    completed: bool,
+}
+
+/// The active quests of one player between their only reading and their only write.
+@derive(Default)
+struct Quests {
+    /// None as long as nobody has asked for them. The last change stands at the end, as in the table.
+    list: Option<Vec<Quest>>,
+}
+
+fn active(mut tx: realm.works.Tx, player: str) -> Vec<Quest>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT id,quest_key,target_value,filter_value,current_value FROM player_quests WHERE player_id=$1::text AND status='active'",
+        [.Some(player.clone())],
+    )?
+    let list: Vec<Quest> = []
+    for row in rows.list {
+        let id = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        let key = realm.rows.common.text(row, 1)? ?? fail .BadRow
+        let target = realm.rows.common.int(row, 2)? ?? fail .BadRow
+        let filter = realm.rows.common.text(row, 3)?
+        let saved = realm.rows.common.int(row, 4)? ?? fail .BadRow
+        let .Some((kind, name, filtered)) = quest_template(key) else { continue }
+        let prefix: Option<str> = match move filter {
+            .Some(word) => if filtered && !word.is_empty() { .Some(move word) } else { .None }
+            .None => .None
+        }
+        list.push(Quest {
+            id: move id, kind: kind.clone(), name: name.clone(), prefix: move prefix, target, saved, current: saved,
+            changed: false, completed: false,
+        })
+    }
+    list
+}
+
+fn Quests.ahead(mut tx: realm.works.Tx, player: str)
+    needs { realm.sql.Database } { tx.soon({ mut tx => try { active(mut tx, player)? } }) }
+
 /// progressService.ts:13. Quests only. The same call for a contract goes into `onlinesettle::Dues`.
+fn Quests.track(
+    mut me: Quests, mut tx: realm.works.Tx, player: str, kind: str, amount: u32, metadata: Metadata,
+) -> Vec<realm.json.Json> needs { realm.sql.Database } fails { realm.works.Fault } {
+    if amount == 0 { return [] }
+    let list: Vec<Quest> = match me.list.take() {
+        .Some(list) => list
+        .None => active(mut tx, player)?
+    }
+    me.step(move list, kind, amount, metadata)?
+}
+
+/// The same once the quests are read.
+fn Quests.step(
+    mut me: Quests, move list: Vec<Quest>, kind: str, amount: u32, metadata: Metadata,
+) -> Vec<realm.json.Json> fails { realm.works.Fault } {
+    let delta = realm.carry.u32_to_i32(amount) ?? fail .BadRow
+    let rest: Vec<Quest> = []
+    let counted: Vec<Quest> = []
+    let updates: Vec<realm.json.Json> = []
+    for quest in move list {
+        let quest = move quest
+        let fits = quest.prefix.is_none() || quest.prefix == metadata.prefix
+        if quest.completed || quest.kind != kind || !fits {
+            rest.push(move quest)
+            continue
+        }
+        let sum = quest.current.checked_add(delta) ?? fail .BadRow
+        quest.current = std.num.min(sum, quest.target)
+        quest.completed = sum >= quest.target
+        quest.changed = true
+        updates.push(.Object([
+            ("questId", .Text(quest.id.clone())), ("questName", .Text(quest.name.clone())),
+            ("current", .Number(quest.current.to_f64())), ("target", .Number(quest.target.to_f64())),
+            ("completed", .Flag(quest.completed)),
+        ]))
+        counted.push(move quest)
+    }
+    rest.append_move(move counted)
+    me.list = .Some(move rest)
+    updates
+}
+
+fn Quests.save(me: Quests, mut tx: realm.works.Tx) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some(list) = me.list else { return }
+    let now = now_ms(tx)?
+    for quest in list {
+        if !quest.changed { continue }
+        tx.one(
+            "UPDATE player_quests SET current_value=$2::integer,\n                    status=CASE WHEN $3::boolean THEN 'completed' ELSE status END,\n                    completed_at=CASE WHEN $3::boolean THEN\n                        TIMESTAMP 'epoch'+($4::bigint/86400000)*INTERVAL '1 day'+($4::bigint%86400000)*INTERVAL '1 ms'\n                        ELSE completed_at END\n                 WHERE id=$1::text AND status='active' AND current_value=$5::integer",
+            [
+                .Some(quest.id.clone()), .Some("${quest.current}"), .Some(if quest.completed { "t" } else { "f" }),
+                .Some("$now"), .Some("${quest.saved}"),
+            ],
+        )?
+    }
+}
+
+/// One step of progress, saved at once.
 fn track(
     mut tx: realm.works.Tx, player: str, kind: str, amount: u32, metadata: Metadata,
 ) -> Vec<realm.json.Json> needs { realm.sql.Database } fails { realm.works.Fault } {
-    if amount == 0 { return [] }
-    let delta = realm.carry.u32_to_i32(amount) ?? fail .BadRow
-
-    let active = tx.ask(
-        "SELECT id,quest_key,target_value,filter_value FROM player_quests WHERE player_id=$1::text AND status='active'",
-        [.Some(player.clone())],
-    )?
-    let now = now_ms(tx)?
-    let updates: Vec<realm.json.Json> = []
-
-    for row in active.list {
-        let quest_id = realm.rows.common.text(row, 0)? ?? fail .BadRow
-        let quest_key = realm.rows.common.text(row, 1)? ?? fail .BadRow
-        let target_value = realm.rows.common.int(row, 2)? ?? fail .BadRow
-        let filter_value = realm.rows.common.text(row, 3)?
-
-        let .Some((progress_type, quest_name, has_prefix_filter)) = quest_template(quest_key) else { continue }
-        if progress_type != kind { continue }
-        if has_prefix_filter {
-            if filter_value is .Some(expected) {
-                if !expected.is_empty() && metadata.prefix != .Some(expected.clone()) { continue }
-            }
-        }
-
-        let changed = tx.ask(
-            "UPDATE player_quests SET current_value=LEAST(current_value+$2::integer,target_value),\n                status=CASE WHEN current_value+$2::integer>=target_value THEN 'completed' ELSE status END,\n                completed_at=CASE WHEN current_value+$2::integer>=target_value THEN\n                    TIMESTAMP 'epoch'+($3::bigint/86400000)*INTERVAL '1 day'+($3::bigint%86400000)*INTERVAL '1 ms'\n                    ELSE completed_at END\n             WHERE id=$1::text AND status='active' RETURNING current_value,status='completed'",
-            [.Some(quest_id.clone()), .Some("$delta"), .Some("$now")],
-        )?
-        let saved = changed.get(0) ?? fail .BadRow
-        let new_value = realm.rows.common.int(saved, 0)? ?? fail .BadRow
-        let completed = realm.rows.common.flag(saved, 1)? ?? fail .BadRow
-
-        updates.push(.Object([
-            ("questId", .Text(move quest_id)), ("questName", .Text(quest_name.clone())),
-            ("current", .Number(new_value.to_f64())), ("target", .Number(target_value.to_f64())),
-            ("completed", .Flag(completed)),
-        ]))
-    }
-
+    let quests: Quests = Quests.default()
+    let updates = quests.track(mut tx, player, kind, amount, metadata)?
+    quests.save(mut tx)?
     updates
 }
 
@@ -119,7 +190,7 @@ fn count(mut tx: realm.works.Tx, player: str, counters: [(str, u32)])
     let wagered = sums[11]
     let exchanged = sums[12]
     let now = now_ms(tx)?
-    let _ = tx.ask(
+    tx.tell(
         "INSERT INTO player_stats AS s (player_id,total_crafts,total_rares_crafted,total_epics_crafted,total_legendaries_crafted,total_salvages,total_forge_upgrades,total_gathering_actions,total_turns_spent,total_deaths,tutorial_completed,total_bets_placed,total_gold_wagered,total_turns_exchanged,updated_at) VALUES ($1::text,$2::integer,$3::integer,$4::integer,$5::integer,$6::integer,$7::integer,$8::integer,$9::integer,$10::integer,$11::integer,$12::integer,$13::integer,$14::integer,TIMESTAMP 'epoch'+($15::bigint/86400000)*INTERVAL '1 day'+($15::bigint%86400000)*INTERVAL '1 ms') ON CONFLICT (player_id) DO UPDATE SET total_crafts=s.total_crafts+EXCLUDED.total_crafts,total_rares_crafted=s.total_rares_crafted+EXCLUDED.total_rares_crafted,total_epics_crafted=s.total_epics_crafted+EXCLUDED.total_epics_crafted,total_legendaries_crafted=s.total_legendaries_crafted+EXCLUDED.total_legendaries_crafted,total_salvages=s.total_salvages+EXCLUDED.total_salvages,total_forge_upgrades=s.total_forge_upgrades+EXCLUDED.total_forge_upgrades,total_gathering_actions=s.total_gathering_actions+EXCLUDED.total_gathering_actions,total_turns_spent=s.total_turns_spent+EXCLUDED.total_turns_spent,total_deaths=s.total_deaths+EXCLUDED.total_deaths,tutorial_completed=s.tutorial_completed+EXCLUDED.tutorial_completed,total_bets_placed=s.total_bets_placed+EXCLUDED.total_bets_placed,total_gold_wagered=s.total_gold_wagered+EXCLUDED.total_gold_wagered,total_turns_exchanged=s.total_turns_exchanged+EXCLUDED.total_turns_exchanged,updated_at=EXCLUDED.updated_at",
         [
             .Some(player.clone()), .Some("$crafts"), .Some("$rares"), .Some("$epics"), .Some("$legendaries"),
@@ -151,14 +222,34 @@ fn check(
     check_many(mut tx, player, stat_keys, families)?
 }
 
+fn earned(mut tx: realm.works.Tx, player: str) -> realm.carry.TreeSet<str>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let ids: realm.carry.TreeSet<str> = realm.carry.TreeSet.new()
+    for row in (tx.ask("SELECT achievement_id FROM player_achievements WHERE player_id=$1::text", [.Some(player.clone())])?).list { let _ = ids.insert(realm.rows.common.text(row, 0)? ?? fail .BadRow) }
+    ids
+}
+
+/// Names the first question of `achieve`. Its other questions depend on the answer.
+fn achieve_ahead(mut tx: realm.works.Tx, player: str)
+    needs { realm.sql.Database } { tx.soon({ mut tx => try { earned(mut tx, player)? } }) }
+
+fn slain(
+    mut tx: realm.works.Tx, player: str, families: [str],
+) -> realm.sql.Rows needs { realm.sql.Database } fails { realm.works.Fault } {
+    let ids = realm.carry.list(families)
+    tx.ask(
+        "SELECT f.name,COALESCE(sum(b.kills)::bigint,0)\n        FROM unnest($2::text[]) WITH ORDINALITY AS input(id,place)\n        JOIN mob_families f ON f.id=input.id\n        LEFT JOIN mob_family_members m ON m.mob_family_id=f.id\n        LEFT JOIN player_bestiary b ON b.mob_template_id=m.mob_template_id AND b.player_id=$1::text\n        GROUP BY input.place,f.name ORDER BY input.place",
+        [.Some(player.clone()), .Some(realm.sql.array_of_text(ids))],
+    )?
+}
+
 fn check_many(
     mut tx: realm.works.Tx, player: str, stat_keys: [str], families: [str],
 ) -> Vec<Achievement> needs { realm.sql.Database } fails { realm.works.Fault } {
     let metrics: Vec<u32> = [x for key in stat_keys if realm.shared.progress.stats.stat_metric(key) is .Some(x)]
     if metrics.is_empty() && families.is_empty() { return [] }
 
-    let unlocked: realm.carry.TreeSet<str> = realm.carry.TreeSet.new()
-    for row in (tx.ask("SELECT achievement_id FROM player_achievements WHERE player_id=$1::text", [.Some(player.clone())])?).list { let _ = unlocked.insert(realm.rows.common.text(row, 0)? ?? fail .BadRow) }
+    let unlocked = earned(mut tx, player)?
     // Shop titles and the link badge have no metric. They cannot require a family lookup.
     let locked: Vec<realm.badges.Definition> = []
     for it in 0..realm.badges.data.COUNT {
@@ -167,6 +258,9 @@ fn check_many(
         }
     }
     metrics.retain({ m => std.slice.any(locked, { def => def.metric == m }) })
+    let hunting = !families.is_empty() && std.slice.any(locked, { def => def.metric >= 36 })
+    realm.shared.progress.stats.ahead(mut tx, player, metrics)
+    if hunting { tx.soon({ mut tx => try { slain(mut tx, player, families)? } }) }
     let values = realm.shared.progress.stats.selected(mut tx, player, .Some(metrics.clone()))?
     // Caller order, then catalogue order. Report only rows actually inserted, even on conflicts.
     let grants: Vec<realm.badges.Definition> = []
@@ -184,13 +278,8 @@ fn check_many(
             ()
         }
     }
-    if (!families.is_empty() && std.slice.any(locked, { def => def.metric >= 36 })) {
-        let ids = realm.carry.list(families)
-        let rows = tx.ask(
-            "SELECT f.name,COALESCE(sum(b.kills)::bigint,0)\n            FROM unnest($2::text[]) WITH ORDINALITY AS input(id,place)\n            JOIN mob_families f ON f.id=input.id\n            LEFT JOIN mob_family_members m ON m.mob_family_id=f.id\n            LEFT JOIN player_bestiary b ON b.mob_template_id=m.mob_template_id AND b.player_id=$1::text\n            GROUP BY input.place,f.name ORDER BY input.place",
-            [.Some(player.clone()), .Some(realm.sql.array_of_text(ids))],
-        )?
-        for row in rows.list {
+    if hunting {
+        for row in (slain(mut tx, player, families)?).list {
             let name = realm.rows.common.text(row, 0)? ?? fail .BadRow
             let .Some(metric) = realm.shared.progress.stats.family_metric_by_name(name) else { continue }
             let kills = std.num.max(realm.rows.common.big(row, 1)? ?? fail .BadRow, 0).to_u64()
@@ -311,18 +400,27 @@ fn stored(result: realm.json.Json) -> str fails { realm.works.Fault } {
     realm.parts.encode(r#copy)
 }
 
-/// activityLogService.ts:22
-fn log(
-    mut tx: realm.works.Tx, player: str, kind: str, turns: u32, result: realm.json.Json,
-) -> realm.rows.world.activity_logs.ActivityLog
-    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
-    let row = realm.rows.world.activity_logs.ActivityLog {
+fn entry(
+    player: str, kind: str, turns: u32, result: realm.json.Json,
+) -> realm.rows.world.activity_logs.ActivityLog fails { realm.works.Fault } {
+    realm.rows.world.activity_logs.ActivityLog {
         player_id: player.clone(), activity_type: kind.clone(),
         turns_spent: realm.carry.u32_to_i32(turns) ?? fail .BadRow, result: stored(result)?,
         ..realm.rows.world.activity_logs.ActivityLog.default(),
     }
-    realm.rows.common.create(row, mut tx, [])?
 }
+
+/// activityLogService.ts:22
+fn log(
+    mut tx: realm.works.Tx, player: str, kind: str, turns: u32, result: realm.json.Json,
+) -> realm.rows.world.activity_logs.ActivityLog
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } { realm.rows.common.create(entry(player, kind, turns, result)?, mut tx, [])? }
+
+/// The same log, but nobody waits for the database. Gives its ID.
+fn note(
+    mut tx: realm.works.Tx, player: str, kind: str, turns: u32, result: realm.json.Json,
+) -> str
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } { realm.rows.common.place(entry(player, kind, turns, result)?, mut tx, [])? }
 
 /// admin/adminAuditService.ts:4
 fn admin_audit(

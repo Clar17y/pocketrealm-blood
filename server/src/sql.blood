@@ -20,6 +20,7 @@ const ROLLBACK: str = "ROLLBACK"
 // Answers
 
 /// One row. Each value is the text that PostgreSQL writes, and `.None` is NULL.
+@derive(Eq)
 struct Row { cells: Vec<Option<str>> }
 
 /// How many columns there are.
@@ -69,7 +70,7 @@ fn Row.get_array(me: Row, i: u64) -> Option<Vec<Option<str>>> fails { realm.carr
 }
 
 /// The answer to one statement.
-@derive(Default)
+@derive(Default, Eq)
 struct Rows { list: Vec<Row>, tag: str }
 
 fn Rows.len(me: Rows) -> u64 { me.list.len() }
@@ -118,6 +119,10 @@ struct Source {
     limits: Limits,
     /// Who may vouch for the server. Empty for a connection without encryption.
     roots: tls.TrustStore,
+    /// For comparisons: every answer that came ahead is asked once more when somebody takes it.
+    again: bool = false,
+    /// For comparisons: each fight of a trip is saved before the next one begins.
+    singly: bool = false,
 }
 
 /// One connection. Closing it ends it, and the database rolls back what is open. All times are those of
@@ -158,7 +163,15 @@ shareable service Database {
     /// Sends one statement and waits a limited time for its answer. The values travel as text beside the statement,
     /// never inside it.
     fn ask(mut link: Link, statement: str, values: [Option<str>]) -> Rows fails { Trouble };
+    /// Sends several statements with one wait for all answers. The database runs them in their order, and each one sees what
+    /// those before it have done. After the first one that it refuses it skips the rest, also a COMMIT. `Link.said` names
+    /// that one then.
+    fn together(mut link: Link, orders: [realm.line.Order]) -> Vec<Rows> fails { Trouble };
     fn close(move link: Link);
+    /// Whether `Source.again` is on.
+    fn again() -> bool;
+    /// Whether `Source.singly` is on.
+    fn singly() -> bool;
 }
 
 layer Database.Live(source: Source): Database
@@ -168,10 +181,13 @@ needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, realm.names.Na
     fn ask(mut link: Link, statement: str, values: [Option<str>]) -> Rows fails { Trouble } {
         say(mut link, statement, values)?
     }
+    fn together(mut link: Link, orders: [realm.line.Order]) -> Vec<Rows> fails { Trouble } { say_all(mut link, orders)? }
     fn close(move link: Link) {
         let Link { line, .. } = move link
         line.close()
     }
+    fn again() -> bool { source.again }
+    fn singly() -> bool { source.singly }
 }
 
 /// Blood's packages for PostgreSQL and Redis wait for an answer as long as it takes, so this ends the wait. The package
@@ -209,11 +225,12 @@ layer Seen: std.sys.Net needs { std.sys.Net, Socket } {
     ..
 }
 
-/// An answer that is larger, or has more rows, would only fill the memory. It ends the connection.
+/// The answers of a packet that are larger together, or one that has more rows, would only fill the memory. They end the
+/// connection.
 const LARGEST: u64 = 16_777_216
 const MOST_ROWS: u64 = 100_000
 
-/// Counts what comes in for one statement. The package itself takes everything.
+/// Counts what comes in for one packet. The package itself takes everything.
 layer Bounded: std.sys.Net needs { std.sys.Net } {
     let came: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
 
@@ -324,14 +341,45 @@ fn ready(move link: Link, limits: Limits) -> Link
 
 fn say(mut link: Link, statement: str, values: [Option<str>]) -> Rows
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Trouble } {
-    link.said = statement.clone()
-    // Reserve the whole wait before each statement, even COMMIT. If there is no time for ROLLBACK the caller closes
-    // the connection.
-    let now = std.sys.Clock.now()
-    if link.end.saturating_sub(now) < link.timeout { fail .Refused("57014") }
+    let order = realm.line.Order { statement: statement.clone(), values: values.to_vec(), role: .Asked }
+    let answers = say_all(mut link, [move order])?
+    answers.pop() ?? fail .Lost
+}
+
+fn say_all(mut link: Link, orders: [realm.line.Order]) -> Vec<Rows>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Trouble } {
+    if orders.is_empty() { return [] }
+    let last = orders[orders.len() - 1].statement
+    link.said = last.clone()
+    let until = link.reserve()?
     let open = link.is_open()
-    // Without a transaction the answer is COMMIT too, whatever has become of the changes.
-    if statement == COMMIT && !open { fail .Lost }
+    for order in orders { open = opens(open, order.statement)? }
+    let packet = pg.Pipeline.new()
+    for order in orders { packet.add_query_stmt(order.statement, params(order.values), id(order.statement), .Auto) }
+    let results = provide { Until(until), Bounded } {
+        try { link.line.run_pipeline(move packet)? } catch { e => fail trouble(e) }
+    }
+    let answers: Vec<Rows> = Vec.with_capacity(orders.len())
+    for result in move results {
+        match move result {
+            .Query(result) => answers.push(read(move result)?)
+            .Error(e) => {
+                link.said = orders[answers.len()].statement.clone()
+                fail trouble(.Server(move e))
+            }
+            .Exec { .. } | .Aborted => fail .Lost
+        }
+    }
+    if link.is_open() != open { fail .Lost }
+    // The database says ROLLBACK to a COMMIT after a refused statement.
+    if last == COMMIT && answers[answers.len() - 1].tag != COMMIT { fail .Refused("") }
+    answers
+}
+
+/// The name of a prepared statement.
+fn id(statement: str) -> u64 { std.hash.wyhash(statement, 0) | 1 }
+
+fn params(values: [Option<str>]) -> Vec<pg.Param> {
     let params: Vec<pg.Param> = Vec.with_capacity(values.len())
     for value in values {
         params.push(match value {
@@ -339,18 +387,26 @@ fn say(mut link: Link, statement: str, values: [Option<str>]) -> Rows
             .None => pg.Param.null()
         })
     }
-    let result = provide { Until(now + link.timeout), Bounded } {
-        try { link.line.query(statement, params, std.hash.wyhash(statement, 0) | 1, .Auto)? } catch { e => fail trouble(e) }
-    }
-    let rows = read(move result)?
-    // Nothing else begins or ends a transaction.
-    let expected = if statement == BEGIN || statement == SNAPSHOT { true } else if statement == COMMIT || statement == ROLLBACK {
-        false
-    } else { open }
-    if link.is_open() != expected { fail .Lost }
-    // The database says ROLLBACK to a COMMIT after a refused statement.
-    if statement == COMMIT && rows.tag != COMMIT { fail .Refused("") }
-    rows
+    params
+}
+
+/// When an answer has to be there. This reserves the whole wait before each packet, even for COMMIT. If there is no time
+/// for ROLLBACK the caller closes the connection.
+fn Link.reserve(me: Link) -> u64 needs { std.sys.Clock } fails { Trouble } {
+    let now = std.sys.Clock.now()
+    if me.end.saturating_sub(now) < me.timeout { fail .Refused("57014") }
+    now + me.timeout
+}
+
+/// Whether a transaction is open after this statement.
+fn opens(open: bool, statement: str) -> bool fails { Trouble } {
+    if statement == BEGIN || statement == SNAPSHOT { return true }
+    if statement == ROLLBACK { return false }
+    // Nothing else begins or ends one.
+    if statement != COMMIT { return open }
+    // Without a transaction the answer is COMMIT too, whatever has become of the changes.
+    if !open { fail .Lost }
+    false
 }
 
 fn read(move result: pg.QueryResult) -> Rows fails { Trouble } {

@@ -47,6 +47,14 @@ struct Recovery { current: u32, max: u32, turns_spent: u32, after: After }
 
 struct After { bank: realm.online.turns.State, hp: Hp, resources: Resources }
 
+/// Names the questions of these views, so that they travel together. `gear` belongs to the health, `levels` to the
+/// resources if nobody has loaded the skills.
+fn ahead(mut tx: realm.works.Tx, player: str, gear: bool, levels: bool) needs { realm.sql.Database } {
+    tx.soon({ mut tx => try { load(mut tx, player)? } })
+    if gear { tx.soon({ mut tx => try { realm.shared.gear.stats(mut tx, player)? } }) }
+    if levels { tx.soon({ mut tx => try { skills(mut tx, player)? } }) }
+}
+
 /// hpService.ts:32
 fn hp(mut tx: realm.works.Tx, player: str) -> Option<Hp>
     needs { realm.sql.Database } fails { realm.works.Fault } {
@@ -106,11 +114,10 @@ fn amount(value: f64) -> i32 fails { realm.works.Fault } {
 fn set_hp(mut tx: realm.works.Tx, player: str, hp: f64)
     needs { realm.sql.Database } fails { realm.works.Fault } {
     let now = tx.now
-    let rows = tx.ask(
+    tx.one(
         "UPDATE players SET current_hp=$2::integer,\n        last_hp_regen_at=TIMESTAMP 'epoch'+$3::bigint*INTERVAL '1 ms' WHERE id=$1::text",
         [.Some(player.clone()), .Some("${amount(hp)?}"), .Some("$now")],
     )?
-    if rows.rows_affected() != .Some(1) { fail .BadRow }
 }
 
 /// resourceService.ts:255 Stamp all three pools at tx.now.
@@ -118,14 +125,13 @@ fn set_all(
     mut tx: realm.works.Tx, player: str, hp: f64, stamina: f64, mana: f64,
 ) needs { realm.sql.Database } fails { realm.works.Fault } {
     let now = tx.now
-    let rows = tx.ask(
+    tx.one(
         "UPDATE players SET current_hp=$2::integer,current_stamina=$3::integer,current_mana=$4::integer,\n        last_hp_regen_at=TIMESTAMP 'epoch'+$5::bigint*INTERVAL '1 ms',\n        last_stamina_regen_at=TIMESTAMP 'epoch'+$5::bigint*INTERVAL '1 ms',\n        last_mana_regen_at=TIMESTAMP 'epoch'+$5::bigint*INTERVAL '1 ms' WHERE id=$1::text",
         [
             .Some(player.clone()), .Some("${amount(hp)?}"), .Some("${amount(stamina)?}"), .Some("${amount(mana)?}"),
             .Some("$now"),
         ],
     )?
-    if rows.rows_affected() != .Some(1) { fail .BadRow }
 }
 
 /// hpService.ts:299 Zero HP and set the cost without changing stamina or mana.
@@ -134,11 +140,10 @@ fn enter_recovering(mut tx: realm.works.Tx, player: str, max_hp: u32)
     let now = tx.now
     if max_hp == 0 || max_hp > std.i32.MAX.to_u32() { fail .BadRow }
     // One turn per point of maximum health at the instant of the knockout.
-    let rows = tx.ask(
+    tx.one(
         "UPDATE players SET current_hp=0,last_hp_regen_at=TIMESTAMP 'epoch'+$2::bigint*INTERVAL '1 ms',\n        is_recovering=true,recovery_cost=$3::integer WHERE id=$1::text",
         [.Some(player.clone()), .Some("$now"), .Some("$max_hp")],
     )?
-    if rows.rows_affected() != .Some(1) { fail .BadRow }
 }
 
 /// hpService.ts:79 and resourceService.ts:153,202 All reports HP healing and charges for the longest pool.
@@ -283,24 +288,27 @@ fn health(
     (move pool ?? fail .BadRow, gear)
 }
 
+fn skills(mut tx: realm.works.Tx, player: str) -> Levels
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let levels = Levels { melee: 1, ranged: 1, magic: 1, evasion: 1 }
+    let rows = tx.ask("SELECT skill_type,level FROM player_skills WHERE player_id=$1::text", [.Some(player.clone())])?
+    for row in rows.list {
+        let level = realm.rows.common.int(row, 1)? ?? fail .BadRow
+        match realm.rows.common.text(row, 0)? {
+            .Some("melee") => { levels.melee = level }
+            .Some("ranged") => { levels.ranged = level }
+            .Some("magic") => { levels.magic = level }
+            .Some("evasion") => { levels.evasion = level }
+            _ => ()
+        }
+    }
+    levels
+}
+
 fn energy(
     mut tx: realm.works.Tx, p: realm.rows.accounts.players.Player, levels: Option<Levels>,
 ) -> (realm.resources.Pool, realm.resources.Pool) needs { realm.sql.Database } fails { realm.works.Fault } {
-    let levels: Levels = if levels is .Some(levels) { levels } else {
-        let levels = Levels { melee: 1, ranged: 1, magic: 1, evasion: 1 }
-        let rows = tx.ask("SELECT skill_type,level FROM player_skills WHERE player_id=$1::text", [.Some(p.id.clone())])?
-        for row in rows.list {
-            let level = realm.rows.common.int(row, 1)? ?? fail .BadRow
-            match realm.rows.common.text(row, 0)? {
-                .Some("melee") => { levels.melee = level }
-                .Some("ranged") => { levels.ranged = level }
-                .Some("magic") => { levels.magic = level }
-                .Some("evasion") => { levels.evasion = level }
-                _ => ()
-            }
-        }
-        levels
-    }
+    let levels: Levels = if levels is .Some(levels) { levels } else { skills(mut tx, p.id)? }
     realm.shared.pools.rules.energy(
         levels.melee.to_u32(), levels.ranged.to_u32(), levels.evasion.to_u32(), levels.magic.to_u32(),
         std.num.max(p.current_stamina, 0).to_u32(), std.num.max(p.current_mana, 0).to_u32(),

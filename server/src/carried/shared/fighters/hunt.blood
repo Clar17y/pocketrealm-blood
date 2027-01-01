@@ -1,0 +1,188 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.fighters.hunt
+
+/// The monsters that can appear: a single one, or all of a zone.
+enum Prey { Mob(str), Zone(str) }
+
+/// What stands in an IN, and the value of its $1.
+fn Prey.mobs(me: Prey) -> (str, str) {
+    match me {
+        .Mob(id) => ("$1::text", id.clone())
+        .Zone(id) => ("SELECT id FROM mob_templates WHERE zone_id=$1::text", id.clone())
+    }
+}
+
+struct Hunt {
+    prey: Prey,
+    /// What the fights need from the database. None as long as no fight has needed it.
+    tables: Option<realm.sql.Rows>,
+    stacks: Option<realm.carry.TreeMap<str, str>>,
+    free: Option<u32>,
+    pieces: Option<Vec<realm.shared.gear.Piece>>,
+    haul: realm.shared.bag.Haul,
+    training: realm.shared.growth.Training,
+    /// Monster, prefix or nothing, and the kills. The last change stands at the end.
+    seen: Vec<(str, str, i32)>,
+    /// The caller saves them, because more than fights can count for a quest.
+    quests: realm.shared.progress.Quests,
+}
+
+fn tally(mut seen: Vec<(str, str, i32)>, mob: str, prefix: str) {
+    let before: i32 = match (std.slice.find_index(seen, { it => it.0 == mob && it.1 == prefix })) {
+        .Some(place) => realm.carry.remove(mut seen, place).2
+        .None => 0
+    }
+    seen.push((mob.clone(), prefix.clone(), before.saturating_add(1)))
+}
+
+fn Hunt.new(move prey: Prey) -> Hunt {
+    Hunt {
+        prey: move prey, tables: .None, stacks: .None, free: .None, pieces: .None,
+        haul: realm.shared.bag.Haul.default(), training: realm.shared.growth.Training.default(), seen: [],
+        quests: realm.shared.progress.Quests.default(),
+    }
+}
+
+/// Names all questions of the fights, so that they travel together.
+fn Hunt.ahead(mut tx: realm.works.Tx, player: str, prey: Prey) needs { realm.sql.Database } {
+    tx.soon({ mut tx => try { realm.shared.fighters.loot.tables(mut tx, prey)? } })
+    tx.soon({ mut tx => try { realm.shared.fighters.loot.stacks(mut tx, player, prey)? } })
+    realm.shared.bag.state_ahead(mut tx, player)
+    tx.soon({ mut tx => try { realm.shared.gear.worn(mut tx, player)? } })
+    realm.shared.growth.Training.ahead(mut tx, player, ["melee", "ranged", "magic"])
+    realm.shared.progress.Quests.ahead(mut tx, player)
+    tx.soon({ mut tx => try { realm.shared.fighters.purse(mut tx, player)? } })
+    tx.soon({ mut tx => try { realm.shared.fighters.shelter(mut tx, player)? } })
+}
+
+/// The wear of one fight.
+fn Hunt.wear(
+    mut me: Hunt, mut tx: realm.works.Tx, player: str, landed: u32, received: u32, multiplier: f64,
+) -> Vec<realm.shared.gear.Loss> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let strain = realm.shared.gear.Strain.new(landed, received, multiplier)?
+    if strain.is_none() { return [] }
+    let pieces: Vec<realm.shared.gear.Piece> = match me.pieces.take() {
+        .Some(pieces) => pieces
+        .None => realm.shared.gear.worn(mut tx, player)?
+    }
+    let losses: Vec<realm.shared.gear.Loss> = []
+    let after: Vec<realm.shared.gear.Piece> = []
+    for piece in move pieces {
+        let piece = move piece
+        if piece.wear(strain)? is .Some((loss, changed)) {
+            if changed { me.haul.touch(piece.id) }
+            losses.push(loss.clone())
+        }
+        after.push(move piece)
+    }
+    me.pieces = .Some(move after)
+    losses
+}
+
+/// lootService.ts:36. Without `limited` the bag has room for everything.
+fn Hunt.loot(
+    mut me: Hunt, mut tx: realm.works.Tx, player: str, mob: str, level: i32, multiplier: f64, limited: bool,
+) -> realm.shared.fighters.loot.Loot
+    needs { realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let known: realm.sql.Rows = match me.tables.take() {
+        .Some(known) => known
+        .None => realm.shared.fighters.loot.tables(mut tx, me.prey)?
+    }
+    let drops = realm.shared.fighters.loot.roll(mut tx.rng, known, mob, level, multiplier)?
+    me.tables = .Some(move known)
+    if drops.is_empty() { return realm.shared.fighters.loot.Loot.default() }
+    let free: u32 = if me.free is .Some(free) { free } else if limited {
+        (realm.shared.bag.state(mut tx, player)?).available_slots
+    } else { std.u32.MAX }
+    let known: realm.carry.TreeMap<str, str> = match me.stacks.take() {
+        .Some(known) => known
+        .None => realm.shared.fighters.loot.stacks(mut tx, player, me.prey)?
+    }
+    let loot = me.stow(player, move drops, free, move known)?
+    if !loot.overflow.is_empty() {
+        loot.pending_session = .Some(realm.shared.bag.store_pending(mut tx, player, loot.overflow)?)
+    }
+    loot
+}
+
+/// Stacks grow at once, single items come after them.
+fn Hunt.stow(
+    mut me: Hunt, player: str, move drops: Vec<(realm.shared.bag.Pending, bool)>, room: u32,
+    move known: realm.carry.TreeMap<str, str>,
+) -> realm.shared.fighters.loot.Loot needs { std.sys.Random } fails { realm.works.Fault } {
+    let free = room
+    let stacks = move known
+    let loot: realm.shared.fighters.loot.Loot = realm.shared.fighters.loot.Loot.default()
+    let singles: Vec<realm.shared.bag.Pending> = []
+    for (item, joins) in move drops {
+        let stack: Option<str> = if joins { stacks.get(item.template_id).cloned() } else { .None }
+        if stack is .Some(id) {
+            me.haul.grow(id, item.quantity)?
+            if !loot.granted.updated_item_ids.contains(id) { loot.granted.updated_item_ids.push(id.clone()) }
+            loot.add(item)
+            continue
+        }
+        if free == 0 {
+            loot.overflow.push(move item)
+            continue
+        }
+        free = free.saturating_sub(1)
+        if joins {
+            let id = me.haul.keep(player, item)?
+            let _ = stacks.insert(item.template_id.clone(), id.clone())
+            loot.granted.new_item_ids.push(move id)
+            loot.add(item)
+        } else { singles.push(move item) }
+    }
+    for item in move singles {
+        loot.granted.new_item_ids.push(me.haul.keep(player, item)?)
+        loot.add(item)
+    }
+    me.free = .Some(free)
+    me.stacks = .Some(move stacks)
+    loot
+}
+
+/// combatOrchestrationService.ts:238. Nothing is announced here since the guild is settled at the end.
+fn Hunt.win(
+    mut me: Hunt, mut tx: realm.works.Tx, player: str, v: realm.shared.fighters.Victory,
+) -> realm.shared.fighters.Rewards needs { realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let whole = me.loot(mut tx, player, v.mob_id, v.level, v.drop_multiplier, true)?
+    let rewards = realm.shared.fighters.Rewards {
+        loot: move whole.drops, names: move whole.names, overflow: move whole.overflow,
+        pending_session: move whole.pending_session, granted: move whole.granted, xp: [], quest_progress: [],
+        dues: realm.shared.settle.Dues.default(),
+    }
+    for (skill, amount) in realm.shared.fighters.grants(v)? {
+        rewards.xp.push(me.training.grant(mut tx, player, skill, amount, v.guild_xp_boost)?)
+    }
+    let prefix: Option<str> = match v.prefix {
+        .Some(s) => if !s.is_empty() { .Some(s.clone()) } else { .None }
+        .None => .None
+    }
+    if v.include_bestiary {
+        tally(mut me.seen, v.mob_id, "")
+        if prefix is .Some(name) { tally(mut me.seen, v.mob_id, name) }
+    }
+    rewards.dues.kill()
+    let meta: realm.shared.progress.Metadata = realm.shared.progress.Metadata.default()
+    rewards.quest_progress = me.quests.track(mut tx, player, "kill_count", 1, meta)?
+    if prefix is .Some(name) {
+        meta.prefix = .Some(name.clone())
+        rewards.quest_progress.append_move(me.quests.track(mut tx, player, "kill_prefix", 1, meta)?)
+    }
+    rewards
+}
+
+/// Every changed row once, in the order of the last changes. Only the quests are left to the caller.
+fn Hunt.save(me: Hunt, mut tx: realm.works.Tx, player: str)
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    for id in me.haul.order() {
+        if me.haul.write(mut tx, id)? { continue }
+        let .Some(pieces) = me.pieces else { fail .BadRow }
+        let found: Option<view realm.shared.gear.Piece> = for piece in pieces { if piece.id == id { break .Some(piece) } } else { .None }
+        (found ?? fail .BadRow).save(mut tx)?
+    }
+    me.training.save(mut tx, player)?
+    for (mob, prefix, kills) in me.seen { realm.shared.fighters.sighted(mut tx, player, mob, prefix, kills)? }
+}

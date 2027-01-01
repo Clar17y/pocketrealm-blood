@@ -3,7 +3,13 @@ namespace realm.shared.ground
 
 enum ZoneKey { Id(str), Name { name: str, season: Option<str> } }
 
-struct Exploration { turns_explored: i32, percent: f64, turns_to_explore: Option<i32> }
+struct Exploration {
+    turns_explored: i32,
+    percent: f64,
+    turns_to_explore: Option<i32>,
+    /// False as long as the player has no row for this zone.
+    begun: bool,
+}
 
 @derive(Copy, Eq)
 enum Status { Alive, Defeated, Decayed }
@@ -67,10 +73,11 @@ fn exploration(mut tx: realm.works.Tx, player: str, zone: str) -> Exploration
         [.Some(player.clone()), .Some(zone.clone())],
     )?
     let row = found.get(0) ?? fail .BadRow
-    let turns_explored = realm.rows.common.int(row, 0)? ?? 0
+    let stored = realm.rows.common.int(row, 0)?
+    let turns_explored = stored ?? 0
     let turns_to_explore = realm.rows.common.int(row, 1)?
     let percent = realm.shared.ground.percent(turns_explored, turns_to_explore)
-    Exploration { turns_explored, percent, turns_to_explore }
+    Exploration { turns_explored, percent, turns_to_explore, begun: stored.is_some() }
 }
 
 fn percent(turns_explored: i32, turns_to_explore: Option<i32>) -> f64 {

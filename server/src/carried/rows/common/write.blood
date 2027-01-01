@@ -35,6 +35,53 @@ fn validate(
     }
 }
 
+/// One row on its way into its table.
+struct Line {
+    sql: str,
+    args: Vec<Option<str>>,
+    /// The column whose ID was made here.
+    made: Option<str>,
+    /// What stands in the key.
+    id: Option<str>,
+}
+
+fn compose(
+    now: u64, table: realm.rows.common.Table, values: [Option<str>], overrides: Option<Vec<str>>,
+) -> Line needs { realm.rows.common.write.Ids, std.sys.Random } fails { realm.works.Fault } {
+    let names: Vec<str> = []
+    let places: Vec<str> = []
+    let args: Vec<Option<str>> = []
+    let made: Option<str> = .None
+    let id: Option<str> = .None
+    for i in 0..std.num.min(table.columns.len(), values.len()) {
+        let col = table.columns[i]
+        let value = values[i]
+        let fill: realm.rows.common.Fill = if overrides is .Some(names) && !realm.carry.contains(names, col.name) {
+            col.fill
+        } else {
+            .Required
+        }
+        let arg: Option<str> = match fill {
+            .Database => continue
+            .Required => value.clone()
+            .Now | .Updated => .Some("$now")
+            .Uuid | .Cuid => {
+                made = .Some(col.name.clone())
+                .Some(if fill == .Uuid {
+                    realm.rows.common.pure.uuid(realm.crypto.array_16() ?? fail .BadRow)
+                } else { cuid(now)? })
+            }
+        }
+        if col.key == 1 { id = arg.clone() }
+        names.push(col.name.clone())
+        places.push(bind(mut args, col, move arg)?)
+    }
+    let part: str = std.text.join(names, ",")
+    let piece: str = std.text.join(places, ",")
+    let sql = "INSERT INTO public.${table.name} ($part) VALUES ($piece)"
+    Line { sql: move sql, args: move args, made: made.clone(), id: move id }
+}
+
 fn insert(
     mut t: realm.works.Tx, table: realm.rows.common.Table, move values: Vec<Option<str>>,
     overrides: Option<Vec<str>>,
@@ -42,47 +89,32 @@ fn insert(
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
     validate(table, values, overrides.clone() ?? [], false)?
     for x in 0i32..4 {
-        let names: Vec<str> = []
-        let params: Vec<str> = []
-        let args: Vec<Option<str>> = []
-        let conflict: str = ""
-        for i in 0..std.num.min(table.columns.len(), values.len()) {
-            let col = table.columns[i]
-            let value = values[i]
-            let fill: realm.rows.common.Fill = if overrides is .Some(names) && !realm.carry.contains(names, col.name) {
-                col.fill
-            } else {
-                .Required
-            }
-            let arg: Option<str> = match fill {
-                .Database => continue
-                .Required => value.clone()
-                .Now | .Updated => .Some("${t.now}")
-                .Uuid | .Cuid => {
-                    conflict = " ON CONFLICT (${col.name}) DO NOTHING"
-                    .Some(if fill == .Uuid {
-                        realm.rows.common.pure.uuid(realm.crypto.array_16() ?? fail .BadRow)
-                    } else { cuid(t.now)? })
-                }
-            }
-            names.push(col.name.clone())
-            params.push(bind(mut args, col, move arg)?)
+        let line = compose(t.now, table, values, overrides)?
+        let conflict: str = match line.made {
+            .Some(name) => " ON CONFLICT ($name) DO NOTHING"
+            .None => ""
         }
-        let part: str = std.text.join(names, ",")
-        let piece: str = std.text.join(params, ",")
-        let sql = "INSERT INTO public.${table.name} ($part) VALUES ($piece)$conflict RETURNING ${table.projection}"
-        let rows = ask(mut t, sql, args)?
+        let rows = t.ask("${line.sql}$conflict RETURNING ${table.projection}", params(line.args))?
         if rows.len() == 1 { return rows }
-        if !rows.is_empty() || conflict.is_empty() { fail .BadRow }
+        if !rows.is_empty() || line.made.is_none() { fail .BadRow }
     }
     fail .Replan
 }
 
+fn place(
+    mut t: realm.works.Tx, table: realm.rows.common.Table, move values: Vec<Option<str>>, overrides: [str],
+) -> str
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    validate(table, values, overrides, false)?
+    let line = compose(t.now, table, values, .Some(realm.carry.list(overrides)))?
+    t.tell(line.sql, params(line.args))?
+    move line.id ?? fail .BadRow
+}
+
 // Guard the key and all old values, including the sign of zero.
 fn guarded(
-    mut t: realm.works.Tx, table: realm.rows.common.Table, move sql: str, move old: Vec<Option<str>>,
-    move args: Vec<Option<str>>,
-) needs { realm.sql.Database } fails { realm.works.Fault } {
+    table: realm.rows.common.Table, move sql: str, move old: Vec<Option<str>>, move args: Vec<Option<str>>,
+) -> (str, Vec<Option<str>>) fails { realm.works.Fault } {
     let tests: Vec<str> = []
     for i in 0..std.num.min(table.columns.len(), old.len()) {
         let col = table.columns[i]
@@ -97,8 +129,12 @@ fn guarded(
         } else if col.key != 0 { "$name=$param" } else { "$name IS NOT DISTINCT FROM $param" })
     }
     let part: str = std.text.join(tests, " AND ")
-    let rows = ask(mut t, "$sql WHERE $part", args)?
-    match rows.rows_affected() {
+    ("$sql WHERE $part", move args)
+}
+
+fn hit(mut t: realm.works.Tx, sql: str, args: [Option<str>])
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    match (t.ask(sql, params(args))?).rows_affected() {
         .Some(1) => ()
         .Some(0) => fail .Replan
         _ => fail .BadRow
@@ -109,13 +145,31 @@ fn delete(
     mut t: realm.works.Tx, table: realm.rows.common.Table, move old: Vec<Option<str>>,
 ) needs { realm.sql.Database } fails { realm.works.Fault } {
     validate(table, old, [], false)?
-    guarded(mut t, table, "DELETE FROM public.${table.name}", move old, [])?
+    let (sql, args) = guarded(table, "DELETE FROM public.${table.name}", move old, [])?
+    hit(mut t, sql, args)?
 }
 
 fn patch(
     mut t: realm.works.Tx, table: realm.rows.common.Table, move old: Vec<Option<str>>,
     move next: Vec<Option<str>>, mask: [str], force: bool,
 ) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some((sql, args)) = change(t.now, table, move old, move next, mask, force)? else { return }
+    hit(mut t, sql, args)?
+}
+
+fn amend(
+    mut t: realm.works.Tx, table: realm.rows.common.Table, move old: Vec<Option<str>>,
+    move next: Vec<Option<str>>, mask: [str], force: bool,
+) needs { realm.sql.Database } fails { realm.works.Fault } {
+    let .Some((sql, args)) = change(t.now, table, move old, move next, mask, force)? else { return }
+    t.one(sql, params(args))?
+}
+
+/// The guarded UPDATE, or nothing if all listed fields stay as they are.
+fn change(
+    now: u64, table: realm.rows.common.Table, move old: Vec<Option<str>>, move next: Vec<Option<str>>,
+    mask: [str], force: bool,
+) -> Option<(str, Vec<Option<str>>)> fails { realm.works.Fault } {
     validate(table, old, mask, true)?
     if next.len() != old.len() { fail .BadRow }
     let sets: Vec<str> = []
@@ -129,15 +183,15 @@ fn patch(
             sets.push("${col.name}=${bind(mut args, col, move value)?}")
         }
     }
-    if sets.is_empty() { return }
+    if sets.is_empty() { return .None }
     for col in table.columns {
         if col.fill == .Updated && !realm.carry.contains(mask, col.name) {
-            let param = bind(mut args, col, .Some("${t.now}"))?
+            let param = bind(mut args, col, .Some("$now"))?
             sets.push("${col.name}=$param")
         }
     }
     let part: str = std.text.join(sets, ",")
-    guarded(mut t, table, "UPDATE public.${table.name} SET $part", move old, move args)?
+    .Some(guarded(table, "UPDATE public.${table.name} SET $part", move old, move args)?)
 }
 
 // By hand, from tools/carry/by_hand.
@@ -173,7 +227,5 @@ fn cuid(now: u64) -> str needs { Ids, std.sys.Random } fails { realm.works.Fault
     "c$time$count$place$rest"
 }
 
-fn ask(mut t: realm.works.Tx, sql: str, args: [Option<str>]) -> realm.sql.Rows
-    needs { realm.sql.Database } fails { realm.works.Fault } {
-    t.ask(sql, args)?
-}
+/// Every value is its own parameter here.
+fn params(args: [Option<str>]) -> [Option<str>] { args }

@@ -100,6 +100,8 @@ python -B tools/lab/judge.py OUT
 # Two servers on one world. Each is a program, or the word `original`, or `later` for a newer version of it.
 python -B tools/lab/together.py server/realm original
 python -B tools/lab/together.py server/realm later --later e2cd7987a4bf57dd9d96787b65567ccd16eddcd4
+# 20 heroes in each of five random worlds, mostly on explorations, with two programs: every answer and every row is the same.
+python -B tools/lab/trials.py server/realm server/standstill OUT --rival RATTLE_STANDSTILL "trips.py ./online 5 1 ./rival"
 ```
 
 A step is right if it equals the original, or if it differs exactly where the Rattle server differs on purpose. `later` is what
@@ -140,7 +142,7 @@ same server differed from its other one by up to 7%.
 So half a processor is enough for 1,200 such people and full with 1,400. In the slower one of this server's two runs 43 of the
 23,199 requests were still waiting for the answer before them when the minute was over. PostgreSQL had no limit here and kept its
 data in memory, so a real host can be slower. This server spends three quarters of its processor time on the conversation with
-PostgreSQL, about 16 statements per request, one after another. The Rattle server sends as many.
+PostgreSQL, about 16 statements per request. The Rattle server sends as many.
 
 ```bash
 # RATTLE_STANDSTILL is the Rattle repository's program //realm/online/app:standstill. Nothing else should run meanwhile.
@@ -148,6 +150,32 @@ PostgreSQL, about 16 statements per request, one after another. The Rattle serve
 python -B tools/lab/speed.py RATTLE_STANDSTILL server/standstill PEOPLE --cpus 0.5 --memory 512 --people 800,1000,1200,1400
 # 1, 10, 100 and 1,000 players without pauses, in about 6 minutes.
 python -B tools/lab/speed.py RATTLE_STANDSTILL server/standstill PLAYERS 1 10 100 1000
+```
+
+### Explorations
+
+An exploration needs 50 to 500 statements, and it used to wait for each answer. Since 1 January 2027 it asks ahead and sends
+them in a few packets, as the Rattle server does ([what these packets
+promise](https://github.com/Clar17y/PocketRealm-Rattle/blob/main/realm/online/works/CONTRACT.md#packets-of-an-action)). The
+fights of a trip are counted in memory and saved once. So the way to the database counts much less. These are the medians of
+five explorations each on the same PC, with a database whose answers come 15 ms late:
+
+| | Waits before | Waits now | Time before | Time now |
+|---|---:|---:|---:|---:|
+| 100 turns, alone | 72 | 4 | 1,167 ms | 106 ms |
+| 100 turns, in a guild | 46 | 5 | 754 ms | 101 ms |
+| 1,000 turns, alone | 207 | 4 | 3,283 ms | 98 ms |
+| 1,000 turns, in a guild | 160 | 5 | 2,522 ms | 102 ms |
+| 2,500 turns, alone | 357 | 13 | 5,612 ms | 239 ms |
+| 2,500 turns, in a guild | 302 | 6 | 4,795 ms | 126 ms |
+
+An exploration that discovers a world event starts once more, and one that earns an achievement has more to tell. These wait 13
+to 31 times. With the database right beside the server 2,500 turns take about 30 ms instead of 160 ms.
+
+```bash
+# BEFORE is the program of an older version. In about three minutes.
+python -B tools/lab/together.py BEFORE server/realm --more tools/lab/scenes --late 15 --logs LOGS trips > TRIPS.txt
+python -B tools/lab/packets.py TRIPS.txt LOGS
 ```
 
 ## Licence
