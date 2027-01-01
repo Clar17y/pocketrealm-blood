@@ -56,10 +56,12 @@ test "steps of one trip count like single ones" {
     let trip = realm.shared.progress.Quests { list: .Some([
         quest("weekly_kills", .None, 9, 2), quest("kill_prefix", .Some("swift"), 2, 0),
         quest("explore_turns", .None, 400, 0), quest("kill_mobs", .None, 3, 1),
+        quest("travel_zones", .None, 2, 2),
     ]) }
     let list: Vec<realm.shared.progress.Quest> = [
         quest("weekly_kills", .None, 9, 2), quest("kill_prefix", .Some("swift"), 2, 0),
         quest("explore_turns", .None, 400, 0), quest("kill_mobs", .None, 3, 1),
+        quest("travel_zones", .None, 2, 2),
     ]
     let completed: u64 = 0
     for (kind, amount, prefix) in [
@@ -84,13 +86,13 @@ test "steps of one trip count like single ones" {
         completed += count
         list = read_again(move single)
     }
-    assert completed == 3
+    assert completed == 4
     // The state of the table stays known until the only write, and the last change stands at the end.
     let known: Vec<(str, i32, i32, bool)> = []
     for q in realm.carry.sure(trip.list.clone()) { known.push((q.id.clone(), q.saved, q.current, q.completed)) }
     assert realm.carry.same(known, [
-        ("kill_mobs", 1, 3, true), ("kill_prefix", 0, 2, true), ("explore_turns", 0, 250, false),
-        ("weekly_kills", 2, 9, true),
+        ("kill_mobs", 1, 3, true), ("travel_zones", 2, 2, true), ("kill_prefix", 0, 2, true),
+        ("explore_turns", 0, 250, false), ("weekly_kills", 2, 9, true),
     ])
     assert read_again(move trip).len() == list.len()
 }
