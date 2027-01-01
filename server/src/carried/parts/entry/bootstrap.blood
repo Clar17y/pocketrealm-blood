@@ -4,11 +4,11 @@ namespace realm.parts.entry.bootstrap
 const SKILLS: str = "SELECT json_build_object('id', id, 'skillType', skill_type, 'level', level, 'xp', xp, 'dailyXpGained', CASE WHEN last_xp_reset_at <= TIMESTAMP 'epoch' + $2::bigint * INTERVAL '1 ms' - INTERVAL '12 hours' THEN 0 ELSE daily_xp_gained END, 'lastXpResetAt', to_char(last_xp_reset_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'))::text FROM player_skills WHERE player_id = $1"
 
 fn zone_events(
-    mut tx: realm.works.Tx, current: Option<str>,
+    mut tx: realm.works.Tx, player: str, current: Option<str>,
 ) -> realm.json.Json needs { realm.sql.Database } fails { realm.works.Fault } {
     let events: Vec<realm.json.Json> = []
     if current is .Some(zone) {
-        for event in move realm.shared.events.active(mut tx, .Some(zone.clone()))? { events.push(realm.shared.events.manage.to_json(event)?) }
+        for event in move realm.shared.events.personal.noticed(mut tx, player, zone)? { events.push(realm.shared.events.manage.to_json(event)?) }
     }
     .Object([("events", .List(move events))])
 }
@@ -84,7 +84,7 @@ fn realm.parts.entry.Request.bootstrap(
     let crafting = realm.parts.entry.catalogue.crafting(mut tx, id, current, templates)?
     let (hp, resources) = pools(mut tx, id)?
     let (guild, cooldowns) = realm.parts.entry.guild.read(mut tx, id)?
-    let events = zone_events(mut tx, current)?
+    let events = zone_events(mut tx, id, current)?
     let combat: realm.json.Json = .Object([("templates", .List(realm.shared.fighters.template.templates(mut tx, id, .None)?))])
     let buffs = realm.shared.bag.updates(mut tx, id, [.Buffs])?
     realm.parts.json(

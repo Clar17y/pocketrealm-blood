@@ -1,9 +1,17 @@
 // Carried over from the Rattle server by tools/carry. Change the rules there, not here.
 namespace realm.parts.battle.dungeon.fight.tests
 
+fn template() -> realm.shared.fighters.template.Template {
+    let attack = realm.rows.quests.combat_template_slots.CombatTemplateSlot {
+        id: "one", action_id: "light_attack",
+        ..realm.rows.quests.combat_template_slots.CombatTemplateSlot.default(),
+    }
+    realm.shared.fighters.template.Template { slots: [move attack], aims: [.None], reactions: .Some([]) }
+}
+
 fn room(bonuses: [str]) -> realm.parts.battle.session.Room {
     let bonuses2: Vec<realm.json.Json> = [.Text(id.clone()) for id in bonuses]
-    realm.carry.sure((try realm.parts.battle.session.Room.open(
+    let room = realm.carry.sure((try realm.parts.battle.session.Room.open(
         .Object([
             ("attributes", .List(realm.json.Json.list_of_whole([5, 0, 0, 0, 0, 0]))),
             ("skills", .List(realm.json.Json.list_of_whole([20, 1, 1, 0]))), ("mask", .Number(0.0)),
@@ -18,6 +26,8 @@ fn room(bonuses: [str]) -> realm.parts.battle.session.Room {
         ]),
         456, false,
     )).ok())
+    realm.carry.sure((try room.begin(template())).ok())
+    room
 }
 
 test "a saved fight goes on with its bonuses and in the same form" {
@@ -49,12 +59,20 @@ test "a saved fight goes on with its bonuses and in the same form" {
 }
 
 test "potions are counted by what they do" {
-    let fight = room([]).fight.clone()
-    assert realm.parts.encode(realm.parts.battle.dungeon.fight.left(fight)) == "{}"
+    let room = realm.parts.battle.dungeon.fight.tests.room([])
+    assert ({
+        let shown: realm.json.Json = .Object([])
+        realm.carry.sure((try room.show_next(template(), mut shown)).ok())
+        realm.parts.encode(realm.carry.sure(shown.get("potions").cloned()))
+    }) == "{}"
     // Three of two sizes for HP, one of them drunk, one for stamina from an older world, and a last cleansing one that is gone.
     for (kind, held, used) in [(0u64, 2u32, 1u32), (3, 1, 0), (15, 1, 0), (9, 1, 1), (4, 2, 0), (5, 1, 0)] {
-        fight.stock[kind] = held
-        fight.consumed[kind] = used
+        room.fight.stock[kind] = held
+        room.fight.consumed[kind] = used
     }
-    assert realm.parts.encode(realm.parts.battle.dungeon.fight.left(fight)) == "{\"hp\":2,\"stamina\":1,\"buff_attack\":1,\"buff_defence\":2}"
+    assert ({
+        let shown: realm.json.Json = .Object([])
+        realm.carry.sure((try room.show_next(template(), mut shown)).ok())
+        realm.parts.encode(realm.carry.sure(shown.get("potions").cloned()))
+    }) == "{\"hp\":2,\"buff_defence\":2,\"buff_attack\":1,\"stamina\":1}"
 }

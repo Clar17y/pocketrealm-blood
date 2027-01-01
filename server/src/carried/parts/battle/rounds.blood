@@ -90,22 +90,104 @@ fn realm.parts.battle.session.Room.initial(
         if !start {
             realm.shared.foes.put(mut entry, "slot", .Number((realm.parts.battle.session.uint(m, "slot")?).to_f64()))
         }
+        if start && me.course.is_some() {
+            realm.shared.foes.put(mut entry, "activeEffects", .List(active(foe.effects)))
+        }
         result.push(move entry)
     }
     result
 }
 
+/// The template is missing in a fight of the original.
 fn realm.parts.battle.session.Room.start_reply(
-    me: realm.parts.battle.session.Room,
+    me: realm.parts.battle.session.Room, template: Option<realm.shared.fighters.template.Template>,
 ) -> realm.works.Done fails { realm.works.Fault } {
+    let logs: Vec<realm.json.Json> = if me.course.is_none() { me.logs.clone() } else {
+        let out: Vec<realm.json.Json> = []
+        for round in me.logs { out.push(round.get("log").cloned() ?? fail .BadRow) }
+        out
+    }
     let answer: realm.json.Json = .Object([
         ("currentRoom", .Number((realm.parts.battle.session.uint(me.base, "room")?).to_f64())),
         ("totalRooms", .Number((realm.parts.battle.session.uint(me.base, "totalRooms")?).to_f64())),
         ("mobs", .List(me.initial(true)?)), ("playerState", player(me.fight)),
-        ("roundNumber", .Number(me.fight.rounds.to_f64())), ("roundLogs", .List(me.logs.clone())),
+        ("roundNumber", .Number(me.fight.rounds.to_f64())), ("roundLogs", .List(move logs)),
     ])
     if announces(me.fight) { realm.shared.foes.put(mut answer, "telegraphs", .List(me.telegraphs()?)) }
+    if template is .Some(template) { me.show_next(template, mut answer)? }
     realm.parts.json(200, answer)
+}
+
+/// Adds to an answer what the player can go by when they decide on the next round.
+fn realm.parts.battle.session.Room.show_next(
+    me: realm.parts.battle.session.Room, template: realm.shared.fighters.template.Template,
+    mut answer: realm.json.Json,
+) fails { realm.works.Fault } {
+    let .Some(course) = me.course else { return }
+    let f = me.fight
+    let (intended, _) = realm.parts.battle.siteplay.round.decide(f, template.plan()?, template.wits() ?? realm.shared.plans.simple(), 0)
+    let potions: realm.json.Json = .Object([])
+    for i in 0..std.num.min(f.stock.len(), f.consumed.len()) {
+        let kind = i.to_u32()
+        let held = f.stock[i]
+        let drunk = f.consumed[i]
+        let left = held.saturating_sub(drunk)
+        if left == 0 { continue }
+        let purpose = realm.shared.foes.purpose(kind) ?? fail .BadRow
+        let others: f64 = match potions.get(purpose) {
+            .Some(.Number(n)) => n
+            _ => 0.0
+        }
+        realm.shared.foes.put(mut potions, purpose, .Number(others + left.to_f64()))
+    }
+    realm.shared.foes.put(mut answer, "byHand", .Flag(course.by_hand))
+    realm.shared.foes.put(
+        mut answer, "nextAction",
+        .Object([
+            ("actionId", .Text({
+                let action = realm.parts.battle.siteplay.round.made(f, intended)
+                match realm.rotations.data.action(action) {
+                    .Some(a) => a.id.clone()
+                    .None => fail .BadRow
+                }
+            })),
+            ("intendedActionId", .Text(match realm.rotations.data.action(intended) {
+                .Some(a) => a.id.clone()
+                .None => fail .BadRow
+            })),
+        ]),
+    )
+    realm.shared.foes.put(mut answer, "potions", move potions)
+}
+
+/// The latest round in a fight in which the player can pick moves. Nobody who has fallen is in it.
+fn realm.parts.battle.session.Room.round_reply(
+    me: realm.parts.battle.session.Room,
+) -> realm.json.Json fails { realm.works.Fault } {
+    let round = realm.carry.last(me.logs) ?? fail .BadRow
+    let states: Vec<realm.json.Json> = []
+    let items = realm.parts.battle.session.list(me.base, "party")?
+    let items2 = realm.parts.battle.session.list(round, "mobStates")?
+    for i in 0..std.num.min(items.len(), items2.len()) {
+        let m = items[i]
+        let state = items2[i]
+        if !(state.get("alive") is .Some(.Flag(true))) { continue }
+        let standing = state.clone()
+        realm.shared.foes.put(mut standing, "role", .Text(realm.shared.foes.text(m, "role")?))
+        states.push(move standing)
+    }
+    .Object([
+        ("roundNumber", .Number(me.fight.rounds.to_f64())),
+        ("roundLog", {
+            let name = "log"
+            round.get(name).cloned() ?? fail .BadRow
+        }),
+        ("mobStates", .List(move states)),
+        ("playerState", {
+            let name = "playerState"
+            round.get(name).cloned() ?? fail .BadRow
+        }),
+    ])
 }
 
 fn realm.parts.battle.session.Room.states(
@@ -173,16 +255,17 @@ fn realm.parts.battle.session.Room.play(
     let state = player(me.fight)
     if me.fight.by_hand {
         me.logs.push(log.clone())
-        .Object([
+        return .Object([
             ("roundNumber", .Number(me.fight.rounds.to_f64())), ("roundLog", log),
             ("mobStates", .List(me.states()?)), ("playerState", state),
         ])
-    } else {
-        .Object([
-            ("roundNumber", .Number(me.fight.rounds.to_f64())), ("playerState", state), ("log", log),
-            ("mobStates", .List(me.states()?)),
-        ])
     }
+    let round: realm.json.Json = .Object([
+        ("roundNumber", .Number(me.fight.rounds.to_f64())), ("playerState", state), ("log", log),
+        ("mobStates", .List(me.states()?)),
+    ])
+    if me.course.is_some() { me.logs.push(round.clone()) }
+    round
 }
 
 /// What the latest round has drunk. A room that an earlier version saved knows one potion of each kind and no counts.

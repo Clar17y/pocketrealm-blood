@@ -60,7 +60,7 @@ fn active_template(mut tx: realm.works.Tx, player: str) -> Template
     let (aim, reactions): (str, str) = if has_parts {
         (AIM.clone(), realm.shared.fighters.template.reactions("plan"))
     } else { ("NULL::text", "NULL") }
-    let sql = "WITH active AS (SELECT id AS plan FROM combat_templates WHERE player_id=$1::text AND is_active LIMIT 1)\n        SELECT ${realm.rows.quests.combat_template_slots.TABLE.projection},$aim,$reactions::text FROM active LEFT JOIN combat_template_slots ON template_id=plan ORDER BY sort_order"
+    let sql = "SELECT ${realm.rows.quests.combat_template_slots.TABLE.projection},$aim,$reactions::text\n        FROM (SELECT id AS plan FROM combat_templates WHERE player_id=$1::text AND is_active LIMIT 1) active\n        LEFT JOIN combat_template_slots ON template_id=plan ORDER BY sort_order"
     let found = tx.ask(sql, [.Some(player.clone())])?
     let .Some(first) = found.get(0) else {
         let attack = realm.rows.quests.combat_template_slots.CombatTemplateSlot {
@@ -160,6 +160,41 @@ fn Template.show(me: Template, mut answer: realm.json.Json) {
     if me.reactions is .Some(reactions) {
         realm.shared.fighters.wire.put(mut answer, "reactions", .List(reactions.clone()))
     }
+}
+
+/// What it does, without the IDs of its parts. Whoever saves a template again without a change gets new ones.
+fn Template.content(me: Template) -> realm.json.Json {
+    let content: realm.json.Json = .Object([])
+    me.show(mut content)
+    if content is .Object(_) {
+        let .Object(lists) = std.mem.replace(mut content, .Null) else { assert false }
+        for (_, list) in mut lists {
+            if !(list is .List(_)) { continue }
+            let .List(parts) = std.mem.replace(mut list, .Null) else { assert false }
+            for part in mut parts {
+                if part is .Object(_) {
+                    let .Object(fields) = std.mem.replace(mut part, .Null) else { assert false }
+                    fields.retain({ it => it.0 != "id" })
+                    part = .Object(move fields)
+                }
+            }
+            list = .List(move parts)
+        }
+        content = .Object(move lists)
+    }
+    content
+}
+
+/// Whether a step or a reaction plays this action.
+fn Template.names(me: Template, id: str) -> bool {
+    std.slice.any(me.slots, { s => s.action_id == id || s.then_action_id == .Some(id.clone()) }) || ({
+        let items: Vec<realm.json.Json> = []
+        if me.reactions is .Some(x) { for it in x { items.push(it.clone()) } }
+        let found: bool = for r in items {
+            if realm.shared.fighters.wire.text(r, "actionId") == .Some(id.clone()) { break true }
+        } else { false }
+        found
+    })
 }
 
 fn Template.drinks(me: Template) -> bool {

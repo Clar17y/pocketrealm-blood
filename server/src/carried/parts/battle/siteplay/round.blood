@@ -706,12 +706,6 @@ fn Hero.pace(mut me: Hero, stamina: f64, mana: f64) {
     me.magic = mana
 }
 
-/// What the next round will make of this action: the one that it plays and the one that is meant.
-fn Fight.next(me: Fight, action: u32) -> (u32, u32) {
-    let pick = choose(me, realm.rotations.plain(action))
-    (if has(me.effects, "rooted") { DEFEND } else { pick.action }, pick.intended)
-}
-
 /// The attack that an enemy has announced for the next round, and what it does to the hero as things are now.
 @derive(Copy, Eq)
 struct Warning { foe: u32, kind: u32, magic: bool, damage: u32 }
@@ -816,4 +810,11 @@ fn decide(
         .None => 0
     }
     (choice.action, place)
+}
+
+/// What comes of this move in the next round. Whoever is rooted or too tired for it defends.
+fn made(f: Fight, action: u32) -> u32 {
+    if has(f.effects, "rooted") { DEFEND } else {
+        choose(f, realm.rotations.plain(action)).action
+    }
 }

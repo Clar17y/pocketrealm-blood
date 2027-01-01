@@ -32,6 +32,7 @@ enum Action {
     History(f64, u32),
     Launch(u32),
     Command(str, realm.parts.rounds.expedition.Command),
+    Solo(realm.parts.rounds.solo.Errand),
 }
 
 struct Rounds {
@@ -49,7 +50,7 @@ struct Rounds {
 
 /// Address ownership is independent of request validation and authentication.
 fn handles(route: realm.api.routes.Route) -> bool {
-    match (route.method, route.path.clone()) { (.Post, "/api/v1/admin/boss/spawn") | (.Post, "/api/v1/admin/events/:id/cancel") | (.Get, "/api/v1/admin/events/active") | (.Post, "/api/v1/admin/events/spawn") | (.Get, "/api/v1/admin/events/templates") | (.Post, "/api/v1/admin/expedition/fill") | (.Post, "/api/v1/admin/expedition/reset-cooldowns") | (.Get, "/api/v1/admin/scheduler-status") | (.Get, "/api/v1/boss/:id") | (.Get, "/api/v1/boss/:id/round/:num") | (.Post, "/api/v1/boss/:id/signup") | (.Get, "/api/v1/boss/active") | (.Get, "/api/v1/boss/history") | (.Get, "/api/v1/events") | (.Get, "/api/v1/events/:id") | (.Get, "/api/v1/events/zone/:zoneId") | (.Get, "/api/v1/expedition/:id") | (.Post, "/api/v1/expedition/:id/abandon") | (.Post, "/api/v1/expedition/:id/auto-resolve") | (.Post, "/api/v1/expedition/:id/force-round") | (.Post, "/api/v1/expedition/:id/force-start") | (.Patch, "/api/v1/expedition/:id/heal-target") | (.Post, "/api/v1/expedition/:id/recover") | (.Post, "/api/v1/expedition/:id/signup") | (.Patch, "/api/v1/expedition/:id/target") | (.Get, "/api/v1/expedition/active") | (.Get, "/api/v1/expedition/cooldowns") | (.Get, "/api/v1/expedition/history") | (.Post, "/api/v1/expedition/launch") | (.Get, "/api/v1/expedition/shop") | (.Post, "/api/v1/expedition/shop/purchase") => true, _ => false }
+    match (route.method, route.path.clone()) { (.Post, "/api/v1/admin/boss/spawn") | (.Post, "/api/v1/admin/events/:id/cancel") | (.Get, "/api/v1/admin/events/active") | (.Post, "/api/v1/admin/events/spawn") | (.Get, "/api/v1/admin/events/templates") | (.Post, "/api/v1/admin/expedition/fill") | (.Post, "/api/v1/admin/expedition/reset-cooldowns") | (.Get, "/api/v1/admin/scheduler-status") | (.Get, "/api/v1/boss/:id") | (.Get, "/api/v1/boss/:id/round/:num") | (.Post, "/api/v1/boss/:id/signup") | (.Get, "/api/v1/boss/active") | (.Get, "/api/v1/boss/history") | (.Get, "/api/v1/events") | (.Get, "/api/v1/events/:id") | (.Get, "/api/v1/events/zone/:zoneId") | (.Get, "/api/v1/expedition/:id") | (.Post, "/api/v1/expedition/:id/abandon") | (.Post, "/api/v1/expedition/:id/auto-resolve") | (.Post, "/api/v1/expedition/:id/force-round") | (.Post, "/api/v1/expedition/:id/force-start") | (.Patch, "/api/v1/expedition/:id/heal-target") | (.Post, "/api/v1/expedition/:id/recover") | (.Post, "/api/v1/expedition/:id/signup") | (.Patch, "/api/v1/expedition/:id/target") | (.Get, "/api/v1/expedition/active") | (.Get, "/api/v1/expedition/cooldowns") | (.Get, "/api/v1/expedition/history") | (.Post, "/api/v1/expedition/launch") | (.Get, "/api/v1/expedition/shop") | (.Post, "/api/v1/expedition/shop/purchase") | (.Get, "/api/v1/raids") | (.Post, "/api/v1/raids") | (.Post, "/api/v1/raids/abandon") | (.Post, "/api/v1/raids/fight") => true, _ => false }
 }
 
 /// The action behind a checked request, or None if the address belongs to another part.
@@ -97,6 +98,13 @@ fn route(
         (.Post, "/api/v1/admin/expedition/fill", .Empty) => .Fill
         (.Get, "/api/v1/boss/:id/round/:num", .BossRound { id, num }) => .BossRound(id.clone(), num)
         (.Get, "/api/v1/boss/history", .Pagination { page, page_size }) => .BossHistory(page, page_size.to_u32())
+        (.Get, "/api/v1/raids", .Empty) => .Solo(.Page)
+        (.Post, "/api/v1/raids", .NewRaid { theme_id, companion_ids }) => { .Solo(.Start { theme: theme_id.clone(), companions: companion_ids.clone() }) }
+        (.Post, "/api/v1/raids/abandon", .Id { id }) => .Solo(.Abandon(id.clone()))
+        (.Post, "/api/v1/raids/fight", .RaidFight { mode, id, attempt, current_room, round_number, target_mob_id, heal_target_id }) => .Solo(.Fight(realm.parts.rounds.solo.Orders {
+            at_once: mode == "room", raid: id.clone(), seen: [attempt, current_room, round_number],
+            target: target_mob_id.clone(), ally: heal_target_id.clone(),
+        }))
         _ => return .None
     }
     .Some(.Rounds(Rounds {
@@ -136,7 +144,7 @@ fn Rounds.shared_keys(me: Rounds) -> Vec<str> {
 fn Rounds.mode(me: Rounds) -> realm.works.Mode {
     match me.action {
         .EventsByZone(_) | .EventDetail(_) | .AdminEventTemplates | .AdminEventsActive => .Snapshot
-        .AdminSchedulerStatus | .Shop(.None) | .Cooldowns | .History(_, _) | .BossHistory(_, _) | .BossRound(_, _) | .HistoryRefused(_) => { .Snapshot }
+        .AdminSchedulerStatus | .Shop(.None) | .Cooldowns | .History(_, _) | .BossHistory(_, _) | .BossRound(_, _) | .HistoryRefused(_) | .Solo(.Page) => { .Snapshot }
         .BossActive | .BossRefused(_) => .Snapshot
         .Events | .BossDetail(_) | .RaidPage(_) | .SpawnClock => .View
         _ => .Write
@@ -249,9 +257,9 @@ fn Rounds.run(mut me: Rounds, mut tx: realm.works.Tx) -> realm.works.Done
         .BossActive => realm.parts.rounds.boss.active(mut tx)?
         .BossClock(id) | .BossDetail(id) | .BossSignup(id, _, _) => me.boss(mut tx, id)?
         .BossRefused(refusal) => refusal.clone()
-        .Events => realm.parts.rounds.events.page(mut tx, mut me.saved)?
+        .Events => realm.parts.rounds.events.page(mut tx, me.player, mut me.saved)?
         .SpawnClock => realm.parts.rounds.events.background(mut tx)?
-        .EventsByZone(z) => realm.parts.rounds.events.by_zone(mut tx, z)?
+        .EventsByZone(z) => realm.parts.rounds.events.by_zone(mut tx, me.player, z)?
         .EventDetail(id) => realm.parts.rounds.events.detail(mut tx, id, me.request)?
         .AdminEventTemplates => realm.parts.rounds.admin.event_templates()?
         .AdminEventsActive => realm.parts.rounds.admin.active_events(mut tx)?
@@ -270,6 +278,7 @@ fn Rounds.run(mut me: Rounds, mut tx: realm.works.Tx) -> realm.works.Done
         .Launch(tier) => me.launch(mut tx, tier)?
         .Command(id, cmd) => me.command(mut tx, id, cmd)?
         .Shop(buy) => realm.parts.rounds.shop.visit(mut tx, me.player, buy, me.request)?
+        .Solo(errand) => me.solo(mut tx, errand)?
     }
 }
 

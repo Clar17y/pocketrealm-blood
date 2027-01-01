@@ -99,16 +99,16 @@ python -B tools/lab/replay.py server/standstill OUT ordinary later tickets servi
 python -B tools/lab/judge.py OUT
 # Two servers on one world. Each is a program, or the word `original`, or `later` for a newer version of it.
 python -B tools/lab/together.py server/realm original
-python -B tools/lab/together.py server/realm later --later e2cd7987a4bf57dd9d96787b65567ccd16eddcd4
+python -B tools/lab/together.py server/realm later --later e2bb7535e678e36c16064f05d87127edbab73c94
 # 20 heroes in each of five random worlds, mostly on explorations, with two programs: every answer and every row is the same.
 python -B tools/lab/trials.py server/realm server/standstill OUT --rival RATTLE_STANDSTILL "trips.py ./online 5 1 ./rival"
 ```
 
 A step is right if it equals the original, or if it differs exactly where the Rattle server differs on purpose. `later` is what
-only a later version of the original could record: a raid with bonuses for sets of gear, and everything that costs turns at
-other prices.
+only later versions of the original could record: a raid with bonuses for sets of gear, everything that costs turns at other
+prices, five raids that one player fights with hired companions, and scenes on the road that ask for a decision.
 
-Rattle also has 75 trials of a running server: many players at once, connections that break at a `COMMIT`, refused writes, a
+Rattle also has 77 trials of a running server: many players at once, connections that break at a `COMMIT`, refused writes, a
 Redis with every kind of bad day. Many of them need a small second program, which the first line builds:
 
 ```bash
@@ -117,8 +117,8 @@ python -B tools/lab/helper.py HELPER
 python -B tools/lab/trials.py server/realm server/standstill OUT --helper HELPER/helper
 ```
 
-Some of them expect a server that is alone in its world, so `trials.py` changes a few lines of theirs and says why. 65 of the 75
-pass, and the same 65 pass in the same box with Rattle's own programs in place of ours. The other ten fail with both:
+Some of them expect a server that is alone in its world, so `trials.py` changes a few lines of theirs and says why. 67 of the 77
+pass, and the same 67 pass in the same box with Rattle's own programs in place of ours. The other ten fail with both:
 
 - `measure.py` (twice), `discord_tools.py` and `faults.py` need programs that exist only for Rattle.
 - `check.py`, `link.py`, `rounds.py` and `storm.py` (twice) have parts that can't pass in a shared world.

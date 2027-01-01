@@ -6,21 +6,13 @@ const SERVER: str = "rattle"
 
 struct Fight {
     room: realm.parts.battle.session.Room,
-    /// The player has picked a move or a target, or another template in the middle of it. Then the floor pays like a room
-    /// fought by hand.
-    by_hand: bool,
-    plan: Vec<realm.rotations.Slot>,
-    wits: realm.shared.plans.Wits,
-    /// What the template does, as text.
-    template: str,
+    template: realm.shared.fighters.template.Template,
     /// What the player could put into a plan.
     actions: realm.json.Json,
 }
 
-/// What this server has kept of the fight of a run: its room, and all of it. None if there is no fight or if it can't go on here.
-fn stored(
-    run: realm.parts.battle.dungeon.run.Run, seed: u32,
-) -> Option<(realm.parts.battle.session.Room, realm.json.Json)> {
+/// The room that this server has kept of the fight of a run. None if there is no fight or if it can't go on here.
+fn stored(run: realm.parts.battle.dungeon.run.Run, seed: u32) -> Option<realm.parts.battle.session.Room> {
     let saved = (match run.fight {
         .Some(saved) => if (match (try realm.shared.foes.text(saved, "server")) {
             .Ok(server) => server == SERVER
@@ -29,22 +21,10 @@ fn stored(
         .None => Option<realm.json.Json>.None
     })?
     // It never expires, so an older version may have kept it in another form. Then the player can only leave it.
-    let room = (try realm.parts.battle.session.Room.resume(saved.get("room")?, seed)).ok()?
-    .Some((move room, saved.clone()))
-}
-
-/// Whoever saves a template again without a change gets new IDs for its parts, and still plays the same one.
-fn described(template: realm.shared.fighters.template.Template) -> str {
-    let shown: realm.json.Json = .Object([])
-    template.show(mut shown)
-    let parts: Vec<realm.json.Json> = []
-    for name in ["slots", "reactions"] {
-        let .Some(.List(r#all)) = shown.get(name) else { continue }
-        for part in r#all {
-            for key in ["isReaction", "sortOrder", "actionId", "condition", "thenActionId", "aim"] { parts.push(part.get(key).cloned() ?? .Null) }
-        }
+    match (try realm.parts.battle.session.Room.resume(saved.get("room")?, seed)).ok() {
+        .Some(room) => if room.course.is_some() { .Some(move room) } else { .None }
+        .None => .None
     }
-    realm.parts.encode(.List(move parts))
 }
 
 /// Without the tables for them nobody has reactions. The monsters of the dungeon still announce their attacks.
@@ -65,25 +45,19 @@ fn Fight.resume(
     mut tx: realm.works.Tx, player: str, run: realm.parts.battle.dungeon.run.Run,
 ) -> Option<Fight>
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
-    let .Some((room, saved)) = stored(run, tx.rng.x) else { return .None }
+    let .Some(room) = stored(run, tx.rng.x) else { return .None }
+    let room = move room
     let fresh = realm.shared.fighters.fresh(mut tx, player, room.fight.hero.stats.cap)?
-    let template = described(fresh.template)
-    let another = room.fight.rounds > 0 && (try realm.shared.foes.text(saved, "template")).ok() != .Some(template.clone())
-    let by_hand = another || saved.get("byHand") is .Some(.Flag(true))
-    let fight = Fight {
-        room: move room, by_hand, plan: fresh.template.plan()?, wits: wits(fresh.template),
-        template: move template, actions: move fresh.actions,
-    }
+    room.follow(fresh.template)
+    let fight = Fight { room: move room, template: move fresh.template, actions: move fresh.actions }
     fight.pack(mut tx, player)?
     .Some(move fight)
 }
 
-fn Fight.saved(me: Fight) -> realm.json.Json {
-    .Object([
-        ("server", .Text(SERVER.clone())), ("byHand", .Flag(me.by_hand)),
-        ("template", .Text(me.template.clone())), ("room", me.room.snapshot()),
-    ])
-}
+fn Fight.saved(me: Fight) -> realm.json.Json { .Object([("server", .Text(SERVER.clone())), ("room", me.room.snapshot())]) }
+
+/// The player has decided something of their own. Then the floor pays like a room fought by hand.
+fn Fight.by_hand(me: Fight) -> bool { me.room.course is .Some(course) && course.by_hand }
 
 /// Takes along the potions that are in the backpack now. What earlier requests have drunk is gone from it.
 fn Fight.pack(mut me: Fight, mut tx: realm.works.Tx, player: str)
@@ -122,46 +96,17 @@ fn Fight.maximums(me: Fight) -> realm.parts.battle.dungeon.numbers.Vitals fails 
 fn Fight.cost(me: Fight) -> u32 fails { realm.works.Fault } { realm.parts.battle.session.uint(me.room.base, "turnCost")? }
 
 /// What the monsters announced before the first round. Everything later is in the log of the round before.
-fn Fight.telegraphs(me: Fight) -> Vec<realm.json.Json> fails { realm.works.Fault } { (realm.parts.battle.session.Room.open(me.room.base.clone(), 0, false)?).telegraphs()? }
-
-fn Fight.r#view(me: Fight) -> realm.json.Json fails { realm.works.Fault } {
-    let f = me.room.fight
-    let (action, _) = realm.parts.battle.siteplay.round.decide(f, me.plan, me.wits, 0)
-    let (taken, meant) = f.next(action)
-    .Object([
-        ("telegraphs", .List(me.telegraphs()?)), ("rounds", .List(me.room.logs.clone())),
-        ("byHand", .Flag(me.by_hand)),
-        ("nextAction", .Object([
-            ("actionId", .Text(match realm.rotations.data.action(taken) {
-                .Some(a) => a.id.clone()
-                .None => fail .BadRow
-            })),
-            ("intendedActionId", .Text(match realm.rotations.data.action(meant) {
-                .Some(a) => a.id.clone()
-                .None => fail .BadRow
-            })),
-        ])),
-        ("potions", left(f)),
-    ])
+fn Fight.telegraphs(me: Fight) -> Vec<realm.json.Json> {
+    match me.room.course {
+        .Some(course) => course.telegraphs.clone()
+        .None => []
+    }
 }
 
-/// The potions that are left, by what they do. Kinds without any are missing.
-fn left(f: realm.parts.battle.siteplay.round.Fight) -> realm.json.Json {
-    let counts: realm.json.Json = .Object([])
-    for (action, name) in [(6u32, "hp"), (7, "stamina"), (8, "mana"), (9, "cleanse"), (11, "buff_attack"), (10, "buff_defence")] {
-        let count: u32 = 0
-        for i in 0..std.num.min(f.stock.len(), f.consumed.len()) {
-            let kind = i.to_u32()
-            if realm.shared.hand.tactics.data.potion(kind).0 == action {
-                let _ = i.to_u32()
-                let held = f.stock[i]
-                let used = f.consumed[i]
-                count = count.saturating_add(held.saturating_sub(used))
-            }
-        }
-        if count > 0 { realm.shared.foes.put(mut counts, name, .Number(count.to_f64())) }
-    }
-    counts
+fn Fight.r#view(me: Fight) -> realm.json.Json fails { realm.works.Fault } {
+    let r#view: realm.json.Json = .Object([("telegraphs", .List(me.telegraphs())), ("rounds", .List(me.room.logs.clone()))])
+    me.room.show_next(me.template, mut r#view)?
+    r#view
 }
 
 /// Sets up the fight on the next floor of a run.
@@ -204,12 +149,9 @@ fn prepare(
             ("hp", .Number(run.now.hp.to_f64())),
         ])),
     ])
-    let fight = Fight {
-        room: try { realm.parts.battle.session.Room.open(move base, tx.rng.x, false)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) },
-        by_hand: false,
-        plan: try { prep.template.plan()? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) },
-        wits: wits(prep.template), template: described(prep.template), actions: .Null,
-    }
+    let room: realm.parts.battle.session.Room = try { realm.parts.battle.session.Room.open(move base, tx.rng.x, false)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+    try { room.begin(prep.template)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+    let fight = Fight { room: move room, template: move prep.template, actions: .Null }
     try { fight.pack(mut tx, player)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
     fight
 }
@@ -272,22 +214,21 @@ fn round(
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.parts.battle.dungeon.Stop } {
     let run = realm.parts.battle.dungeon.run.require(act, mut tx, ["fighting"])?
     let fight = begun(act, mut tx, run)?
-    let own: Option<Vec<realm.rotations.Slot>> = match action {
+    let (plan, wits): (Vec<realm.rotations.Slot>, realm.shared.plans.Wits) = match action {
         .Some(id) if fight.actions.get(id).is_none() => {
             return realm.parts.battle.dungeon.refuse(400, "UNKNOWN_ACTION", "You do not know this move")?
         }
-        .Some(id) => .Some([realm.rotations.plain(realm.rotations.data.lookup(id))])
-        .None => .None
-    }
-    if action.is_some() || target.is_some() { fight.by_hand = true }
-    let round: realm.json.Json = match move own {
-        .Some(own) => {
-            try { fight.room.play(mut tx, own, .Some(realm.shared.plans.simple()), target)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
-        }
+        .Some(id) => ([realm.rotations.plain(realm.rotations.data.lookup(id))], realm.shared.plans.simple())
         .None => {
-            try { fight.room.play(mut tx, fight.plan, .Some(fight.wits.clone()), target)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+            (try { fight.template.plan()? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }, realm.parts.battle.dungeon.fight.wits(fight.template))
         }
     }
+    if fight.room.course is .Some(_) {
+        let .Some(course) = fight.room.course.take() else { assert false }
+        if action.is_some() || target.is_some() { course.by_hand = true }
+        fight.room.course = .Some(move course)
+    }
+    let round: realm.json.Json = try { fight.room.play(mut tx, plan, .Some(wits.clone()), target)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
     settle(act, mut tx, move run, move fight, [move round], .None, season, mut dues)?
 }
 
@@ -303,9 +244,11 @@ fn finish(
         let turns = pay(act, mut tx, try { fight.cost()? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) })?
         (move fight, .Some(move turns))
     }
+    let plan: Vec<realm.rotations.Slot> = try { fight.template.plan()? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+    let wits = realm.parts.battle.dungeon.fight.wits(fight.template)
     let rounds: Vec<realm.json.Json> = []
     while fight.room.fight.outcome == 0 {
-        rounds.push(try { fight.room.play(mut tx, fight.plan, .Some(fight.wits.clone()), .None)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) })
+        rounds.push(try { fight.room.play(mut tx, plan, .Some(wits.clone()), .None)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) })
     }
     settle(act, mut tx, move run, move fight, move rounds, move turns, season, mut dues)?
 }
@@ -318,7 +261,7 @@ fn settle(
 ) -> realm.json.Json
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.parts.battle.dungeon.Stop } {
     let player = act.player
-    realm.carry.extend(mut fight.room.logs, rounds)
+    let by_hand = fight.by_hand()
     let over = fight.room.fight.outcome != 0
     let cleared = fight.room.fight.outcome == 1
     let outcome: str = if cleared { "cleared" } else if over { "defeated" } else { "ongoing" }
@@ -330,7 +273,7 @@ fn settle(
     let skill: str = try { realm.shared.foes.text(fight.room.base, "attackSkill")? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
     let ranks: Vec<u32> = try { realm.parts.battle.dungeon.floors.ranks(party)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
     let found: Vec<(str, i32)> = if cleared {
-        try { realm.parts.battle.dungeon.loot.finds(mut tx, run, ranks, fight.by_hand, season)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+        try { realm.parts.battle.dungeon.loot.finds(mut tx, run, ranks, by_hand, season)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
     } else { [] }
     let xp: u32 = if cleared {
         let acc: u32 = 0
@@ -381,7 +324,7 @@ fn settle(
                 ("source", .Text("dungeon_floor")), ("siteName", .Text("Endless Dungeon")),
                 ("zoneName", .Text("Endless Dungeon")), ("mobFamilyName", .Text(family.clone())),
                 ("room", .Number(floor.to_f64())), ("outcome", .Text(outcome.clone())),
-                ("mode", .Text(if fight.by_hand { "manual" } else { "auto" })),
+                ("mode", .Text(if by_hand { "manual" } else { "auto" })),
                 ("roundsResolved", .Number(fight.room.fight.rounds.to_f64())),
                 ("rounds", .List(fight.room.logs.clone())), ("initialMobs", .List(mobs.clone())),
                 ("rewards", .Object([("xp", .Number(xp.to_f64())), ("loot", .List(realm.parts.battle.dungeon.loot.write(found)))])),
@@ -423,9 +366,8 @@ fn settle(
     }
     let reply: realm.json.Json = .Object([
         ("outcome", .Text(outcome.clone())), ("floor", .Number(floor.to_f64())),
-        ("initialMobs", .List(move mobs)),
-        ("telegraphs", .List(try { fight.telegraphs()? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) })),
-        ("rounds", .List(move rounds)), ("byHand", .Flag(fight.by_hand)),
+        ("initialMobs", .List(move mobs)), ("telegraphs", .List(fight.telegraphs())),
+        ("rounds", .List(move rounds)), ("byHand", .Flag(by_hand)),
         ("found", .List(try { realm.parts.battle.dungeon.loot.describe(mut tx, found)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) })),
         ("payout", payout), ("run", move shown ?? .Null),
     ])

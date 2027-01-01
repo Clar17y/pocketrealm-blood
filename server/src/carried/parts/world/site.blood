@@ -18,6 +18,26 @@ struct Family {
 
 struct Site { turn: u32, family: str, name: str, size: str, mobs: Vec<realm.shared.ground.Mob> }
 
+/// Returns its id.
+fn Site.save(me: Site, mut tx: realm.works.Tx, player: str, zone: str) -> str
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let best: Option<i32> = .None
+    for m in me.mobs {
+        if best is .Some(b) && !(m.room >= b) { continue }
+        best = .Some(m.room)
+    }
+    let rooms = best ?? 1
+    realm.rows.common.place(
+        realm.rows.world.encounter_sites.EncounterSite {
+            player_id: player.clone(), zone_id: zone.clone(), mob_family_id: me.family.clone(),
+            name: me.name.clone(), size: me.size.clone(), total_rooms: rooms,
+            mobs: realm.parts.encode(realm.shared.ground.serialize(me.mobs)),
+            ..realm.rows.world.encounter_sites.EncounterSite.default(),
+        },
+        mut tx, ["total_rooms"],
+    )?
+}
+
 fn pick<T: std.Clone>(mut rng: realm.works.Draw, options: [T], weight: (T) -> f64) -> Option<u64> {
     let weights: Vec<f64> = [weight(o).max(0.0) for o in options]
     let picked = realm.spawns.pick(weights, realm.wilds.draw(realm.wilds.next(rng.x)))
