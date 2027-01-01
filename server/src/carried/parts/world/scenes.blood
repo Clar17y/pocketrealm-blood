@@ -434,6 +434,11 @@ fn realm.parts.world.World.choose(
             return me.error(400, "INSUFFICIENT_LEVEL", "Insufficient skill level for this option")
         }
     }
+    // `available` can save a refusal, so nothing may be written before the last one.
+    if choice.gold > 0 && (tx.ask(
+        "SELECT 1 FROM players WHERE id=$1::text AND gold>=$2::integer",
+        [.Some(player.clone()), .Some("${choice.gold}")],
+    )?).is_empty() { return me.error(400, "INSUFFICIENT_GOLD", "Not enough gold") }
 
     let outcome: Outcome = match (realm.parts.world.site.pick(mut tx.rng, choice.outcomes, { outcome => outcome.chance.to_f64() })) {
         .Some(i) => match choice.outcomes.get_view(i) {
@@ -475,10 +480,10 @@ fn realm.parts.world.World.choose(
         "UPDATE player_road_scenes SET choice=$3::text,chosen_at=TIMESTAMP 'epoch'+$4::bigint*INTERVAL '1 ms'\n            WHERE player_id=$1::text AND scene_key=$2::text",
         [.Some(player.clone()), .Some(key.clone()), .Some(choice.key.clone()), .Some("$now")],
     )?
-    if (tx.ask(
-        "UPDATE players SET gold=gold-$2::integer+$3::integer WHERE id=$1::text AND gold>=$2::integer",
+    let _ = tx.ask(
+        "UPDATE players SET gold=gold-$2::integer+$3::integer WHERE id=$1::text",
         [.Some(player.clone()), .Some("${choice.gold}"), .Some("${outcome.gold}")],
-    )?).rows_affected() != .Some(1) { return me.error(400, "INSUFFICIENT_GOLD", "Not enough gold") }
+    )?
     let health: f64 = 0.0
     if outcome.health != 0.0 {
         let old = hp.current.to_f64()

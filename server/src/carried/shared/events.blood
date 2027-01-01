@@ -24,9 +24,16 @@ struct Lockout { cleared_stale_site: bool, refusal: Option<realm.api.Refusal> }
 fn active(mut tx: realm.works.Tx, zone: Option<str>) -> Vec<Event>
     needs { realm.sql.Database } fails { realm.works.Fault } {
     let select = "${realm.rows.events.world_events.TABLE.select()} WHERE status='active' AND zone_id IS NOT DISTINCT FROM $1::text ORDER BY world_events.started_at DESC"
-    let events = tx.ask(select, [zone.clone()])?
+    let events: Vec<realm.rows.events.world_events.WorldEvent> = []
+    for x in (tx.ask(select, [zone.clone()])?).list { events.push(realm.rows.events.world_events.WorldEvent.read(x)?) }
+    named(mut tx, zone, move events)?
+}
+
+fn named(
+    mut tx: realm.works.Tx, zone: Option<str>, move events: Vec<realm.rows.events.world_events.WorldEvent>,
+) -> Vec<Event> needs { realm.sql.Database } fails { realm.works.Fault } {
     let zone_name: Option<str> = match zone {
-        .Some(id) if events.len() > 0 => {
+        .Some(id) if !events.is_empty() => {
             let zones = tx.ask("SELECT name FROM zones WHERE id=$1::text", [.Some(id.clone())])?
             match (match zones.get(0) {
                 .Some(row) => Option<Option<str>>.Some(realm.rows.common.text(row, 0)?)
@@ -39,11 +46,8 @@ fn active(mut tx: realm.works.Tx, zone: Option<str>) -> Vec<Event>
         _ => .None
     }
     let out: Vec<Event> = []
-    for row in events.list {
-        out.push(Event {
-            row: realm.rows.events.world_events.WorldEvent.read(row)?, zone_name: zone_name.clone(),
-            personal: false,
-        })
+    for row in move events {
+        out.push(Event { row: move row, zone_name: zone_name.clone(), personal: false })
     }
     out
 }

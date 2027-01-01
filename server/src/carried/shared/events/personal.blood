@@ -1,8 +1,8 @@
 // Carried over from the Rattle server by tools/carry. Change the rules there, not here.
 namespace realm.shared.events.personal
 
-/// No row without the table, or without the right to read it.
-const THERE: str = "SELECT 1 WHERE has_table_privilege(to_regclass('public.player_zone_effects'),'SELECT')"
+/// One row with the word `has`, and none without the table or without the right to read it.
+const HAS: str = "SELECT true AS has WHERE has_table_privilege(to_regclass('public.player_zone_effects'),'SELECT')"
 
 fn personal(
     move zone: str, move zone_name: str, source: str, move row: realm.rows.events.world_events.WorldEvent,
@@ -21,7 +21,6 @@ fn personal(
 fn own(
     mut tx: realm.works.Tx, player: str, zone: Option<str>,
 ) -> Vec<realm.shared.events.Event> needs { realm.sql.Database } fails { realm.works.Fault } {
-    if (tx.ask(THERE, [])?).is_empty() { return [] }
     let now = tx.now
     let rows = tx.ask(
         "SELECT e.zone_id,z.name,e.source,e.title,e.description,e.effect_type,e.effect_value,e.target_family,\n            e.target_resource,(extract(epoch FROM e.started_at)*1000)::bigint,(extract(epoch FROM e.expires_at)*1000)::bigint\n        FROM public.player_zone_effects e JOIN zones z ON z.id=e.zone_id WHERE e.player_id=$1::text\n        AND ($2::text IS NULL OR e.zone_id=$2::text) AND e.expires_at>TIMESTAMP 'epoch'+$3::bigint*INTERVAL '1 ms'\n        ORDER BY e.started_at DESC",
@@ -69,8 +68,17 @@ fn own(
 fn noticed(
     mut tx: realm.works.Tx, player: str, zone: str,
 ) -> Vec<realm.shared.events.Event> needs { realm.sql.Database } fails { realm.works.Fault } {
-    let events = realm.shared.events.active(mut tx, .Some(zone.clone()))?
-    events.append_move(own(mut tx, player, .Some(zone.clone()))?)
+    // One statement also looks for the other table, so without it there is no second one. A row without an event says yes.
+    let select = "SELECT ${realm.rows.events.world_events.TABLE.projection} FROM (SELECT false AS has UNION ALL ${HAS}) AS effects\n        LEFT JOIN public.world_events ON NOT has AND status='active' AND zone_id=$1::text\n        WHERE has OR world_events.id IS NOT NULL ORDER BY world_events.started_at DESC"
+    let found: Vec<realm.rows.events.world_events.WorldEvent> = []
+    let has = false
+    for row in (tx.ask(select, [.Some(zone.clone())])?).list {
+        if (realm.rows.common.text(row, 0)?).is_some() {
+            found.push(realm.rows.events.world_events.WorldEvent.read(row)?)
+        } else { has = true }
+    }
+    let events = realm.shared.events.named(mut tx, .Some(zone.clone()), move found)?
+    if has { events.append_move(own(mut tx, player, .Some(zone.clone()))?) }
     events
 }
 
@@ -79,7 +87,7 @@ fn all_noticed(
     mut tx: realm.works.Tx, player: str,
 ) -> Vec<realm.shared.events.Event> needs { realm.sql.Database } fails { realm.works.Fault } {
     let events = realm.shared.events.manage.all_active(mut tx)?
-    events.append_move(own(mut tx, player, .None)?)
+    if !(tx.ask(HAS, [])?).is_empty() { events.append_move(own(mut tx, player, .None)?) }
     events
 }
 

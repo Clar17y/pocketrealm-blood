@@ -165,6 +165,22 @@ test "pagination and filter order" {
     assert match nodes { .Ok(.Nodes { resource_type: .Some(a), skill_required: .Some(b), .. }) if a == "ore" && b == "mining" => true, _ => false }
 }
 
+test "a choice on the road names its scene and its option" {
+    let choice = try request(.Post, "road-scenes/choose", "{}", "{\"sceneKey\":\"toll\",\"option\":\"pay\"}")
+    assert match choice { .Ok(.Scene { key, option }) if key == "toll" && option == "pay" => true, _ => false }
+    invalid(
+        .Post, "road-scenes/choose", "{}", "{\"option\":7}",
+        "sceneKey: Required; option: Expected string, received number",
+    )
+    let part: str = std.text.repeat("s", 49)
+    let piece: str = std.text.repeat("o", 33)
+    let long = "{\"sceneKey\":\"$part\",\"option\":\"$piece\"}"
+    invalid(
+        .Post, "road-scenes/choose", "{}", long,
+        "sceneKey: String must contain at most 48 character(s); option: String must contain at most 32 character(s)",
+    )
+}
+
 test "analytics periods and nested records" {
     invalid(
         .Get, "admin/analytics/balance", "{\"period\":\"6h\"}", "{}",
