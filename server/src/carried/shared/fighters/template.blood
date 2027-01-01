@@ -11,15 +11,14 @@ struct Template {
 
 /// Whether the two tables are there and this server may use them. That stays so once it is.
 fn has_parts(mut tx: realm.works.Tx) -> bool needs { realm.sql.Database } fails { realm.works.Fault } {
-    let THERE: bool = false
-    if !THERE {
+    if !knows_parts(tx) {
         let found = tx.ask(
             "SELECT 1 FROM unnest(ARRAY['combat_template_slot_aims','combat_template_reactions']) name\n            CROSS JOIN unnest(ARRAY['SELECT','INSERT','DELETE']) operation\n            HAVING bool_and(coalesce(has_table_privilege(to_regclass('public.'||name),operation),false))",
             [],
         )?
-        THERE = !found.is_empty()
+        learn_parts(mut tx, !found.is_empty())
     }
-    THERE
+    knows_parts(tx)
 }
 
 // SQL for the aim of a row of `combat_template_slots`.
@@ -176,3 +175,9 @@ fn Template.drinks(me: Template) -> bool {
         fits
     })
 }
+
+// By hand, from tools/carry/by_hand.
+
+fn knows_parts(tx: realm.works.Tx) -> bool { tx.parts }
+
+fn learn_parts(mut tx: realm.works.Tx, found: bool) { tx.parts = found }
