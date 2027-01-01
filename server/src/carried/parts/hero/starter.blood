@@ -1,0 +1,105 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.hero.starter
+
+// STARTER_LOADOUT. Every server of a world hands out the same, so change it only together with the others.
+const PLAN: str = "First Strike"
+
+const MOVES: [str; 4] = ["heavy_attack", "normal_attack", "normal_attack", "light_attack"]
+const FOES: [str; 3] = ["Field Mouse", "Field Mouse", "Forest Rat"]
+
+/// The step of the tutorial with the first fight.
+const FIGHT: i32 = 2
+
+/// Only once. At the start of the tutorial the claim also leads straight to the first fight. Only there, because
+/// a player who gets rid of the weapon can claim another one.
+fn realm.parts.hero.Hero.weapon(
+    me: realm.parts.hero.Hero, mut tx: realm.works.Tx, kind: str,
+) -> realm.works.Done
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let (id, headgear): (str, str) = match kind {
+        "melee" => ("starter_training_sword", "Copper Helm")
+        "ranged" => ("starter_training_bow", "Boar Leather Cap")
+        "magic" => ("starter_training_staff", "Silk Hood")
+        _ => fail .BadRow
+    }
+    let prior = tx.ask(
+        "SELECT id FROM items WHERE owner_id=$1::text\n            AND template_id IN ('starter_training_sword','starter_training_bow','starter_training_staff') LIMIT 1",
+        [.Some(me.player.clone())],
+    )?
+    if prior.get(0).is_some() {
+        return me.error(400, "ALREADY_CLAIMED", "Starter weapon already claimed")
+    }
+    let found = tx.ask("SELECT max_durability FROM item_templates WHERE id=$1::text", [.Some(id.clone())])?
+    let .Some(row) = found.get(0) else { return me.error(500, "MISSING_TEMPLATE", "Starter weapon template missing") }
+    let weapon = me.give(mut tx, id, realm.rows.common.int(row, 0)?)?
+    let answer: realm.json.Json = .Object([("success", .Flag(true)), ("itemId", .Text(weapon.clone())), ("weaponType", .Text(kind.clone()))])
+    let players = tx.ask("SELECT tutorial_step,current_zone_id FROM players WHERE id=$1::text", [.Some(me.player.clone())])?
+    let row = players.get(0) ?? fail .BadRow
+    let step = realm.rows.common.int(row, 0)? ?? fail .BadRow
+    if step == 0 || step == 1 {
+        me.first_fight(mut tx, weapon, headgear, realm.rows.common.text(row, 1)?)?
+        realm.parts.hero.append(mut answer, "tutorialStep", .Number(FIGHT.to_f64()))
+    }
+    realm.parts.json(200, answer)
+}
+
+fn realm.parts.hero.Hero.give(
+    me: realm.parts.hero.Hero, mut tx: realm.works.Tx, template: str, durability: Option<i32>,
+) -> str
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let item = realm.rows.common.create(
+        realm.rows.items.items.Item {
+            owner_id: me.player.clone(), template_id: template.clone(), max_durability: durability,
+            current_durability: match durability {
+                .Some(x) => .Some(x.to_f64())
+                .None => .None
+            },
+            ..realm.rows.items.items.Item.default(),
+        },
+        mut tx, [],
+    )?
+    item.id
+}
+
+/// The weapon in the hand, a plan for whoever has none, headgear in the bag for the lesson after the fight, and foes.
+fn realm.parts.hero.Hero.first_fight(
+    me: realm.parts.hero.Hero, mut tx: realm.works.Tx, weapon: str, headgear: str, move zone: Option<str>,
+) needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let _ = tx.ask(
+        "UPDATE player_equipment SET item_id=$2::text WHERE player_id=$1::text AND slot='main_hand' AND item_id IS NULL",
+        [.Some(me.player.clone()), .Some(weapon.clone())],
+    )?
+    if (tx.ask("SELECT id FROM combat_templates WHERE player_id=$1::text LIMIT 1", [.Some(me.player.clone())])?).is_empty() {
+        let plan = realm.rows.common.create(
+            realm.rows.quests.combat_templates.CombatTemplate {
+                player_id: me.player.clone(), name: PLAN.clone(), is_active: true,
+                ..realm.rows.quests.combat_templates.CombatTemplate.default(),
+            },
+            mut tx, [realm.rows.quests.combat_templates.IS_ACTIVE.clone()],
+        )?
+        for order in 0..MOVES.len() {
+            let action = MOVES[order]
+            let _ = realm.rows.common.create(
+                realm.rows.quests.combat_template_slots.CombatTemplateSlot {
+                    template_id: plan.id.clone(), sort_order: order.to_i32(), action_id: action.clone(),
+                    ..realm.rows.quests.combat_template_slots.CombatTemplateSlot.default(),
+                },
+                mut tx, [],
+            )?
+        }
+    }
+    // A season has copies with the same names.
+    let found = tx.ask(
+        "SELECT id,max_durability FROM item_templates WHERE name=$1::text AND season_id IS NULL LIMIT 1",
+        [.Some(headgear.clone())],
+    )?
+    if found.get(0) is .Some(row) {
+        let id = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        let _ = me.give(mut tx, id, realm.rows.common.int(row, 1)?)?
+    }
+    if zone is .Some(zone) { realm.shared.ground.starter_site(mut tx, me.player, zone, FOES)? }
+    let _ = tx.ask(
+        "UPDATE players SET tutorial_step=$2::integer WHERE id=$1::text",
+        [.Some(me.player.clone()), .Some("${FIGHT}")],
+    )?
+}

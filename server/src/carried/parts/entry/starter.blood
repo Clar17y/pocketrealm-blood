@@ -72,25 +72,7 @@ fn discoveries(
             mut tx, [],
         )?
     }
-    let families = tx.ask(
-        "SELECT f.id, f.name, f.site_noun_small, m.id FROM zone_mob_families z JOIN mob_families f ON f.id = z.mob_family_id JOIN mob_templates m ON m.zone_id = z.zone_id WHERE z.zone_id = $1 AND m.name = 'Field Mouse' ORDER BY z.discovery_weight DESC LIMIT 1",
-        [.Some(zone.clone())],
-    )?
-    if families.get(0) is .Some(row) {
-        let mob: realm.json.Json = .Object([
-            ("slot", .Number(0.0)), ("mobTemplateId", .Text(realm.parts.entry.text(row, 3)?)),
-            ("role", .Text("trash")), ("prefix", .Null), ("status", .Text("alive")), ("room", .Number(1.0)),
-        ])
-        let _ = realm.rows.common.create(
-            realm.rows.world.encounter_sites.EncounterSite {
-                player_id: player.clone(), zone_id: move zone, mob_family_id: realm.parts.entry.text(row, 0)?,
-                name: "Small ${realm.parts.entry.text(row, 1)?} ${realm.parts.entry.text(row, 2)?}",
-                size: "small", mobs: realm.parts.encode(.Object([("mobs", .List([move mob]))])),
-                ..realm.rows.world.encounter_sites.EncounterSite.default(),
-            },
-            mut tx, [],
-        )?
-    }
+    realm.shared.ground.starter_site(mut tx, player, zone, ["Field Mouse"])?
 }
 
 fn realm.parts.entry.Request.start(
