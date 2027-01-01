@@ -107,7 +107,7 @@ fn potion_label(name: str, drink: (u32, u32, u32), cures: str) -> Option<str> {
 }
 
 fn available(id: str) -> bool {
-    id is "light_attack" | "normal_attack" | "heavy_attack" | "defend" | "counter" | "ward" || realm.shared.fighters.potion_action(id)
+    id is "light_attack" | "normal_attack" | "heavy_attack" | "defend" | "counter" | "ward" || realm.shared.fighters.template.potion_action(id)
 }
 
 /// combatOrchestrationService.ts:196. Only the legacy damage range is boosted here.
@@ -164,18 +164,20 @@ fn map_log(entries: [realm.json.Json]) -> Vec<realm.json.Json> fails { realm.wor
             fields.retain({ it =>
                 match it.0 {
                     "actionId" => id.is_some()
-                    "actionName" | "staminaCost" | "manaCost" => action.is_some()
+                    "staminaCost" | "manaCost" => action.is_some()
                     "staminaAfter" => entry.get(stamina).is_some()
                     "manaAfter" => entry.get(mana).is_some()
-                    "wasExhausted" | "interactionResult" => !(it.1 is .Null)
+                    "actionName" | "wasExhausted" | "interactionResult" => !(it.1 is .Null)
                     _ => true
                 }
             })
             mapped = .Object(move fields)
         }
-        if id is .Some(id) {
-            put(mut mapped, "actionId", .Text(id.clone()))
-            if action is .Some(action) { put(mut mapped, "actionName", .Text(action.name.clone())) }
+        if id is .Some(id) { put(mut mapped, "actionId", .Text(id.clone())) }
+        // The moves of monsters are not among the actions. Their name is already there.
+        let items = text(entry, "actionName")
+        if action is .Some(action) && items is .None {
+            put(mut mapped, "actionName", .Text(action.name.clone()))
         }
         if entry.get(stamina) is .Some(n) { put(mut mapped, "staminaAfter", n.to_owned()) }
         if entry.get(mana) is .Some(n) { put(mut mapped, "manaAfter", n.to_owned()) }

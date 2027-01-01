@@ -1,0 +1,352 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.battle.siteplay.round.announced_tests
+
+const MOVES: [(str, u32); 21] = [
+    ("trash_attack", realm.parts.battle.siteplay.data.LIGHT),
+    ("trash_magic_attack", realm.parts.battle.siteplay.data.LIGHT),
+    ("trash_heavy_blow", realm.parts.battle.siteplay.data.STRONG),
+    ("trash_magic_burst", realm.parts.battle.siteplay.data.STRONG),
+    ("boss_physical_attack", realm.parts.battle.siteplay.data.ATTACK),
+    ("boss_magic_attack", realm.parts.battle.siteplay.data.ATTACK),
+    ("boss_root", realm.parts.battle.siteplay.data.ROOT),
+    ("boss_weaken", realm.parts.battle.siteplay.data.WEAKEN),
+    ("boss_frenzy", realm.parts.battle.siteplay.data.FRENZY),
+    ("mini_boss_weaken", realm.parts.battle.siteplay.data.WEAKEN),
+    ("elite_crushing_blow", realm.parts.battle.siteplay.data.CRUSH),
+    ("elite_arcane_lance", realm.parts.battle.siteplay.data.LANCE),
+    ("mini_boss_maul", realm.parts.battle.siteplay.data.MAUL),
+    ("mini_boss_arcane_lance", realm.parts.battle.siteplay.data.LANCE),
+    ("mini_boss_execution_strike", realm.parts.battle.siteplay.data.FINISH),
+    ("mini_boss_arcane_spike", realm.parts.battle.siteplay.data.FINISH),
+    ("staggered", realm.parts.battle.siteplay.data.STAGGERED), ("blocked", 1), ("dodged", 2),
+    ("cleared", 1), ("defeated", 2),
+]
+
+fn known(name: str) -> u32 {
+    let found: Option<(str, u32)> = for (known, other) in MOVES { if known == name { break .Some((known.clone(), other)) } } else { .None }
+    realm.carry.sure(move found).1
+}
+
+/// Its numbers already have the strength of its role.
+fn enemy(entry: realm.json.Json) -> realm.parts.battle.siteplay.round.Foe {
+    let role: u32 = match realm.shared.plans.examples.text(entry, "role") {
+        "mini_boss" => 2
+        "elite" => 1
+        _ => 0
+    }
+    let family: u32 = match realm.shared.plans.examples.text(entry, "familyName") {
+        "Wolves" => 3
+        "Treants" => 5
+        "Spirits" => 6
+        _ => 0
+    }
+    let magic = realm.shared.plans.examples.text(entry, "damageType") == "magic"
+    let (setup, special) = realm.parts.battle.siteplay.moves(0, family, 0, role, magic)
+    realm.parts.battle.siteplay.round.Foe {
+        start: .Some(0), mob: 0, role, prefix: 0,
+        cap: {
+            let name = "hp"
+            realm.shared.plans.examples.whole(entry, name) ?? 0
+        },
+        hp: {
+            let name = "hp"
+            realm.shared.plans.examples.whole(entry, name) ?? 0
+        },
+        xp: 1, magic, effects: [],
+        accuracy: {
+            let name = "accuracy"
+            realm.shared.plans.examples.whole(entry, name) ?? 0
+        },
+        defence: {
+            let name = "defence"
+            realm.shared.plans.examples.whole(entry, name) ?? 0
+        },
+        ward: {
+            let name = "magicDefence"
+            realm.shared.plans.examples.whole(entry, name) ?? 0
+        },
+        evasion: {
+            let name = "evasion"
+            realm.shared.plans.examples.whole(entry, name) ?? 0
+        },
+        low: {
+            let name = "damageMin"
+            realm.shared.plans.examples.whole(entry, name) ?? 0
+        },
+        high: {
+            let name = "damageMax"
+            realm.shared.plans.examples.whole(entry, name) ?? 0
+        },
+        setup, special,
+    }
+}
+
+fn fighter() -> realm.parts.battle.siteplay.round.Hero {
+    let r#all = realm.shared.plans.examples.list("fighter")
+    let fighter = r#all[0]
+    let stats = realm.carry.sure(r#all[0].get("stats").cloned())
+    realm.parts.battle.siteplay.round.Hero {
+        stats: realm.damage.Player {
+            skill: 0,
+            hp: {
+                let name = "hp"
+                realm.carry.sure(realm.shared.plans.examples.whole(stats, name))
+            },
+            cap: {
+                let name = "maxHp"
+                realm.carry.sure(realm.shared.plans.examples.whole(stats, name))
+            },
+            attack: {
+                let name = "attack"
+                realm.carry.sure(realm.shared.plans.examples.whole(stats, name))
+            },
+            accuracy: {
+                let name = "accuracy"
+                realm.carry.sure(realm.shared.plans.examples.whole(stats, name))
+            },
+            defence: {
+                let name = "defence"
+                realm.carry.sure(realm.shared.plans.examples.whole(stats, name))
+            },
+            magic_defence: {
+                let name = "magicDefence"
+                realm.carry.sure(realm.shared.plans.examples.whole(stats, name))
+            },
+            dodge: {
+                let name = "dodge"
+                realm.carry.sure(realm.shared.plans.examples.whole(stats, name))
+            },
+            evasion: {
+                let name = "evasion"
+                realm.carry.sure(realm.shared.plans.examples.whole(stats, name))
+            },
+            low: {
+                let name = "damageMin"
+                realm.carry.sure(realm.shared.plans.examples.whole(stats, name))
+            },
+            high: {
+                let name = "damageMax"
+                realm.carry.sure(realm.shared.plans.examples.whole(stats, name))
+            },
+            speed: {
+                let name = "speed"
+                realm.carry.sure(realm.shared.plans.examples.whole(stats, name))
+            },
+            magical: 0,
+            crit_chance: {
+                let name = "critChance"
+                realm.carry.sure(realm.shared.plans.examples.field(stats, name))
+            },
+            crit_damage: {
+                let name = "critDamage"
+                realm.carry.sure(realm.shared.plans.examples.field(stats, name))
+            },
+        },
+        stamina: realm.carry.sure(realm.shared.plans.examples.whole(fighter, "maxStamina")),
+        mana: realm.carry.sure(realm.shared.plans.examples.whole(fighter, "maxMana")),
+        energy: {
+            let name = "staminaRegenPerRound"
+            realm.carry.sure(realm.shared.plans.examples.field(fighter, name))
+        },
+        magic: {
+            let name = "manaRegenPerRound"
+            realm.carry.sure(realm.shared.plans.examples.field(fighter, name))
+        },
+    }
+}
+
+fn announced(f: realm.parts.battle.siteplay.round.Fight) -> Vec<(u32, u32, bool, u32)> {
+    let out: Vec<(u32, u32, bool, u32)> = []
+    for w in realm.parts.battle.siteplay.round.warnings(f) { out.push((w.foe, w.kind, w.magic, w.damage)) }
+    out
+}
+
+fn told(entry: realm.json.Json) -> Vec<(u32, u32, bool, u32)> {
+    let out: Vec<(u32, u32, bool, u32)> = []
+    for w in realm.shared.plans.examples.items(entry, "announced") {
+        let w = realm.shared.plans.examples.rows(w)
+        out.push((realm.carry.sure(realm.shared.plans.examples.number(w[0])).to_u32() + 1, known(realm.shared.plans.examples.word(w[1])), realm.shared.plans.examples.word(w[2]) == "magic", realm.carry.sure(realm.shared.plans.examples.number(w[3])).to_u32()))
+    }
+    out
+}
+
+/// Every list inside a list as numbers, with the number of each move and result.
+fn plain(entry: realm.json.Json, name: str) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    for row in realm.shared.plans.examples.items(entry, name) {
+        let list: Vec<u32> = []
+        for v in realm.shared.plans.examples.rows(row) {
+            list.push(match realm.shared.plans.examples.number(v) {
+                .Some(n) => n.to_u32()
+                .None => known(realm.shared.plans.examples.word(v))
+            })
+        }
+        out.push(move list)
+    }
+    out
+}
+
+/// A list of this one thing, or an empty list.
+fn only<T: std.Clone>(is_there: bool, move thing: T) -> Vec<T> {
+    let list: Vec<T> = []
+    if is_there { list.push(move thing) }
+    list
+}
+
+fn left(effects: [realm.parts.battle.siteplay.round.Active]) -> Vec<(str, u32)> {
+    let out: Vec<(str, u32)> = [(a.name.clone(), a.left) for a in effects]
+    out
+}
+
+test "enemies repeat the moves of the original" {
+    let r#all = realm.shared.plans.examples.list("movesInRooms")
+    assert r#all.len() == 6
+    for case in r#all {
+        let foe = enemy(case)
+        let moves: Vec<u32> = []
+        for m in realm.shared.plans.examples.items(case, "moves") { moves.push(known(realm.shared.plans.examples.word(m))) }
+        let count = moves.len().to_u32()
+        for k in 0..moves.len() {
+            let round = 1 + k.to_u32()
+            let kind = moves[k]
+            assert realm.parts.battle.siteplay.round.planned(foe, round) == kind
+        }
+        let strong: Vec<u32> = []
+        for i in 0..count {
+            if realm.parts.battle.siteplay.round.announces(foe, moves[i.to_u64()]) { strong.push(i) }
+        }
+        assert realm.carry.same(strong, realm.shared.plans.examples.numbers(realm.carry.sure(case.get("announced").cloned())))
+        for row in realm.shared.plans.examples.items(case, "firstByRandomNumber") {
+            let row2: Vec<f64> = []
+            for x in realm.shared.plans.examples.rows(row) { if realm.shared.plans.examples.number(x) is .Some(it) { row2.push(it) } }
+            let start = realm.parts.battle.siteplay.round.first(foe.role, row2[0])
+            foe.start = .Some(start)
+            assert realm.parts.battle.siteplay.round.planned(foe, 1) == moves[row2[1].to_u64()]
+            for at in 0..moves.len() {
+                let round = 1 + at.to_u32()
+                let kind = moves[at]
+                assert realm.parts.battle.siteplay.round.planned(foe, (round + count - start - 1) % count + 1) == kind
+            }
+        }
+    }
+}
+
+test "rooms go as in the original" {
+    let r#all = realm.shared.plans.examples.list("rooms")
+    assert r#all.len() == 6
+    for case in r#all {
+        let seed = realm.carry.sure(realm.shared.plans.examples.whole(case, "seed"))
+        let stock: [u32; 17] = [0; 17]
+        stock[0] = realm.shared.plans.examples.items(case, "potions").len().to_u32()
+        let stamina = realm.carry.sure(realm.shared.plans.examples.whole(case, "stamina"))
+        let rat: [realm.dens.Slot; 1] = [realm.dens.Slot { mob: 0, role: 0, prefix: 0, room: 1 }]
+        let f = realm.carry.sure((try realm.parts.battle.siteplay.round.open(fighter(), [], rat, stamina, fighter().mana, stock, seed, false)).ok())
+        let out: Vec<realm.parts.battle.siteplay.round.Foe> = [enemy(x) for x in realm.shared.plans.examples.items(case, "mobs")]
+        f.foes = move out
+        for foe in mut f.foes {
+            f.seed = realm.wilds.next(f.seed)
+            foe.start = .Some(realm.parts.battle.siteplay.round.first(foe.role, realm.wilds.draw(f.seed)))
+        }
+        let firsts: Vec<u32> = []
+        for m in realm.shared.plans.examples.items(case, "firstMoves") { firsts.push(known(realm.shared.plans.examples.word(m))) }
+        let all_of: Vec<u32> = [realm.parts.battle.siteplay.round.planned(foe, 1) for foe in f.foes]
+        assert realm.carry.same(all_of, firsts)
+        assert realm.carry.same(announced(f), realm.parts.battle.siteplay.round.announced_tests.told(case))
+        let these: Vec<realm.rotations.Slot> = []
+        let right: Vec<u32> = []
+        for it in move realm.shared.plans.examples.template(case, "slots") {
+            these.push(move it.0)
+            right.push(it.1)
+        }
+        let reactions: Vec<realm.shared.plans.Reaction> = []
+        for (slot, aim) in move realm.shared.plans.examples.template(case, "reactions") { reactions.push(realm.shared.plans.Reaction { slot: move slot, aim }) }
+        let wits = realm.shared.plans.Wits { aims: move right, reactions: move reactions }
+
+        for row in realm.shared.plans.examples.items(case, "rounds") {
+            let (action, place) = realm.parts.battle.siteplay.round.decide(f, these, wits, 0)
+            realm.carry.sure((try realm.parts.battle.siteplay.round.round(mut f, realm.rotations.plain(action), place)).ok())
+            let log = realm.carry.sure(realm.carry.last(f.log).cloned())
+            let a = realm.carry.sure(realm.rotations.data.action(log.action))
+            let tired: Vec<u32> = []
+            for id in realm.shared.plans.examples.items(row, "tooTiredFor") {
+                tired.push(realm.rotations.data.lookup(realm.shared.plans.examples.word(id)))
+            }
+            assert realm.carry.same(only(log.reason != 0 && log.reason != realm.parts.battle.siteplay.round.ROOTED, log.intended), tired)
+            let hits: Vec<(str, u32, u32)> = []
+            for s in log.strikes {
+                if !s.jumped {
+                    hits.push((a.id.clone(), s.foe - 1, if s.landed { s.damage } else if realm.parts.battle.siteplay.round.sweeps(log.action) { 0 } else {
+                        let sum: u32 = 0
+                        for s in log.strikes { sum += s.damage }
+                        sum
+                    }))
+                }
+            }
+            let wanted: Vec<(str, u32, u32)> = []
+            for hit in realm.shared.plans.examples.items(row, "attacks") {
+                let hit = realm.shared.plans.examples.rows(hit)
+                wanted.push((realm.shared.plans.examples.word(hit[0]), realm.carry.sure(realm.shared.plans.examples.number(hit[1])).to_u32(), realm.carry.sure(realm.shared.plans.examples.number(hit[2])).to_u32()))
+            }
+            assert realm.carry.same(hits, wanted)
+            let guards = a.category == "defensive" && tired.is_empty()
+            let out2: Vec<str> = []
+            for item in realm.shared.plans.examples.items(row, "defences") { out2.push(realm.shared.plans.examples.word(item)) }
+            assert realm.carry.same(only(guards, a.id), out2)
+            let healed: Vec<f64> = []
+            for x2 in realm.shared.plans.examples.items(row, "healed") { if realm.shared.plans.examples.number(x2) is .Some(x3) { healed.push(x3) } }
+            assert realm.carry.same(only(log.healed > 0, log.healed.to_f64()), healed)
+            let moves: Vec<Vec<u32>> = []
+            for r in log.replies {
+                let told: Vec<u32> = [r.foe - 1, r.kind]
+                if r.result > 0 { told.push(if r.result == 3 { r.damage } else { r.result }) }
+                moves.push(move told)
+            }
+            assert realm.carry.same(moves, plain(row, "moves"))
+            let pools: Vec<f64> = []
+            for x4 in realm.shared.plans.examples.rows(realm.carry.sure(row.get("player").cloned())) { if realm.shared.plans.examples.number(x4) is .Some(x5) { pools.push(x5) } }
+            assert (realm.parts.battle.siteplay.fp(f.hp), f.stamina, f.mana) == (pools[0], pools[1], pools[2])
+            let out3: Vec<u32> = [foe.hp for foe in f.foes]
+            assert realm.carry.same(out3, realm.shared.plans.examples.numbers(realm.carry.sure(row.get("mobs").cloned())))
+            let out4: Vec<(str, u32)> = []
+            for v2 in realm.shared.plans.examples.items(row, "playerEffects") {
+                let v2 = realm.shared.plans.examples.rows(v2)
+                out4.push((realm.shared.plans.examples.word(v2[0]), realm.carry.sure(realm.shared.plans.examples.number(v2[1])).to_u32()))
+            }
+            assert realm.carry.same(realm.parts.battle.siteplay.round.announced_tests.left(f.effects), out4)
+            let on_foes: Vec<(u32, str, u32)> = []
+            for i in 0..f.foes.len() {
+                let slot = i.to_u32()
+                let foe = f.foes[i]
+                for (name, left) in move realm.parts.battle.siteplay.round.announced_tests.left(foe.effects) { on_foes.push((slot, move name, left)) }
+            }
+            let wanted: Vec<(u32, str, u32)> = []
+            for v in realm.shared.plans.examples.items(row, "mobEffects") {
+                let v = realm.shared.plans.examples.rows(v)
+                let (name, left): (str, u32) = {
+                    let v2 = v[1..]
+                    (realm.shared.plans.examples.word(v2[0]), realm.carry.sure(realm.shared.plans.examples.number(v2[1])).to_u32())
+                }
+                wanted.push((realm.carry.sure(realm.shared.plans.examples.number(v[0])).to_u32(), move name, left))
+            }
+            assert realm.carry.same(on_foes, wanted)
+            assert realm.carry.same(announced(f), realm.parts.battle.siteplay.round.announced_tests.told(row))
+        }
+        assert f.outcome == known(realm.shared.plans.examples.text(case, "outcome"))
+        let word = seed
+        for x6 in 0..realm.carry.sure(realm.shared.plans.examples.whole(case, "draws")) { word = realm.wilds.next(word) }
+        assert f.seed == word
+    }
+}
+
+test "a fight from before keeps its moves" {
+    let foe = enemy(realm.shared.plans.examples.list("movesInRooms")[4])
+    foe.start = .None
+    let out: Vec<bool> = []
+    for round in 1u32..=5 {
+        out.push(realm.parts.battle.siteplay.round.announces(foe, realm.parts.battle.siteplay.round.planned(foe, round)))
+    }
+    assert realm.carry.same(out, [false, false, false, false, true])
+    foe.role = 0
+    let all_of: Vec<u32> = [realm.parts.battle.siteplay.round.planned(foe, round) for round in 1u32..=3]
+    assert realm.carry.same(all_of, [realm.parts.battle.siteplay.data.ATTACK; 3])
+}

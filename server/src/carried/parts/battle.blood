@@ -58,15 +58,17 @@ fn route(
         (.Post, "/api/v1/combat/sites/:id/round", .SiteRound { id, target_mob_slot, .. }) => { .Round(id.clone(), target_mob_slot) }
         (.Get, "/api/v1/templates", .Empty) => .Template(.List)
         (.Get, "/api/v1/templates/active", .Empty) => .Template(.Active)
-        (.Post, "/api/v1/templates", .CreateTemplate { name, slots }) => .Template(
-            .Save { id: .None, name: .Some(name.clone()), slots: .Some(realm.parts.battle.templates.convert(slots)?) },
-        )
-        (.Patch, "/api/v1/templates/:id", .EditTemplate { id, name, slots }) => .Template(.Save {
+        (.Post, "/api/v1/templates", .CreateTemplate { name, slots, reactions }) => .Template(.Save {
+            id: .None, name: .Some(name.clone()), slots: .Some(realm.parts.battle.templates.convert(slots)?),
+            reactions: reactions.clone(),
+        })
+        (.Patch, "/api/v1/templates/:id", .EditTemplate { id, name, slots, reactions }) => .Template(.Save {
             id: .Some(id.clone()), name: name.clone(),
             slots: match slots {
                 .Some(x) => .Some(realm.parts.battle.templates.convert(x)?)
                 .None => .None
             },
+            reactions: reactions.clone(),
         })
         (.Delete, "/api/v1/templates/:id", .Id { id }) => .Template(.Delete(id.clone()))
         (.Post, "/api/v1/templates/:id/activate", .Id { id }) => .Template(.Activate(id.clone()))

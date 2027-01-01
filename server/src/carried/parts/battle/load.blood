@@ -52,31 +52,31 @@ fn play(
     let levels = prep.scaling.levels
     let form = realm.styles.Form { ranged: levels.ranged.to_u32(), magic: levels.magic.to_u32(), broken: 0 }
     let (mask, worn) = realm.shared.fighters.load.gear(prep)
-    let plan: Vec<realm.rotations.Slot> = []
-    for x in prep.template { plan.push(realm.shared.fighters.load.slot(x)?) }
+    let plan = prep.template.plan()?
+    let wits = prep.template.wits()
     let book = realm.shared.fighters.load.book(prep.unlocked_actions)?
     let (quantities, bottles) = realm.shared.foes.stock(prep.potions)?
     let boost = defence(prep.equipment.armor, prep.guild.defense_boost, buffs)?
     let might = realm.shared.hand.tactics.Might {
         damage: prep.guild.combat_damage, defence: boost, ..realm.shared.hand.tactics.alone(),
     }
-    let battle = realm.shared.hand.tactics.hunt_detail(
+    let battle = realm.shared.hand.tactics.hunt_announced(
         prep.progression.attributes, hp.current, prep.resources.stamina.current, prep.resources.mana.current,
-        levels.melee.to_u32(), mask, worn, form, mob, prefix, remaining, limit, tx.rng.x, plan, book,
-        quantities, might, true,
+        levels.melee.to_u32(), mask, worn, form, mob, prefix, remaining, limit, tx.rng.x, plan, wits, book,
+        quantities, might,
     ) ?? fail .BadRow
     if battle.hp_cap != hp.max { fail .BadRow }
     tx.rng.x = battle.fight.seed
     tx.rng.count = tx.rng.count.saturating_add(battle.fight.used.to_u64())
     let drunk = realm.shared.foes.drunk(battle.steps, bottles)?
-    let log = realm.shared.foes.journal.render(battle, username, name, drunk)?
+    let log = realm.shared.foes.journal.render(battle, username, name, drunk, wits.is_some())?
     let used: Vec<realm.json.Json> = []
     let ids: Vec<str> = []
     for event in battle.events {
         if event.kind != .Potion || event.enemy { continue }
         let index = (event.round.checked_sub(1) ?? fail .BadRow).to_u64()
         let bottle = (match drunk.get_view(index).cloned() {
-            .Some(it) => it.clone()
+            .Some(x) => x.clone()
             .None => Option<realm.shared.foes.Bottle>.None
         }) ?? fail .BadRow
         used.push(.Object([

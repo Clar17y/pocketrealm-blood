@@ -1,0 +1,178 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.fighters.template
+
+struct Template {
+    slots: Vec<realm.rows.quests.combat_template_slots.CombatTemplateSlot>,
+    /// One for each step.
+    aims: Vec<Option<str>>,
+    /// In the form in which the routes send them. None without their table.
+    reactions: Option<Vec<realm.json.Json>>,
+}
+
+/// Whether the two tables are there and this server may use them. That stays so once it is.
+fn has_parts(mut tx: realm.works.Tx) -> bool needs { realm.sql.Database } fails { realm.works.Fault } {
+    let THERE: bool = false
+    if !THERE {
+        let found = tx.ask(
+            "SELECT 1 FROM unnest(ARRAY['combat_template_slot_aims','combat_template_reactions']) name\n            CROSS JOIN unnest(ARRAY['SELECT','INSERT','DELETE']) operation\n            HAVING bool_and(coalesce(has_table_privilege(to_regclass('public.'||name),operation),false))",
+            [],
+        )?
+        THERE = !found.is_empty()
+    }
+    THERE
+}
+
+// SQL for the aim of a row of `combat_template_slots`.
+const AIM: str = "(SELECT aim::text FROM combat_template_slot_aims WHERE slot_id=combat_template_slots.id)"
+
+// SQL for the reactions of the template with this ID.
+fn reactions(template: str) -> str {
+    "(SELECT coalesce(json_agg(json_strip_nulls(json_build_object('id',id,'sortOrder',sort_order,'actionId',action_id,\n        'condition',json_build_object('type',condition_type,'resource',resource,'threshold',threshold,'effectName',nullif(effect_name,'')),\n        'aim',aim,'isReaction',true)) ORDER BY sort_order),'[]') FROM combat_template_reactions WHERE template_id=$template)"
+}
+
+/// A step with more columns after its own. `Slot::read` refuses those.
+fn step(
+    row: realm.sql.Row,
+) -> realm.rows.quests.combat_template_slots.CombatTemplateSlot fails { realm.works.Fault } {
+    realm.rows.quests.combat_template_slots.CombatTemplateSlot {
+        id: {
+            let i: u64 = 0
+            realm.rows.common.text(row, i)? ?? fail .BadRow
+        },
+        template_id: {
+            let i: u64 = 1
+            realm.rows.common.text(row, i)? ?? fail .BadRow
+        },
+        sort_order: realm.rows.common.int(row, 2)? ?? fail .BadRow,
+        action_id: {
+            let i: u64 = 3
+            realm.rows.common.text(row, i)? ?? fail .BadRow
+        },
+        condition_type: realm.rows.common.read_condition_type(row, 4)?,
+        resource: realm.rows.common.read_resource(row, 5)?, threshold: realm.rows.common.int(row, 6)?,
+        effect_name: realm.rows.common.text(row, 7)?, then_action_id: realm.rows.common.text(row, 8)?,
+    }
+}
+
+/// combatTemplateService.ts:102. An active empty template is still a template.
+fn active_template(mut tx: realm.works.Tx, player: str) -> Template
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let has_parts = realm.shared.fighters.template.has_parts(mut tx)?
+    let (aim, reactions): (str, str) = if has_parts {
+        (AIM.clone(), realm.shared.fighters.template.reactions("plan"))
+    } else { ("NULL::text", "NULL") }
+    let sql = "WITH active AS (SELECT id AS plan FROM combat_templates WHERE player_id=$1::text AND is_active LIMIT 1)\n        SELECT ${realm.rows.quests.combat_template_slots.TABLE.projection},$aim,$reactions::text FROM active LEFT JOIN combat_template_slots ON template_id=plan ORDER BY sort_order"
+    let found = tx.ask(sql, [.Some(player.clone())])?
+    let .Some(first) = found.get(0) else {
+        let attack = realm.rows.quests.combat_template_slots.CombatTemplateSlot {
+            id: "default", action_id: "light_attack",
+            ..realm.rows.quests.combat_template_slots.CombatTemplateSlot.default(),
+        }
+        return Template { slots: [move attack], aims: [.None], reactions: if has_parts { .Some([]) } else { .None } }
+    }
+    let at = realm.rows.quests.combat_template_slots.TABLE.columns.len()
+    let reactions: Option<Vec<realm.json.Json>> = match realm.rows.common.text(first, at + 1)? {
+        .Some(raw) => match realm.json.read(realm.carry.bytes(raw)) {
+            .Some(.List(r#all)) => .Some(move r#all)
+            _ => fail .BadRow
+        }
+        .None => .None
+    }
+    let template = Template { slots: [], aims: [], reactions: move reactions }
+    for row in found.list {
+        if (realm.rows.common.text(row, 0)?).is_none() { continue }
+        template.slots.push(step(row)?)
+        template.aims.push(realm.rows.common.text(row, at)?)
+    }
+    template
+}
+
+/// All templates of a player in the form in which the routes send them, or only the one with this ID.
+fn templates(
+    mut tx: realm.works.Tx, player: str, id: Option<str>,
+) -> Vec<realm.json.Json> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let (aim, reactions): (str, str) = if has_parts(mut tx)? {
+        let part: str = realm.shared.fighters.template.reactions("t.id")
+        (",'aim',${AIM}", ",'reactions',$part")
+    } else { ("", "") }
+    let sql = "SELECT json_build_object('id',t.id,'playerId',t.player_id,'name',t.name,'isActive',t.is_active,\n        'slots',coalesce((SELECT json_agg(json_strip_nulls(json_build_object('id',id,'sortOrder',sort_order,'actionId',action_id,\n            'condition',CASE WHEN condition_type IS NOT NULL THEN json_build_object('type',condition_type,\n                'resource',resource,'threshold',threshold,'effectName',nullif(effect_name,'')) END,\n            'thenActionId',CASE WHEN condition_type IS NOT NULL THEN then_action_id END$aim)) ORDER BY sort_order)\n            FROM combat_template_slots WHERE template_id=t.id),'[]')$reactions,\n        'createdAt',to_char(t.created_at,'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),\n        'updatedAt',to_char(t.updated_at,'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'))::text\n        FROM combat_templates t WHERE t.player_id=$1::text AND ($2::text IS NULL OR t.id=$2::text) ORDER BY t.created_at"
+    let r#all: Vec<realm.json.Json> = []
+    for row in (tx.ask(sql, [.Some(player.clone()), id.clone()])?).list {
+        let raw = realm.rows.common.text(row, 0)? ?? fail .BadRow
+        r#all.push(realm.json.read(realm.carry.bytes(raw)) ?? fail .BadRow)
+    }
+    r#all
+}
+
+fn place(names: [str], name: Option<str>) -> Option<u32> {
+    match (std.slice.find_index(names, { known => Option<str>.Some(known.clone()) == name })) {
+        .Some(i) => .Some(i.to_u32())
+        .None => .None
+    }
+}
+
+/// The original never plays a reaction whose action it doesn't know.
+fn reaction(saved: realm.json.Json) -> Option<realm.shared.plans.Reaction> {
+    let condition = saved.get("condition")?
+    let slot = realm.rotations.plain(realm.rotations.data.lookup(realm.shared.fighters.wire.text(saved, "actionId")?))
+    slot.condition = place(realm.shared.plans.CONDITIONS, realm.shared.fighters.wire.text(condition, "type"))?.saturating_add(1)
+    slot.resource = place(["hp", "stamina", "mana"], realm.shared.fighters.wire.text(condition, "resource")) ?? 0
+    if condition.get("threshold") is .Some(.Number(n)) { slot.threshold = n.to_u32() }
+    if realm.shared.fighters.wire.text(condition, "effectName") is .Some(name) {
+        slot.effect = name.clone()
+    }
+    if slot.normal < realm.rotations.data.COUNT {
+        .Some(realm.shared.plans.Reaction { slot: move slot, aim: aim(realm.shared.fighters.wire.text(saved, "aim")) })
+    } else { .None }
+}
+
+fn aim(name: Option<str>) -> u32 { place(realm.shared.plans.AIMS, name) ?? realm.shared.plans.WEAKEST }
+
+fn potion_action(id: str) -> bool {
+    id is "use_hp_potion" | "use_stamina_potion" | "use_mana_potion" | "use_cleanse_potion" | "use_resist_potion" | "use_elixir_of_power"
+}
+
+fn Template.plan(me: Template) -> Vec<realm.rotations.Slot> fails { realm.works.Fault } {
+    let out: Vec<realm.rotations.Slot> = []
+    for x in me.slots { out.push(realm.shared.fighters.load.slot(x)?) }
+    out
+}
+
+/// None without the two tables. Then monsters fight as in the original, and announce what they announced there.
+fn Template.wits(me: Template) -> Option<realm.shared.plans.Wits> {
+    let reactions = me.reactions.clone()?
+    let out: Vec<u32> = [aim(name) for name in me.aims]
+    let list: Vec<realm.shared.plans.Reaction> = []
+    for x in reactions { if reaction(x) is .Some(it) { list.push(move it) } }
+    .Some(realm.shared.plans.Wits { aims: move out, reactions: move list })
+}
+
+/// Adds it to an answer.
+fn Template.show(me: Template, mut answer: realm.json.Json) {
+    let slots: Vec<realm.json.Json> = []
+    for i in 0..std.num.min(me.slots.len(), me.aims.len()) {
+        let slot = me.slots[i]
+        let aim = me.aims[i]
+        let step = realm.shared.fighters.wire.slot_json(slot)
+        if aim is .Some(aim) { realm.shared.fighters.wire.put(mut step, "aim", .Text(aim.clone())) }
+        slots.push(move step)
+    }
+    realm.shared.fighters.wire.put(mut answer, "slots", .List(move slots))
+    if me.reactions is .Some(reactions) {
+        realm.shared.fighters.wire.put(mut answer, "reactions", .List(reactions.clone()))
+    }
+}
+
+fn Template.drinks(me: Template) -> bool {
+    let found: bool = for s in me.slots {
+        if potion_action(s.action_id) || s.condition_type.is_some() && (s.then_action_id is .Some(x) && potion_action(x)) { break true }
+    } else { false }
+    found || ({
+        let items: Vec<realm.json.Json> = []
+        if me.reactions is .Some(it) { for item in it { items.push(item.clone()) } }
+        let fits: bool = for r in items {
+            if realm.shared.fighters.wire.text(r, "actionId") is .Some(x2) && potion_action(x2) { break true }
+        } else { false }
+        fits
+    })
+}

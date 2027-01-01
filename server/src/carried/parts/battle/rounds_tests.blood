@@ -63,6 +63,74 @@ test "first manual round" {
     )).ok()) == 5
 }
 
+test "a blocked warning costs the next move" {
+    let base = fixture(0)
+    let mouse = realm.carry.sure(realm.carry.first(realm.carry.sure((try realm.parts.battle.session.list(base, "party")).ok())).cloned())
+    realm.shared.foes.put(mut mouse, "start", .Number(2.0))
+    realm.shared.foes.put(mut base, "party", .List([move mouse]))
+    let room = realm.carry.sure((try realm.parts.battle.session.Room.open(move base, 42, true)).ok())
+    let warnings = realm.carry.sure((try room.telegraphs()).ok())
+    let blow = realm.carry.sure(realm.carry.first(warnings).cloned())
+    let each: [str; 6] = ["mobId", "mobName", "actionId", "actionLabel", "warningText", "damageType"]
+    assert realm.carry.same([{
+        let key = each[0]
+        realm.carry.sure((try realm.shared.foes.text(blow, key)).ok())
+    }, {
+        let key = each[1]
+        realm.carry.sure((try realm.shared.foes.text(blow, key)).ok())
+    }, {
+        let key = each[2]
+        realm.carry.sure((try realm.shared.foes.text(blow, key)).ok())
+    }, {
+        let key = each[3]
+        realm.carry.sure((try realm.shared.foes.text(blow, key)).ok())
+    }, {
+        let key = each[4]
+        realm.carry.sure((try realm.shared.foes.text(blow, key)).ok())
+    }, {
+        let key = each[5]
+        realm.carry.sure((try realm.shared.foes.text(blow, key)).ok())
+    }], [
+        "encounter-mob-0", "Tough Elite Field Mouse", "trash_heavy_blow", "Heavy Blow",
+        "Tough Elite Field Mouse is preparing Heavy Blow!", "physical",
+    ])
+    // It does 1 to 3 damage, and 1.6 times as much with a strong attack.
+    assert (warnings.len(), realm.carry.sure((try realm.parts.battle.session.uint(blow, "expectedDamage")).ok())) == (1, 3)
+    let moves: Vec<(str, Option<realm.json.Json>, Option<realm.json.Json>)> = []
+    for x in 0i32..2 {
+        // The fight crosses the database between two rounds.
+        room = realm.carry.sure((try realm.parts.battle.session.Room.resume(room.snapshot(), 42)).ok())
+        realm.carry.sure((try realm.parts.battle.siteplay.round.round(mut room.fight, realm.rotations.plain(4), 0)).ok())
+        let log = realm.carry.sure((try realm.parts.battle.rounds.journal(
+            room.base, room.fight, realm.carry.sure(realm.carry.first(room.fight.log).cloned()), 1, "",
+        )).ok())
+        let moved = realm.carry.sure(realm.carry.first(realm.carry.sure((try realm.parts.battle.session.list(realm.carry.sure(log.get("phases").cloned()), "mobActions")).ok())).cloned())
+        let blocked: Option<realm.json.Json> = match realm.carry.first(realm.carry.sure((try realm.parts.battle.session.list(moved, "targets")).ok())) {
+            .Some(target) => match target.get("blocked") {
+                .Some(it) => .Some(it.to_owned())
+                .None => .None
+            }
+            .None => .None
+        }
+        moves.push((realm.carry.sure((try realm.shared.foes.text(moved, "actionId")).ok()), moved.get("wasTelegraphed").cloned(), move blocked))
+        room.logs.push(move log)
+        assert realm.carry.sure((try room.telegraphs()).ok()).is_empty()
+    }
+    assert realm.carry.same(moves, [
+        ("trash_heavy_blow", {
+            let value = true
+            .Some(.Flag(value))
+        }, {
+            let value = true
+            .Some(.Flag(value))
+        }),
+        ("staggered", {
+            let value = false
+            .Some(.Flag(value))
+        }, .None),
+    ])
+}
+
 test "a missed blow names every enemy that it jumps to" {
     let base = fixture(0)
     let party: Vec<realm.json.Json> = []

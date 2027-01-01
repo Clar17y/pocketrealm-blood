@@ -1,0 +1,195 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.plans
+
+const DEFEND: u32 = 3
+
+/// Whom a move on one enemy hits: the one with the least health, the one with the hardest blow, or the weakest of those
+/// that have announced something.
+const WEAKEST: u32 = 0
+
+const STRONGEST: u32 = 1
+const ANNOUNCING: u32 = 2
+
+/// Their names in templates.
+const AIMS: [str; 3] = ["weakest", "strongest", "announcing"]
+
+/// Conditions of a reaction that a step can't have. The first eight are those of a step.
+const PHYSICAL_ANNOUNCED: u32 = 9
+
+const MAGIC_ANNOUNCED: u32 = 10
+const ENEMIES_AT_LEAST: u32 = 11
+const TARGET_HP_BELOW: u32 = 12
+
+/// The names of all conditions in templates, from one on.
+const CONDITIONS: [str; 12] = [
+    "resource_below", "resource_above", "has_buff", "has_debuff", "no_buff", "no_debuff", "any_debuff",
+    "any_magic_dot", "physical_announced", "magic_announced", "enemies_at_least", "target_hp_below",
+]
+
+/// A move that takes the place of the step. It is the normal action of its slot, which has no other one.
+@derive(Eq)
+struct Reaction { slot: realm.rotations.Slot, aim: u32 }
+
+/// What a template has besides its steps. A step without an aim hits the weakest enemy.
+@derive(Eq)
+struct Wits { aims: Vec<u32>, reactions: Vec<Reaction> }
+
+/// The template of somebody who only follows the steps.
+fn simple() -> Wits { Wits { aims: [], reactions: [] } }
+
+/// An enemy that still stands. High is its hardest blow without effects.
+@derive(Copy, Eq)
+struct Foe { place: u32, hp: u32, cap: u32, high: u32 }
+
+/// Something announced for this round. Without damage it does none to this hero.
+@derive(Copy, Eq)
+struct Warning { place: u32, magic: bool, damage: Option<u32> }
+
+/// What the hero sees of the other side. An enemy chosen by hand goes before every aim while it stands.
+struct Sight { foes: Vec<Foe>, warnings: Vec<Warning>, chosen: Option<u32> }
+
+/// An effect on the hero.
+struct Mark { name: str, buff: bool, weakens: bool, poisons: bool }
+
+/// The hero before the move. Potions has a bit for each of the actions 6 to 11 that would do something now.
+/// Whoever is bound can't react.
+struct Me {
+    hp: u32,
+    hp_cap: u32,
+    stamina: f64,
+    stamina_cap: u32,
+    mana: f64,
+    mana_cap: u32,
+    marks: Vec<Mark>,
+    book: [u32; 4],
+    potions: u32,
+    bound: bool,
+}
+
+/// Refused is a potion that can't be drunk while there is nothing else to do.
+@derive(Copy, Eq)
+struct Choice { action: u32, aim: u32, refused: bool }
+
+fn fp(n: u32) -> f64 { n.to_f64() }
+
+fn flag(value: bool) -> u32 { if value { 1 } else { 0 } }
+
+fn is_potion(action: u32) -> bool { action >= 6 && action <= 11 }
+
+fn announces(sight: Sight, place: u32) -> bool { std.slice.any(sight.warnings, { w => w.place == place }) }
+
+/// Whom a move with this aim hits. The first of equals wins.
+fn target(sight: Sight, aim: u32) -> Option<Foe> {
+    let announcing = false
+    for foe in sight.foes {
+        if sight.chosen == .Some(foe.place) { return .Some(foe) }
+        if aim == ANNOUNCING && announces(sight, foe.place) { announcing = true }
+    }
+    let best: Option<Foe> = .None
+    for foe in sight.foes {
+        if announcing && !announces(sight, foe.place) { continue }
+        let better: bool = match best {
+            .Some(b) => if aim == STRONGEST { foe.high > b.high } else { foe.hp < b.hp }
+            .None => true
+        }
+        if better { best = .Some(foe) }
+    }
+    best
+}
+
+/// The damage of an announced attack that hits, without luck: the middle of its owner's lowest and hardest blow with the
+/// percentages of the move and of the owner's rank, less the armour.
+fn expected(low: u32, high: u32, power: u32, share: u32, armour: u32) -> u32 {
+    let factor = fp(power) / fp(100) * (fp(share) / fp(100))
+    let raw: u32 = ((fp(low) + fp(high)) / fp(2) * factor).to_u32()
+    // A draw of one never lands a critical hit.
+    realm.damage.mitigate_scaled(raw, armour, fp(1))
+}
+
+// The blows of one kind that are going to hit this hero, together against a part of the full health.
+fn threatened(magic: bool, threshold: u32, me: Me, sight: Sight) -> bool {
+    let any = false
+    let total: u64 = 0
+    for w in sight.warnings {
+        if w.magic != magic { continue }
+        if w.damage is .Some(damage) {
+            any = true
+            total = total.saturating_add(damage.to_u64())
+        }
+    }
+    any && total.saturating_mul(100) >= me.hp_cap.to_u64().saturating_mul(threshold.to_u64())
+}
+
+fn marked(slot: realm.rotations.Slot, me: Me) -> u32 {
+    let named = false
+    let buff = false
+    let debuff = false
+    let dot = false
+    for m in me.marks {
+        if m.name == slot.effect {
+            named = true
+            if m.buff { buff = true }
+        }
+        if m.weakens { debuff = true }
+        if m.poisons { dot = true }
+    }
+    realm.actions.condition(slot.condition, 0, 0, 0, flag(named), flag(buff), flag(debuff), flag(dot))
+}
+
+// One if the condition holds.
+fn holds(slot: realm.rotations.Slot, aim: u32, me: Me, sight: Sight) -> u32 {
+    match slot.condition {
+        0 => 0
+        1 | 2 => {
+            let (current, cap): (f64, u32) = match slot.resource {
+                0 => (fp(me.hp), me.hp_cap)
+                1 => (me.stamina, me.stamina_cap)
+                _ => (me.mana, me.mana_cap)
+            }
+            realm.tactics.threshold(slot.condition, current, cap, slot.threshold)
+        }
+        PHYSICAL_ANNOUNCED => flag(threatened(false, slot.threshold, me, sight))
+        MAGIC_ANNOUNCED => flag(threatened(true, slot.threshold, me, sight))
+        ENEMIES_AT_LEAST => flag(sight.foes.len() >= slot.threshold.to_u64())
+        TARGET_HP_BELOW => match target(sight, aim) {
+            .Some(foe) => realm.tactics.threshold(1, fp(foe.hp), foe.cap, slot.threshold)
+            .None => 0
+        }
+        _ => marked(slot, me)
+    }
+}
+
+/// The move of a round counted from one. A step that costs too much comes back as it is, and the fight then defends and
+/// says why.
+fn decide(slots: [realm.rotations.Slot], wits: Wits, round: u32, me: Me, sight: Sight) -> Choice {
+    let plain = realm.rotations.plain(0)
+    let at: u64 = if slots.len() == 0 { 0 } else {
+        round.saturating_sub(1).to_u64() % slots.len()
+    }
+    let slot = realm.carry.at(slots, at).cloned() ?? plain.clone()
+    let aim = wits.aims.get_view(at) ?? WEAKEST
+    let step = realm.tactics.pick(slot, me.book, holds(slot, aim, me, sight), false, me.stamina, me.mana)
+    let choice = Choice { action: step.intended, aim, refused: false }
+    if me.bound { return choice }
+    let tired = step.reason != 0
+    let other: Option<Choice> = if tired || step.alternate >= realm.rotations.data.COUNT { .None } else {
+        .Some(Choice { action: step.alternate, ..choice })
+    }
+    // From the last to the first, so that each reaction knows what happens without it.
+    for i in 0..wits.reactions.len() {
+        let reaction = wits.reactions[wits.reactions.len() - 1 - i]
+        let way = realm.tactics.pick(realm.rotations.plain(reaction.slot.normal), me.book, 0, false, me.stamina, me.mana)
+        if way.reason != 0 || holds(reaction.slot, reaction.aim, me, sight) == 0 { continue }
+        if tired {
+            other = .Some(Choice { action: DEFEND, aim: WEAKEST, refused: false })
+        } else if !is_potion(choice.action) { other = .Some(choice) }
+        // Without a potion to drink, another potion is no way out.
+        choice = Choice { action: reaction.slot.normal, aim: reaction.aim, refused: false }
+        tired = false
+    }
+    if !tired && is_potion(choice.action) && me.potions & (1u32 << choice.action) == 0 {
+        if other is .Some(way) { return way }
+        choice.refused = true
+    }
+    choice
+}

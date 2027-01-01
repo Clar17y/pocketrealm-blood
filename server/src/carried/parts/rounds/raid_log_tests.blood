@@ -120,6 +120,64 @@ test "a second hit and a splash have lines of their own" {
     }])
 }
 
+test "a warning tells what comes" {
+    // An earthquake for one player, the same for several, a frenzy that hurts nobody, and an earthquake by the original's rules.
+    let each: [(u32, u32, u32); 4] = [
+        (15, 31, realm.shared.hand.raidfight.TOLD), (15, 0, realm.shared.hand.raidfight.TOLD),
+        (6, 0, realm.shared.hand.raidfight.TOLD), (15, 0, 0),
+    ]
+    let log: Vec<realm.shared.hand.raidfight.Line> = [{
+        let what = each[0].0
+        let amount = each[0].1
+        let mark = each[0].2
+        realm.shared.hand.raidfight.Line {
+            kind: realm.shared.hand.raidfight.WARNING, who: 0, what, whom: 0, amount, rolled: 0, word: 0, score: 0,
+            avoid: 0, mark,
+        }
+    }, {
+        let what = each[1].0
+        let amount = each[1].1
+        let mark = each[1].2
+        realm.shared.hand.raidfight.Line {
+            kind: realm.shared.hand.raidfight.WARNING, who: 0, what, whom: 0, amount, rolled: 0, word: 0, score: 0,
+            avoid: 0, mark,
+        }
+    }, {
+        let what = each[2].0
+        let amount = each[2].1
+        let mark = each[2].2
+        realm.shared.hand.raidfight.Line {
+            kind: realm.shared.hand.raidfight.WARNING, who: 0, what, whom: 0, amount, rolled: 0, word: 0, score: 0,
+            avoid: 0, mark,
+        }
+    }, {
+        let what = each[3].0
+        let amount = each[3].1
+        let mark = each[3].2
+        realm.shared.hand.raidfight.Line {
+            kind: realm.shared.hand.raidfight.WARNING, who: 0, what, whom: 0, amount, rolled: 0, word: 0, score: 0,
+            avoid: 0, mark,
+        }
+    }]
+    log.push(realm.shared.hand.raidfight.Line {
+        kind: realm.shared.hand.raidfight.OUTCOME, who: 0, what: 1, whom: 0, amount: 1, rolled: 0, word: 0,
+        score: 0, avoid: 0, mark: 0,
+    })
+    let told = realm.carry.sure((try logs(realm.shared.hand.raidfight.Report { rounds: 1, seed: 0, log: move log }, 2, 0, 1, [], [])).ok())
+    let .Some(.List(warnings)) = told[0].get("telegraphs") else { assert false }
+    let ends: [str; 4] = [
+        "!\",\"damageType\":\"physical\",\"expectedDamage\":31}", "!\",\"damageType\":\"physical\"}",
+        "Frenzy!\"}", "Earthquake!\"}",
+    ]
+    assert warnings.len() == ends.len()
+    for i in 0..std.num.min(warnings.len(), ends.len()) {
+        let warning = warnings[i]
+        let end = ends[i]
+        let text = realm.parts.encode(warning)
+        assert text.contains("\"targetMode\":\"aoe\",\"warningText\":\"") && text.ends_with(end)
+    }
+}
+
 test "each member drinks from the own bag" {
     // Two potions of one amount can have different names.
     let bags: [Vec<realm.shared.foes.Bottle>; 2] = [

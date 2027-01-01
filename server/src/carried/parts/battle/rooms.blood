@@ -32,19 +32,12 @@ fn displaced(mut tx: realm.works.Tx, player: str, id: str) -> bool
     }) ?? fail .BadRow
 }
 
-fn plan(
-    slots: [realm.rows.quests.combat_template_slots.CombatTemplateSlot],
-) -> Vec<realm.rotations.Slot> fails { realm.works.Fault } {
-    let out: Vec<realm.rotations.Slot> = []
-    for x in slots { out.push(realm.shared.fighters.load.slot(x)?) }
-    out
-}
-
 fn party(
     mut tx: realm.works.Tx, mobs: [realm.shared.ground.Mob], room: i32,
     site: realm.rows.world.encounter_sites.EncounterSite, zone: str,
     modifiers: realm.shared.events.Modifiers,
 ) -> Vec<realm.json.Json> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let announces = realm.shared.fighters.template.has_parts(mut tx)?
     let result: Vec<realm.json.Json> = []
     for m in realm.shared.ground.living(mobs, room) {
         let (rank, label): (u32, str) = match m.role {
@@ -71,7 +64,7 @@ fn party(
         let low = realm.shared.foes.scaled(s.low.to_f64(), modifiers.mob_damage)?
         let high = realm.shared.foes.scaled(s.high.to_f64(), modifiers.mob_damage)?
         let stats: Vec<u32> = [s.accuracy, s.defence, s.magic_defence, s.evasion, low, high, s.magic]
-        result.push(.Object([
+        let member: realm.json.Json = .Object([
             ("slot", .Number(m.slot.to_f64())), ("mobId", .Text("encounter-mob-${m.slot}")),
             ("mob", .Number(mob.id.to_f64())), ("name", .Text(row.name.clone())), ("role", .Text(m.role.clone())),
             ("rank", .Number(rank.to_f64())),
@@ -82,7 +75,13 @@ fn party(
             ("cap", .Number(cap.to_f64())), ("xp", .Number(xp.to_f64())),
             ("display", .Text(realm.shared.foes.display("$label${row.name}", m.prefix))),
             ("modifier", .Number(modifier.to_f64())), ("stats", .List(realm.json.Json.list_of_whole(stats))),
-        ]))
+        ])
+        if announces {
+            realm.shared.foes.put(
+                mut member, "start", .Number(realm.parts.battle.siteplay.round.first(rank, tx.rng.unit()).to_f64()),
+            )
+        }
+        result.push(move member)
     }
     result
 }
@@ -241,11 +240,14 @@ fn realm.parts.battle.Battle.begin(
         room.save(mut tx, player, id)?
         return room.start_reply()?
     }
-    let slots = plan(prep.template)?
+    let slots = prep.template.plan()?
+    let wits = prep.template.wits()
+    let telegraphs = room.telegraphs()?
     let rounds: Vec<realm.json.Json> = []
-    while room.fight.outcome == 0 { rounds.push(room.play(mut tx, slots, .None)?) }
-    realm.parts.battle.rounds.finish_effects(mut rounds)?
+    while room.fight.outcome == 0 { rounds.push(room.play(mut tx, slots, wits, .None)?) }
+    if wits.is_none() { realm.parts.battle.rounds.finish_effects(mut rounds)? }
     let reply: realm.json.Json = .Object([("rounds", .List(move rounds)), ("initialMobs", .List(room.initial(false)?))])
+    if wits.is_some() { realm.shared.foes.put(mut reply, "telegraphs", .List(move telegraphs)) }
     me.finish_room(mut tx, id, room, move reply, mut dues)?
 }
 
@@ -266,7 +268,7 @@ fn realm.parts.battle.Battle.advance(
     let room = move room
     // The room keeps the potions and the maximum of its start. Only the plan is new.
     let fresh = realm.shared.fighters.fresh(mut tx, player, room.fight.hero.stats.cap)?
-    let reply = room.play(mut tx, plan(fresh.template)?, target)?
+    let reply = room.play(mut tx, fresh.template.plan()?, fresh.template.wits(), target)?
     if room.fight.outcome == 0 {
         room.save(mut tx, player, id)?
         realm.shared.foes.put(mut reply, "outcome", .Text("ongoing"))

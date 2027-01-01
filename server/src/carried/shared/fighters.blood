@@ -20,7 +20,7 @@ struct Prepared {
     equipment: realm.shared.gear.Stats,
     guild: realm.shared.tax.Modifiers,
     scaling: Scaling,
-    template: Vec<realm.rows.quests.combat_template_slots.CombatTemplateSlot>,
+    template: realm.shared.fighters.template.Template,
     potions: Vec<realm.json.Json>,
     resources: realm.shared.pools.Resources,
     unlocked_actions: Vec<str>,
@@ -52,7 +52,7 @@ struct Rewards {
 
 /// What a fighter may use in the next round.
 struct Fresh {
-    template: Vec<realm.rows.quests.combat_template_slots.CombatTemplateSlot>,
+    template: realm.shared.fighters.template.Template,
     actions: realm.json.Json,
     potions: Vec<realm.json.Json>,
 }
@@ -66,40 +66,6 @@ struct Defeat {
     recovery_cost: Option<u32>,
     /// ID and name of the town where a knocked out player wakes up.
     town: Option<(str, str)>,
-}
-
-/// combatTemplateService.ts:102. An active empty template is still a template.
-fn active_template(
-    mut tx: realm.works.Tx, player: str,
-) -> Vec<realm.rows.quests.combat_template_slots.CombatTemplateSlot>
-    needs { realm.sql.Database } fails { realm.works.Fault } {
-    let sql = "WITH active AS (SELECT id AS plan FROM combat_templates WHERE player_id=$1::text AND is_active LIMIT 1)\n        SELECT ${realm.rows.quests.combat_template_slots.TABLE.projection} FROM active LEFT JOIN combat_template_slots ON template_id=plan ORDER BY sort_order"
-    let found = tx.ask(sql, [.Some(player.clone())])?
-    if found.is_empty() {
-        return [realm.rows.quests.combat_template_slots.CombatTemplateSlot {
-            id: "default", action_id: "light_attack",
-            ..realm.rows.quests.combat_template_slots.CombatTemplateSlot.default(),
-        }]
-    }
-    let slots: Vec<realm.rows.quests.combat_template_slots.CombatTemplateSlot> = []
-    for row in found.list {
-        if (realm.rows.common.text(row, 0)?).is_some() {
-            slots.push(realm.rows.quests.combat_template_slots.CombatTemplateSlot.read(row)?)
-        }
-    }
-    slots
-}
-
-fn slots(
-    mut tx: realm.works.Tx, template: str,
-) -> Vec<realm.rows.quests.combat_template_slots.CombatTemplateSlot>
-    needs { realm.sql.Database } fails { realm.works.Fault } {
-    let sql = "${realm.rows.quests.combat_template_slots.TABLE.select()} WHERE template_id=$1::text ORDER BY sort_order"
-    let slots: Vec<realm.rows.quests.combat_template_slots.CombatTemplateSlot> = []
-    for row in (tx.ask(sql, [.Some(template.clone())])?).list {
-        slots.push(realm.rows.quests.combat_template_slots.CombatTemplateSlot.read(row)?)
-    }
-    slots
 }
 
 /// combatStatsService.ts:12. A broken weapon still selects the attack skill.
@@ -176,7 +142,7 @@ fn load(
     let guild: realm.shared.tax.Modifiers = if field_hp.is_some() {
         realm.shared.tax.modifiers(mut tx, player)?
     } else { realm.shared.tax.Modifiers.default() }
-    let template = active_template(mut tx, player)?
+    let template = realm.shared.fighters.template.active_template(mut tx, player)?
     let points = realm.shared.growth.skill_points(mut tx, player)?
     // The first three progression skills are combat skills. Evasion has no progression row.
     let melee = points.levels[0]
@@ -199,8 +165,8 @@ fn load(
         _ => fail .BadRow
     }).to_i32()
     let potions: Vec<realm.json.Json> = match field_hp {
-        .Some(hp) => realm.shared.fighters.potions(mut tx, player, hp, template)?
-        .None => []
+        .Some(hp) if template.drinks() => realm.shared.fighters.potions(mut tx, player, hp)?
+        _ => []
     }
     Prepared {
         attack_skill: move attack_skill, attack_level, progression: move progression, equipment, guild,
@@ -212,28 +178,21 @@ fn load(
 /// combatOrchestrationService.ts:124. A plan that changes between two rounds counts at once.
 fn fresh(mut tx: realm.works.Tx, player: str, max_hp: u32) -> Fresh
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
-    let template = active_template(mut tx, player)?
+    let template = realm.shared.fighters.template.active_template(mut tx, player)?
     let actions = realm.shared.fighters.wire.usable(
-        (realm.shared.growth.skill_points(mut tx, player)?).unlocked_actions, template,
+        (realm.shared.growth.skill_points(mut tx, player)?).unlocked_actions, template.slots,
     )?
-    let potions = realm.shared.fighters.potions(mut tx, player, max_hp, template)?
+    let potions: Vec<realm.json.Json> = if template.drinks() {
+        realm.shared.fighters.potions(mut tx, player, max_hp)?
+    } else { [] }
     Fresh { template: move template, actions: move actions, potions: move potions }
-}
-
-fn potion_action(id: str) -> bool {
-    id is "use_hp_potion" | "use_stamina_potion" | "use_mana_potion" | "use_cleanse_potion" | "use_resist_potion" | "use_elixir_of_power"
 }
 
 /// potionService.ts. Preserve stack order, including equal potions in distinct stacks.
 fn potions(
     mut tx: realm.works.Tx, player: str, max_hp: u32,
-    template: [realm.rows.quests.combat_template_slots.CombatTemplateSlot],
 ) -> Vec<realm.json.Json> needs { realm.sql.Database } fails { realm.works.Fault } {
     let result: Vec<realm.json.Json> = []
-    let found: bool = for s in template {
-        if potion_action(s.action_id) || s.condition_type.is_some() && (s.then_action_id is .Some(x) && potion_action(x)) { break true }
-    } else { false }
-    if !found { return result }
     for row in (tx.ask(
         "SELECT t.id,t.name,t.consumable_effect::text,i.quantity FROM items i\n        JOIN item_templates t ON t.id=i.template_id WHERE i.owner_id=$1::text AND NOT i.in_stash\n        AND t.item_type='consumable'",
         [.Some(player.clone())],

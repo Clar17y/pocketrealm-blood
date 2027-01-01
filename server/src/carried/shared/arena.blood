@@ -9,14 +9,13 @@ fn ghost_fighter(
     let gear = realm.shared.gear.stats(mut tx, player)?
     let hand = realm.shared.fighters.main_hand(mut tx, player)?
     let (mask, worn) = realm.shared.fighters.load.equipped(hand, gear)
-    let slots: Vec<realm.rotations.Slot> = []
-    for x in realm.shared.fighters.active_template(mut tx, player)? { slots.push(realm.shared.fighters.load.slot(x)?) }
+    let template = realm.shared.fighters.template.active_template(mut tx, player)?
     let allocations = tx.ask("SELECT allocations::text FROM skill_point_allocations WHERE player_id=$1", [.Some(player.clone())])?
     let raw: Option<str> = match (match allocations.get(0) {
         .Some(row) => Option<Option<str>>.Some(realm.rows.common.text(row, 0)?)
         .None => Option<Option<str>>.None
     }) {
-        .Some(it) => it
+        .Some(x) => x
         .None => .None
     }
     let points = realm.shared.growth.points([1; 15], raw.clone() ?? "{}")?
@@ -45,9 +44,10 @@ fn ghost_fighter(
         },
         broken: 0,
     }
-    realm.shared.hand.pvp.fight.fighter(
-        realm.shared.hand.pvp.fight.Loadout { stats, melee, form, mask, worn, slots: move slots, book },
-    ) ?? fail .BadRow
+    realm.shared.hand.pvp.fight.fighter(realm.shared.hand.pvp.fight.Loadout {
+        stats, melee, form, mask, worn, slots: template.plan()?,
+        wits: template.wits() ?? realm.shared.plans.simple(), book,
+    }) ?? fail .BadRow
 }
 
 fn entries(

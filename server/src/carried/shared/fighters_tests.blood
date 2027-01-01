@@ -28,6 +28,7 @@ test "both actors null pools and ticks" {
             ("wasExhausted", .Flag(false)),
         ]),
         .Object([("actor", .Text("tick"))]),
+        .Object([("actor", .Text("combatantB")), ("combatantBAction", .Text("mob_spell_howl")), ("actionName", .Text("Howl"))]),
     ])).ok()) { items.push(move x) }
     let log = realm.carry.walk(move items)
     let a = realm.carry.sure(log.next())
@@ -39,6 +40,8 @@ test "both actors null pools and ticks" {
     assert b.get("manaAfter") is .Some(.Null)
     assert b.get("wasExhausted") is .Some(.Flag(false))
     assert realm.carry.sure(log.next()).get("actionId").is_none()
+    let howl = realm.carry.sure(log.next())
+    assert (match howl.get("actionName") { .Some(.Text(s)) if s == "Howl" => true, _ => false }) && howl.get("staminaCost").is_none()
 }
 
 test "guild rounding and potion percent" {

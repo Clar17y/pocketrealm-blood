@@ -36,6 +36,8 @@ struct Active {
 struct Hero { stats: realm.damage.Player, stamina: u32, mana: u32, energy: f64, magic: f64 }
 
 struct Foe {
+    /// How many of its moves it skips before its first one.
+    start: Option<u32>,
     mob: u32,
     role: u32,
     prefix: u32,
@@ -170,8 +172,8 @@ fn enlist(
     let (setup, special) = realm.parts.battle.siteplay.moves(place.mob, family, place.prefix, place.role, magic)
     Foe {
         mob: place.mob, role: place.role, prefix: place.prefix, cap: s.hp, hp: s.hp, xp: s.xp, magic,
-        effects: [], accuracy: s.accuracy, defence: s.defence, ward: s.magic_defence, evasion: s.evasion,
-        low: s.low, high: s.high, setup, special,
+        effects: [], start: .None, accuracy: s.accuracy, defence: s.defence, ward: s.magic_defence,
+        evasion: s.evasion, low: s.low, high: s.high, setup, special,
     }
 }
 
@@ -408,7 +410,15 @@ fn draught(f: Fight, action: u32) -> u32 {
 }
 
 fn planned(foe: Foe, round: u32) -> u32 {
-    match realm.parts.battle.siteplay.phase(foe.role, round) {
+    let at = round.saturating_add(foe.start ?? 0)
+    if foe.role == 0 && foe.start.is_some() {
+        return if at % 3 == 0 {
+            realm.parts.battle.siteplay.data.STRONG
+        } else {
+            realm.parts.battle.siteplay.data.LIGHT
+        }
+    }
+    match realm.parts.battle.siteplay.phase(foe.role, at) {
         1 => foe.setup
         2 => foe.special
         3 => realm.parts.battle.siteplay.data.FINISH
@@ -433,9 +443,9 @@ fn answer(mut f: Fight, mut row: Row, shield: Shield, round: u32) -> Vec<Active>
     let place: u32 = 0
     for foe in mut f.foes {
         place = place.saturating_add(1)
-        let way = realm.parts.battle.siteplay.stance(foe.hp, has(foe.effects, "pinned"), f.hp)
+        let way = realm.parts.battle.siteplay.stance(foe.hp, hindrance(foe.effects).is_some(), f.hp)
         if way == 0 { continue }
-        let kind: u32 = if way == 1 { realm.parts.battle.siteplay.data.PINNED } else { planned(foe, round) }
+        let kind = hindrance(foe.effects) ?? planned(foe, round)
         let aim = Aim { score: foe.accuracy, avoid, word: .None }
         let reply = Reply { foe: place, kind, result: 0, raw: 0, damage: 0, healed: 0, aim, magic: false, defence: 0, after: 0 }
         let mini = foe.role == 2
@@ -444,15 +454,17 @@ fn answer(mut f: Fight, mut row: Row, shield: Shield, round: u32) -> Vec<Active>
                 foe.effects.push(e.clone())
             }
         } else if way == 3 {
-            let spell: bool = if kind == realm.parts.battle.siteplay.data.ATTACK || kind == realm.parts.battle.siteplay.data.FINISH {
-                foe.magic
-            } else {
-                casts(kind)
-            }
+            let spell = is_spell(foe, kind)
             reply.magic = spell
-            if realm.parts.battle.siteplay.blocked(spell, shield.action) { reply.result = 1 } else {
+            if realm.parts.battle.siteplay.blocked(spell, shield.action) {
+                reply.result = 1
+                if foe.start.is_some() && announces(foe, kind) {
+                    // The rest of this round and the next one.
+                    foe.effects.push(realm.parts.battle.siteplay.data.lasting("Staggered", "staggered", 0, 0, 2))
+                }
+            } else {
                 let landed = true
-                if kind == realm.parts.battle.siteplay.data.ATTACK {
+                if is_plain(kind) {
                     let (hit, word) = realm.parts.battle.siteplay.lands(foe.accuracy, avoid, f.seed)
                     reply.aim.word = .Some(word)
                     landed = hit
@@ -466,7 +478,7 @@ fn answer(mut f: Fight, mut row: Row, shield: Shield, round: u32) -> Vec<Active>
                         realm.parts.battle.siteplay.effective(foe.low, up, down),
                         realm.parts.battle.siteplay.effective(foe.high, up, down), percent(foe.effects),
                     )
-                    let (power, share) = realm.parts.battle.siteplay.force(kind, foe.role)
+                    let (power, share) = force(kind, foe.role)
                     reply.raw = realm.wilds.roll(low, high, f.seed)
                     let raw = realm.arena.spike(reply.raw, power, share)
                     let (stat, base): (str, u32) = if spell { ("magicDefence", hero.magic_defence) } else { ("defence", hero.defence) }
@@ -684,4 +696,110 @@ fn Foe.configure(mut me: Foe, values: [u32; 7]) fails { realm.carry.Why } {
     let (setup, special) = realm.parts.battle.siteplay.moves(me.mob, enemy.family, me.prefix, me.role, me.magic)
     me.setup = setup
     me.special = special
+}
+
+/// The attack that an enemy has announced for the next round, and what it does to the hero as things are now.
+@derive(Copy, Eq)
+struct Warning { foe: u32, kind: u32, magic: bool, damage: u32 }
+
+/// Where the moves of an enemy of this role begin, from a draw. Nobody can count them, and no finishing blow comes first.
+fn first(role: u32, sample: f64) -> u32 { (sample * realm.parts.battle.siteplay.fp(if role == 0 { 3 } else { 4 })).to_u32() }
+
+/// Whether this move of the enemy is one that it announces a round ahead.
+fn announces(foe: Foe, kind: u32) -> bool {
+    kind == realm.parts.battle.siteplay.data.FINISH || foe.start.is_some() && kind is realm.parts.battle.siteplay.data.STRONG | realm.parts.battle.siteplay.data.VENOM | realm.parts.battle.siteplay.data.MAUL | realm.parts.battle.siteplay.data.CRUSH | realm.parts.battle.siteplay.data.LANCE | realm.parts.battle.siteplay.data.DRAIN | realm.parts.battle.siteplay.data.BACKSTAB
+}
+
+/// Only these moves of an enemy can be dodged.
+fn is_plain(kind: u32) -> bool {
+    kind is realm.parts.battle.siteplay.data.ATTACK | realm.parts.battle.siteplay.data.LIGHT | realm.parts.battle.siteplay.data.STRONG
+}
+
+fn is_spell(foe: Foe, kind: u32) -> bool {
+    if is_plain(kind) || kind == realm.parts.battle.siteplay.data.FINISH {
+        foe.magic
+    } else {
+        casts(kind)
+    }
+}
+
+// A light, a light and a strong attack do as much harm as three of before.
+fn force(kind: u32, role: u32) -> (u32, u32) {
+    match kind {
+        realm.parts.battle.siteplay.data.LIGHT => (70, 100)
+        realm.parts.battle.siteplay.data.STRONG => (160, 100)
+        _ => realm.parts.battle.siteplay.force(kind, role)
+    }
+}
+
+/// What costs the enemy its next move. The first of these effects gives the log its name.
+fn hindrance(effects: [Active]) -> Option<u32> {
+    for a in effects {
+        if a.stat == "pinned" { return .Some(realm.parts.battle.siteplay.data.PINNED) }
+        if a.stat == "staggered" { return .Some(realm.parts.battle.siteplay.data.STAGGERED) }
+    }
+    .None
+}
+
+/// What is announced for the next round. An enemy that is going to lose its move announces nothing.
+fn warnings(f: Fight) -> Vec<Warning> {
+    let hero = f.hero.stats
+    let r#all: Vec<Warning> = []
+    let place: u32 = 0
+    for foe in f.foes {
+        place = place.saturating_add(1)
+        let kind = planned(foe, f.rounds.saturating_add(1))
+        if foe.hp == 0 || hindrance(foe.effects).is_some() || !announces(foe, kind) { continue }
+        let magic = is_spell(foe, kind)
+        let (up, down) = shift(foe.effects, "attack")
+        let (low, high) = realm.parts.battle.siteplay.range(
+            realm.parts.battle.siteplay.effective(foe.low, up, down),
+            realm.parts.battle.siteplay.effective(foe.high, up, down), percent(foe.effects),
+        )
+        let (stat, base): (str, u32) = if magic { ("magicDefence", hero.magic_defence) } else { ("defence", hero.defence) }
+        let (up, down) = shift(f.effects, stat)
+        let (power, share) = force(kind, foe.role)
+        let damage = realm.shared.plans.expected(low, high, power, share, realm.parts.battle.siteplay.effective(base, up, down))
+        r#all.push(Warning { foe: place, kind, magic, damage })
+    }
+    r#all
+}
+
+/// The move that the template makes in the next round and the enemy that it hits, both as [`round`] takes them.
+/// Chosen is an enemy picked by hand, or zero.
+fn decide(
+    f: Fight, slots: [realm.rotations.Slot], wits: realm.shared.plans.Wits, chosen: u32,
+) -> (u32, u32) {
+    let hero = f.hero
+    let sight = realm.shared.plans.Sight { foes: [], warnings: [], chosen: .Some(chosen) }
+    let place: u32 = 0
+    for foe in f.foes {
+        place = place.saturating_add(1)
+        if foe.hp > 0 {
+            sight.foes.push(realm.shared.plans.Foe { place, hp: foe.hp, cap: foe.cap, high: foe.high })
+        }
+    }
+    for w in warnings(f) {
+        sight.warnings.push(realm.shared.plans.Warning { place: w.foe, magic: w.magic, damage: .Some(w.damage) })
+    }
+    let marks: Vec<realm.shared.plans.Mark> = []
+    for a in f.effects {
+        marks.push(realm.shared.plans.Mark { name: a.name.clone(), buff: a.gain > 0, weakens: weakens(a), poisons: poisons(a) })
+    }
+    let potions: u32 = 0
+    for action in 6u32..12 {
+        if draught(f, action) != realm.parts.battle.siteplay.data.NO_POTION {
+            potions = potions | 1u32 << action
+        }
+    }
+    let me = realm.shared.plans.Me {
+        hp: f.hp, hp_cap: hero.stats.cap, stamina: f.stamina, stamina_cap: hero.stamina, mana: f.mana,
+        mana_cap: hero.mana, marks: move marks, book: UNLOCKED, potions, bound: false,
+    }
+    let choice = realm.shared.plans.decide(slots, wits, f.rounds.saturating_add(1), me, sight)
+    let place: u32 = match realm.shared.plans.target(sight, choice.aim) {
+        .Some(foe) => foe.place
+        .None => 0
+    }
+    (choice.action, place)
 }

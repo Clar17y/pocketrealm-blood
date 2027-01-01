@@ -134,6 +134,9 @@ struct Active { origin: u32, left: u32, bite: u32 }
 struct Member {
     fighter: Fighter,
     slots: Vec<realm.rotations.Slot>,
+    wits: Option<realm.shared.plans.Wits>,
+    /// Whom a move on one enemy hits in this round.
+    aim: u32,
     stock: [u32; 17],
     target: u32,
     ally: u32,
@@ -158,6 +161,8 @@ struct Foe {
     active: Vec<Active>,
     // The original compares templates by identity, which only an instant room keeps.
     linked: bool,
+    // The deed that it has announced for this round.
+    tells: Option<u32>,
 }
 
 /// An event room hurts everyone at the end of each round.
@@ -336,7 +341,9 @@ fn nature(origin: u32) -> Option<realm.shared.hand.tactics.Effect> {
 fn enemy(theme: u32, id: u32) -> Option<Enemy> { realm.shared.hand.raidfight.data.enemy(theme.saturating_mul(8).saturating_add(id % 8)) }
 
 /// An unhurt enemy in its first pattern.
-fn foe(id: u32, own: Enemy) -> Foe { Foe { id, own: own.clone(), hp: own.cap, phase: 1, active: [], linked: false } }
+fn foe(id: u32, own: Enemy) -> Foe {
+    Foe { id, own: own.clone(), hp: own.cap, phase: 1, active: [], linked: false, tells: .None }
+}
 
 fn pattern_of(theme: u32, foe: Foe, round: u32) -> Step fails { realm.carry.Why } {
     let code = foe.id % 8
@@ -435,7 +442,7 @@ fn category(action: u32) -> str {
 }
 
 // Everyone standing decides before anyone moves. Taunts count at once.
-fn open(who: u32, mut m: Member, mut log: Vec<Line>) -> Turn {
+fn open(who: u32, mut m: Member, foes: [Foe], mut log: Vec<Line>) -> Turn {
     let turn = Turn {
         standing: m.hp > 0, stance: DEFEND, action: DEFEND, other: realm.rotations.data.COUNT, paid: false,
         sick: false, fresh: [], boons: [], tonics: [], cured: [],
@@ -443,7 +450,7 @@ fn open(who: u32, mut m: Member, mut log: Vec<Line>) -> Turn {
     if m.hp == 0 { return turn }
     let tired = false
     if !has(m.active, "rooted") {
-        let pick = choose(m)
+        let pick = react(mut m, foes)
         turn.action = pick.action
         turn.other = pick.alternate
         if pick.reason != 0 {
@@ -484,7 +491,9 @@ fn assault(
     let score = std.num.max(shift(hero.accuracy, [m.active.clone()], "accuracy").saturating_add(swing.accuracy), 1)
     let magic = swing.magic || hero.magical == 1
     let everyone = sweeping(action)
-    let aimed: u64 = if everyone { 0 } else { aim(foes, m.target) }
+    let aimed: u64 = if everyone { 0 } else {
+        realm.shared.hand.raidfight.aimed(foes, m)
+    }
     let total: u32 = 0
     for i in 0..foes.len() {
         if foes[i].hp == 0 || !everyone && aimed != i.saturating_add(1) { continue }
@@ -680,15 +689,7 @@ fn blows(
     mut report: Report,
 ) fails { realm.carry.Why } {
     let enemy = foe.own.clone()
-    let gain: u32 = 0
-    let copies: u32 = 0
-    for a in foe.active {
-        if nature(a.origin) is .Some(e) {
-            if e.stat == "attack" { gain = gain.saturating_add(e.modifier.unsigned_abs()) }
-            if e.stat == "attackPercent" { copies = copies.saturating_add(1) }
-        }
-    }
-    let (low, high) = reach(enemy.low, enemy.high, gain, copies)
+    let (low, high) = reached(foe)
     let scores: Vec<u64> = []
     for m in party { scores.push(rank(m.threat, m.taunt > 0, m.hp > 0)) }
     let holder = realm.threat.winner(scores)
@@ -848,11 +849,12 @@ fn resolve(
 ) fails { realm.carry.Why } {
     let theme = room.theme
     let opposed = small(foes.len())
+    for foe in mut foes { foe.tells = announced(theme, foe, round)? }
     let turns: Vec<Turn> = []
     let entered: u32 = 0
     for who in 0..party.len() {
         if party[who].hp > 0 { entered = entered.saturating_add(1) }
-        turns.push(open(small(who), mut party[who], mut report.log))
+        turns.push(open(small(who), mut party[who], foes, mut report.log))
     }
     for who in 0..std.num.min(party.len(), turns.len()) {
         let t = turns[who]
@@ -918,7 +920,7 @@ fn resolve(
     for foe in foes {
         if foe.id < SUMMONED { original = original.saturating_add(1) }
         let step = pattern_of(theme, foe, round.saturating_add(1))?
-        if step.announced { report.log.push(line(WARNING, foe.id, step.deed)) }
+        if warning(foe, step, party) is .Some(entry) { report.log.push(entry) }
     }
     // The original counts summoned enemies as fallen while they still stand.
     report.log.push(Line {
@@ -1037,4 +1039,118 @@ fn splash(
     party[who].healed = party[who].healed.saturating_add(gain.to_i64())
     party[who].threat = party[who].threat.saturating_add(gain.to_i64())
     log.push(Line { whom: small(target - 1), amount: gain, mark: SECOND, ..line(HELP, small(who), action) })
+}
+
+/// Whether an attack is magic. None for deeds that hurt nobody.
+fn magical(what: u32) -> Option<bool> {
+    match realm.shared.hand.raidfight.data.deed(what) {
+        .Some(d) if d.kind == ASSAULT => .Some(d.magic)
+        _ => .None
+    }
+}
+
+/// The deed that an enemy has announced for a round. One that cannot move announces nothing.
+fn announced(theme: u32, foe: Foe, round: u32) -> Option<u32> fails { realm.carry.Why } {
+    let step = pattern_of(theme, foe, round)?
+    if step.announced && !has(foe.active, "pinned") { .Some(step.deed) } else { .None }
+}
+
+/// The lowest and the hardest blow of an enemy with its effects.
+fn reached(foe: Foe) -> (u32, u32) {
+    let gain: u32 = 0
+    let copies: u32 = 0
+    for a in foe.active {
+        if nature(a.origin) is .Some(e) {
+            if e.stat == "attack" { gain = gain.saturating_add(e.modifier.unsigned_abs()) }
+            if e.stat == "attackPercent" { copies = copies.saturating_add(1) }
+        }
+    }
+    reach(foe.own.low, foe.own.high, gain, copies)
+}
+
+/// The damage that an announced deed is going to do to a member, as things are now. Everything that raid monsters announce
+/// is meant for everyone, so it does not matter who has their attention.
+fn expected(foe: Foe, what: u32, m: Member) -> Option<u32> {
+    let (low, high) = reached(foe)
+    let stats = m.fighter.stats
+    let armour: u32 = match magical(what) {
+        .Some(true) => shift(stats.magic_defence, [m.active.clone()], "magicDefence")
+        .Some(false) => shift(stats.defence, [m.active.clone()], "defence")
+        .None => return .None
+    }
+    let power: u32 = match realm.shared.hand.raidfight.data.deed(what) {
+        .Some(d) => d.power
+        .None => 0
+    }
+    .Some(realm.shared.plans.expected(low, high, power, 100, armour))
+}
+
+/// What a member sees of the enemies now.
+fn sight(foes: [Foe], m: Member) -> realm.shared.plans.Sight {
+    let seen = realm.shared.plans.Sight { foes: [], warnings: [], chosen: .Some(m.target) }
+    for foe in foes {
+        if foe.hp == 0 { continue }
+        seen.foes.push(realm.shared.plans.Foe { place: foe.id, hp: foe.hp, cap: foe.own.cap, high: foe.own.high })
+        if foe.tells is .Some(what) {
+            let magic = magical(what) == .Some(true)
+            seen.warnings.push(realm.shared.plans.Warning { place: foe.id, magic, damage: expected(foe, what, m) })
+        }
+    }
+    seen
+}
+
+fn drinkable(action: u32, m: Member) -> bool {
+    !has(m.active, "potionSickness") && flask(action, m.stock).is_some() && (action != CLEANSING_POTION || ailments(m.active).len() > 0)
+}
+
+/// The step of the template, or the first of its reactions that applies.
+fn react(mut m: Member, foes: [Foe]) -> realm.shared.hand.tactics.Pick {
+    let .Some(wits) = m.wits else { return choose(m) }
+    let marks: Vec<realm.shared.plans.Mark> = []
+    for a in m.active {
+        if nature(a.origin) is .Some(e) {
+            marks.push(realm.shared.plans.Mark { name: e.name.clone(), buff: e.modifier > 0, weakens: weakens(a), poisons: poisons(a) })
+        }
+    }
+    let potions: u32 = 0
+    for action in 6u32..12 { if drinkable(action, m) { potions = potions | 1u32 << action } }
+    let me = realm.shared.plans.Me {
+        hp: m.hp, hp_cap: m.fighter.stats.cap, stamina: m.stamina, stamina_cap: m.fighter.stamina, mana: m.mana,
+        mana_cap: m.fighter.mana, marks: move marks, book: UNLOCKED, potions, bound: false,
+    }
+    let choice = realm.shared.plans.decide(m.slots, wits, m.turn, me, sight(foes, m))
+    m.aim = choice.aim
+    // It has no other action, so a potion that can't be drunk is not replaced once more.
+    realm.shared.hand.tactics.pick(realm.rotations.plain(choice.action), UNLOCKED, 0, false, m.stamina, m.mana)
+}
+
+// One-based. The members before this one may have felled somebody since everyone decided.
+fn aimed(foes: [Foe], m: Member) -> u64 {
+    if m.aim == realm.shared.plans.WEAKEST { return aim(foes, m.target) }
+    let found: u32 = match realm.shared.plans.target(sight(foes, m), m.aim) {
+        .Some(foe) => foe.place
+        .None => return 0
+    }
+    let place: u64 = 0
+    for foe in foes {
+        place = place.saturating_add(1)
+        if foe.id == found { return place }
+    }
+    0
+}
+
+/// Mark of a warning that says what kind of attack it is.
+const TOLD: u32 = 1
+
+// Everyone reads the same log. So it only says how much damage to expect if there is just one member.
+fn warning(foe: Foe, step: Step, party: [Member]) -> Option<Line> {
+    if !step.announced { return .None }
+    let entry = line(WARNING, foe.id, step.deed)
+    if (std.slice.any(party, { m => m.wits.is_some() })) {
+        // It can't move.
+        if has(foe.active, "pinned") { return .None }
+        entry.mark = TOLD
+        if party.len() == 1 { entry.amount = expected(foe, step.deed, party[0]) ?? 0 }
+    }
+    .Some(entry)
 }

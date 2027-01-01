@@ -274,6 +274,37 @@ test "optional object lists preserve order and report each bad item" {
     )
 }
 
+test "reactions know more conditions than steps" {
+    let ward = "{\"actionId\":\"ward\",\"condition\":{\"type\":\"magic_announced\",\"threshold\":15},\"aim\":\"announcing\"}"
+    assert (try {
+        let body = "{\"reactions\":[$ward]}"
+        request(.Patch, "templates/example", "{}", body)?
+    }) is .Ok(.EditTemplate { slots: .None, reactions: .Some(r#all), .. }) && realm.carry.sure(realm.carry.first(r#all).cloned()).condition.kind == "magic_announced" && realm.carry.sure(realm.carry.first(r#all).cloned()).aim == .Some("announcing")
+    assert match (try {
+        let body = "{\"reactions\":[]}"
+        request(.Patch, "templates/example", "{}", body)?
+    }) { .Ok(.EditTemplate { reactions: .Some(r#all), .. }) if r#all.is_empty() => true, _ => false }
+    let many = std.text.join(realm.carry.list([ward.clone(), ward.clone(), ward.clone(), ward.clone(), ward.clone(), ward.clone()]), ",")
+    invalid(
+        .Patch, "templates/example", "{}", "{\"reactions\":[$many]}",
+        "reactions: Array must contain at most 5 element(s)",
+    )
+    invalid(
+        .Patch, "templates/example", "{}",
+        "{\"reactions\":[{\"actionId\":\"ward\",\"condition\":{\"type\":\"enemies_at_least\"}}]}",
+        "reactions.0.condition: threshold is required for conditions about the enemies",
+    )
+    invalid(
+        .Patch, "templates/example", "{}", "{\"reactions\":[{\"actionId\":\"ward\"}]}",
+        "reactions.0.condition: Required",
+    )
+    let step = try request(
+        .Patch, "templates/example", "{}",
+        "{\"slots\":[{\"actionId\":\"a\",\"sortOrder\":0,\"condition\":{\"type\":\"target_hp_below\",\"threshold\":5},\"thenActionId\":\"b\"}]}",
+    )
+    assert realm.carry.sure(error(move step)).message.starts_with("slots.0.condition.type: Invalid enum value.")
+}
+
 test "support urls and strict attachments" {
     for url in ["mailto:a", "data:,x", "ftp://a", "HTTPS://a:443/a b", "http://[::1]", "https://u:p@x/?k=1"] { assert realm.api.text.is_url(url) }
     for url in ["relative/path", "1:a", "https://", "https://a:65536", "http://[::", "http://x%20y", "https://a b"] { assert !realm.api.text.is_url(url) }
