@@ -533,7 +533,12 @@ fn realm.parts.rounds.Rounds.solo_fight(
         realm.shared.hand.raidfight.PATIENCE.saturating_sub(raid.round)
     } else { 1 }
     let called: Vec<u32> = []
-    let report = realm.shared.hand.raidfight.resume(area, raid.round, most, mut foes, mut party.fighters, tx.rng.x, mut called) ?? fail .BadRow
+    // Nobody fights if only companions stand whose rows have gone.
+    let report: realm.shared.hand.raidfight.Report = if party.fighters.is_empty() {
+        realm.shared.hand.raidfight.Report { rounds: 0, seed: tx.rng.x, log: [] }
+    } else {
+        realm.shared.hand.raidfight.resume(area, raid.round, most, mut foes, mut party.fighters, tx.rng.x, mut called) ?? fail .BadRow
+    }
     tx.rng.x = report.seed
     let killed = realm.parts.rounds.raid_party.update_room(mut room, theme, foes, callable)?
     // The room has never held whoever came and fell during this order.
@@ -595,7 +600,7 @@ fn realm.parts.rounds.Rounds.solo_fight(
     }
 
     let cleared = foes.is_empty()
-    let lost = !cleared && (raid.round >= realm.shared.hand.raidfight.PATIENCE || !std.slice.any(raid.party, { it => stands(it) }))
+    let lost = !cleared && (raid.round >= realm.shared.hand.raidfight.PATIENCE || std.slice.all(party.fighters, { m => m.hp == 0 }))
     let tokens: u32 = if cleared { raid.pay(orders.at_once && untouched)? } else { 0 }
     raid.tokens += tokens
     if cleared || lost { raid.proceed(cleared)? }
