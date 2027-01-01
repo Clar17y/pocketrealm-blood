@@ -107,9 +107,10 @@ python -B tools/lab/trials.py server/realm server/standstill OUT --rival RATTLE_
 A step is right if it equals the original, or if it differs exactly where the Rattle server differs on purpose. `later` is what
 only later versions of the original could record: a raid with bonuses for sets of gear, everything that costs turns at other
 prices, heroes with nine attributes, gear with its new bonuses, five raids that one player fights with hired companions, scenes on
-the road that ask for a decision, monsters that announce their strong attacks, and two visits to the Endless Dungeon.
+the road that ask for a decision, fights in which the monsters announce their strong attacks and the player picks moves by hand, and
+two visits to the Endless Dungeon.
 
-Rattle also has 80 trials of a running server: many players at once, connections that break at a `COMMIT`, refused writes, a
+Rattle also has 81 trials of a running server: many players at once, connections that break at a `COMMIT`, refused writes, a
 Redis with every kind of bad day. Many of them need a small second program, which the first line builds:
 
 ```bash
@@ -118,8 +119,9 @@ python -B tools/lab/helper.py HELPER
 python -B tools/lab/trials.py server/realm server/standstill OUT --helper HELPER/helper
 ```
 
-Some of them expect a server that is alone in its world, so `trials.py` changes a few lines of theirs and says why. 70 of the 80
-pass. The other ten fail in the same box with Rattle's own programs in place of ours too:
+Some of them expect a server that is alone in its world, so `trials.py` changes a few lines of theirs and says why. 71 of the 81
+pass. Of these all but the four newest, `attributes.py`, `announced.py`, `by_hand.py` and `dungeon.py`, have also run in the same box
+with Rattle's own programs in place of ours, and passed. The other ten fail with both:
 
 - `measure.py` (twice), `discord_tools.py` and `faults.py` need programs that exist only for Rattle.
 - `check.py`, `link.py`, `rounds.py` and `storm.py` (twice) have parts that can't pass in a shared world.

@@ -21,7 +21,7 @@ PLACE = re.compile(r"(r#)?\w+((\.(r#)?\w+)|(\[[\w. +\-()]+\]))*")
 LATER = {
     "parts.awards.weekly.Monday.close": '.Say(std.text.join(["background weekly-piece/$job 500 closed" for job in {failed_}], "\\n"))',
     "parts.awards.weekly.Piece.run": ".ForgetWinners",
-    "parts.battle.Battle.discard": ".DeleteIf {{ key: {key}, sample: {value} }}",
+    "parts.battle.Battle.forget": ".DeleteIf {{ key: {key}, sample: {value} }}",
     "parts.battle.Battle.train": ".Begin {{ key: {key}, seconds: 60 }}",
     "parts.entry.Request.deliver": ".Letter({letter})",
     "parts.entry.Request.forgive": ".Delete({key})",
