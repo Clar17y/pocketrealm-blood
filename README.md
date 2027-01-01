@@ -99,7 +99,7 @@ python -B tools/lab/replay.py server/standstill OUT ordinary later tickets servi
 python -B tools/lab/judge.py OUT
 # Two servers on one world. Each is a program, or the word `original`, or `later` for a newer version of it.
 python -B tools/lab/together.py server/realm original
-python -B tools/lab/together.py server/realm later --later 27e841219de785194b9caa9e604c70baa0d8d963
+python -B tools/lab/together.py server/realm later --later e2bb7535e678e36c16064f05d87127edbab73c94
 ```
 
 A step is right if it equals the original, or if it differs exactly where the Rattle server differs on purpose. `later` is what
