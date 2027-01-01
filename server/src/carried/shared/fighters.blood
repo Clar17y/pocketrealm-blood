@@ -91,8 +91,9 @@ fn main_hand(mut tx: realm.works.Tx, player: str) -> Option<str>
 /// combatStatsService.ts:43
 fn scaling(
     mut tx: realm.works.Tx, player: str, guild_damage: Option<f64>,
+    numbers: realm.shared.numbers.table.Numbers,
 ) -> Scaling needs { realm.sql.Database } fails { realm.works.Fault } {
-    let equipment = realm.shared.gear.stats(mut tx, player)?
+    let equipment = realm.shared.gear.stats(mut tx, player, numbers)?
     let attributes = (realm.shared.growth.progression(mut tx, player)? ?? fail .BadRow).attributes
     let hand = main_hand(mut tx, player)?
     let levels = BySkill { melee: 1.0, ranged: 1.0, magic: 1.0 }
@@ -140,12 +141,12 @@ fn prepare_ahead(mut tx: realm.works.Tx, player: str) needs { realm.sql.Database
     realm.shared.growth.skill_points_ahead(mut tx, player)
 }
 
-/// Names the question for the potions, which only a plan with potions asks.
-fn potions_ahead(mut tx: realm.works.Tx, player: str, max_hp: u32) needs { realm.sql.Database } {
+/// Names the question for the potions, which only a plan with potions asks. It is the same for every health.
+fn potions_ahead(mut tx: realm.works.Tx, player: str) needs { realm.sql.Database } {
     tx.soon({ mut tx =>
         try {
             if (realm.shared.fighters.template.active_template(mut tx, player)?).drinks() {
-                let _ = potions(mut tx, player, max_hp)?
+                let _ = potions(mut tx, player, 1)?
             }
         }
     })

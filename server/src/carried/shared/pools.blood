@@ -51,7 +51,7 @@ struct After { bank: realm.online.turns.State, hp: Hp, resources: Resources }
 /// resources if nobody has loaded the skills.
 fn ahead(mut tx: realm.works.Tx, player: str, gear: bool, levels: bool) needs { realm.sql.Database } {
     tx.soon({ mut tx => try { load(mut tx, player)? } })
-    if gear { tx.soon({ mut tx => try { realm.shared.gear.stats(mut tx, player)? } }) }
+    if gear { realm.shared.gear.ahead(mut tx, player) }
     if levels { tx.soon({ mut tx => try { skills(mut tx, player)? } }) }
 }
 
@@ -285,7 +285,7 @@ fn health(
 ) -> (realm.resources.Pool, realm.shared.gear.Stats)
     needs { realm.sql.Database } fails { realm.works.Fault } {
     let (stats, _) = realm.shared.growth.stored(p.attributes)?
-    let gear = realm.shared.gear.stats(mut tx, p.id)?
+    let gear = realm.shared.gear.stats(mut tx, p.id, numbers)?
     let bonus = gear.health
     if bonus < 0.0 || bonus > 65535.0 || bonus.floor() != bonus { fail .BadRow }
     let pool = vital(

@@ -39,7 +39,7 @@ fn Bout.prepare(
 ) -> Bout
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
     let a = realm.shared.fighters.practice(mut tx, actor, hp.gear, numbers)?
-    let gear = realm.shared.gear.stats(mut tx, target)?
+    let gear = realm.shared.gear.stats(mut tx, target, numbers)?
     let b = realm.shared.fighters.practice(mut tx, target, gear, numbers)?
     let edges: [realm.shared.stats.Edge; 2] = [a.edge(), b.edge()]
     let left = realm.parts.people.load.kit(a)?
@@ -148,9 +148,10 @@ fn spar(
     )
 }
 
-fn power(mut tx: realm.works.Tx, player: str) -> f64
-    needs { realm.sql.Database } fails { realm.works.Fault } {
-    let g = realm.shared.gear.stats(mut tx, player)?
+fn power(
+    mut tx: realm.works.Tx, player: str, numbers: realm.shared.numbers.table.Numbers,
+) -> f64 needs { realm.sql.Database } fails { realm.works.Fault } {
+    let g = realm.shared.gear.stats(mut tx, player, numbers)?
     let p = realm.shared.growth.progression(mut tx, player)? ?? fail .BadRow
     let a = p.attributes
     let skill = tx.ask(
@@ -230,8 +231,9 @@ fn scout(
         200,
         .Object([
             ("combatLevel", .Number(level.to_f64())), ("attackStyle", .Text(style.clone() ?? "melee")),
-            ("armorClass", .Text(armor.clone() ?? "none")), ("powerRating", .Number(power(mut tx, target)?)),
-            ("myPowerRating", .Number(power(mut tx, actor)?)), ("templateInfo", info),
+            ("armorClass", .Text(armor.clone() ?? "none")),
+            ("powerRating", .Number(power(mut tx, target, numbers)?)),
+            ("myPowerRating", .Number(power(mut tx, actor, numbers)?)), ("templateInfo", info),
             ("stateUpdates", realm.shared.bag.updates_at(mut tx, actor, [.Resources], numbers)?),
         ]),
     )
