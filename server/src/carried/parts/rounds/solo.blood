@@ -7,6 +7,10 @@ const THERE: str = "SELECT 1 WHERE to_regclass('public.companions') IS NOT NULL 
 const TIER: u32 = 1
 
 const ATTEMPTS: u32 = 3
+
+/// One player has four raids a week, so each pays a quarter of what a guild gets for it (COMPANION_TOKEN_SHARE).
+const SHARE: u32 = 4
+
 const RUNNING: str = "in_progress"
 
 enum Errand { Page, Start { theme: str, companions: Vec<str> }, Fight(Orders), Abandon(str) }
@@ -248,14 +252,14 @@ fn Raid.r#view(me: Raid) -> realm.json.Json {
     ])
 }
 
-/// What clearing this room pays. A room that was fought in one go pays more, as in the raid of a guild.
+/// What clearing this room pays: a share of what a guild gets for it, which is more if it was fought in one go.
 fn Raid.pay(me: Raid, at_once: bool) -> u32 fails { realm.works.Fault } {
     let kinds: Vec<u32> = [realm.parts.rounds.raid_finish.kind(x) for x in me.rooms]
     if kinds.len() > 8 { fail .BadRow }
     let normal = realm.raids.tokens(kinds.get_view(me.room.to_u64()) ?? fail .BadRow, TIER)
     let bonus: u32 = if at_once { realm.raids.bonus(normal) } else { 0 }
     let completion: u32 = if me.room.to_u64() + 1 == kinds.len() { realm.raids.completion(kinds, TIER) } else { 0 }
-    normal + bonus + completion
+    (normal + bonus + completion + SHARE / 2) / SHARE
 }
 
 /// Behind a cleared room is the next one, or the end. A lost room begins again, unless this was the last attempt.
