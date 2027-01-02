@@ -108,8 +108,14 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
     def hold(self, local, v):
         self.vars[local] = v
         if v.t is not None and isinstance(v.t, str):
-            text = re.sub(r'"(?:\\.|[^"\\])*"', "", v.t)
-            self.meant[local] = {w: self.visible.get(w) for w in re.findall(r"(?<![\w.#])[a-z_]\w*", text)}
+            self.meant[local] = self.meaning(v)
+
+    def meaning(self, v):
+        """What the names in the text of a value stand for now."""
+        if v.t is None:
+            return {w: p for x in v.parts or () for w, p in self.meaning(x).items()}
+        text = re.sub(r'"(?:\\.|[^"\\])*"', "", v.t)
+        return {w: self.visible.get(w) for w in re.findall(r"(?<![\w.#])[a-z_]\w*", text)}
 
     @contextmanager
     def aside(self):
@@ -150,9 +156,9 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         finally:
             self.vars.update(kept)
 
-    def still_shown(self, local):
+    def still_shown(self, meant):
         """A closure that is written out gives its names to more lines than in Rust. One that hides another needs a new name."""
-        for name, p in self.meant.get(local, {}).items():
+        for name, p in meant.items():
             now = self.visible.get(name)
             if now is not None and now is not p:
                 raise Hidden(now, name)
@@ -1734,7 +1740,7 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
             v = self.vars.get(local)
             if v is None:
                 raise Stuck(n, f"name {n.segs[0][0]} without a value")
-            self.still_shown(local)
+            self.still_shown(self.meant.get(local, {}))
             if v.how == "closure":
                 raise Stuck(n, "a closure as a value")
             return V(v.t, v.how, local.ty, v.p, v.parts, False, v.loose, v.seen)

@@ -1,0 +1,108 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.battle.dungeon.loot
+
+fn add(mut loot: Vec<(str, i32)>, more: [(str, i32)]) {
+    for (id, quantity) in more {
+        if loot.find_index({ it => it.0 == id }) is .Some(at) { loot[at].1 = loot[at].1.saturating_add(quantity) } else { loot.push((id.clone(), quantity)) }
+    }
+}
+
+fn read(list: [realm.json.Json]) -> Vec<(str, i32)> fails { realm.works.Fault } {
+    let out: Vec<(str, i32)> = []
+    for item in list {
+        out.push((realm.shared.foes.text(item, "itemTemplateId")?, std.num.min(realm.parts.battle.session.uint(item, "quantity")?, std.i32.MAX.to_u32()).to_i32()))
+    }
+    out
+}
+
+fn write(loot: [(str, i32)]) -> Vec<realm.json.Json> {
+    let out: Vec<realm.json.Json> = []
+    for (id, n) in loot {
+        out.push(.Object([("itemTemplateId", .Text(id.clone())), ("quantity", .Number(n.to_f64()))]))
+    }
+    out
+}
+
+/// What is left of the loot after a defeat.
+fn kept(run: realm.parts.battle.dungeon.run.Run) -> Vec<(str, i32)> {
+    let out: Vec<(str, i32)> = []
+    for (id, n) in run.loot {
+        let _ = id.clone()
+        let n2 = realm.parts.battle.dungeon.numbers.kept(std.num.max(n, 0).to_u32(), run.bonuses).to_i32()
+        if n2 > 0 {
+            out.push((id.clone(), realm.parts.battle.dungeon.numbers.kept(std.num.max(n, 0).to_u32(), run.bonuses).to_i32()))
+        }
+    }
+    out
+}
+
+/// Rolls what the beaten monsters of a floor drop: the same as everywhere, but the deeper the more often. One monster after
+/// the other, so that the same dice find the same on every server.
+fn finds(
+    mut tx: realm.works.Tx, run: realm.parts.battle.dungeon.run.Run, party: [realm.json.Json],
+    by_hand: bool, season: Option<str>,
+) -> Vec<(str, i32)> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let mobs: Vec<(str, u32)> = []
+    for m in party {
+        mobs.push((realm.shared.foes.text(m, "template")?, realm.parts.battle.session.uint(m, "rank")?))
+    }
+    let out: Vec<str> = [mob.clone() for (mob, _) in mobs]
+    let carried = realm.shared.ground.rewards.carried(mut tx, move out, season)?
+    let loot: Vec<(str, i32)> = []
+    for (mob, rank) in mobs {
+        let count = realm.parts.battle.dungeon.numbers.drops(rank, run.floor, run.bonuses, by_hand, tx.rng.unit())
+        for x in 0..count {
+            if carried.draw(mut tx.rng, mob) is .Some(found) { add(mut loot, [found.clone()]) }
+        }
+    }
+    loot
+}
+
+/// Loot with the names and the kinds of its items. An item that the world no longer has is left out.
+fn describe(
+    mut tx: realm.works.Tx, loot: [(str, i32)],
+) -> Vec<realm.json.Json> needs { realm.sql.Database } fails { realm.works.Fault } {
+    if loot.is_empty() { return [] }
+    let ids: Vec<str> = [id.clone() for (id, _) in loot]
+    let templates: realm.carry.TreeMap<str, (str, str)> = realm.carry.TreeMap.new()
+    for row in (tx.ask(
+        "SELECT id,name,item_type FROM item_templates WHERE id=ANY($1::text[])",
+        [.Some(realm.sql.array_of_text(ids))],
+    )?).list {
+        let _ = templates.insert({
+            let index: u64 = 0
+            realm.rows.common.text(row, index)? ?? fail .BadRow
+        }, ({
+            let index: u64 = 1
+            realm.rows.common.text(row, index)? ?? fail .BadRow
+        }, {
+            let index: u64 = 2
+            realm.rows.common.text(row, index)? ?? fail .BadRow
+        }))
+    }
+    let out: Vec<realm.json.Json> = []
+    for (id, n) in loot {
+        if templates.get(id) is .Some(x) {
+            out.push(.Object([
+                ("itemTemplateId", .Text(id.clone())), ("name", .Text(x.0.clone())), ("itemType", .Text(x.1.clone())),
+                ("quantity", .Number(n.to_f64())),
+            ]))
+        }
+    }
+    out
+}
+
+/// Puts the loot into the backpack and says what the player takes home. What has no room there waits like any other loot.
+fn pay(
+    mut tx: realm.works.Tx, player: str, loot: [(str, i32)], slots: u32,
+) -> (realm.json.Json, realm.shared.bag.Granted)
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let (granted, overflow) = realm.shared.ground.rewards.give(mut tx, player, loot, slots)?
+    let pending: Option<str> = if overflow.is_empty() { .None } else {
+        .Some(realm.shared.bag.store_pending(mut tx, player, overflow)?)
+    }
+    (.Object([("loot", .List(describe(mut tx, loot)?)), ("pendingLootSessionId", match move pending {
+        .Some(x) => .Text(move x)
+        .None => .Null
+    })]), move granted)
+}

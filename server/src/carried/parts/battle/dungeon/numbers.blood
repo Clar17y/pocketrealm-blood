@@ -1,0 +1,280 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.battle.dungeon.numbers
+
+@derive(Copy, Eq)
+enum Kind { Might, Guard, Fortune }
+
+/// What a bonus changes. Most are percent, the critical hits, the chance and the safe loot are points.
+@derive(Copy, Eq)
+enum Effect {
+    Damage,
+    LeaderDamage,
+    CritChance,
+    CritDamage,
+    Regen,
+    Defence,
+    MaxHp,
+    Avoid,
+    RestHp,
+    Heal,
+    Refill,
+    Loot,
+    SafeLoot,
+}
+
+struct Bonus { id: str, kind: Kind, effects: Vec<(Effect, u32)> }
+
+const BONUSES: [Bonus; 12] = [
+    Bonus { id: "keen_edge", kind: .Might, effects: [(.Damage, 12)] },
+    Bonus { id: "hawk_eye", kind: .Might, effects: [(.CritChance, 10), (.CritDamage, 20)] },
+    Bonus { id: "giant_slayer", kind: .Might, effects: [(.LeaderDamage, 35)] },
+    Bonus { id: "battle_rhythm", kind: .Might, effects: [(.Regen, 20)] },
+    Bonus { id: "stone_skin", kind: .Guard, effects: [(.Defence, 20)] },
+    Bonus { id: "stout_heart", kind: .Guard, effects: [(.MaxHp, 8)] },
+    Bonus { id: "light_step", kind: .Guard, effects: [(.Avoid, 20)] },
+    Bonus { id: "mending", kind: .Guard, effects: [(.RestHp, 10)] },
+    Bonus { id: "second_wind", kind: .Fortune, effects: [(.Heal, 50)] },
+    Bonus { id: "deep_breath", kind: .Fortune, effects: [(.Refill, 100), (.Heal, 25)] },
+    Bonus { id: "treasure_sense", kind: .Fortune, effects: [(.Loot, 25)] },
+    Bonus { id: "safe_bag", kind: .Fortune, effects: [(.SafeLoot, 20)] },
+]
+
+fn bonus(id: str) -> Option<Bonus> {
+    let found: Option<view Bonus> = for b in BONUSES { if b.id == id { break .Some(b) } } else { .None }
+    found.cloned()
+}
+
+/// The bonuses of a stored list. A name that this server doesn't know counts for nothing.
+fn known(list: [realm.json.Json]) -> Vec<Bonus> {
+    let out: Vec<Bonus> = []
+    for id in list {
+        if (if id is .Text(id) { bonus(id) } else { Option<Bonus>.None }) is .Some(x) { out.push(x.clone()) }
+    }
+    out
+}
+
+fn points(own: Bonus, effect: Effect) -> f64 {
+    let found: Option<(Effect, u32)> = for (kind, other) in own.effects { if kind == effect { break .Some((kind, other)) } } else { .None }
+    realm.carry.u32(match found {
+        .Some((_, points)) => points
+        .None => 0
+    }).to_f64()
+}
+
+/// One effect of all bonuses together. A bonus that is taken again adds half of what it added the time before.
+fn sum(bonuses: [Bonus], effect: Effect) -> f64 {
+    let r#all: f64 = 0.0
+    for i in 0..bonuses.len() {
+        let own = bonuses[i]
+        let share: f64 = 1.0
+        for earlier in realm.carry.part(bonuses, i) { if earlier.id == own.id { share = share * 0.5 } }
+        r#all += points(own, effect) * share
+    }
+    r#all
+}
+
+/// The largest number that a fight can hold stands for everything above it.
+fn whole(value: u64) -> u32 { realm.carry.u64_to_u32(value) ?? std.u32.MAX }
+
+/// Percent of a whole number, rounded to the nearest one.
+fn percent_of(value: u32, percent: f64) -> u32 { ((value.to_f64() * percent + 50.0) / 100.0).floor().to_u32() }
+
+/// A value of an ordinary monster by its level, in hundredths.
+@derive(Copy)
+struct Curve { base: u64, step: u64 }
+
+const HP: Curve = Curve { base: 800, step: 190 }
+const ACCURACY: Curve = Curve { base: 800, step: 47 }
+const DEFENCE: Curve = Curve { base: 300, step: 50 }
+const DAMAGE: Curve = Curve { base: 200, step: 30 }
+const XP: Curve = Curve { base: 400, step: 160 }
+
+fn Curve.at(me: Curve, level: u32) -> u64 { me.step.saturating_mul(level.to_u64()).saturating_add(me.base) }
+
+/// The level of the monsters for a player. Above the level of the best gear it goes up at half the speed.
+fn mob_level(player: u32) -> u32 { std.num.min(player, 30).saturating_add(player.saturating_sub(30) / 2) }
+
+/// HP and damage of the monsters of a floor, in percent of a monster of the player's level.
+fn strength(floor: u32) -> u64 {
+    let deeper = floor.saturating_sub(1).to_u64()
+    (deeper.saturating_mul(deeper) / 3).saturating_add(deeper.saturating_mul(8)).saturating_add(80)
+}
+
+/// The floor after this one. The tables have no number for a deeper one than the last, so the way down ends there.
+fn below(floor: u32) -> u32 { std.num.min(floor.saturating_add(1), std.i32.MAX.to_u32()) }
+
+/// What leads the floor: 0 nobody, 1 an elite, 2 a mini-boss. Rooms have the same ranks.
+fn leader(floor: u32) -> u32 { if floor % 10 == 0 { 2 } else if floor % 5 == 0 { 1 } else { 0 } }
+
+/// The values of a monster that go with its level and with the floor.
+@derive(Copy, Eq)
+struct Values {
+    hp: u32,
+    accuracy: u32,
+    defence: u32,
+    magic_defence: u32,
+    evasion: u32,
+    low: u32,
+    high: u32,
+    xp: u32,
+}
+
+/// Brings a monster of this level to the player's level and to the strength of the floor. Named elites and mini-bosses are
+/// stronger by themselves, which is taken out here, because their rank in the fight makes them stronger once more.
+fn scale(mob: Values, level: u32, family_role: str, player: u32, floor: u32) -> Values {
+    let (hp, damage, defence): (u64, u64, u64) = match realm.parts.battle.dungeon.floors.rank(family_role) {
+        1 => (160, 130, 140)
+        2 => (200, 145, 160)
+        _ => (100, 100, 100)
+    }
+    let target = mob_level(player)
+    let power = strength(floor)
+    let low: u32 = {
+        let value = mob.low
+        let least: u32 = 1
+        let wanted = value.to_u64().saturating_mul(DAMAGE.at(target)).saturating_mul(power)
+        std.num.max(whole(wanted.checked_div(DAMAGE.at(level).saturating_mul(damage)) ?? 0), least)
+    }
+    Values {
+        hp: {
+            let value = mob.hp
+            let least: u32 = 1
+            let wanted = value.to_u64().saturating_mul(HP.at(target)).saturating_mul(power)
+            std.num.max(whole(wanted.checked_div(HP.at(level).saturating_mul(hp)) ?? 0), least)
+        },
+        accuracy: {
+            let value = mob.accuracy
+            let percent: u64 = 100
+            let divisor: u64 = 100
+            let least: u32 = 1
+            let wanted = value.to_u64().saturating_mul(ACCURACY.at(target)).saturating_mul(percent)
+            std.num.max(whole(wanted.checked_div(ACCURACY.at(level).saturating_mul(divisor)) ?? 0), least)
+        },
+        defence: {
+            let value = mob.defence
+            let percent: u64 = 100
+            let least: u32 = 0
+            let wanted = value.to_u64().saturating_mul(DEFENCE.at(target)).saturating_mul(percent)
+            std.num.max(whole(wanted.checked_div(DEFENCE.at(level).saturating_mul(defence)) ?? 0), least)
+        },
+        magic_defence: {
+            let value = mob.magic_defence
+            let percent: u64 = 100
+            let least: u32 = 0
+            let wanted = value.to_u64().saturating_mul(DEFENCE.at(target)).saturating_mul(percent)
+            std.num.max(whole(wanted.checked_div(DEFENCE.at(level).saturating_mul(defence)) ?? 0), least)
+        },
+        evasion: {
+            let value = mob.evasion
+            let percent: u64 = 100
+            let divisor: u64 = 100
+            let least: u32 = 0
+            let wanted = value.to_u64().saturating_mul(ACCURACY.at(target)).saturating_mul(percent)
+            std.num.max(whole(wanted.checked_div(ACCURACY.at(level).saturating_mul(divisor)) ?? 0), least)
+        },
+        low,
+        high: std.num.max(realm.carry.u32({
+            let value = mob.high
+            let least: u32 = 1
+            let wanted = value.to_u64().saturating_mul(DAMAGE.at(target)).saturating_mul(power)
+            std.num.max(whole(wanted.checked_div(DAMAGE.at(level).saturating_mul(damage)) ?? 0), least)
+        }), low),
+        xp: {
+            let value = mob.xp
+            let percent: u64 = 60
+            let least: u32 = 1
+            let wanted = value.to_u64().saturating_mul(XP.at(target)).saturating_mul(percent)
+            std.num.max(whole(wanted.checked_div(XP.at(level).saturating_mul(hp)) ?? 0), least)
+        },
+    }
+}
+
+/// HP, stamina and mana, either what is left of them or their maximum without bonuses.
+@derive(Copy, Eq)
+struct Vitals { hp: u32, stamina: u32, mana: u32 }
+
+fn max_hp(own: u32, bonuses: [Bonus]) -> u32 { percent_of(own, 100.0 + sum(bonuses, .MaxHp)) }
+
+/// The bonuses change the hero before the fight. The rounds themselves know nothing about them.
+fn strengthen(mut hero: realm.parts.battle.siteplay.round.Hero, bonuses: [Bonus], player: u32, floor: u32) {
+    let slayer: f64 = if leader(floor) == 0 { 0.0 } else {
+        {
+            let effect: Effect = .LeaderDamage
+            sum(bonuses, effect)
+        }
+    }
+    let damage = 100.0 + ({
+        let effect: Effect = .Damage
+        sum(bonuses, effect)
+    }) + slayer
+    let defence: f64 = 100.0 + ({
+        let effect: Effect = .Defence
+        sum(bonuses, effect)
+    })
+    let accuracy = whole(ACCURACY.at(mob_level(player))).to_f64()
+    hero.stats.cap = max_hp(hero.stats.cap, bonuses)
+    hero.stats.low = percent_of(hero.stats.low, damage)
+    hero.stats.high = percent_of(hero.stats.high, damage)
+    hero.stats.defence = percent_of(hero.stats.defence, defence)
+    hero.stats.magic_defence = percent_of(hero.stats.magic_defence, defence)
+    hero.stats.dodge = hero.stats.dodge.saturating_add((accuracy * ({
+        let effect: Effect = .Avoid
+        sum(bonuses, effect)
+    }) / 10_000.0).floor().to_u32())
+    hero.stats.crit_chance = realm.parts.battle.session.real(hero.stats.crit_chance) + ({
+        let effect: Effect = .CritChance
+        sum(bonuses, effect)
+    }) / 100.0
+    hero.stats.crit_damage = realm.parts.battle.session.real(hero.stats.crit_damage) + ({
+        let effect: Effect = .CritDamage
+        sum(bonuses, effect)
+    }) / 100.0
+    let regen: f64 = 100.0 + ({
+        let effect: Effect = .Regen
+        sum(bonuses, effect)
+    })
+    let (stamina, mana) = hero.rates()
+    hero.pace(
+        realm.parts.battle.session.real(stamina) * regen / 100.0,
+        realm.parts.battle.session.real(mana) * regen / 100.0,
+    )
+}
+
+fn restore(now: u32, most: u32, percent: f64) -> u32 { std.num.min(now.saturating_add(percent_of(most, percent)), most) }
+
+/// The rest after a floor.
+fn rest(now: Vitals, most: Vitals, bonuses: [Bonus]) -> Vitals {
+    Vitals {
+        hp: restore(now.hp, max_hp(most.hp, bonuses), 15.0 + sum(bonuses, .RestHp)),
+        stamina: restore(now.stamina, most.stamina, 50.0), mana: restore(now.mana, most.mana, 50.0),
+    }
+}
+
+/// What a new bonus does at once, always in full. `bonuses` are those from before.
+fn take(now: Vitals, most: Vitals, bonuses: [Bonus], chosen: Bonus) -> Vitals {
+    let r#all = realm.carry.list(bonuses)
+    r#all.push(chosen.clone())
+    let before = max_hp(most.hp, bonuses)
+    let after = max_hp(most.hp, r#all)
+    let refill = points(chosen, .Refill)
+    Vitals {
+        hp: restore(now.hp.saturating_add(after.saturating_sub(before)), after, points(chosen, .Heal)),
+        stamina: restore(now.stamina, most.stamina, refill), mana: restore(now.mana, most.mana, refill),
+    }
+}
+
+/// How often a beaten monster drops something. On the first floor an ordinary one does once, an elite twice and a mini-boss
+/// three times, and five floors deeper as often again. What is left of a whole number is the chance of one more. A floor that
+/// the plan wins alone pays more, like a room.
+fn drops(rank: u32, floor: u32, bonuses: [Bonus], by_hand: bool, draw: f64) -> u32 {
+    let usual = rank.saturating_add(1).to_f64() * (1.0 + floor.saturating_sub(1).to_f64() / 5.0)
+    let expected = usual * (1.0 + sum(bonuses, .Loot) / 100.0) * (if by_hand { 1.0 } else { 1.5 })
+    let sure = expected.floor()
+    sure.to_u32().saturating_add(if draw < expected - sure { 1 } else { 0 })
+}
+
+/// What a player keeps of this many after a defeat. Halves are rounded up, so nobody loses a single item.
+fn kept(quantity: u32, bonuses: [Bonus]) -> u32 {
+    let lost = (50.0 - sum(bonuses, .SafeLoot)).max(0.0)
+    percent_of(quantity, 100.0 - lost)
+}

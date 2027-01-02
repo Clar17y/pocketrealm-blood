@@ -1,0 +1,175 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.battle.dungeon.run
+
+struct Run {
+    /// The week in which it began. It stays in that week's dungeon.
+    week: str,
+    /// The player's level of that moment. The monsters keep to it.
+    level: u32,
+    /// The floor that comes next or is being fought. While the player is choosing a bonus, the one they have just cleared.
+    floor: u32,
+    /// `ready`, `fighting` or `choosing`.
+    state: str,
+    now: realm.parts.battle.dungeon.numbers.Vitals,
+    bonuses: Vec<realm.parts.battle.dungeon.numbers.Bonus>,
+    loot: Vec<(str, i32)>,
+    /// The fight in the form of the server that began it. Only while fighting.
+    fight: Option<realm.json.Json>,
+    /// Goes up with every change, also by another server.
+    step: i32,
+}
+
+fn find(mut tx: realm.works.Tx, player: str) -> Option<Run>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT week,level,floor,state,hp,stamina,mana,bonuses::text,loot::text,fight::text,step\n        FROM dungeon_runs WHERE player_id=$1::text",
+        [.Some(player.clone())],
+    )?
+    let .Some(row) = rows.get(0) else { return .None }
+    let (.List(bonuses), .List(loot)) = (realm.parts.battle.parse({
+        let index: u64 = 7
+        realm.rows.common.text(row, index)? ?? fail .BadRow
+    })?, realm.parts.battle.parse({
+        let index: u64 = 8
+        realm.rows.common.text(row, index)? ?? fail .BadRow
+    })?) else { fail .BadRow }
+    .Some(Run {
+        week: {
+            let index: u64 = 0
+            realm.rows.common.text(row, index)? ?? fail .BadRow
+        },
+        level: {
+            let index: u64 = 1
+            std.num.max(realm.rows.common.int(row, index)? ?? fail .BadRow, 0).to_u32()
+        },
+        floor: {
+            let index: u64 = 2
+            std.num.max(realm.rows.common.int(row, index)? ?? fail .BadRow, 0).to_u32()
+        },
+        state: {
+            let index: u64 = 3
+            realm.rows.common.text(row, index)? ?? fail .BadRow
+        },
+        now: realm.parts.battle.dungeon.numbers.Vitals {
+            hp: {
+                let index: u64 = 4
+                std.num.max(realm.rows.common.int(row, index)? ?? fail .BadRow, 0).to_u32()
+            },
+            stamina: {
+                let index: u64 = 5
+                std.num.max(realm.rows.common.int(row, index)? ?? fail .BadRow, 0).to_u32()
+            },
+            mana: {
+                let index: u64 = 6
+                std.num.max(realm.rows.common.int(row, index)? ?? fail .BadRow, 0).to_u32()
+            },
+        },
+        bonuses: realm.parts.battle.dungeon.numbers.known(bonuses),
+        loot: realm.parts.battle.dungeon.loot.read(loot)?,
+        fight: match realm.rows.common.text(row, 9)? {
+            .Some(x) => .Some(realm.parts.battle.parse(x)?)
+            .None => .None
+        },
+        step: realm.rows.common.int(row, 10)? ?? fail .BadRow,
+    })
+}
+
+/// The player's run, if it is in one of these states. The second of two requests at the same moment comes too late,
+/// even if the first has left the run in the same state.
+fn require(
+    act: realm.parts.battle.Battle, mut tx: realm.works.Tx, states: [str],
+) -> Run needs { realm.sql.Database } fails { realm.parts.battle.dungeon.Stop } {
+    let late = act.order is .Some(order) && order.overlaps()
+    match (try { find(mut tx, act.player)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }) {
+        .Some(run) if !late && realm.carry.contains(states, run.state) => run
+        .None if !late => realm.parts.battle.dungeon.refuse(404, "NO_DUNGEON_RUN", "You are not in the dungeon")?
+        _ => {
+            realm.parts.battle.dungeon.refuse(409, "DUNGEON_CHANGED", "Your run has moved on. Take another look at it.")?
+        }
+    }
+}
+
+/// Saves a run at its next step. Every server holds the player for that, so nobody else can be faster from here on.
+fn save(mut tx: realm.works.Tx, player: str, run: Run)
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let bonuses = realm.parts.encode(.List(realm.parts.battle.dungeon.names(run.bonuses)))
+    let loot = realm.parts.encode(.List(realm.parts.battle.dungeon.loot.write(run.loot)))
+    let fight: Option<str> = match run.fight {
+        .Some(x) => .Some(realm.parts.encode(x))
+        .None => .None
+    }
+    let hp = run.now.hp
+    let stamina = run.now.stamina
+    let mana = run.now.mana
+    let saved = tx.ask(
+        "UPDATE dungeon_runs SET floor=$3::integer,state=$4::text,hp=$5::integer,stamina=$6::integer,mana=$7::integer,\n        bonuses=$8::text::jsonb,loot=$9::text::jsonb,fight=$10::text::jsonb,step=step+1 WHERE player_id=$1::text AND step=$2::integer",
+        [
+            .Some(player.clone()), .Some("${run.step}"), .Some("${run.floor.to_i32()}"), .Some(run.state.clone()),
+            .Some("${hp.to_i32()}"), .Some("${stamina.to_i32()}"), .Some("${mana.to_i32()}"),
+            .Some(bonuses.clone()), .Some(loot.clone()), fight.clone(),
+        ],
+    )?
+    if saved.rows_affected() != .Some(1) { fail .Replan }
+}
+
+fn end(mut tx: realm.works.Tx, player: str, run: Run)
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let gone = tx.ask(
+        "DELETE FROM dungeon_runs WHERE player_id=$1::text AND step=$2::integer",
+        [.Some(player.clone()), .Some("${run.step}")],
+    )?
+    if gone.rows_affected() != .Some(1) { fail .Replan }
+}
+
+/// The player's own maximums, without the bonuses of a run.
+fn maximums(
+    mut tx: realm.works.Tx, player: str, shared: realm.shared.numbers.table.Numbers,
+) -> realm.parts.battle.dungeon.numbers.Vitals needs { realm.sql.Database } fails { realm.works.Fault } {
+    let p = realm.shared.pools.load(mut tx, player)? ?? fail .BadRow
+    let pools = realm.shared.pools.resources_from(mut tx, p, .None, shared)?
+    realm.parts.battle.dungeon.numbers.Vitals {
+        hp: (realm.shared.pools.hp_from(mut tx, p, shared)?).max, stamina: pools.stamina.max,
+        mana: pools.mana.max,
+    }
+}
+
+/// A run as the player sees it. `fight` is missing if it goes on at another website, which alone can end it.
+fn r#view(
+    mut tx: realm.works.Tx, player: str, run: Run, fight: Option<realm.parts.battle.dungeon.fight.Fight>,
+    shared: realm.shared.numbers.table.Numbers,
+) -> realm.json.Json needs { realm.sql.Database } fails { realm.parts.battle.dungeon.Stop } {
+    let most: realm.parts.battle.dungeon.numbers.Vitals = match fight {
+        .Some(fight) => {
+            try { fight.maximums()? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+        }
+        .None => {
+            try { maximums(mut tx, player, shared)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+        }
+    }
+    let cap = realm.parts.battle.dungeon.numbers.max_hp(most.hp, run.bonuses)
+    let choosing = run.state == "choosing"
+    let depth: u32 = if choosing { run.floor } else { run.floor.saturating_sub(1) }
+    let next = realm.parts.battle.dungeon.floors.floor(mut tx, run.week, realm.parts.battle.dungeon.numbers.below(depth))?
+    let offer: Vec<realm.parts.battle.dungeon.numbers.Bonus> = if choosing {
+        (realm.parts.battle.dungeon.floors.floor(mut tx, run.week, depth)?).offer.clone()
+    } else { [] }
+    .Object([
+        ("week", .Text(run.week.clone())), ("level", .Number(run.level.to_f64())),
+        ("state", .Text(run.state.clone())), ("depth", .Number(depth.to_f64())),
+        ("player", .Object([
+            ("hp", .Number(std.num.min(run.now.hp, cap).to_f64())), ("maxHp", .Number(cap.to_f64())),
+            ("stamina", .Number(std.num.min(run.now.stamina, most.stamina).to_f64())),
+            ("maxStamina", .Number(most.stamina.to_f64())),
+            ("mana", .Number(std.num.min(run.now.mana, most.mana).to_f64())),
+            ("maxMana", .Number(most.mana.to_f64())),
+        ])),
+        ("bonuses", .List(realm.parts.battle.dungeon.names(run.bonuses))),
+        ("bonusOffer", .List(realm.parts.battle.dungeon.names(offer))),
+        ("loot", .List(try { realm.parts.battle.dungeon.loot.describe(mut tx, run.loot)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) })),
+        ("nextFloor", try { realm.parts.battle.dungeon.floors.r#view(mut tx, next, run.level, shared)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }),
+        ("fight", (try { match fight {
+            .Some(fight) => Option<realm.json.Json>.Some(fight.r#view()?)
+            .None => Option<realm.json.Json>.None
+        } } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }) ?? .Null),
+    ])
+}

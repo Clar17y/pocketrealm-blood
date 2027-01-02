@@ -1,0 +1,29 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.api.heads.dungeon
+
+const BONUSES: Vec<str> = [
+    "keen_edge", "hawk_eye", "giant_slayer", "battle_rhythm", "stone_skin", "stout_heart", "light_step",
+    "mending", "second_wind", "deep_breath", "treasure_sense", "safe_bag",
+]
+
+fn dungeon_round(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let action: Option<str> = match body.at("action").given() {
+        .Some(it) => .Some(it.text(mut body).least(mut body, 1).most(mut body, 64).get())
+        .None => .None
+    }
+    let target_mob_slot: Option<f64> = match body.at("targetMobSlot").given() {
+        .Some(it) => .Some(it.whole(mut body).least(mut body, 0).get())
+        .None => .None
+    }
+    body.end()?
+    .DungeonRound { action: move action, target_mob_slot }
+}
+
+fn dungeon_bonus(call: realm.api.Call) -> realm.api.input.Input fails { realm.api.Refusal } {
+    let body = realm.api.check.Fields.new(call.body)
+    let bonus_id = realm.api.heads.string(call.body, "bonusId") ?? ""
+    body.refuse_if(!realm.carry.contains(BONUSES, bonus_id), "bonusId", "Unknown bonus")
+    body.end()?
+    .DungeonBonus { bonus_id: move bonus_id }
+}

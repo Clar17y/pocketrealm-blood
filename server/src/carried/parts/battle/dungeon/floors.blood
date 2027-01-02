@@ -1,0 +1,261 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.battle.dungeon.floors
+
+struct Place { slot: u32, template: str, role: str, prefix: Option<str> }
+
+struct Floor {
+    number: u32,
+    family: str,
+    family_name: str,
+    mobs: Vec<Place>,
+    offer: Vec<realm.parts.battle.dungeon.numbers.Bonus>,
+}
+
+struct Family { id: str, members: Vec<(str, str)> }
+
+fn Family.r#all(me: Family, role: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (template, own) in me.members {
+        if own == role || own == "boss" && role == "mini_boss" { out.push(template.clone()) }
+    }
+    out
+}
+
+/// How high a role stands. The fight kernel counts like this, and so do the finds. `boss` is an older name of a mini-boss.
+fn rank(role: str) -> u32 {
+    match role {
+        "elite" => 1
+        "mini_boss" | "boss" => 2
+        _ => 0
+    }
+}
+
+fn pick<T: std.Clone>(list: [T], draw: f64) -> Option<T> { realm.carry.pick(list, (draw * list.len().to_f64()).to_u64()) }
+
+/// What waits on a floor and what its bonuses are. None if no family has an ordinary monster.
+fn roll(
+    number: u32, families: [Family], draw: () -> f64,
+) -> Option<(str, Vec<Place>, Vec<realm.parts.battle.dungeon.numbers.Bonus>)> {
+    let open: Vec<Family> = [f.clone() for f in families if !f.r#all("trash").is_empty()]
+    let family = pick(open, draw())?
+    let ordinary = family.r#all("trash")
+    let (sizes, leader): (Vec<u32>, Option<str>) = match realm.parts.battle.dungeon.numbers.leader(number) {
+        0 => ([2, 3, 4], .None)
+        1 => ([1, 2], .Some("elite"))
+        _ => ([1, 2], .Some("mini_boss"))
+    }
+    let mobs: Vec<(str, str)> = []
+    for x in 0..pick(sizes, draw())? { mobs.push((pick(ordinary, draw())?, "trash")) }
+    if leader is .Some(role) {
+        let leaders = family.r#all(role)
+        mobs.push((pick(if leaders.is_empty() { ordinary.clone() } else { leaders.clone() }, draw())?, role.clone()))
+    }
+    let places: Vec<Place> = []
+    for slot in 0..mobs.len() {
+        let template = mobs[slot].0
+        let role = mobs[slot].1
+        let prefix: Option<str> = match realm.carry.at(realm.shared.foes.PREFIXES, realm.prefixes.roll(draw()).to_u64()) {
+            .Some(name) => if !name.is_empty() { .Some(name.to_owned()) } else { .None }
+            .None => .None
+        }
+        places.push(Place {
+            slot: slot.to_u32(), template: template.clone(), role: role.clone(),
+            prefix: match prefix {
+                .Some(it) => .Some(it.clone())
+                .None => .None
+            },
+        })
+    }
+    let offer: Vec<realm.parts.battle.dungeon.numbers.Bonus> = []
+    for kind in [realm.parts.battle.dungeon.numbers.Kind.Might, .Guard, .Fortune] {
+        let out: Vec<realm.parts.battle.dungeon.numbers.Bonus> = [b.clone() for b in realm.parts.battle.dungeon.numbers.BONUSES if b.kind == kind]
+        offer.push(pick(out, draw())?)
+    }
+    .Some((family.id.clone(), move places, move offer))
+}
+
+fn find(mut tx: realm.works.Tx, week: str, number: u32) -> Option<Floor>
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let rows = tx.ask(
+        "SELECT f.mob_family_id,m.name,f.mobs::text,f.bonus_offer::text FROM dungeon_floors f\n        JOIN mob_families m ON m.id=f.mob_family_id WHERE f.week=$1::text AND f.floor=$2::integer",
+        [.Some(week.clone()), .Some("${number.to_i32()}")],
+    )?
+    let .Some(row) = rows.get(0) else { return .None }
+    let (.List(mobs), .List(offer)) = (realm.parts.battle.parse({
+        let index: u64 = 2
+        realm.rows.common.text(row, index)? ?? fail .BadRow
+    })?, realm.parts.battle.parse({
+        let index: u64 = 3
+        realm.rows.common.text(row, index)? ?? fail .BadRow
+    })?) else { fail .BadRow }
+    let mobs2: Vec<Place> = []
+    for m in mobs {
+        mobs2.push(Place {
+            slot: realm.parts.battle.session.uint(m, "slot")?,
+            template: realm.shared.foes.text(m, "mobTemplateId")?, role: realm.shared.foes.text(m, "role")?,
+            prefix: match (try realm.shared.foes.text(m, "prefix")).ok() {
+                .Some(x) => .Some(x.clone())
+                .None => .None
+            },
+        })
+    }
+    .Some(Floor {
+        number,
+        family: {
+            let index: u64 = 0
+            realm.rows.common.text(row, index)? ?? fail .BadRow
+        },
+        family_name: {
+            let index: u64 = 1
+            realm.rows.common.text(row, index)? ?? fail .BadRow
+        },
+        mobs: move mobs2, offer: realm.parts.battle.dungeon.numbers.known(offer),
+    })
+}
+
+fn families(mut tx: realm.works.Tx) -> Vec<Family> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let families: Vec<Family> = []
+    for row in (tx.ask(
+        "SELECT m.mob_family_id,m.mob_template_id,m.role FROM mob_family_members m\n        JOIN mob_templates t ON t.id=m.mob_template_id WHERE t.season_id IS NULL ORDER BY m.mob_family_id,m.mob_template_id",
+        [],
+    )?).list {
+        let id: str = {
+            let index: u64 = 0
+            realm.rows.common.text(row, index)? ?? fail .BadRow
+        }
+        let member: (str, str) = ({
+            let index: u64 = 1
+            realm.rows.common.text(row, index)? ?? fail .BadRow
+        }, {
+            let index: u64 = 2
+            realm.rows.common.text(row, index)? ?? fail .BadRow
+        })
+        if families.len() > 0 && families[families.len() - 1].id == id { families[families.len() - 1].members.push(move member) } else {
+            families.push(Family { id: move id, members: [move member] })
+        }
+    }
+    families
+}
+
+fn floor(
+    mut tx: realm.works.Tx, week: str, number: u32,
+) -> Floor needs { realm.sql.Database } fails { realm.parts.battle.dungeon.Stop } {
+    if (try { find(mut tx, week, number)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }) is .Some(floor) {
+        return floor.clone()
+    }
+    let families: Vec<Family> = try { realm.parts.battle.dungeon.floors.families(mut tx)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+    let .Some((family, mobs, offer)) = roll(number, families, { => tx.rng.unit() }) else {
+        return realm.parts.battle.dungeon.refuse(503, "DUNGEON_EMPTY", "The dungeon is empty")?
+    }
+    let mobs2: Vec<realm.json.Json> = []
+    for m in move mobs {
+        mobs2.push(.Object([
+            ("slot", .Number(m.slot.to_f64())), ("mobTemplateId", .Text(move m.template)),
+            ("role", .Text(move m.role)),
+            ("prefix", match move m.prefix {
+                .Some(x) => .Text(move x)
+                .None => .Null
+            }),
+        ]))
+    }
+    // Somebody else can get there at the same moment. The first one counts.
+    let _ = try { tx.ask(
+        "INSERT INTO dungeon_floors(week,floor,mob_family_id,mobs,bonus_offer)\n        VALUES($1::text,$2::integer,$3::text,$4::text::jsonb,$5::text::jsonb) ON CONFLICT DO NOTHING",
+        [
+            .Some(week.clone()), .Some("${number.to_i32()}"), .Some(family.clone()),
+            .Some(realm.parts.encode(.List(move mobs2))),
+            .Some(realm.parts.encode(.List(realm.parts.battle.dungeon.names(offer)))),
+        ],
+    )? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+    (try { find(mut tx, week, number)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }) ?? fail .Failed(.BadRow)
+}
+
+/// The monsters of a floor like those of a room, as strong as the floor is deep and as the player's level asks for.
+fn party(
+    mut tx: realm.works.Tx, floor: Floor, level: u32,
+) -> Vec<realm.json.Json> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let ids: Vec<str> = [m.template.clone() for m in floor.mobs]
+    let known: realm.carry.TreeMap<str, (str, str)> = realm.carry.TreeMap.new()
+    for row in (tx.ask(
+        "SELECT t.id,z.name,(SELECT m.role FROM mob_family_members m\n            WHERE m.mob_family_id=$1::text AND m.mob_template_id=t.id ORDER BY m.role LIMIT 1)\n        FROM mob_templates t JOIN zones z ON z.id=t.zone_id WHERE t.id=ANY($2::text[])",
+        [.Some(floor.family.clone()), .Some(realm.sql.array_of_text(ids))],
+    )?).list {
+        let zone = realm.rows.common.text(row, 1)? ?? fail .BadRow
+        let _ = known.insert(realm.rows.common.text(row, 0)? ?? fail .BadRow, (move zone, realm.rows.common.text(row, 2)? ?? ""))
+    }
+    let sql = "${realm.rows.world.mob_templates.TABLE.select()} WHERE id=ANY($1::text[])"
+    let templates = realm.rows.common.map_rows(
+        tx.ask(sql, [.Some(realm.sql.array_of_text(ids))])?,
+        { x1 => try realm.rows.world.mob_templates.MobTemplate.read(x1) },
+    )?
+    let party: Vec<realm.json.Json> = []
+    for place in floor.mobs {
+        let found: Option<view realm.rows.world.mob_templates.MobTemplate> = for row in templates { if row.id == place.template { break .Some(row) } } else { .None }
+        let .Some(row) = found else { continue }
+        let pair = known.get(row.id) ?? fail .BadRow
+        let mob = realm.parts.battle.load.mob(row, pair.0, 1.0, 1.0)?
+        let modifier = realm.parts.battle.sites.prefix(place.prefix)
+        let s = realm.frontier.stats(mob, modifier, 0)
+        let own = realm.parts.battle.dungeon.numbers.Values {
+            hp: s.hp, accuracy: s.accuracy, defence: s.defence, magic_defence: s.magic_defence, evasion: s.evasion,
+            low: s.low, high: s.high, xp: s.xp,
+        }
+        let v = realm.parts.battle.dungeon.numbers.scale(own, std.num.max(row.level, 0).to_u32(), pair.1, level, floor.number)
+        let rank = realm.parts.battle.dungeon.floors.rank(place.role)
+        let (label, hp, xp): (str, u32, u32) = match rank {
+            1 => ("Elite ", 160, 140)
+            2 => ("Mini-Boss ", 240, 200)
+            _ => ("", 100, 100)
+        }
+        party.push(.Object([
+            ("slot", .Number(place.slot.to_f64())), ("mobId", .Text("encounter-mob-${place.slot}")),
+            ("mob", .Number(mob.id.to_f64())), ("template", .Text(row.id.clone())),
+            ("name", .Text(row.name.clone())), ("role", .Text(place.role.clone())),
+            ("rank", .Number(rank.to_f64())),
+            ("prefix", match place.prefix.clone() {
+                .Some(x) => .Text(move x)
+                .None => .Null
+            }),
+            ("modifier", .Number(modifier.to_f64())),
+            ("display", .Text(realm.shared.foes.display("$label${row.name}", place.prefix))),
+            ("cap", .Number(realm.wilds.promoted(v.hp, hp, 1).to_f64())),
+            ("xp", .Number(realm.wilds.promoted(v.xp, xp, 1).to_f64())),
+            ("stats", .List(realm.json.Json.list_of_whole([v.accuracy, v.defence, v.magic_defence, v.evasion, v.low, v.high, s.magic]))),
+        ]))
+    }
+    party
+}
+
+/// The monsters before the fight, as the website shows them.
+fn healthy(party: [realm.json.Json]) -> Vec<realm.json.Json> fails { realm.works.Fault } {
+    let out: Vec<realm.json.Json> = []
+    for m in party {
+        out.push(.Object([
+            ("mobId", .Text(realm.shared.foes.text(m, "mobId")?)),
+            ("slot", .Number((realm.parts.battle.session.uint(m, "slot")?).to_f64())),
+            ("name", .Text(realm.parts.battle.load.variant(
+                realm.shared.foes.text(m, "name")?, realm.parts.battle.session.uint(m, "modifier")?,
+            ))),
+            ("prefix", match (try realm.shared.foes.text(m, "prefix")).ok() {
+                .Some(x) => .Text(x.clone())
+                .None => .Null
+            }),
+            ("role", .Text(realm.shared.foes.text(m, "role")?)),
+            ("hp", .Number((realm.parts.battle.session.uint(m, "cap")?).to_f64())),
+            ("maxHp", .Number((realm.parts.battle.session.uint(m, "cap")?).to_f64())),
+        ]))
+    }
+    out
+}
+
+fn cost(party: [realm.json.Json], shared: realm.shared.numbers.table.Numbers) -> u32 { shared.cost(.Fight).saturating_mul(party.len().to_u32()) }
+
+fn r#view(
+    mut tx: realm.works.Tx, floor: Floor, level: u32, shared: realm.shared.numbers.table.Numbers,
+) -> realm.json.Json needs { realm.sql.Database } fails { realm.works.Fault } {
+    let party = realm.parts.battle.dungeon.floors.party(mut tx, floor, level)?
+    .Object([
+        ("floor", .Number(floor.number.to_f64())), ("mobFamilyName", .Text(floor.family_name.clone())),
+        ("mobs", .List(healthy(party)?)), ("turnCost", .Number(cost(party, shared).to_f64())),
+    ])
+}

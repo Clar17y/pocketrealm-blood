@@ -1,0 +1,78 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.battle.dungeon.fight.tests
+
+fn template() -> realm.shared.fighters.template.Template {
+    let attack = realm.rows.quests.combat_template_slots.CombatTemplateSlot {
+        id: "one", action_id: "light_attack",
+        ..realm.rows.quests.combat_template_slots.CombatTemplateSlot.default(),
+    }
+    realm.shared.fighters.template.Template { slots: [move attack], aims: [.None], reactions: .Some([]) }
+}
+
+fn room(bonuses: [str]) -> realm.parts.battle.session.Room {
+    let bonuses2: Vec<realm.json.Json> = [.Text(id.clone()) for id in bonuses]
+    let room = realm.carry.sure((try realm.parts.battle.session.Room.open(
+        .Object([
+            ("attributes", .List(realm.json.Json.list_of_whole([5, 0, 0, 0, 0, 0]))),
+            ("skills", .List(realm.json.Json.list_of_whole([20, 1, 1, 0]))), ("mask", .Number(0.0)),
+            ("worn", .List(realm.json.Json.list_of_whole(Vec.filled<u32>(12, 0)))), ("stock", .List([])),
+            ("marks", .List([])), ("room", .Number(1.0)),
+            ("party", .List([.Object([
+                ("mob", .Number(1.0)), ("rank", .Number(0.0)), ("modifier", .Number(0.0)), ("cap", .Number(1_000.0)),
+                ("xp", .Number(1.0)), ("start", .Number(0.0)),
+            ])])),
+            ("hp", .Number(100.0)), ("stamina", .Number(100.0)), ("mana", .Number(50.0)),
+            ("dungeon", .Object([("bonuses", .List(move bonuses2)), ("level", .Number(1.0)), ("floor", .Number(1.0)), ("hp", .Number(90.0))])),
+        ]),
+        456, false,
+    )).ok())
+    realm.carry.sure((try room.begin(template())).ok())
+    room
+}
+
+test "a saved fight goes on with its bonuses and in the same form" {
+    let room = realm.parts.battle.dungeon.fight.tests.room(["stout_heart", "battle_rhythm", "gone"])
+    assert (room.fight.hp, room.fight.by_hand) == (90, false)
+    realm.carry.sure((try realm.parts.battle.siteplay.round.round(mut room.fight, realm.rotations.plain(0), 0)).ok())
+    room.logs.push(.Null)
+    let saved = realm.carry.sure((try realm.parts.battle.parse(realm.parts.encode(room.snapshot()))).ok())
+    let again = realm.carry.sure((try realm.parts.battle.session.Room.resume(saved, room.fight.seed)).ok())
+    assert !again.fight.by_hand && again.snapshot() == room.snapshot()
+    assert (again.fight.hero.stats.cap, {
+        let (stamina, mana) = again.fight.hero.rates()
+        (realm.parts.battle.session.real(stamina), realm.parts.battle.session.real(mana))
+    }) == (room.fight.hero.stats.cap, {
+        let (stamina, mana) = room.fight.hero.rates()
+        (realm.parts.battle.session.real(stamina), realm.parts.battle.session.real(mana))
+    })
+    let plain = realm.parts.battle.dungeon.fight.tests.room([])
+    assert room.fight.hero.stats.cap == realm.parts.battle.dungeon.numbers.max_hp(
+        plain.fight.hero.stats.cap, [realm.carry.sure(realm.parts.battle.dungeon.numbers.bonus("stout_heart"))],
+    )
+    assert ({
+        let (stamina, mana) = room.fight.hero.rates()
+        (realm.parts.battle.session.real(stamina), realm.parts.battle.session.real(mana))
+    }).0 > ({
+        let (stamina, mana) = plain.fight.hero.rates()
+        (realm.parts.battle.session.real(stamina), realm.parts.battle.session.real(mana))
+    }).0
+}
+
+test "potions are counted by what they do" {
+    let room = realm.parts.battle.dungeon.fight.tests.room([])
+    assert ({
+        let shown: realm.json.Json = .Object([])
+        realm.carry.sure((try room.show_next(template(), mut shown)).ok())
+        realm.parts.encode(realm.carry.sure(shown.get("potions").cloned()))
+    }) == "{}"
+    // Three of two sizes for HP, one of them drunk, one for stamina from an older world, and a last cleansing one that is gone.
+    for (kind, held, used) in [(0u64, 2u32, 1u32), (3, 1, 0), (15, 1, 0), (9, 1, 1), (4, 2, 0), (5, 1, 0)] {
+        room.fight.stock[kind] = held
+        room.fight.consumed[kind] = used
+    }
+    assert ({
+        let shown: realm.json.Json = .Object([])
+        realm.carry.sure((try room.show_next(template(), mut shown)).ok())
+        realm.parts.encode(realm.carry.sure(shown.get("potions").cloned()))
+    }) == "{\"hp\":2,\"buff_defence\":2,\"buff_attack\":1,\"stamina\":1}"
+}

@@ -97,6 +97,20 @@ fn Grants.reserve(mut me: Grants) -> bool {
     true
 }
 
+fn Grants.new(
+    mut tx: realm.works.Tx, player: str, slots: Option<u32>,
+) -> Grants needs { realm.sql.Database } fails { realm.works.Fault } {
+    let stacks: realm.carry.TreeMap<str, str> = realm.carry.TreeMap.new()
+    for row in (tx.ask(
+        "SELECT DISTINCT ON (i.template_id) i.template_id,i.id FROM items i\n            JOIN item_templates t ON t.id=i.template_id WHERE i.owner_id=$1::text AND NOT i.in_stash AND t.stackable\n            ORDER BY i.template_id,i.ctid",
+        [.Some(player.clone())],
+    )?).list { let _ = stacks.insert(string(row, 0)?, string(row, 1)?) }
+    Grants {
+        player: player.clone(), slots, used: 0, stacks: move stacks, overflow: [], loot: [],
+        ids: realm.shared.bag.Granted.default(),
+    }
+}
+
 // dropRollingService.ts groups stack overflow within a phase only. Gear appears in loot even when it overflows.
 fn Grants.roll(
     mut me: Grants, mut tx: realm.works.Tx, entries: [DropRow], rolls: u32,
@@ -104,58 +118,65 @@ fn Grants.roll(
     let start = me.overflow.len()
     for x in 0..rolls {
         let .Some((d, quantity)) = pick(mut tx.rng, entries) else { break }
-        if d.stack {
-            if me.stacks.get(d.id) is .Some(id) {
-                let updated = tx.ask(
-                    "UPDATE items SET quantity=quantity+$2::integer WHERE id=$1::text",
-                    [.Some(id.to_owned()), .Some("$quantity")],
-                )?
-                if updated.rows_affected() != .Some(1) { fail .BadRow }
-                add_id(mut me.ids.updated_item_ids, id.to_owned())
-            } else if me.reserve() {
-                let item = realm.rows.common.create(
-                    realm.rows.items.items.Item {
-                        owner_id: me.player.clone(), template_id: d.id.clone(), quantity,
-                        ..realm.rows.items.items.Item.default(),
-                    },
-                    mut tx, [realm.rows.items.items.QUANTITY.clone()],
-                )?
-                let _ = me.stacks.insert(d.id.clone(), item.id.clone())
-                me.ids.new_item_ids.push(move item.id)
-            } else {
-                let found: Option<u64> = for i in start..me.overflow.len() {
-                    let p = me.overflow[i]
-                    if p.template_id == d.id { break .Some(i) }
-                } else { .None }
-                if found is .Some(at) {
-                    me.overflow[at].quantity = me.overflow[at].quantity.checked_add(quantity) ?? fail .BadRow
-                } else { me.overflow.push(d.pending(quantity)) }
+        me.give(mut tx, d, quantity, start)?
+    }
+}
+
+/// `start` is the first overflow of this phase.
+fn Grants.give(
+    mut me: Grants, mut tx: realm.works.Tx, d: DropRow, quantity: i32, start: u64,
+) needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    if d.stack {
+        if me.stacks.get(d.id) is .Some(id) {
+            let updated = tx.ask(
+                "UPDATE items SET quantity=quantity+$2::integer WHERE id=$1::text",
+                [.Some(id.to_owned()), .Some("$quantity")],
+            )?
+            if updated.rows_affected() != .Some(1) { fail .BadRow }
+            add_id(mut me.ids.updated_item_ids, id.to_owned())
+        } else if me.reserve() {
+            let item = realm.rows.common.create(
+                realm.rows.items.items.Item {
+                    owner_id: me.player.clone(), template_id: d.id.clone(), quantity,
+                    ..realm.rows.items.items.Item.default(),
+                },
+                mut tx, [realm.rows.items.items.QUANTITY.clone()],
+            )?
+            let _ = me.stacks.insert(d.id.clone(), item.id.clone())
+            me.ids.new_item_ids.push(move item.id)
+        } else {
+            let found: Option<u64> = for i in start..me.overflow.len() {
+                let p = me.overflow[i]
+                if p.template_id == d.id { break .Some(i) }
+            } else { .None }
+            if found is .Some(at) {
+                me.overflow[at].quantity = me.overflow[at].quantity.checked_add(quantity) ?? fail .BadRow
+            } else { me.overflow.push(d.pending(quantity)) }
+            return
+        }
+    } else {
+        for x in 0..quantity {
+            if !me.reserve() {
+                me.overflow.push(d.pending(1))
                 continue
             }
-        } else {
-            for it in 0..quantity {
-                if !me.reserve() {
-                    me.overflow.push(d.pending(1))
-                    continue
-                }
-                let item = realm.rows.common.create(
-                    realm.rows.items.items.Item {
-                        template_id: d.id.clone(), owner_id: me.player.clone(), max_durability: d.durability,
-                        current_durability: match d.durability {
-                            .Some(x2) => .Some(x2.to_f64())
-                            .None => .None
-                        },
-                        ..realm.rows.items.items.Item.default(),
+            let item = realm.rows.common.create(
+                realm.rows.items.items.Item {
+                    template_id: d.id.clone(), owner_id: me.player.clone(), max_durability: d.durability,
+                    current_durability: match d.durability {
+                        .Some(it) => .Some(it.to_f64())
+                        .None => .None
                     },
-                    mut tx, [],
-                )?
-                me.ids.new_item_ids.push(move item.id)
-            }
+                    ..realm.rows.items.items.Item.default(),
+                },
+                mut tx, [],
+            )?
+            me.ids.new_item_ids.push(move item.id)
         }
-        if me.loot.find_index({ row => row.0 == d.id }) is .Some(place) {
-            me.loot[place].1 = me.loot[place].1.checked_add(quantity) ?? fail .BadRow
-        } else { me.loot.push((d.id.clone(), quantity)) }
     }
+    if me.loot.find_index({ row => row.0 == d.id }) is .Some(place) {
+        me.loot[place].1 = me.loot[place].1.checked_add(quantity) ?? fail .BadRow
+    } else { me.loot.push((d.id.clone(), quantity)) }
 }
 
 fn Grants.special(
@@ -225,14 +246,7 @@ fn chest(
     let random: Vec<DropRow> = [d.clone() for d in entries if d.allowed()]
     if (std.slice.all(random, { d => d.kind == "consumable" })) { random.clear() }
     let bonus: Vec<DropRow> = [d.clone() for d in random if d.kind == "resource"]
-    let grants = Grants {
-        player: player.clone(), slots: chest.available_slots, used: 0, stacks: realm.carry.TreeMap.new(),
-        overflow: [], loot: [], ids: realm.shared.bag.Granted.default(),
-    }
-    for row in (tx.ask(
-        "SELECT DISTINCT ON (i.template_id) i.template_id,i.id FROM items i\n        JOIN item_templates t ON t.id=i.template_id WHERE i.owner_id=$1::text AND NOT i.in_stash AND t.stackable\n        ORDER BY i.template_id,i.ctid",
-        [.Some(player.clone())],
-    )?).list { let _ = grants.stacks.insert(string(row, 0)?, string(row, 1)?) }
+    let grants = Grants.new(mut tx, player, chest.available_slots)?
     grants.roll(mut tx, signature, budget.signature)?
     grants.roll(mut tx, random, budget.base)?
     grants.roll(mut tx, bonus, budget.extra)?
@@ -246,6 +260,54 @@ fn chest(
         recipe_unlocked: move recipe_unlocked, overflow: move grants.overflow, slots_consumed: grants.used,
         granted: move grants.ids,
     }
+}
+
+/// What monsters can drop, for a player of one season.
+struct Carried { a: Vec<(str, DropRow)> }
+
+/// The drop tables of these monsters. They belong to the permanent realm, and the player gets the items of the same names
+/// from their own. The entries come in the order of their IDs, so that the same dice find the same on every server.
+fn carried(
+    mut tx: realm.works.Tx, move mobs: Vec<str>, season: Option<str>,
+) -> Carried needs { realm.sql.Database } fails { realm.works.Fault } {
+    let entries: Vec<(str, DropRow)> = []
+    for row in (tx.ask(
+        "SELECT own.id,own.name,own.item_type,own.stackable,own.max_durability,d.drop_chance::float8,\n            d.min_quantity,d.max_quantity,d.mob_template_id\n        FROM drop_tables d JOIN item_templates t ON t.id=d.item_template_id\n        JOIN item_templates own ON own.name=t.name AND own.season_id IS NOT DISTINCT FROM $2::text\n        WHERE d.mob_template_id=ANY($1::text[]) ORDER BY d.id",
+        [.Some(realm.sql.array_of_text(mobs)), season.clone()],
+    )?).list {
+        let drop = DropRow.template(row)?
+        drop.weight = (realm.rows.common.real(row, 5)? ?? fail .BadRow).max(0.0)
+        drop.low = realm.rows.common.int(row, 6)? ?? fail .BadRow
+        drop.high = realm.rows.common.int(row, 7)? ?? fail .BadRow
+        entries.push((string(row, 8)?, move drop))
+    }
+    Carried { a: move entries }
+}
+
+/// One item that this monster drops, and how many of it. None if it carries nothing.
+fn Carried.draw(me: Carried, mut rng: realm.works.Draw, mob: str) -> Option<(str, i32)> {
+    let own: Vec<DropRow> = [drop.clone() for (carrier, drop) in me.a if carrier == mob]
+    match pick(mut rng, own) {
+        .Some((drop, quantity)) => .Some((drop.id.clone(), quantity))
+        .None => .None
+    }
+}
+
+/// Puts items that were found before into the backpack, as common ones. What has no room there comes back.
+fn give(
+    mut tx: realm.works.Tx, player: str, items: [(str, i32)], slots: u32,
+) -> (realm.shared.bag.Granted, Vec<realm.shared.bag.Pending>)
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    if items.is_empty() { return (realm.shared.bag.Granted.default(), []) }
+    let ids: Vec<str> = [id.clone() for (id, _) in items[..]]
+    let templates: realm.carry.TreeMap<str, DropRow> = realm.carry.TreeMap.new()
+    for row in (tx.ask(
+        "SELECT id,name,item_type,stackable,max_durability FROM item_templates WHERE id=ANY($1::text[])",
+        [.Some(realm.sql.array_of_text(ids))],
+    )?).list { let _ = templates.insert(string(row, 0)?, DropRow.template(row)?) }
+    let grants = Grants.new(mut tx, player, .Some(slots))?
+    for (id, quantity) in items[..] { if templates.get(id) is .Some(d) { grants.give(mut tx, d, quantity, 0)? } }
+    (move grants.ids, move grants.overflow)
 }
 
 // By hand, from tools/carry/by_hand.

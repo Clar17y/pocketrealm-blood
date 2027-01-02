@@ -1,0 +1,395 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.battle.dungeon.fight
+
+/// Every server keeps a fight in a form of its own, so it goes on where it began. Only this form is read here.
+const SERVER: str = "rattle"
+
+struct Fight {
+    room: realm.parts.battle.session.Room,
+    template: realm.shared.fighters.template.Template,
+    /// What the player could put into a plan.
+    actions: realm.json.Json,
+}
+
+/// The room that this server has kept of the fight of a run. None if there is no fight or if it can't go on here.
+fn stored(run: realm.parts.battle.dungeon.run.Run, seed: u32) -> Option<realm.parts.battle.session.Room> {
+    let saved = (match run.fight {
+        .Some(saved) => if (match (try realm.shared.foes.text(saved, "server")) {
+            .Ok(server) => server == SERVER
+            .Err(_) => false
+        }) { Option<realm.json.Json>.Some(saved.clone()) } else { Option<realm.json.Json>.None }
+        .None => Option<realm.json.Json>.None
+    })?
+    // It never expires, so an older version may have kept it in another form. Then the player can only leave it.
+    match (try realm.parts.battle.session.Room.resume(saved.get("room")?, seed)).ok() {
+        .Some(room) => if room.course.is_some() { .Some(move room) } else { .None }
+        .None => .None
+    }
+}
+
+/// Without the tables for them nobody has reactions. The monsters of the dungeon still announce their attacks.
+fn wits(template: realm.shared.fighters.template.Template) -> realm.shared.plans.Wits { template.wits() ?? realm.shared.plans.simple() }
+
+/// What the hits of a fight do to the gear once it is over. Names the items that have suffered.
+fn wear(
+    mut tx: realm.works.Tx, player: str, f: realm.parts.battle.siteplay.round.Fight,
+) -> Vec<str> needs { realm.sql.Database } fails { realm.works.Fault } {
+    let losses = realm.shared.gear.degrade(mut tx, player, f.player_hits, f.mob_hits, 1.0)?
+    let out: Vec<str> = []
+    for loss in move losses { out.push(move loss.item_id) }
+    out
+}
+
+/// The fight of a run between two requests, with the plan and the potions that the player has now.
+fn Fight.resume(
+    mut tx: realm.works.Tx, player: str, run: realm.parts.battle.dungeon.run.Run,
+) -> Option<Fight>
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
+    let .Some(room) = stored(run, tx.rng.x) else { return .None }
+    let room = move room
+    let fresh = realm.shared.fighters.fresh(mut tx, player, room.fight.hero.stats.cap)?
+    room.follow(fresh.template)
+    let fight = Fight { room: move room, template: move fresh.template, actions: move fresh.actions }
+    fight.pack(mut tx, player)?
+    .Some(move fight)
+}
+
+fn Fight.saved(me: Fight) -> realm.json.Json { .Object([("server", .Text(SERVER.clone())), ("room", me.room.snapshot())]) }
+
+/// The player has decided something of their own. Then the floor pays like a room fought by hand.
+fn Fight.by_hand(me: Fight) -> bool { me.room.course is .Some(course) && course.by_hand }
+
+/// Takes along the potions that are in the backpack now. What earlier requests have drunk is gone from it.
+fn Fight.pack(mut me: Fight, mut tx: realm.works.Tx, player: str)
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let known: Vec<realm.json.Json> = []
+    for potion in move realm.shared.fighters.potions(mut tx, player, me.room.fight.hero.stats.cap)? {
+        // As in a world raid, one with an amount that the rules don't know stays in the backpack.
+        if (realm.shared.foes.kind(potion)?).is_some() { known.push(move potion) }
+    }
+    let (stock, bottles) = realm.shared.foes.stock(known)?
+    realm.shared.foes.put(
+        mut me.room.base, "stock",
+        .List(realm.json.Json.list_of_whole(realm.parts.battle.session.potions(stock))),
+    )
+    let out: Vec<realm.json.Json> = []
+    for b in move bottles {
+        out.push(.Object([
+            ("index", .Number(b.index.to_f64())), ("id", .Text(move b.id)), ("name", .Text(move b.name)),
+            ("count", .Number(b.count.to_f64())),
+        ]))
+    }
+    realm.shared.foes.put(mut me.room.base, "bottles", .List(move out))
+    me.room.fight.stock = stock
+    me.room.fight.consumed = [0; 17]
+    me.room.consumed.clear()
+}
+
+/// The player's own, without the bonuses of the run.
+fn Fight.maximums(me: Fight) -> realm.parts.battle.dungeon.numbers.Vitals fails { realm.works.Fault } {
+    let hero = me.room.fight.hero
+    realm.parts.battle.dungeon.numbers.Vitals {
+        hp: realm.parts.battle.session.uint(me.room.base, "hp")?, stamina: hero.stamina, mana: hero.mana,
+    }
+}
+
+fn Fight.cost(me: Fight) -> u32 fails { realm.works.Fault } { realm.parts.battle.session.uint(me.room.base, "turnCost")? }
+
+/// What the monsters announced before the first round. Everything later is in the log of the round before.
+fn Fight.telegraphs(me: Fight) -> Vec<realm.json.Json> {
+    match me.room.course {
+        .Some(course) => course.telegraphs.clone()
+        .None => []
+    }
+}
+
+fn Fight.r#view(me: Fight) -> realm.json.Json fails { realm.works.Fault } {
+    let r#view: realm.json.Json = .Object([("telegraphs", .List(me.telegraphs())), ("rounds", .List(me.room.logs.clone()))])
+    me.room.show_next(me.template, mut r#view)?
+    r#view
+}
+
+/// Sets up the fight on the next floor of a run.
+fn prepare(
+    act: realm.parts.battle.Battle, mut tx: realm.works.Tx, run: realm.parts.battle.dungeon.run.Run,
+    shared: realm.shared.numbers.table.Numbers,
+) -> Fight
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.parts.battle.dungeon.Stop } {
+    let player = act.player
+    let hp = realm.parts.battle.dungeon.able(act, mut tx, shared)?
+    let floor = realm.parts.battle.dungeon.floors.floor(mut tx, run.week, run.floor)?
+    let party: Vec<realm.json.Json> = try { realm.parts.battle.dungeon.floors.party(mut tx, floor, run.level)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+    for monster in mut party {
+        let start = realm.parts.battle.siteplay.round.first(
+            try { realm.parts.battle.session.uint(monster, "rank")? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) },
+            tx.rng.unit(),
+        )
+        realm.shared.foes.put(mut monster, "start", .Number(start.to_f64()))
+    }
+    let cost = realm.parts.battle.dungeon.floors.cost(party, shared)
+    let prep: realm.shared.fighters.Prepared = try { realm.shared.fighters.prepare(mut tx, player, .None, hp, shared)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+    let levels = prep.scaling.levels
+    let (mask, worn) = realm.shared.fighters.load.gear(prep)
+    let s = prep.progression.attributes
+    let base: realm.json.Json = .Object([
+        ("playerId", .Text(player.clone())), ("username", .Text(act.username.clone())),
+        ("mobFamilyName", .Text(move floor.family_name)), ("room", .Number(1.0)),
+        ("turnCost", .Number(cost.to_f64())), ("marks", .List([])), ("party", .List(move party)),
+        ("attributes", .List(realm.json.Json.list_of_whole([s.vitality, s.strength, s.dexterity, s.intelligence, s.luck, s.evasion]))),
+        ("skills", .List(realm.json.Json.list_of_whole([levels.melee.to_u32(), levels.ranged.to_u32(), levels.magic.to_u32(), 0]))),
+        ("mask", .Number(mask.to_f64())),
+        ("worn", .List(realm.json.Json.list_of_whole(realm.carry.list(worn)))),
+        ("edge", realm.parts.battle.session.gifts(prep)), ("attackSkill", .Text(move prep.attack_skill)),
+        ("boost", .Number(prep.guild.xp_boost)), ("stock", .List([])), ("bottles", .List([])),
+        ("guildDamage", .Number(prep.guild.combat_damage)), ("guildDefence", .Number(prep.guild.defense_boost)),
+        ("hp", .Number(hp.max.to_f64())),
+        ("stamina", .Number(std.num.min(run.now.stamina, prep.resources.stamina.max).to_f64())),
+        ("mana", .Number(std.num.min(run.now.mana, prep.resources.mana.max).to_f64())),
+        ("dungeon", .Object([
+            ("bonuses", .List(realm.parts.battle.dungeon.names(run.bonuses))),
+            ("level", .Number(run.level.to_f64())), ("floor", .Number(run.floor.to_f64())),
+            ("hp", .Number(run.now.hp.to_f64())),
+        ])),
+    ])
+    let room: realm.parts.battle.session.Room = try { realm.parts.battle.session.Room.open(move base, tx.rng.x, false)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+    try { room.begin(prep.template)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+    let fight = Fight { room: move room, template: move prep.template, actions: .Null }
+    try { fight.pack(mut tx, player)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+    fight
+}
+
+/// The fight that has begun on this floor.
+fn begun(
+    act: realm.parts.battle.Battle, mut tx: realm.works.Tx, run: realm.parts.battle.dungeon.run.Run,
+) -> Fight
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.parts.battle.dungeon.Stop } {
+    match (try { Fight.resume(mut tx, act.player, run)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }) {
+        .Some(fight) => fight
+        .None => realm.parts.battle.dungeon.refuse(
+            409, "DUNGEON_FIGHT_ELSEWHERE", "You are fighting on another website. Finish the fight there.",
+        )?
+    }
+}
+
+fn pay(
+    act: realm.parts.battle.Battle, mut tx: realm.works.Tx, cost: u32,
+) -> realm.json.Json needs { realm.sql.Database } fails { realm.parts.battle.dungeon.Stop } {
+    let step: realm.bank.Step = match (try { realm.online.turns.checked_change(mut tx, act.player, cost, false)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }) {
+        .Ok(step) => step
+        .Err(refusal) => fail .Refused(move refusal)
+    }
+    .Object([
+        ("previousTurns", .Number(step.previous.to_f64())), ("spent", .Number(cost.to_f64())),
+        ("currentTurns", .Number(step.balance.to_f64())),
+        ("lastRegenAt", .Text(realm.online.turns.iso(tx.now))),
+        ("timeToCapMs", match step.wait {
+            .Some(x) => .Number(x.to_f64())
+            .None => .Null
+        }),
+    ])
+}
+
+/// Begins the fight for a player who wants to choose the moves. It costs its turns now, so nobody can leave a fight that
+/// looks bad and begin it again for nothing.
+fn start(
+    act: realm.parts.battle.Battle, mut tx: realm.works.Tx, shared: realm.shared.numbers.table.Numbers,
+) -> realm.json.Json
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.parts.battle.dungeon.Stop } {
+    let run = realm.parts.battle.dungeon.run.require(act, mut tx, ["ready"])?
+    let fight = prepare(act, mut tx, run, shared)?
+    let turns = pay(act, mut tx, try { fight.cost()? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) })?
+    run.state = "fighting"
+    run.fight = .Some(fight.saved())
+    try { realm.parts.battle.dungeon.run.save(mut tx, act.player, run)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+    .Object([
+        ("run", realm.parts.battle.dungeon.run.r#view(mut tx, act.player, run, .Some(fight.clone()), shared)?),
+        ("turns", turns),
+    ])
+}
+
+/// Plays one round, with the next move of the plan or with one of the player's own. That takes the place of a step of
+/// the plan, which goes on after it.
+fn round(
+    act: realm.parts.battle.Battle, mut tx: realm.works.Tx, action: Option<str>, target: Option<f64>,
+    season: Option<str>, mut dues: realm.shared.settle.Dues, shared: realm.shared.numbers.table.Numbers,
+) -> realm.json.Json
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.parts.battle.dungeon.Stop } {
+    let run = realm.parts.battle.dungeon.run.require(act, mut tx, ["fighting"])?
+    let fight = begun(act, mut tx, run)?
+    let (plan, wits): (Vec<realm.rotations.Slot>, realm.shared.plans.Wits) = match action {
+        .Some(id) if fight.actions.get(id).is_none() => {
+            return realm.parts.battle.dungeon.refuse(400, "UNKNOWN_ACTION", "You do not know this move")?
+        }
+        .Some(id) => ([realm.rotations.plain(realm.rotations.data.lookup(id))], realm.shared.plans.simple())
+        .None => {
+            (try { fight.template.plan()? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }, realm.parts.battle.dungeon.fight.wits(fight.template))
+        }
+    }
+    if fight.room.course is .Some(_) {
+        let .Some(course) = fight.room.course.take() else { assert false }
+        if action.is_some() || target.is_some() { course.by_hand = true }
+        fight.room.course = .Some(move course)
+    }
+    let round: realm.json.Json = try { fight.room.play(mut tx, plan, .Some(wits.clone()), target)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+    settle(act, mut tx, move run, move fight, [move round], .None, season, mut dues, shared)?
+}
+
+/// Lets the plan play the next floor, or what is left of a fight that has begun.
+fn finish(
+    act: realm.parts.battle.Battle, mut tx: realm.works.Tx, season: Option<str>,
+    mut dues: realm.shared.settle.Dues, shared: realm.shared.numbers.table.Numbers,
+) -> realm.json.Json
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.parts.battle.dungeon.Stop } {
+    let run = realm.parts.battle.dungeon.run.require(act, mut tx, ["ready", "fighting"])?
+    let (fight, turns): (Fight, Option<realm.json.Json>) = if run.state == "fighting" { (begun(act, mut tx, run)?, .None) } else {
+        let fight = prepare(act, mut tx, run, shared)?
+        let turns = pay(act, mut tx, try { fight.cost()? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) })?
+        (move fight, .Some(move turns))
+    }
+    let plan: Vec<realm.rotations.Slot> = try { fight.template.plan()? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+    let wits = realm.parts.battle.dungeon.fight.wits(fight.template)
+    let rounds: Vec<realm.json.Json> = []
+    while fight.room.fight.outcome == 0 {
+        rounds.push(try { fight.room.play(mut tx, plan, .Some(wits.clone()), .None)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) })
+    }
+    settle(act, mut tx, move run, move fight, move rounds, move turns, season, mut dues, shared)?
+}
+
+/// Saves what these rounds have done, and what follows if they have decided the fight.
+fn settle(
+    act: realm.parts.battle.Battle, mut tx: realm.works.Tx, move run: realm.parts.battle.dungeon.run.Run,
+    move fight: Fight, move rounds: Vec<realm.json.Json>, move turns: Option<realm.json.Json>,
+    season: Option<str>, mut dues: realm.shared.settle.Dues, shared: realm.shared.numbers.table.Numbers,
+) -> realm.json.Json
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.parts.battle.dungeon.Stop } {
+    let player = act.player
+    let by_hand = fight.by_hand()
+    let over = fight.room.fight.outcome != 0
+    let cleared = fight.room.fight.outcome == 1
+    let outcome: str = if cleared { "cleared" } else if over { "defeated" } else { "ongoing" }
+    let party: Vec<realm.json.Json> = try { realm.parts.battle.session.list(fight.room.base, "party")? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+    let mobs: Vec<realm.json.Json> = try { realm.parts.battle.dungeon.floors.healthy(party)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+    let floor = run.floor
+    let cost: u32 = try { fight.cost()? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+    let family: str = try { realm.shared.foes.text(fight.room.base, "mobFamilyName")? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+    let skill: str = try { realm.shared.foes.text(fight.room.base, "attackSkill")? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+    let found: Vec<(str, i32)> = if cleared {
+        try { realm.parts.battle.dungeon.loot.finds(mut tx, run, party, by_hand, season)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+    } else { [] }
+    let xp: u32 = if cleared {
+        let acc: u32 = 0
+        for m in fight.room.fight.foes { acc = acc.saturating_add(m.xp) }
+        acc
+    } else { 0 }
+
+    // Only the end of a run pays out its loot. An empty potion bottle makes no room for it.
+    let slots: Option<u32> = if over && !cleared {
+        .Some(
+            (try { realm.shared.bag.state(mut tx, player)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }).available_slots,
+        )
+    } else { .None }
+    let drunk: realm.shared.bag.Consumed = try { realm.shared.bag.deduct_potions(mut tx, player, fight.room.consumed)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+    let now = realm.parts.battle.dungeon.numbers.Vitals {
+        hp: fight.room.fight.hp,
+        stamina: realm.parts.battle.session.real(fight.room.fight.stamina).floor().to_u32(),
+        mana: realm.parts.battle.session.real(fight.room.fight.mana).floor().to_u32(),
+    }
+    let payout: realm.json.Json = .Null
+    let granted: realm.shared.bag.Granted = realm.shared.bag.Granted.default()
+    if slots is .Some(slots) {
+        try { realm.parts.battle.dungeon.run.end(mut tx, player, run)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+        let next: (realm.json.Json, realm.shared.bag.Granted) = try { realm.parts.battle.dungeon.loot.pay(mut tx, player, realm.parts.battle.dungeon.loot.kept(run), slots)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+        payout = next.0
+        granted = next.1
+    } else {
+        if cleared {
+            run.now = realm.parts.battle.dungeon.numbers.rest(
+                now,
+                try { fight.maximums()? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) },
+                run.bonuses,
+            )
+            run.state = "choosing"
+            run.fight = .None
+            realm.parts.battle.dungeon.loot.add(mut run.loot, found)
+            try { realm.parts.battle.dungeon.ranking.record(mut tx, run.week, player, floor)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+        } else {
+            run.now = now
+            run.fight = .Some(fight.saved())
+        }
+        try { realm.parts.battle.dungeon.run.save(mut tx, player, run)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+    }
+    if over {
+        let _ = try { realm.parts.battle.settle.log(
+            mut tx, player, cost,
+            .Object([
+                ("source", .Text("dungeon_floor")), ("siteName", .Text("Endless Dungeon")),
+                ("zoneName", .Text("Endless Dungeon")), ("mobFamilyName", .Text(family.clone())),
+                ("room", .Number(floor.to_f64())), ("outcome", .Text(outcome.clone())),
+                ("mode", .Text(if by_hand { "manual" } else { "auto" })),
+                ("roundsResolved", .Number(fight.room.fight.rounds.to_f64())),
+                ("rounds", .List(fight.room.logs.clone())), ("initialMobs", .List(mobs.clone())),
+                ("rewards", .Object([("xp", .Number(xp.to_f64())), ("loot", .List(realm.parts.battle.dungeon.loot.write(found)))])),
+            ]),
+        )? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+        realm.carry.extend(mut granted.updated_item_ids, drunk.partially_consumed_ids)
+        let items: Vec<str> = try { wear(mut tx, player, fight.room.fight)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+        granted.updated_item_ids.append_move(move items)
+    } else {
+        realm.carry.extend(mut granted.updated_item_ids, drunk.partially_consumed_ids)
+    }
+
+    let grants: Vec<realm.json.Json> = []
+    let quests: Vec<realm.json.Json> = []
+    if cleared {
+        let boost: f64 = try { realm.parts.battle.session.number(fight.room.base, "boost")? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+        for (skill, amount) in try { realm.shared.fighters.split(xp, skill, fight.room.fight.damage, fight.room.fight.cost)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) } {
+            grants.push(realm.shared.growth.grant_json(
+                try { realm.shared.growth.grant_skill_xp(mut tx, player, skill, amount, .Some(boost))? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) },
+            ))
+        }
+        let kills: Vec<Option<str>> = []
+        for m in party {
+            kills.push(match (try realm.shared.foes.text(m, "prefix")).ok() {
+                .Some(x) => .Some(x.clone())
+                .None => .None
+            })
+        }
+        quests = try { realm.parts.battle.clear.track(mut tx, player, kills)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+        // Like a room, a floor pays no experience to the guild.
+        let killed = kills.len().to_u32()
+        realm.carry.extend(mut dues.contracts, [("kill_count", killed), ("kill_family", killed)])
+    }
+
+    let shown: Option<realm.json.Json> = if over && !cleared { .None } else {
+        .Some(realm.parts.battle.dungeon.run.r#view(
+            mut tx, player, run, if over { .None } else { .Some(fight.clone()) }, shared,
+        )?)
+    }
+    let reply: realm.json.Json = .Object([
+        ("outcome", .Text(outcome.clone())), ("floor", .Number(floor.to_f64())),
+        ("initialMobs", .List(move mobs)), ("telegraphs", .List(fight.telegraphs())),
+        ("rounds", .List(move rounds)), ("byHand", .Flag(by_hand)),
+        ("found", .List(try { realm.parts.battle.dungeon.loot.describe(mut tx, found)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) })),
+        ("payout", payout), ("run", move shown ?? .Null),
+    ])
+    if turns is .Some(turns) { realm.shared.foes.put(mut reply, "turns", turns.clone()) }
+    if !quests.is_empty() { realm.shared.foes.put(mut reply, "questProgress", .List(move quests)) }
+    realm.shared.foes.put(mut reply, "skillXpGrants", .List(move grants))
+
+    let fields: Vec<realm.shared.bag.Field> = []
+    if over {
+        realm.carry.extend(mut fields, [realm.shared.bag.Field.Hp, .Resources, .Buffs, .Skills, .CharacterProgression])
+    }
+    if !drunk.fully_consumed_ids.is_empty() {
+        realm.carry.extend(mut fields, [realm.shared.bag.Field.InventoryUsedSlots, .MaterialTotals])
+    }
+    let updates: realm.json.Json = try { realm.shared.bag.updates_at(mut tx, player, fields, shared)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+    if !drunk.fully_consumed_ids.is_empty() {
+        realm.shared.foes.put(
+            mut updates, "inventoryRemoved", .List(realm.json.Json.list_of_text(drunk.fully_consumed_ids)),
+        )
+    }
+    try { realm.shared.bag.merge_loot(mut tx, player, granted, mut updates)? } catch { e => fail realm.parts.battle.dungeon.Stop.from_fault(move e) }
+    realm.shared.foes.put(mut reply, "stateUpdates", move updates)
+    reply
+}

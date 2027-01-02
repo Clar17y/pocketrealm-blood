@@ -13,6 +13,8 @@ enum Action {
     Logs(realm.parts.battle.history.Query),
     Detail(str, bool),
     Start(str, Option<str>, Option<str>),
+    /// With the season of the sender.
+    Dungeon(realm.parts.battle.dungeon.Visit, Option<str>),
     /// Wrong fields. Only an activity elsewhere has another answer.
     Refuse(realm.api.Refusal),
 }
@@ -33,7 +35,7 @@ struct Battle {
 }
 
 fn handles(route: realm.api.routes.Route) -> bool {
-    std.slice.any(["/api/v1/combat/", "/api/v1/templates", "/api/v1/training/"], { start => route.path.starts_with(start) })
+    std.slice.any(["/api/v1/combat/", "/api/v1/dungeon", "/api/v1/templates", "/api/v1/training/"], { start => route.path.starts_with(start) })
 }
 
 fn route(
@@ -83,11 +85,24 @@ fn route(
         (.Post, "/api/v1/templates/:id/activate", .Id { id }) => .Template(.Activate(id.clone()))
         (.Get, "/api/v1/training/cooldown", .Empty) => .Cooldown
         (.Post, "/api/v1/training/fight", .Training { mob_template_id, prefix }) => { .Train(mob_template_id.clone(), prefix.clone()) }
-        _ => return .None
+        _ => match realm.parts.battle.dungeon.visit(route, input) {
+            .Some(visit) => .Dungeon(
+                move visit,
+                match claims {
+                    .Some(c) => match c.season.clone() {
+                        .Some(it) => .Some(move it)
+                        .None => .None
+                    }
+                    .None => .None
+                },
+            )
+            .None => return .None
+        }
     }
     let .Some(sender) = claims else { return .None }
     let order: Option<realm.parts.battle.rooms.Order> = match action {
         .Enter(id, false) | .Round(id, _, _) => .Some(realm.parts.battle.rooms.Order.admit(sender.player, id))
+        .Dungeon(visit, _) if visit.goes_on() => .Some(realm.parts.battle.rooms.Order.admit(sender.player, "dungeon"))
         _ => .None
     }
     .Some(.Battle(Battle {
@@ -118,7 +133,7 @@ fn Battle.players(me: Battle) -> Vec<str> { [me.player.clone()] }
 fn Battle.mode(me: Battle) -> realm.works.Mode {
     match me.action {
         .Logs(_) | .Detail(_, _) | .Cooldown | .Template(.List | .Active) => .Snapshot
-        .Sites(_) => .View
+        .Sites(_) | .Dungeon(.Look, _) => .View
         _ => .Write
     }
 }
@@ -152,6 +167,7 @@ fn Battle.run(mut me: Battle, mut tx: realm.works.Tx) -> realm.works.Done
         .Logs(query) => realm.parts.battle.history.list(mut tx, me.player, query)?
         .Detail(id, children) => me.detail(mut tx, id, children)?
         .Start(zone, mob, skill) => { me.guarded(mut tx, { mut tx => try { me.start(mut tx, zone, mob, skill, mut dues)? } })? }
+        .Dungeon(visit, season) => me.dungeon(mut tx, visit, season, mut dues)?
         .Refuse(refusal) => me.guarded(mut tx, { _ => .Ok(realm.parts.refused(refusal, me.request)) })?
     }
     realm.shared.settle.settle(mut tx, me.player, dues, mut done.live)?

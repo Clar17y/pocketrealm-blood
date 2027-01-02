@@ -162,6 +162,13 @@ class Chains:
             return lines, v
         raise Stuck(f, f"{f.k} as a function")
 
+    def tested(self, f, v, w):
+        """What a closure says about a value that is written again after it. `w` is how the closure sees it."""
+        meant = self.meaning(v)
+        lines, answer = self.apply(f, [w])
+        self.still_shown(meant)
+        return lines, answer
+
     def at_once(self, f):
         """A closure body that returns early, as a closure that is called at once."""
         value, error = self.result_of(f.ret_ty)
@@ -196,7 +203,8 @@ class Chains:
                 f = n.args[0]
 
                 def go(v):
-                    lines, w = self.apply(f, [v if name != "filter" else V(v.t, "lent" if v.how == "mine" else v.how, v.ty, v.p, v.parts, seen=v.seen)])
+                    w = V(v.t, "lent" if v.how == "mine" else v.how, v.ty, v.p, v.parts, seen=v.seen)
+                    lines, w = self.tested(f, v, w) if name == "filter" else self.apply(f, [v])
                     if name == "map":
                         return lines + some(w)
                     if name == "filter":
@@ -1213,7 +1221,7 @@ class Chains:
         if name == "filter":
             def go(v):
                 w = V(v.t, "lent" if v.how in ("mine", "temp") else v.how, v.ty, v.p, v.parts, seen=v.seen)
-                lines, cond = self.apply(f, [w])
+                lines, cond = self.tested(f, v, w)
                 return lines + [f"if {brief(self.cond_text(cond))} " + braces(body(v))]
             return self.each(n.e, go, self.wider(self.first_param(f), wish))
         if name == "filter_map":
@@ -1262,7 +1270,7 @@ class Chains:
         if name == "take_while":
             def go(v):
                 w = V(v.t, "lent" if v.how in ("mine", "temp") else v.how, v.ty, v.p, v.parts, seen=v.seen)
-                lines, cond = self.apply(f, [w])
+                lines, cond = self.tested(f, v, w)
                 return lines + [f"if {self.negated(brief(self.cond_text(cond)))} {{ break }}"] + body(v)
             return self.each(n.e, go, self.wider(self.first_param(f), wish))
         if name == "skip_while":
@@ -1271,7 +1279,7 @@ class Chains:
 
             def go(v):
                 w = V(v.t, "lent" if v.how in ("mine", "temp") else v.how, v.ty, v.p, v.parts, seen=v.seen)
-                lines, cond = self.apply(f, [w])
+                lines, cond = self.tested(f, v, w)
                 return lines + [f"if {flag} && {brief(self.paren(cond, 2))} {{ continue }}", f"{flag} = false"] + body(v)
             return self.each(n.e, go, self.wider(self.first_param(f), wish))
         if name == "map_while":
@@ -1419,7 +1427,7 @@ class Chains:
 
             def test(v):
                 w = V(v.t, "lent" if v.how in ("mine", "temp") and v.t is not None and re.fullmatch(r"\w+", v.t) else v.how, v.ty, v.p, v.parts)
-                lines, c = self.apply(f, [w])
+                lines, c = self.tested(f, v, w)
                 keep = brief(v.t) if views else brief(self.owned(v))
                 return lines + [f"if {brief(self.cond_text(c))} {{ break .Some({keep}) }}"]
             kind = f"Option<view {self.ty(item)}>" if views else None
@@ -1471,7 +1479,7 @@ class Chains:
 
             def sort(v):
                 w = V(v.t, "lent" if v.how in ("mine", "temp") else v.how, v.ty, v.p, v.parts, seen=v.seen)
-                lines, c = self.apply(f, [w])
+                lines, c = self.tested(f, v, w)
                 keep = brief(self.owned(v))
                 return lines + [f"if {brief(self.cond_text(c))} {{ {a}.push({keep}) }} else {{ {b}.push({keep}) }}"]
             two = short(t).a
