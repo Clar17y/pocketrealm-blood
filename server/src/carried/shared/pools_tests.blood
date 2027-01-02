@@ -27,6 +27,25 @@ fn fields(p: realm.resources.Pool) -> (u32, u32, [u64; 3], u32, u32, u32) {
     }], p.current, p.recovery_cost, p.exit_hp)
 }
 
+/// The original's own pool and rest. A loop proves nothing about its numbers, so these two look at the limits again.
+fn original_pool(
+    kind: u32, level: u32, gear: u32, stored: u32, age: u64, down: bool,
+) -> Option<realm.resources.Pool> {
+    if kind > 2 || level > 160 || gear > 65_535 || stored > 1_000_000 { return .None }
+    .Some(realm.resources.read_at_level(
+        kind, level, gear, stored, realm.shared.growth.rules.elapsed(age), if down { 1 } else { 0 },
+    ))
+}
+
+fn original_rest(
+    kind: u32, level: u32, max: u32, current: u32, turns: u32,
+) -> Option<realm.resources.Rest> {
+    if kind > 2 || level > 160 || kind > 0 && level > 100 || max == 0 || max > 1_000_000 || current > max || turns > 95_042 {
+        return .None
+    }
+    .Some(realm.resources.rest_at_level(kind, level, max, current, turns))
+}
+
 test "independent caps and clocks" {
     assert realm.carry.sure(hp(0, 4, 1000, 0, false)).current == 104
     let down = realm.carry.sure(hp(0, 4, 0, std.u64.MAX, true))
@@ -50,10 +69,7 @@ test "the originals numbers give the originals pools" {
         ] {
             for down in [false, true] {
                 let cap = 100 + 5 * level + gear
-                let expected = realm.resources.read_at_level(
-                    0, level, gear, std.num.min(stored, cap), realm.shared.growth.rules.elapsed(age),
-                    if down { 1 } else { 0 },
-                )
+                let expected = realm.carry.sure(original_pool(0, level, gear, std.num.min(stored, cap), age, down))
                 let both = fields(realm.carry.sure(hp(level, gear, stored, age, down)))
                 let all = fields(expected)
                 assert both.0 == all.0 && both.1 == all.1 && realm.carry.same(both.2, all.2) && both.3 == all.3 && both.4 == all.4 && both.5 == all.5
@@ -64,9 +80,7 @@ test "the originals numbers give the originals pools" {
                 let (s, m) = realm.carry.sure(realm.shared.pools.rules.energy(level, level, level, level, 0, 0.0, stored, stored, age, age))
                 let items: Vec<(u32, realm.resources.Pool)> = [(1u32, move s), (2, move m)]
                 for (kind, pool) in move items {
-                    let expected = realm.resources.read_at_level(
-                        kind, level, 0, std.num.min(stored, pool.maximum), realm.shared.growth.rules.elapsed(age), 0,
-                    )
+                    let expected = realm.carry.sure(original_pool(kind, level, 0, std.num.min(stored, pool.maximum), age, false))
                     let both2 = fields(pool)
                     let both3 = fields(expected)
                     assert both2.0 == both3.0 && both2.1 == both3.1 && realm.carry.same(both2.2, both3.2) && both2.3 == both3.3 && both2.4 == both3.4 && both2.5 == both3.5
@@ -79,11 +93,11 @@ test "the originals numbers give the originals pools" {
 test "the originals numbers give the originals rest" {
     for kind in 0u32..=2 {
         for level in 1u32..=100 {
-            let empty = realm.resources.read_at_level(kind, level, 0, 0, 0, 0)
+            let empty = realm.carry.sure(original_pool(kind, level, 0, 0, 0, false))
             for current in [0u32, 1, empty.maximum / 3, empty.maximum - 1, empty.maximum] {
                 for turns in [0u32, 1, 2, 7, 40, 95_042] {
                     let now = realm.carry.sure(realm.shared.pools.rules.heal(empty.per_turn, empty.maximum, current, turns, kind > 0))
-                    let then = realm.resources.rest_at_level(kind, level, empty.maximum, current, turns)
+                    let then = realm.carry.sure(original_rest(kind, level, empty.maximum, current, turns))
                     assert (now.used, real(now.credit).to_bits(), real(now.restored).to_bits()) == (then.used, real(then.credit).to_bits(), real(then.restored).to_bits())
                 }
             }
