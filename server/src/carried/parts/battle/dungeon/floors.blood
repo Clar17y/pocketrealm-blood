@@ -14,15 +14,18 @@ struct Floor {
 struct Family { id: str, members: Vec<(str, str)> }
 
 fn Family.r#all(me: Family, role: str) -> Vec<str> {
-    let out: Vec<str> = [template.clone() for (template, own) in me.members if own == role]
+    let out: Vec<str> = []
+    for (template, own) in me.members {
+        if own == role || own == "boss" && role == "mini_boss" { out.push(template.clone()) }
+    }
     out
 }
 
-/// How high a role stands. The fight kernel counts like this, and so do the finds.
+/// How high a role stands. The fight kernel counts like this, and so do the finds. `boss` is an older name of a mini-boss.
 fn rank(role: str) -> u32 {
     match role {
         "elite" => 1
-        "mini_boss" => 2
+        "mini_boss" | "boss" => 2
         _ => 0
     }
 }
@@ -206,8 +209,9 @@ fn party(
         }
         party.push(.Object([
             ("slot", .Number(place.slot.to_f64())), ("mobId", .Text("encounter-mob-${place.slot}")),
-            ("mob", .Number(mob.id.to_f64())), ("name", .Text(row.name.clone())),
-            ("role", .Text(place.role.clone())), ("rank", .Number(rank.to_f64())),
+            ("mob", .Number(mob.id.to_f64())), ("template", .Text(row.id.clone())),
+            ("name", .Text(row.name.clone())), ("role", .Text(place.role.clone())),
+            ("rank", .Number(rank.to_f64())),
             ("prefix", match place.prefix.clone() {
                 .Some(x) => .Text(move x)
                 .None => .Null
@@ -241,12 +245,6 @@ fn healthy(party: [realm.json.Json]) -> Vec<realm.json.Json> fails { realm.works
             ("maxHp", .Number((realm.parts.battle.session.uint(m, "cap")?).to_f64())),
         ]))
     }
-    out
-}
-
-fn ranks(party: [realm.json.Json]) -> Vec<u32> fails { realm.works.Fault } {
-    let out: Vec<u32> = []
-    for m in party { out.push(realm.parts.battle.session.uint(m, "rank")?) }
     out
 }
 

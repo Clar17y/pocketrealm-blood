@@ -28,7 +28,7 @@ const BONUSES: [Bonus; 12] = [
     Bonus { id: "keen_edge", kind: .Might, effects: [(.Damage, 12)] },
     Bonus { id: "hawk_eye", kind: .Might, effects: [(.CritChance, 10), (.CritDamage, 20)] },
     Bonus { id: "giant_slayer", kind: .Might, effects: [(.LeaderDamage, 35)] },
-    Bonus { id: "battle_rhythm", kind: .Might, effects: [(.Regen, 40)] },
+    Bonus { id: "battle_rhythm", kind: .Might, effects: [(.Regen, 20)] },
     Bonus { id: "stone_skin", kind: .Guard, effects: [(.Defence, 20)] },
     Bonus { id: "stout_heart", kind: .Guard, effects: [(.MaxHp, 8)] },
     Bonus { id: "light_step", kind: .Guard, effects: [(.Avoid, 20)] },
@@ -53,20 +53,31 @@ fn known(list: [realm.json.Json]) -> Vec<Bonus> {
     out
 }
 
-/// One effect of all bonuses together.
-fn sum(bonuses: [Bonus], effect: Effect) -> u32 {
-    let acc: u32 = 0
-    for b in bonuses {
-        for (kind, points) in b.effects { if kind == effect { acc = acc.saturating_add(points) } }
+fn points(own: Bonus, effect: Effect) -> f64 {
+    let found: Option<(Effect, u32)> = for (kind, other) in own.effects { if kind == effect { break .Some((kind, other)) } } else { .None }
+    realm.carry.u32(match found {
+        .Some((_, points)) => points
+        .None => 0
+    }).to_f64()
+}
+
+/// One effect of all bonuses together. A bonus that is taken again adds half of what it added the time before.
+fn sum(bonuses: [Bonus], effect: Effect) -> f64 {
+    let r#all: f64 = 0.0
+    for i in 0..bonuses.len() {
+        let own = bonuses[i]
+        let share: f64 = 1.0
+        for earlier in realm.carry.part(bonuses, i) { if earlier.id == own.id { share = share * 0.5 } }
+        r#all += points(own, effect) * share
     }
-    acc
+    r#all
 }
 
 /// The largest number that a fight can hold stands for everything above it.
 fn whole(value: u64) -> u32 { realm.carry.u64_to_u32(value) ?? std.u32.MAX }
 
 /// Percent of a whole number, rounded to the nearest one.
-fn percent_of(value: u32, percent: u32) -> u32 { whole(value.to_u64().saturating_mul(percent.to_u64()).saturating_add(50) / 100) }
+fn percent_of(value: u32, percent: f64) -> u32 { ((value.to_f64() * percent + 50.0) / 100.0).floor().to_u32() }
 
 /// A value of an ordinary monster by its level, in hundredths.
 @derive(Copy)
@@ -111,9 +122,9 @@ struct Values {
 /// Brings a monster of this level to the player's level and to the strength of the floor. Named elites and mini-bosses are
 /// stronger by themselves, which is taken out here, because their rank in the fight makes them stronger once more.
 fn scale(mob: Values, level: u32, family_role: str, player: u32, floor: u32) -> Values {
-    let (hp, damage, defence): (u64, u64, u64) = match family_role {
-        "elite" => (160, 130, 140)
-        "mini_boss" => (200, 145, 160)
+    let (hp, damage, defence): (u64, u64, u64) = match realm.parts.battle.dungeon.floors.rank(family_role) {
+        1 => (160, 130, 140)
+        2 => (200, 145, 160)
         _ => (100, 100, 100)
     }
     let target = mob_level(player)
@@ -182,55 +193,46 @@ fn scale(mob: Values, level: u32, family_role: str, player: u32, floor: u32) -> 
 @derive(Copy, Eq)
 struct Vitals { hp: u32, stamina: u32, mana: u32 }
 
-fn max_hp(own: u32, bonuses: [Bonus]) -> u32 { percent_of(own, sum(bonuses, .MaxHp).saturating_add(100)) }
+fn max_hp(own: u32, bonuses: [Bonus]) -> u32 { percent_of(own, 100.0 + sum(bonuses, .MaxHp)) }
 
 /// The bonuses change the hero before the fight. The rounds themselves know nothing about them.
 fn strengthen(mut hero: realm.parts.battle.siteplay.round.Hero, bonuses: [Bonus], player: u32, floor: u32) {
-    let slayer: u32 = if leader(floor) == 0 { 0 } else {
+    let slayer: f64 = if leader(floor) == 0 { 0.0 } else {
         {
             let effect: Effect = .LeaderDamage
             sum(bonuses, effect)
         }
     }
-    let damage: u32 = {
-        let points = realm.carry.u32({
-            let effect: Effect = .Damage
-            sum(bonuses, effect)
-        }).saturating_add(slayer)
-        points.saturating_add(100)
-    }
-    let defence: u32 = {
-        let points: u32 = {
-            let effect: Effect = .Defence
-            sum(bonuses, effect)
-        }
-        points.saturating_add(100)
-    }
-    let accuracy = ACCURACY.at(mob_level(player))
+    let damage = 100.0 + ({
+        let effect: Effect = .Damage
+        sum(bonuses, effect)
+    }) + slayer
+    let defence: f64 = 100.0 + ({
+        let effect: Effect = .Defence
+        sum(bonuses, effect)
+    })
+    let accuracy = whole(ACCURACY.at(mob_level(player))).to_f64()
     hero.stats.cap = max_hp(hero.stats.cap, bonuses)
     hero.stats.low = percent_of(hero.stats.low, damage)
     hero.stats.high = percent_of(hero.stats.high, damage)
     hero.stats.defence = percent_of(hero.stats.defence, defence)
     hero.stats.magic_defence = percent_of(hero.stats.magic_defence, defence)
-    hero.stats.dodge = hero.stats.dodge.saturating_add(whole(accuracy.saturating_mul(realm.carry.u32({
+    hero.stats.dodge = hero.stats.dodge.saturating_add((accuracy * ({
         let effect: Effect = .Avoid
         sum(bonuses, effect)
-    }).to_u64()) / 10_000))
-    hero.stats.crit_chance = realm.parts.battle.session.real(hero.stats.crit_chance) + realm.carry.u32({
+    }) / 10_000.0).floor().to_u32())
+    hero.stats.crit_chance = realm.parts.battle.session.real(hero.stats.crit_chance) + ({
         let effect: Effect = .CritChance
         sum(bonuses, effect)
-    }).to_f64() / 100.0
-    hero.stats.crit_damage = realm.parts.battle.session.real(hero.stats.crit_damage) + realm.carry.u32({
+    }) / 100.0
+    hero.stats.crit_damage = realm.parts.battle.session.real(hero.stats.crit_damage) + ({
         let effect: Effect = .CritDamage
         sum(bonuses, effect)
-    }).to_f64() / 100.0
-    let regen = realm.carry.u32({
-        let points: u32 = {
-            let effect: Effect = .Regen
-            sum(bonuses, effect)
-        }
-        points.saturating_add(100)
-    }).to_f64()
+    }) / 100.0
+    let regen: f64 = 100.0 + ({
+        let effect: Effect = .Regen
+        sum(bonuses, effect)
+    })
     let (stamina, mana) = hero.rates()
     hero.pace(
         realm.parts.battle.session.real(stamina) * regen / 100.0,
@@ -238,62 +240,41 @@ fn strengthen(mut hero: realm.parts.battle.siteplay.round.Hero, bonuses: [Bonus]
     )
 }
 
-fn restore(now: u32, most: u32, percent: u32) -> u32 { std.num.min(now.saturating_add(percent_of(most, percent)), most) }
+fn restore(now: u32, most: u32, percent: f64) -> u32 { std.num.min(now.saturating_add(percent_of(most, percent)), most) }
 
 /// The rest after a floor.
 fn rest(now: Vitals, most: Vitals, bonuses: [Bonus]) -> Vitals {
     Vitals {
-        hp: restore(now.hp, max_hp(most.hp, bonuses), sum(bonuses, .RestHp).saturating_add(15)),
-        stamina: restore(now.stamina, most.stamina, 50), mana: restore(now.mana, most.mana, 50),
+        hp: restore(now.hp, max_hp(most.hp, bonuses), 15.0 + sum(bonuses, .RestHp)),
+        stamina: restore(now.stamina, most.stamina, 50.0), mana: restore(now.mana, most.mana, 50.0),
     }
 }
 
-/// What a new bonus does at once. `bonuses` are those from before.
+/// What a new bonus does at once, always in full. `bonuses` are those from before.
 fn take(now: Vitals, most: Vitals, bonuses: [Bonus], chosen: Bonus) -> Vitals {
-    let own: [Bonus; 1] = [chosen.clone()]
+    let r#all = realm.carry.list(bonuses)
+    r#all.push(chosen.clone())
     let before = max_hp(most.hp, bonuses)
-    let after = percent_of(most.hp, sum(bonuses, .MaxHp).saturating_add(sum(own, .MaxHp)).saturating_add(100))
-    let refill = sum(own, .Refill)
+    let after = max_hp(most.hp, r#all)
+    let refill = points(chosen, .Refill)
     Vitals {
-        hp: restore(now.hp.saturating_add(after.saturating_sub(before)), after, sum(own, .Heal)),
+        hp: restore(now.hp.saturating_add(after.saturating_sub(before)), after, points(chosen, .Heal)),
         stamina: restore(now.stamina, most.stamina, refill), mana: restore(now.mana, most.mana, refill),
     }
 }
 
-/// The chest that the finds of a floor come from.
-fn rarity(floor: u32) -> str {
-    match floor {
-        n if n >= 0 && n <= 2 => "common"
-        at if at >= 3 && at <= 5 => "uncommon"
-        it if it >= 6 && it <= 10 => "rare"
-        n2 if n2 >= 11 && n2 <= 15 => "epic"
-        _ => "legendary"
-    }
-}
-
-/// The difficulty of the zones whose chests suit a player of this level.
-fn difficulty(player: u32) -> u32 {
-    match player {
-        n if n >= 0 && n <= 4 => 1
-        at if at >= 5 && at <= 9 => 2
-        it if it >= 10 && it <= 17 => 3
-        n2 if n2 >= 18 && n2 <= 27 => 4
-        _ => 5
-    }
-}
-
-/// How many finds a cleared floor pays. What is left of a whole one is the chance of another. A floor that the plan wins
-/// alone pays more, like a room.
-fn finds(ranks: [u32], bonuses: [Bonus], by_hand: bool, draw: f64) -> u32 {
-    let rolls: f64 = 0.0
-    for rank in ranks { rolls = rolls + 0.4 + rank.to_f64() }
-    let expected = rolls * (1.0 + sum(bonuses, .Loot).to_f64() / 100.0) * (if by_hand { 1.0 } else { 1.5 })
+/// How often a beaten monster drops something. On the first floor an ordinary one does once, an elite twice and a mini-boss
+/// three times, and five floors deeper as often again. What is left of a whole number is the chance of one more. A floor that
+/// the plan wins alone pays more, like a room.
+fn drops(rank: u32, floor: u32, bonuses: [Bonus], by_hand: bool, draw: f64) -> u32 {
+    let usual = rank.saturating_add(1).to_f64() * (1.0 + floor.saturating_sub(1).to_f64() / 5.0)
+    let expected = usual * (1.0 + sum(bonuses, .Loot) / 100.0) * (if by_hand { 1.0 } else { 1.5 })
     let sure = expected.floor()
     sure.to_u32().saturating_add(if draw < expected - sure { 1 } else { 0 })
 }
 
 /// What a player keeps of this many after a defeat. Halves are rounded up, so nobody loses a single item.
 fn kept(quantity: u32, bonuses: [Bonus]) -> u32 {
-    let lost = 50u32.saturating_sub(sum(bonuses, .SafeLoot))
-    percent_of(quantity, 100u32.saturating_sub(lost))
+    let lost = (50.0 - sum(bonuses, .SafeLoot)).max(0.0)
+    percent_of(quantity, 100.0 - lost)
 }
