@@ -13,7 +13,7 @@ fn hunt(
     let m = realm.roster.data.mob(mob) ?? fail realm.carry.Why { text: "invalid encounter" }
     let (battle, _, _) = simulate(
         s, hp, fp(stamina), fp(mana), melee, mask, worn, form, m, prefix, 0, enemy, 0,
-        realm.frontier.usual(mob), seed, slots, book, stock, might, true,
+        realm.frontier.usual(mob), seed, slots, book, stock, might, true, .None,
     )?
     battle
 }
@@ -29,6 +29,19 @@ fn hunt_changed(
         s, hp, stamina, mana, melee, mask, worn, form, m, prefix, enemy, 0, seed, slots, book, stock, might,
         true,
     )?
+}
+
+/// The same encounter without the event allocation when only settling or validating.
+fn hunt_detail(
+    s: realm.attributes.Stats, hp: u32, stamina: u32, mana: u32, melee: u32, mask: u32, worn: [u32; 12],
+    form: realm.styles.Form, m: realm.roster.Mob, prefix: u32, enemy: u32, enemy_cap: u32, seed: u32,
+    slots: [realm.rotations.Slot], book: [u32; 4], stock: [u32; 17], might: Might, record: bool,
+) -> Battle fails { realm.carry.Why } {
+    let (battle, _, _) = simulate(
+        s, hp, fp(stamina), fp(mana), melee, mask, worn, form, m, prefix, 0, enemy, enemy_cap,
+        realm.frontier.TOUGHEST, seed, slots, book, stock, might, record, .None,
+    )?
+    battle
 }
 
 /// Fresh opponent and effects. Carry the returned pools unchanged and deduct
@@ -50,5 +63,17 @@ fn ambush_changed(
 ) -> (Battle, f64, f64) fails { realm.carry.Why } {
     ambush_detail(
         s, hp, stamina, mana, melee, mask, worn, form, m, prefix, elite, seed, slots, book, stock, might, true,
+    )?
+}
+
+/// Skip event collection during settlement and save validation.
+fn ambush_detail(
+    s: realm.attributes.Stats, hp: u32, stamina: f64, mana: f64, melee: u32, mask: u32, worn: [u32; 12],
+    form: realm.styles.Form, m: realm.roster.Mob, prefix: u32, elite: u32, seed: u32,
+    slots: [realm.rotations.Slot], book: [u32; 4], stock: [u32; 17], might: Might, record: bool,
+) -> (Battle, f64, f64) fails { realm.carry.Why } {
+    simulate(
+        s, hp, stamina, mana, melee, mask, worn, form, m, prefix, elite, 0, 0, 0, seed, slots, book, stock,
+        might, record, .None,
     )?
 }

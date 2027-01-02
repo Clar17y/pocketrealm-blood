@@ -14,7 +14,7 @@ test "journey journal" {
     )).ok())
     assert prefix == 6
     assert (battle.hp_cap, battle.fight.hp, battle.fight.maximum) == (104, 68, 9)
-    let log = realm.carry.sure((try realm.shared.foes.journal.render(battle, "FirstTraveller", "Ferocious Field Mouse", [])).ok())
+    let log = realm.carry.sure((try realm.shared.foes.journal.render(battle, "FirstTraveller", "Ferocious Field Mouse", [], false)).ok())
     assert log.len() == 24
     let first = realm.carry.sure(realm.carry.first(log).cloned())
     assert realm.carry.sure((try realm.shared.foes.text(first, "message")).ok()) == "Ferocious Field Mouse uses Normal Attack but misses FirstTraveller!"
@@ -22,6 +22,75 @@ test "journey journal" {
     assert first.get("manaAfter") is .Some(.Null)
     assert realm.carry.sure(log.get_view(2).cloned()).get("actionName").is_none()
     assert realm.carry.sure((try realm.shared.foes.text(realm.carry.sure(realm.carry.last(log).cloned()), "message")).ok()) == "Ferocious Field Mouse falls defeated!"
+}
+
+test "an announced attack stands in the log before it comes" {
+    let stats = realm.carry.sure((try realm.shared.growth.normalize(.Object([]))).ok())
+    let wolf = realm.carry.sure(realm.roster.data.mob(13))
+    let counter = realm.shared.plans.Reaction {
+        slot: realm.rotations.Slot {
+            condition: realm.shared.plans.PHYSICAL_ANNOUNCED, threshold: 1, ..realm.rotations.plain(4),
+        },
+        aim: realm.shared.plans.WEAKEST,
+    }
+    let wits = realm.shared.plans.Wits { aims: [], reactions: [move counter] }
+    let battle = realm.carry.sure((try realm.shared.hand.tactics.hunt_announced(
+        stats, 100, 100, 50, 1, 0, [0; 12], realm.styles.PLAIN, wolf, 0, 0, 0, 5, [realm.rotations.plain(0)],
+        .Some(wits.clone()), realm.talents.EMPTY, [0; 17], realm.shared.hand.tactics.alone(),
+    )).ok())
+    let log = realm.carry.sure((try realm.shared.foes.journal.render(battle, "Traveller", "Dire Wolf", [], true)).ok())
+    let blow = realm.carry.sure(std.slice.find_index(log, { row => (try realm.shared.foes.text(row, "actionName")).ok() == .Some("Heavy Blow") }))
+    let told = realm.carry.sure(log.get_view(blow).cloned())
+    let each: [str; 6] = ["actor", "actorName", "action", "combatantAAction", "combatantBAction", "message"]
+    assert realm.carry.same([{
+        let key = each[0]
+        realm.carry.sure((try realm.shared.foes.text(told, key)).ok())
+    }, {
+        let key = each[1]
+        realm.carry.sure((try realm.shared.foes.text(told, key)).ok())
+    }, {
+        let key = each[2]
+        realm.carry.sure((try realm.shared.foes.text(told, key)).ok())
+    }, {
+        let key = each[3]
+        realm.carry.sure((try realm.shared.foes.text(told, key)).ok())
+    }, {
+        let key = each[4]
+        realm.carry.sure((try realm.shared.foes.text(told, key)).ok())
+    }, {
+        let key = each[5]
+        realm.carry.sure((try realm.shared.foes.text(told, key)).ok())
+    }], ["combatantB", "Dire Wolf", "announce", "", "", "Dire Wolf is preparing Heavy Blow!"])
+    let threat = realm.carry.sure(told.get("announcement").cloned())
+    assert realm.carry.sure((try realm.shared.foes.text(threat, "damageType")).ok()) == "physical" && (match threat.get("expectedDamage") { .Some(.Number(n)) if n >= 1.0 => true, _ => false })
+    let some: u64 = blow + 1
+    let found: Option<view realm.json.Json> = for row in realm.carry.rest(log, some) {
+        if (try realm.shared.foes.text(row, "actionId")).ok() == .Some("trash_heavy_blow") { break .Some(row) }
+    } else { .None }
+    let avoided = realm.carry.sure(found.cloned())
+    assert realm.carry.sure((try realm.shared.foes.text(avoided, "message")).ok()) == "Traveller avoids Dire Wolf's Heavy Blow!"
+    assert realm.carry.sure((try realm.shared.foes.text(avoided, "interactionResult")).ok()) == "B blocked"
+    let hit: Option<view realm.json.Json> = for row in log {
+        if (try realm.shared.foes.text(row, "actionId")).ok() == .Some("staggered") { break .Some(row) }
+    } else { .None }
+    let lost = realm.carry.sure(hit.cloned())
+    let all_of: [str; 5] = ["action", "actionName", "forcedActionReason", "message", "interactionResult"]
+    assert realm.carry.same([{
+        let key = all_of[0]
+        realm.carry.sure((try realm.shared.foes.text(lost, key)).ok())
+    }, {
+        let key = all_of[1]
+        realm.carry.sure((try realm.shared.foes.text(lost, key)).ok())
+    }, {
+        let key = all_of[2]
+        realm.carry.sure((try realm.shared.foes.text(lost, key)).ok())
+    }, {
+        let key = all_of[3]
+        realm.carry.sure((try realm.shared.foes.text(lost, key)).ok())
+    }, {
+        let key = all_of[4]
+        realm.carry.sure((try realm.shared.foes.text(lost, key)).ok())
+    }], ["defend", "Staggered", "staggered", "Dire Wolf is staggered and loses a move!", "normal"])
 }
 
 test "a stored amount gives the kind of a potion" {

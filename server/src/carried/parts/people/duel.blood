@@ -75,31 +75,39 @@ fn Bout.play(
     (move f, move combat, winner.clone())
 }
 
+/// The website draws the defender with the names of what they wear. A broken item is still worn.
+fn gear(mut tx: realm.works.Tx, player: str) -> realm.json.Json
+    needs { realm.sql.Database } fails { realm.works.Fault } {
+    let worn = realm.parts.people.friends.worn(mut tx, player)?
+    let out: Vec<(str, realm.json.Json)> = []
+    for i in 0..worn.keys.len() {
+        let slot = worn.keys[i].clone()
+        let name = worn.vals[i].0.clone()
+        if move name is .Some(n) { out.push((move slot, .Text(move n))) }
+    }
+    .Object(move out)
+}
+
 fn spar(
     mut tx: realm.works.Tx, actor: str, name: str, id: str, req: str,
 ) -> realm.works.Done
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
-    // This older endpoint compares the *player* ID directly with the friendship's account IDs.
-    let rows = tx.ask(
-        "SELECT CASE WHEN sender_id=$2 THEN receiver_id ELSE sender_id END FROM friendships\n        WHERE id=$1 AND status='accepted' AND (sender_id=$2 OR receiver_id=$2)",
-        [.Some(id.clone()), .Some(actor.clone())],
-    )?
-    let .Some(row) = rows.get(0) else {
-        return realm.parts.people.err_done(req, 404, "NOT_FOUND", "Friendship not found")
+    let friend: realm.parts.people.friends.Friend = match realm.parts.people.friends.friend(mut tx, actor, id)? {
+        .Ok(f) => f
+        .Err(r) => return realm.parts.refused(r, req)
     }
-    let target = realm.rows.common.text(row, 0)? ?? fail .BadRow
     let .Some(hp) = realm.shared.pools.hp(mut tx, actor)? else { return realm.parts.people.missing_player(req) }
     if hp.recovering {
         return realm.parts.people.err_done(req, 400, "IS_RECOVERING", "Cannot spar while recovering")
     }
-    if realm.shared.news.is_blocked(mut tx, target, actor)? {
+    if realm.shared.news.is_blocked(mut tx, friend.id, actor)? {
         return realm.parts.people.err_done(req, 400, "BLOCKED", "Cannot spar with this player")
     }
-    let other = player(mut tx, target)? ?? fail .BadRow
-    if !tx.players.contains(target) { fail .Replan }
+    // All characters of the friend are locked, except one that is newer than the plan.
+    if !tx.players.contains(friend.id) { fail .Replan }
     let cost = (realm.shared.numbers.table.read(mut tx)?).cost(.Spar)
     if realm.shared.pools.debit(mut tx, actor, cost)? is .Err(r) { return realm.parts.refused(r, req) }
-    let bout = Bout.prepare(mut tx, actor, target, name, other.name, hp)?
+    let bout = Bout.prepare(mut tx, actor, friend.id, name, friend.name, hp)?
     let (fight, combat, winner) = bout.play(mut tx, true)?
     let left = fight.hp[0]
     let right = fight.hp[1]
@@ -108,7 +116,7 @@ fn spar(
     } else {
         "$name lost to you in a friendly spar! You showed them who's boss."
     }
-    let (sender_id, recipient_id) = realm.parts.people.friends.accounts(mut tx, actor, target)? ?? fail .BadRow
+    let (sender_id, recipient_id) = realm.parts.people.friends.accounts(mut tx, actor, friend.id)? ?? fail .BadRow
     let _ = realm.rows.common.create(
         realm.rows.support.friend_mails.FriendMail {
             sender_id: move sender_id, recipient_id: move recipient_id, subject: "Friendly Spar Result",
@@ -125,8 +133,9 @@ fn spar(
                 .None => .Null
             }),
             ("isDraw", .Flag(winner.is_none())), ("attackerName", .Text(name.clone())),
-            ("defenderName", .Text(other.name.clone())), ("attackerHpRemaining", .Number(left.to_f64())),
-            ("defenderHpRemaining", .Number(right.to_f64())), ("combat", combat),
+            ("defenderName", .Text(friend.name.clone())), ("defenderGear", gear(mut tx, friend.id)?),
+            ("attackerHpRemaining", .Number(left.to_f64())), ("defenderHpRemaining", .Number(right.to_f64())),
+            ("combat", combat),
         ]),
     )
 }
@@ -161,7 +170,7 @@ fn scout(
     let row = gear.get(0) ?? fail .BadRow
     let armor = realm.rows.common.text(row, 0)?
     let style = realm.rows.common.text(row, 1)?
-    let template = realm.shared.fighters.active_template(mut tx, target)?
+    let template = (realm.shared.fighters.template.active_template(mut tx, target)?).slots.clone()
     let plan: Vec<realm.rotations.Slot> = [realm.rotations.plain(realm.rotations.data.lookup(s.action_id)) for s in template]
     let list = realm.shared.hand.pvp.breakdown(plan)
     let offensive = list[0]
@@ -474,9 +483,10 @@ fn challenge(
             ("turnsSpent", .Number(price.to_f64())), ("attackerRating", .Number(x.to_f64())),
             ("defenderRating", .Number(y.to_f64())), ("attackerRatingChange", .Number(delta.to_f64())),
             ("defenderRatingChange", .Number(opposite.to_f64())), ("attackerStyle", .Text(bout.style.clone())),
-            ("defenderStyle", .Text(bout.other_style.clone())), ("combat", combat),
-            ("attackerStartHp", .Number(start.to_f64())), ("attackerStartStamina", .Number(energy.to_f64())),
-            ("attackerStartMana", .Number(magic.to_f64())), ("attackerKnockedOut", .Flag(false)),
+            ("defenderStyle", .Text(bout.other_style.clone())), ("defenderGear", gear(mut tx, bout.target)?),
+            ("combat", combat), ("attackerStartHp", .Number(start.to_f64())),
+            ("attackerStartStamina", .Number(energy.to_f64())), ("attackerStartMana", .Number(magic.to_f64())),
+            ("attackerKnockedOut", .Flag(false)),
             ("fleeOutcome", match escape {
                 .Some(x2) => .Text(x2.clone())
                 .None => .Null

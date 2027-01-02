@@ -150,13 +150,13 @@ fn preview(
 ) -> realm.json.Json needs { realm.sql.Database } fails { realm.works.Fault } {
     let (effects, _) = realm.parts.battle.wild.modifiers(mut tx, row.player_id, row.zone_id, .Some(row.mob_family_id.clone()))?
     let rooms: realm.carry.TreeMap<i32, (u32, u32)> = realm.carry.TreeMap.new()
-    let current: Vec<realm.json.Json> = []
     for mob in state.mobs {
         let at = rooms.slot(mob.room, (0, 0))
+        rooms.vals[at].0 = rooms.vals[at].0.saturating_add(if mob.status == .Alive { 1 } else { 0 })
         rooms.vals[at].1 = rooms.vals[at].1.saturating_add(1)
-        if mob.status != .Alive { continue }
-        rooms.vals[at].0 = rooms.vals[at].0.saturating_add(1)
-        if mob.room != row.current_room { continue }
+    }
+    let current: Vec<realm.json.Json> = []
+    for mob in realm.shared.ground.living(state.mobs, row.current_room) {
         let (name, hp): (str, u32) = if realm.parts.battle.wild.find(mut tx, mob.template_id)? is .Some(template) {
             let (hp, _) = vitals(template, mob, effects.multipliers.mob_hp)?
             (template.name.clone(), hp)

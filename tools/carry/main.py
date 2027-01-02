@@ -335,7 +335,7 @@ def put_down(out, texts, names, end=".blood"):
             os.remove(path)
 
 
-def write_tests(a, writer, rules, theirs, mods, strange, stuck):
+def write_tests(a, writer, rules, theirs, mods, strange, stuck, helpers):
     full = lambda m, x: f"{namespace(m)}.{getattr(x, 'name', x.k)}"
     every = {full(m, x) for m in mods for x in m.items if is_test(x)} | {full(m, x) for m, x, _ in strange if is_test(x)}
     lost = {full(m, x): why for m, x, why in strange} | {f"{s[0]}.{s[1]}": s[3] for s in stuck}
@@ -348,7 +348,7 @@ def write_tests(a, writer, rules, theirs, mods, strange, stuck):
     calls = {name: writer.calls.get(f, ()) for name, f in writer.names.items()}
     # The list tells better why something is missing.
     theirs = {space: re.sub(r"^// BY HAND: .*\n+", "", text, flags=re.M) for space, text in theirs.items()}
-    files, out = Choice(theirs, every, rules, list(hand_files(SERVER)), calls, lost).files()
+    files, out = Choice(theirs, every, rules, list(hand_files(SERVER)), calls, lost, helpers).files()
     put_down(os.path.abspath(a.out), files, a.names, "_tests.blood")
     shutil.copyfile(os.path.join(a.rattle, LETTERS), os.path.join(SERVER, "..", "letters.json.gz"))
     print(f"wrote {len(files)} files with {len(every) - len(out)} of {len(every)} tests")
@@ -396,7 +396,8 @@ def main():
     writer, texts, stuck, theirs, lost_tests = write_all(world, mods, a.stubs, a.notes, tests, ours)
     texts[ROOT + ".app.statements"] = statements(os.path.join(a.rattle, STATEMENTS))
     if a.tests:
-        return write_tests(a, writer, texts, theirs, tests, strange, lost_tests)
+        helpers = {namespace(m) for m in mods if m.pkg.helps_tests}
+        return write_tests(a, writer, texts, theirs, tests, strange, lost_tests, helpers)
     originals = {} if a.trials else watch.prints([m for m in prog.modules if not m.tests and (by_hand(m) or m.pkg.name == "online")], writer.left)
     if a.seen:
         watch.write(originals)

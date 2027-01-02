@@ -448,6 +448,19 @@ pub fn area(room: &Json, theme: u32, callable: &[Json]) -> Work<raid::Room> {
         ("    for (book, members) in &mut books {\n", "    for i in 0..books.len() {\n        let (book, members) = &mut books[i];\n"),
         ("if *amount > 0 { book.count(kind, *amount)?; }", "if *amount > 0 { let kind = kind.to_string(); book.count(&kind, *amount)?; }"),
     ],
+    ONLINE + "shared/fighters/src/template.rt": [
+        # Each worker looks for the tables until it has found them.
+        ('''/// Whether the two tables are there and this server may use them. That stays so once it is.
+''', '''fn knows_parts(tx: &Tx<'_>) -> bool { false }
+fn learn_parts(tx: &mut Tx<'_>, found: bool) {}
+
+/// Whether the two tables are there and this server may use them. That stays so once it is.
+'''),
+        ("    static THERE: AtomicBool = AtomicBool::new(false);\n", ""),
+        ("if !THERE.load(Ordering::Relaxed) {", "if !knows_parts(tx) {"),
+        ("THERE.store(!found.is_empty(), Ordering::Relaxed);", "learn_parts(tx, !found.is_empty());"),
+        ("Ok(THERE.load(Ordering::Relaxed))", "Ok(knows_parts(tx))"),
+    ],
     ONLINE + "shared/growth/src/lib.rt": [
         ("Some(Json::Number(n)) if *n > u32::MAX as f64 => Err(Fault::BadRow),", "Some(Json::Number(n)) if *n > 4_294_967_295.0 => Err(Fault::BadRow),"),
         ("""        Json::Object(fields) if fields.iter().all(|(_, v)| matches!(v, Json::Number(_))) => fields,

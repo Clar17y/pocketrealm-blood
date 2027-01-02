@@ -164,6 +164,10 @@ fn realm.parts.battle.Battle.decayed(
             ("fleeResult", .Null), ("respawnedTo", .Null),
         ])
     }
+    if !manual && realm.shared.fighters.template.has_parts(mut tx)? {
+        realm.shared.foes.put(mut reply, "telegraphs", .List([]))
+        realm.shared.foes.put(mut reply, "byHand", .Flag(false))
+    }
     let grant = deliver(mut tx, me.player, .Some(move reward), mut reply)?
     me.room_updates(mut tx, mut reply, move grant, !manual, .None)?
     realm.parts.json(200, reply)
@@ -195,6 +199,12 @@ fn realm.parts.battle.Battle.finish_room(
     let player = me.player
     let f = room.fight
     let base = room.base
+    // One round was asked for, or else the rest of the fight.
+    let one_round = reply.get("roundLog").is_some()
+    let by_hand: bool = match room.course {
+        .Some(course) => course.by_hand
+        .None => f.by_hand
+    }
     let slots = (realm.shared.bag.state(mut tx, player)?).available_slots
     let current = realm.carry.u32_to_i32(realm.parts.battle.session.uint(base, "room")?) ?? fail .BadRow
     let .Some(site) = match realm.parts.battle.rooms.find(mut tx, player, id)? {
@@ -233,11 +243,11 @@ fn realm.parts.battle.Battle.finish_room(
             }
         }
     }
-    let mode: str = if f.by_hand { "manual" } else { "auto" }
+    let mode: str = if by_hand { "manual" } else { "auto" }
     let modes = strategy(site)?
     let advanced = !kills.is_empty()
     if advanced {
-        modes.push(.Object([("room", .Number(current.to_f64())), ("mode", .Text(mode.clone())), ("bonusEligible", .Flag(!f.by_hand))]))
+        modes.push(.Object([("room", .Number(current.to_f64())), ("mode", .Text(mode.clone())), ("bonusEligible", .Flag(!by_hand))]))
     }
     let next: Option<i32> = .None
     for m in mobs {
@@ -255,8 +265,9 @@ fn realm.parts.battle.Battle.finish_room(
         .None
     }
     let _ = realm.shared.bag.deduct_potions(mut tx, player, room.consumed)?
-    let rounds: realm.json.Json = if f.by_hand { .List(room.logs.clone()) } else {
-        reply.get("rounds").cloned() ?? fail .BadRow
+    let rounds: realm.json.Json = match reply.get("rounds") {
+        .Some(r#all) => r#all.to_owned()
+        .None => .List(room.logs.clone())
     }
     let log: realm.json.Json = .Object([
         ("source", .Text("encounter_site_room")), ("siteId", .Text(id.clone())),
@@ -281,7 +292,7 @@ fn realm.parts.battle.Battle.finish_room(
     )?
     let losses = realm.shared.gear.degrade(mut tx, player, f.player_hits, f.mob_hits, 1.0)?
     let defeated = f.outcome is 2 | 3
-    let outcome: str = if cleared && !f.by_hand {
+    let outcome: str = if cleared && !one_round {
         "site_cleared"
     } else if defeated && !cleared {
         "defeated"
@@ -289,7 +300,8 @@ fn realm.parts.battle.Battle.finish_room(
         "cleared"
     }
     realm.shared.foes.put(mut reply, "outcome", .Text(outcome.clone()))
-    if f.by_hand {
+    if room.course.is_some() { realm.shared.foes.put(mut reply, "byHand", .Flag(by_hand)) }
+    if one_round {
         realm.shared.foes.put(mut reply, "defeated", .Flag(outcome == "defeated"))
         realm.shared.foes.put(mut reply, "roomCleared", .Flag(outcome == "cleared"))
         realm.shared.foes.put(mut reply, "siteCleared", .Flag(cleared))

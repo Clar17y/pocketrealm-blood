@@ -87,18 +87,18 @@ def as_test(text):
 
 class Choice:
     """Which tests can run here. `texts` holds the test modules, `tests` the full names of the tests, `rules` every translated
-    module, `ours` the hand-written files as (namespace, text), `calls` what each function calls, and `lost` the names of what
-    has no translation, with the reason."""
+    module, `ours` the hand-written files as (namespace, text), `calls` what each function calls, `lost` the names of what
+    has no translation, with the reason, and `helpers` the namespaces that Rattle has only for its tests."""
 
     # A test may bring along so many lines of rules that the server itself leaves out. More would be a test of those.
     MOST = 50
 
-    def __init__(self, texts, tests, rules, ours, calls, lost):
+    def __init__(self, texts, tests, rules, ours, calls, lost, helpers=()):
         self.parts = {space: pieces(space, text) for space, text in texts.items()}
         self.spare = {space: pieces(space, text) for space, text in rules.items()}
         kept = reached([p for some in self.spare.values() for p in some], ours)
         self.here = {p.name or p.owner for p in kept} | {p.name or p.owner for space, text in ours for p in pieces(space, text)}
-        self.tests, self.calls, self.lost = tests, calls, lost
+        self.tests, self.calls, self.lost, self.helpers = tests, calls, lost, helpers
         # Everything that a test may bring along, by its name.
         self.more = {}
         for groups in (self.parts, self.spare):
@@ -135,7 +135,8 @@ class Choice:
                     return f"{x}: {self.lost[x]}"
                 if x in self.more:
                     todo += self.more[x]
-                    lines += sum(q.text.count("\n") + 1 for q in self.more[x] if q.space in self.spare and q not in self.parts.get(q.space, ()))
+                    lines += sum(q.text.count("\n") + 1 for q in self.more[x]
+                                 if q.space in self.spare and q.space not in self.helpers and q not in self.parts.get(q.space, ()))
                 elif x not in self.here and x.rpartition(".")[0] not in self.here:
                     return f"nothing here is {x}"
         if lines > self.MOST:

@@ -6,6 +6,12 @@ struct Bottle { index: u32, id: str, name: str, count: u32 }
 
 const PREFIXES: [str; 11] = ["", "weak", "frail", "tough", "gigantic", "swift", "ferocious", "shaman", "venomous", "ancient", "spectral"]
 
+/// What a potion is for, in the order of the actions that drink it.
+const POTIONS: [str; 6] = ["hp", "stamina", "mana", "cleanse", "buff_defence", "buff_attack"]
+
+/// The first of these actions.
+const DRINK: u32 = 6
+
 fn display(name: str, prefix: Option<str>) -> str {
     match (match prefix {
         .Some(s) => {
@@ -58,20 +64,19 @@ fn positive(value: i32) -> u32 fails { realm.works.Fault } { realm.carry.i32_to_
 /// The kind of a potion in the bag. Its stored amount decides, because a world keeps the amounts it was seeded with.
 fn kind(potion: realm.json.Json) -> Option<u32> fails { realm.works.Fault } {
     let .Some(.Number(heal)) = potion.get("healAmount") else { fail .BadRow }
-    let action: u32 = match text(potion, "potionType")? {
-        "hp" => 6
-        "stamina" => 7
-        "mana" => 8
-        "cleanse" => 9
-        "buff_defence" => 10
-        "buff_attack" => 11
-        _ => fail .BadRow
-    }
+    let wanted = text(potion, "potionType")?
+    if !realm.carry.contains(POTIONS, wanted) { fail .BadRow }
     let found: Option<u32> = for i in 0u32..17 {
-        let (a, n, _) = realm.shared.hand.tactics.data.potion(i)
-        if a == action && (a >= 9 || n.to_f64() == heal) { break .Some(i) }
+        let (action, n, _) = realm.shared.hand.tactics.data.potion(i)
+        if purpose(i) == .Some(wanted.clone()) && (action >= 9 || n.to_f64() == heal) { break .Some(i) }
     } else { .None }
     found
+}
+
+/// What the potions of this kind are for.
+fn purpose(kind: u32) -> Option<str> {
+    let (action, _, _) = realm.shared.hand.tactics.data.potion(kind)
+    realm.carry.at(POTIONS, (try action.checked_sub(DRINK)).ok()?.to_u64()).cloned()
 }
 
 fn stock(items: [realm.json.Json]) -> ([u32; 17], Vec<Bottle>) fails { realm.works.Fault } {

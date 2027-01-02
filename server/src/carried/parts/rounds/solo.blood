@@ -469,17 +469,19 @@ fn realm.parts.rounds.Rounds.solo_party(
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
     let hired = companions(mut tx)?
     let numbers = realm.shared.numbers.table.read(mut tx)?
+    let announces = realm.shared.fighters.template.has_parts(mut tx)?
     let party = Party { names: [], fighters: [], bags: [] }
     for member in standing {
         let id = realm.parts.rounds.raid_party.text(member, "playerId")?
-        let (fighter, slots, stock, bag): (realm.shared.hand.raidfight.Fighter, Vec<realm.rotations.Slot>, [u32; 17], Vec<realm.shared.foes.Bottle>) = if id == me.player {
-            let (fighter, plan, potions) = realm.parts.rounds.raid_stats.fresh(mut tx, id, numbers)?
+        let (fighter, slots, wits, stock, bag): (realm.shared.hand.raidfight.Fighter, Vec<realm.rotations.Slot>, Option<realm.shared.plans.Wits>, [u32; 17], Vec<realm.shared.foes.Bottle>) = if id == me.player {
+            let (fighter, template, potions) = realm.parts.rounds.raid_stats.fresh(mut tx, id, numbers)?
             let (stock, bag) = realm.parts.rounds.raid_party.supplies(move potions)?
-            (move fighter, realm.parts.rounds.combat.slots(plan), stock, move bag)
+            (move fighter, realm.parts.rounds.combat.slots(template.slots), template.wits(), stock, move bag)
         } else {
             let .Some(at) = std.slice.find_index(hired, { c => c.id == id }) else { continue }
             let companion = realm.carry.swap_remove(mut hired, at)
-            (move companion.fighter, move companion.slots, [0; 17], [])
+            // A companion never reacts. But it fights under the same rules.
+            (move companion.fighter, move companion.slots, if announces { .Some(realm.shared.plans.simple()) } else { .None }, [0; 17], [])
         }
         let threat: i64 = match member.get("threatValue") {
             .Some(.Number(n)) => (n * 2.0).to_i64()
@@ -489,7 +491,8 @@ fn realm.parts.rounds.Rounds.solo_party(
         party.bags.push(move bag)
         party.fighters.push(realm.shared.hand.raidfight.Member {
             hp: std.num.min(realm.parts.rounds.raid_party.number(member, "currentHp"), fighter.stats.cap),
-            fighter: move fighter, slots: move slots, stock, target, ally: realm.shared.hand.raidfight.NOBODY,
+            fighter: move fighter, slots: move slots, wits: move wits, aim: realm.shared.plans.WEAKEST, stock,
+            target, ally: realm.shared.hand.raidfight.NOBODY,
             stamina: {
                 let key = "currentStamina"
                 std.num.min(realm.parts.rounds.raid_party.number(member, key), 1_000).to_f64()

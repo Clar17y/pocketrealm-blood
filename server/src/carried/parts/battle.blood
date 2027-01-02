@@ -6,7 +6,8 @@ enum Action {
     Cooldown,
     Train(str, Option<str>),
     Enter(str, bool),
-    Round(str, Option<f64>),
+    /// The site, a move in the place of the template's, and the slot of an enemy.
+    Round(str, Option<str>, Option<f64>),
     Sites(realm.parts.battle.sites.Query),
     Abandon(Option<str>, Option<str>),
     Logs(realm.parts.battle.history.Query),
@@ -55,18 +56,28 @@ fn route(
         (.Post, "/api/v1/combat/sites/:id/abandon", .Id { id }) => .Abandon(.None, .Some(id.clone()))
         (.Post, "/api/v1/combat/sites/:id/start-room", .Id { id }) => .Enter(id.clone(), true)
         (.Post, "/api/v1/combat/sites/:id/auto-resolve", .Id { id }) => .Enter(id.clone(), false)
-        (.Post, "/api/v1/combat/sites/:id/round", .SiteRound { id, target_mob_slot, .. }) => { .Round(id.clone(), target_mob_slot) }
+        // Older websites ask for the move of the template by this name instead of leaving it out.
+        (.Post, "/api/v1/combat/sites/:id/round", .SiteRound { id, action, target_mob_slot }) => .Round(
+            id.clone(),
+            match action.clone() {
+                .Some(name) => if name != "template" { .Some(move name) } else { .None }
+                .None => .None
+            },
+            target_mob_slot,
+        )
         (.Get, "/api/v1/templates", .Empty) => .Template(.List)
         (.Get, "/api/v1/templates/active", .Empty) => .Template(.Active)
-        (.Post, "/api/v1/templates", .CreateTemplate { name, slots }) => .Template(
-            .Save { id: .None, name: .Some(name.clone()), slots: .Some(realm.parts.battle.templates.convert(slots)?) },
-        )
-        (.Patch, "/api/v1/templates/:id", .EditTemplate { id, name, slots }) => .Template(.Save {
+        (.Post, "/api/v1/templates", .CreateTemplate { name, slots, reactions }) => .Template(.Save {
+            id: .None, name: .Some(name.clone()), slots: .Some(realm.parts.battle.templates.convert(slots)?),
+            reactions: reactions.clone(),
+        })
+        (.Patch, "/api/v1/templates/:id", .EditTemplate { id, name, slots, reactions }) => .Template(.Save {
             id: .Some(id.clone()), name: name.clone(),
             slots: match slots {
                 .Some(x) => .Some(realm.parts.battle.templates.convert(x)?)
                 .None => .None
             },
+            reactions: reactions.clone(),
         })
         (.Delete, "/api/v1/templates/:id", .Id { id }) => .Template(.Delete(id.clone()))
         (.Post, "/api/v1/templates/:id/activate", .Id { id }) => .Template(.Activate(id.clone()))
@@ -76,7 +87,7 @@ fn route(
     }
     let .Some(sender) = claims else { return .None }
     let order: Option<realm.parts.battle.rooms.Order> = match action {
-        .Enter(id, false) | .Round(id, _) => .Some(realm.parts.battle.rooms.Order.admit(sender.player, id))
+        .Enter(id, false) | .Round(id, _, _) => .Some(realm.parts.battle.rooms.Order.admit(sender.player, id))
         _ => .None
     }
     .Some(.Battle(Battle {
@@ -132,7 +143,7 @@ fn Battle.run(mut me: Battle, mut tx: realm.works.Tx) -> realm.works.Done
             me.guarded(mut tx, { mut tx => try { me.train(mut tx, mob, prefix, since)? } })?
         }
         .Enter(id, manual) => me.enter(mut tx, id, manual, mut dues)?
-        .Round(id, target) => me.advance(mut tx, id, target, mut dues)?
+        .Round(id, action, target) => me.advance(mut tx, id, action, target, mut dues)?
         .Sites(q) => realm.parts.battle.sites.list(mut tx, me.player, q)?
         .Abandon(zone, id) => {
             if id is .Some(site) { me.discard(mut tx, site)? }
@@ -153,7 +164,7 @@ fn Battle.look(mut me: Battle, store: realm.link.Store) needs { realm.link.Redis
         .Enter(id, true) => {
             me.elsewhere = try realm.link.exists(store, realm.parts.battle.rooms.abroad(me.player, id))
         }
-        .Round(id, _) | .Abandon(_, .Some(id)) => {
+        .Round(id, _, _) | .Abandon(_, .Some(id)) => {
             let key = realm.parts.battle.rooms.abroad(me.player, id)
             me.elsewhere = match try realm.link.sample(store, key) {
                 .Ok(.Text(value)) => {

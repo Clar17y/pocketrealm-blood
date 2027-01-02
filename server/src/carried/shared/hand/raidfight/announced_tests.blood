@@ -1,0 +1,432 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.hand.raidfight.announced_tests
+
+const COCOON_BURST: u32 = 11
+const DEATH_BLOOM: u32 = 12
+const PINNING_SHOT: u32 = 26
+
+fn hero(
+    move slots: Vec<realm.rotations.Slot>, move reactions: Vec<realm.shared.plans.Reaction>,
+) -> realm.shared.hand.raidfight.Member {
+    let r#all = realm.shared.plans.examples.reader.list("fighter")
+    let stats = realm.carry.sure(r#all[0].get("stats").cloned())
+    let stamina = realm.carry.sure(realm.shared.plans.examples.reader.whole(r#all[0], "maxStamina"))
+    let mana = realm.carry.sure(realm.shared.plans.examples.reader.whole(r#all[0], "maxMana"))
+    realm.shared.hand.raidfight.Member {
+        fighter: realm.shared.hand.raidfight.Fighter {
+            stats: realm.damage.Player {
+                skill: 0,
+                hp: {
+                    let name = "hp"
+                    realm.carry.sure(realm.shared.plans.examples.reader.whole(stats, name))
+                },
+                cap: {
+                    let name = "maxHp"
+                    realm.carry.sure(realm.shared.plans.examples.reader.whole(stats, name))
+                },
+                attack: {
+                    let name = "attack"
+                    realm.carry.sure(realm.shared.plans.examples.reader.whole(stats, name))
+                },
+                accuracy: {
+                    let name = "accuracy"
+                    realm.carry.sure(realm.shared.plans.examples.reader.whole(stats, name))
+                },
+                defence: {
+                    let name = "defence"
+                    realm.carry.sure(realm.shared.plans.examples.reader.whole(stats, name))
+                },
+                magic_defence: {
+                    let name = "magicDefence"
+                    realm.carry.sure(realm.shared.plans.examples.reader.whole(stats, name))
+                },
+                dodge: {
+                    let name = "dodge"
+                    realm.carry.sure(realm.shared.plans.examples.reader.whole(stats, name))
+                },
+                evasion: {
+                    let name = "evasion"
+                    realm.carry.sure(realm.shared.plans.examples.reader.whole(stats, name))
+                },
+                low: {
+                    let name = "damageMin"
+                    realm.carry.sure(realm.shared.plans.examples.reader.whole(stats, name))
+                },
+                high: {
+                    let name = "damageMax"
+                    realm.carry.sure(realm.shared.plans.examples.reader.whole(stats, name))
+                },
+                speed: {
+                    let name = "speed"
+                    realm.carry.sure(realm.shared.plans.examples.reader.whole(stats, name))
+                },
+                magical: 0,
+                crit_chance: {
+                    let name = "critChance"
+                    realm.carry.sure(realm.shared.plans.examples.reader.field(stats, name))
+                },
+                crit_damage: {
+                    let name = "critDamage"
+                    realm.carry.sure(realm.shared.plans.examples.reader.field(stats, name))
+                },
+            },
+            stamina, mana,
+            energy: {
+                let entry = r#all[0]
+                let name = "staminaRegenPerRound"
+                realm.carry.sure(realm.shared.plans.examples.reader.field(entry, name))
+            },
+            magic: {
+                let entry = r#all[0]
+                let name = "manaRegenPerRound"
+                realm.carry.sure(realm.shared.plans.examples.reader.field(entry, name))
+            },
+            taunts: false, double: 0, splash: 0,
+        },
+        slots: move slots, wits: .Some(realm.shared.plans.Wits { aims: [], reactions: move reactions }),
+        aim: realm.shared.plans.WEAKEST, stock: [0; 17], target: realm.shared.hand.raidfight.NOBODY,
+        ally: realm.shared.hand.raidfight.NOBODY,
+        hp: {
+            let name = "hp"
+            realm.carry.sure(realm.shared.plans.examples.reader.whole(stats, name))
+        },
+        stamina: realm.shared.hand.raidfight.fp(stamina), mana: realm.shared.hand.raidfight.fp(mana), threat: 0,
+        taunt: 0, turn: 1, active: [], dealt: 0, healed: 0,
+    }
+}
+
+fn reaction(action: u32, condition: u32, threshold: u32, aim: u32) -> realm.shared.plans.Reaction {
+    let slot = realm.rotations.plain(action)
+    slot.condition = condition
+    slot.threshold = threshold
+    realm.shared.plans.Reaction { slot: move slot, aim }
+}
+
+fn spider() -> realm.shared.hand.raidfight.Room {
+    let each: [u32; 2] = [5, 6]
+    realm.shared.hand.raidfight.Room {
+        theme: 0, hazard: false,
+        calls: [{
+            let kind = each[0]
+            realm.carry.sure(realm.shared.hand.raidfight.enemy(0, kind))
+        }, {
+            let kind = each[1]
+            realm.carry.sure(realm.shared.hand.raidfight.enemy(0, kind))
+        }],
+    }
+}
+
+/// The last boss of the spiders in the round before it strikes, in its second or third pattern.
+fn queen(phase: u32) -> realm.shared.hand.raidfight.Foe {
+    let queen = realm.shared.hand.raidfight.foe(
+        realm.shared.hand.raidfight.BOSS,
+        realm.carry.sure(realm.shared.hand.raidfight.enemy(0, realm.shared.hand.raidfight.BOSS)),
+    )
+    queen.phase = phase
+    queen.hp /= 2 * phase - 1
+    queen
+}
+
+fn brute(place: u32, hp: u32, high: u32) -> realm.shared.hand.raidfight.Foe {
+    let own = realm.carry.sure(realm.shared.hand.raidfight.enemy(0, 0))
+    let brute = realm.shared.hand.raidfight.foe(
+        8 * place, realm.shared.hand.raidfight.Enemy { cap: 1000, high, dodge: 0, ..own.clone() },
+    )
+    brute.hp = hp
+    brute
+}
+
+test "raid monsters announce as in the original" {
+    let hero = realm.shared.hand.raidfight.announced_tests.hero([], [])
+    let wolf = realm.shared.hand.raidfight.foe(
+        2,
+        realm.shared.hand.raidfight.Enemy {
+            low: 13, high: 21, ..realm.carry.sure(realm.shared.hand.raidfight.enemy(1, 2)),
+        },
+    )
+    let seen: i32 = 0
+    for case in move realm.shared.plans.examples.reader.list("raidWarnings") {
+        for told in realm.shared.plans.examples.reader.items(case, "announced") {
+            let told = realm.shared.plans.examples.reader.rows(told)
+            let what: u32 = match realm.shared.plans.examples.reader.word(told[1]) {
+                "boss_execution_strike" => realm.shared.hand.raidfight.data.EXECUTION
+                "boss_venom_cloud" => 8
+                _ => 6
+            }
+            let kind: Option<bool> = match realm.shared.plans.examples.reader.word(told[2]) {
+                "physical" => .Some(false)
+                "magic" => .Some(true)
+                _ => .None
+            }
+            assert realm.shared.hand.raidfight.magical(what) == kind
+            if case.get("hasAttention").cloned() != .Some(.Flag(true)) { continue }
+            assert realm.shared.hand.raidfight.expected(wolf, what, hero) == (match realm.shared.plans.examples.reader.number(told[3]) {
+                .Some(n) => .Some(n.to_u32())
+                .None => .None
+            })
+            seen += 1
+        }
+    }
+    assert seen > 2
+}
+
+test "all that is announced is meant for everyone" {
+    for row in 0u32..40 {
+        let (count, steps) = realm.shared.hand.raidfight.data.pattern(row)
+        for packed in steps[..count.to_u64()] { assert packed < 64 || packed / 32 % 2 == 1 }
+    }
+}
+
+test "a member reacts to an announced attack" {
+    for (phase, round, what, answer, condition) in [
+        (2u32, 6u32, COCOON_BURST, realm.shared.hand.raidfight.COUNTER, realm.shared.plans.PHYSICAL_ANNOUNCED),
+        (3, 4, DEATH_BLOOM, realm.shared.hand.raidfight.WARD, realm.shared.plans.MAGIC_ANNOUNCED),
+    ] {
+        let party: [realm.shared.hand.raidfight.Member; 3] = [
+            {
+                let threshold: u32 = 15
+                hero([realm.rotations.plain(0)], [reaction(answer, condition, threshold, realm.shared.plans.WEAKEST)])
+            },
+            {
+                let threshold: u32 = 100
+                hero([realm.rotations.plain(0)], [reaction(answer, condition, threshold, realm.shared.plans.WEAKEST)])
+            },
+            hero([realm.rotations.plain(0)], []),
+        ]
+        let foes: Vec<realm.shared.hand.raidfight.Foe> = [queen(phase)]
+        let report = realm.carry.sure((try realm.shared.hand.raidfight.advance(spider(), round, mut foes, mut party, 9)).ok())
+        let struck: Vec<(u32, u32)> = []
+        for l in report.log {
+            if l.kind == realm.shared.hand.raidfight.STRUCK && l.what == what { struck.push((l.whom, l.mark)) }
+        }
+        assert struck.len() == 3
+        assert struck[0] == (0, realm.shared.hand.raidfight.BLOCKED)
+        assert struck[1].1 != realm.shared.hand.raidfight.BLOCKED && struck[2].1 != realm.shared.hand.raidfight.BLOCKED
+        // In the round before, everyone was warned, and nobody reacts to what is not coming yet.
+        let party: [realm.shared.hand.raidfight.Member; 1] = [{
+            let threshold: u32 = 15
+            hero([realm.rotations.plain(0)], [reaction(answer, condition, threshold, realm.shared.plans.WEAKEST)])
+        }]
+        let foes: Vec<realm.shared.hand.raidfight.Foe> = [queen(phase)]
+        let report = realm.carry.sure((try realm.shared.hand.raidfight.advance(spider(), round - 1, mut foes, mut party, 9)).ok())
+        let warned: Vec<(u32, u32)> = [(l.what, l.amount) for l in report.log if l.kind == realm.shared.hand.raidfight.WARNING]
+        assert realm.carry.same(warned, [(what, realm.carry.sure(realm.shared.hand.raidfight.expected(foes[0], what, party[0])))])
+        assert std.slice.all(report.log, { l => l.kind != realm.shared.hand.raidfight.STANCE }) && warned[0].1 > 15
+        // Whoever has fallen before this round does not count, but two who stood in it do.
+        for (hp, said) in [(0u32, warned[0].1), (100, 0)] {
+            let party: [realm.shared.hand.raidfight.Member; 2] = [
+                {
+                    let threshold: u32 = 15
+                    hero([realm.rotations.plain(0)], [reaction(answer, condition, threshold, realm.shared.plans.WEAKEST)])
+                },
+                realm.shared.hand.raidfight.Member {
+                    hp,
+                    ..{
+                        let threshold: u32 = 15
+                        hero([realm.rotations.plain(0)], [reaction(answer, condition, threshold, realm.shared.plans.WEAKEST)])
+                    },
+                },
+            ]
+            let report = realm.carry.sure((try {
+                let scratch: Vec<realm.shared.hand.raidfight.Foe> = [queen(phase)]
+                realm.shared.hand.raidfight.advance(spider(), round - 1, mut scratch, mut party, 9)?
+            }).ok())
+            let out: Vec<(u32, u32)> = [(l.what, l.amount) for l in report.log if l.kind == realm.shared.hand.raidfight.WARNING]
+            assert realm.carry.same(out, [(what, said)])
+        }
+    }
+}
+
+test "a pinned enemy announces nothing" {
+    let boss = queen(2)
+    assert (try realm.shared.hand.raidfight.announced(0, boss, 6)) == .Ok(.Some(COCOON_BURST))
+    boss.active.push(realm.shared.hand.raidfight.Active { origin: PINNING_SHOT, left: 1, bite: 0 })
+    assert realm.carry.sure(realm.shared.hand.raidfight.nature(PINNING_SHOT)).stat == "pinned"
+    assert (try realm.shared.hand.raidfight.announced(0, boss, 6)) == .Ok(.None)
+    let party: [realm.shared.hand.raidfight.Member; 1] = [hero([realm.rotations.plain(0)], [reaction(
+        realm.shared.hand.raidfight.COUNTER, realm.shared.plans.PHYSICAL_ANNOUNCED, 0,
+        realm.shared.plans.WEAKEST,
+    )])]
+    let report = realm.carry.sure((try {
+        let scratch: Vec<realm.shared.hand.raidfight.Foe> = [move boss]
+        realm.shared.hand.raidfight.advance(spider(), 6, mut scratch, mut party, 9)?
+    }).ok())
+    assert std.slice.all(report.log, { l => l.kind != realm.shared.hand.raidfight.STANCE })
+}
+
+test "every move has its own target" {
+    // The weakest, the strongest, and two more.
+    let each: [u32; 3] = [realm.shared.plans.WEAKEST, realm.shared.plans.STRONGEST, realm.shared.plans.ANNOUNCING]
+    assert realm.carry.same([{
+        let rule = each[0]
+        {
+            let target = realm.shared.hand.raidfight.NOBODY
+            let tells: Option<u64> = .None
+            let foes: Vec<realm.shared.hand.raidfight.Foe> = [brute(0, 900, 20), brute(1, 300, 14), brute(2, 700, 40), brute(3, 800, 30)]
+            if tells is .Some(i) { foes[i].tells = .Some(COCOON_BURST) }
+            let m = hero([], [])
+            m.aim = rule
+            m.target = target
+            realm.shared.hand.raidfight.aimed(foes, m)
+        }
+    }, {
+        let rule = each[1]
+        {
+            let target = realm.shared.hand.raidfight.NOBODY
+            let tells: Option<u64> = .None
+            let foes: Vec<realm.shared.hand.raidfight.Foe> = [brute(0, 900, 20), brute(1, 300, 14), brute(2, 700, 40), brute(3, 800, 30)]
+            if tells is .Some(i) { foes[i].tells = .Some(COCOON_BURST) }
+            let m = hero([], [])
+            m.aim = rule
+            m.target = target
+            realm.shared.hand.raidfight.aimed(foes, m)
+        }
+    }, {
+        let rule = each[2]
+        {
+            let target = realm.shared.hand.raidfight.NOBODY
+            let tells: Option<u64> = .None
+            let foes: Vec<realm.shared.hand.raidfight.Foe> = [brute(0, 900, 20), brute(1, 300, 14), brute(2, 700, 40), brute(3, 800, 30)]
+            if tells is .Some(i) { foes[i].tells = .Some(COCOON_BURST) }
+            let m = hero([], [])
+            m.aim = rule
+            m.target = target
+            realm.shared.hand.raidfight.aimed(foes, m)
+        }
+    }], [2, 3, 2])
+    assert ({
+        let aim = realm.shared.plans.ANNOUNCING
+        let target = realm.shared.hand.raidfight.NOBODY
+        let tells: Option<u64> = .Some(3)
+        let foes: Vec<realm.shared.hand.raidfight.Foe> = [brute(0, 900, 20), brute(1, 300, 14), brute(2, 700, 40), brute(3, 800, 30)]
+        if tells is .Some(i) { foes[i].tells = .Some(COCOON_BURST) }
+        let m = hero([], [])
+        m.aim = aim
+        m.target = target
+        realm.shared.hand.raidfight.aimed(foes, m)
+    }) == 4
+    let all_of: [u32; 3] = [realm.shared.plans.WEAKEST, realm.shared.plans.STRONGEST, realm.shared.plans.ANNOUNCING]
+    assert realm.carry.same([{
+        let rule = all_of[0]
+        {
+            let target: u32 = 0
+            let tells: Option<u64> = .Some(3)
+            let foes: Vec<realm.shared.hand.raidfight.Foe> = [brute(0, 900, 20), brute(1, 300, 14), brute(2, 700, 40), brute(3, 800, 30)]
+            if tells is .Some(i) { foes[i].tells = .Some(COCOON_BURST) }
+            let m = hero([], [])
+            m.aim = rule
+            m.target = target
+            realm.shared.hand.raidfight.aimed(foes, m)
+        }
+    }, {
+        let rule = all_of[1]
+        {
+            let target: u32 = 0
+            let tells: Option<u64> = .Some(3)
+            let foes: Vec<realm.shared.hand.raidfight.Foe> = [brute(0, 900, 20), brute(1, 300, 14), brute(2, 700, 40), brute(3, 800, 30)]
+            if tells is .Some(i) { foes[i].tells = .Some(COCOON_BURST) }
+            let m = hero([], [])
+            m.aim = rule
+            m.target = target
+            realm.shared.hand.raidfight.aimed(foes, m)
+        }
+    }, {
+        let rule = all_of[2]
+        {
+            let target: u32 = 0
+            let tells: Option<u64> = .Some(3)
+            let foes: Vec<realm.shared.hand.raidfight.Foe> = [brute(0, 900, 20), brute(1, 300, 14), brute(2, 700, 40), brute(3, 800, 30)]
+            if tells is .Some(i) { foes[i].tells = .Some(COCOON_BURST) }
+            let m = hero([], [])
+            m.aim = rule
+            m.target = target
+            realm.shared.hand.raidfight.aimed(foes, m)
+        }
+    }], [1, 1, 1])
+    // The chosen one has fallen.
+    assert ({
+        let aim = realm.shared.plans.WEAKEST
+        let target: u32 = 99
+        let tells: Option<u64> = .None
+        let foes: Vec<realm.shared.hand.raidfight.Foe> = [brute(0, 900, 20), brute(1, 300, 14), brute(2, 700, 40), brute(3, 800, 30)]
+        if tells is .Some(i) { foes[i].tells = .Some(COCOON_BURST) }
+        let m = hero([], [])
+        m.aim = aim
+        m.target = target
+        realm.shared.hand.raidfight.aimed(foes, m)
+    }) == 2
+}
+
+test "a reaction sees the enemies" {
+    assert ({
+        let condition = realm.shared.plans.ENEMIES_AT_LEAST
+        let threshold: u32 = 3
+        let aim = realm.shared.plans.WEAKEST
+        let m = hero([realm.rotations.plain(0)], [reaction(realm.shared.hand.raidfight.DEFEND, condition, threshold, aim)])
+        realm.shared.hand.raidfight.react(mut m, [brute(0, 900, 20), brute(1, 300, 14), brute(2, 700, 40)]).action == realm.shared.hand.raidfight.DEFEND
+    }) && !({
+        let condition = realm.shared.plans.ENEMIES_AT_LEAST
+        let threshold: u32 = 4
+        let aim = realm.shared.plans.WEAKEST
+        let m = hero([realm.rotations.plain(0)], [reaction(realm.shared.hand.raidfight.DEFEND, condition, threshold, aim)])
+        realm.shared.hand.raidfight.react(mut m, [brute(0, 900, 20), brute(1, 300, 14), brute(2, 700, 40)]).action == realm.shared.hand.raidfight.DEFEND
+    })
+    assert ({
+        let condition = realm.shared.plans.TARGET_HP_BELOW
+        let threshold: u32 = 31
+        let aim = realm.shared.plans.WEAKEST
+        let m = hero([realm.rotations.plain(0)], [reaction(realm.shared.hand.raidfight.DEFEND, condition, threshold, aim)])
+        realm.shared.hand.raidfight.react(mut m, [brute(0, 900, 20), brute(1, 300, 14), brute(2, 700, 40)]).action == realm.shared.hand.raidfight.DEFEND
+    }) && !({
+        let condition = realm.shared.plans.TARGET_HP_BELOW
+        let threshold: u32 = 30
+        let aim = realm.shared.plans.WEAKEST
+        let m = hero([realm.rotations.plain(0)], [reaction(realm.shared.hand.raidfight.DEFEND, condition, threshold, aim)])
+        realm.shared.hand.raidfight.react(mut m, [brute(0, 900, 20), brute(1, 300, 14), brute(2, 700, 40)]).action == realm.shared.hand.raidfight.DEFEND
+    })
+    assert ({
+        let condition = realm.shared.plans.TARGET_HP_BELOW
+        let threshold: u32 = 71
+        let aim = realm.shared.plans.STRONGEST
+        let m = hero([realm.rotations.plain(0)], [reaction(realm.shared.hand.raidfight.DEFEND, condition, threshold, aim)])
+        realm.shared.hand.raidfight.react(mut m, [brute(0, 900, 20), brute(1, 300, 14), brute(2, 700, 40)]).action == realm.shared.hand.raidfight.DEFEND
+    }) && !({
+        let condition = realm.shared.plans.TARGET_HP_BELOW
+        let threshold: u32 = 70
+        let aim = realm.shared.plans.STRONGEST
+        let m = hero([realm.rotations.plain(0)], [reaction(realm.shared.hand.raidfight.DEFEND, condition, threshold, aim)])
+        realm.shared.hand.raidfight.react(mut m, [brute(0, 900, 20), brute(1, 300, 14), brute(2, 700, 40)]).action == realm.shared.hand.raidfight.DEFEND
+    })
+}
+
+test "a missing potion is replaced before the round" {
+    // Counter, or a health potion below half of the health.
+    for (potions, drunk) in [(0u32, false), (1, true)] {
+        let step = realm.rotations.plain(realm.shared.hand.raidfight.COUNTER)
+        step.condition = 1
+        step.threshold = 50
+        step.then = realm.shared.hand.raidfight.HEALTH_POTION
+        let m = hero([move step], [])
+        m.hp = 60
+        m.stamina = realm.shared.hand.raidfight.fp(50)
+        m.stock[0] = potions
+        let party: [realm.shared.hand.raidfight.Member; 1] = [move m]
+        let report = realm.carry.sure((try {
+            let scratch: Vec<realm.shared.hand.raidfight.Foe> = [brute(0, 900, 20)]
+            realm.shared.hand.raidfight.advance(spider(), 1, mut scratch, mut party, 9)?
+        }).ok())
+        assert std.slice.any(report.log, { l => l.kind == realm.shared.hand.raidfight.POTION }) == drunk
+        let found: bool = for l in report.log {
+            if l.kind == realm.shared.hand.raidfight.STRUCK && l.mark == realm.shared.hand.raidfight.BLOCKED { break true }
+        } else { false }
+        assert found == !drunk
+        if !drunk {
+            // It costs and recovers once.
+            let (_, cost, _) = realm.rotations.costs(realm.shared.hand.raidfight.COUNTER, realm.shared.hand.raidfight.UNLOCKED)
+            assert party[0].stamina == realm.shared.hand.raidfight.stored(realm.shared.hand.raidfight.refill(
+                realm.shared.hand.raidfight.fp(50), cost, party[0].fighter.energy, party[0].fighter.stamina,
+            ))
+            assert party[0].hp == 60
+        }
+    }
+}

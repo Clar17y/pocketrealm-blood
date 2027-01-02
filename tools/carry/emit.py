@@ -13,7 +13,7 @@ from infer import FLOATS, INTS, UNIT, Scope, Ty, is_adt, ref, short, show, size,
 from lens import Lenses
 from library import Library
 from program import Def
-from spell import KIT, ROOT, Speller
+from spell import KIT, ONCE, ROOT, SLOTS, Speller
 from syntax import Node
 
 PRIORITY = {"||": 1, "&&": 2, "==": 3, "!=": 3, "<": 3, ">": 3, "<=": 3, ">=": 3, "|": 4, "^": 5, "&": 6, "<<": 7, ">>": 7,
@@ -529,6 +529,9 @@ class Writer(Speller, Changes, Lenses, Chains, Library):
         if item.k == "use":
             return []
         if item.k == "constdef":
+            # A value that is only worked out once may be worked out each time.
+            if item.static and cat(item.local.ty) in SLOTS - ONCE:
+                raise Stuck(item, f"the calls share {item.name}")
             self.vars[item.local] = V(word(item.name), "lent", item.local.ty)
             v = self.ex(item.value)
             return [f"let {word(item.name)}: {self.ty(item.local.ty)} = {brief(self.owned(v))}"]

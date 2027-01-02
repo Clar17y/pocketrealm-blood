@@ -136,7 +136,7 @@ fn play(
     let profiles = realm.parts.rounds.combat.profiles(mut tx, ids)?
     let fighters: Vec<realm.bossfight.Member> = []
     for s in signups {
-        fighters.push(load_fighter(mut tx, s, profiles.get(s.player_id) ?? fail .BadRow)?)
+        fighters.push(load_fighter(mut tx, s, profiles.get(s.player_id) ?? fail .BadRow, boss)?)
     }
     let result = realm.bossfight.resolve(boss, fighters, tx.rng.x) ?? fail .BadRow
     tx.rng.x = result.seed
@@ -395,9 +395,35 @@ fn renew_one(
     }
 }
 
+/// The only move that a world boss announces, an attack on everyone.
+const STORM: u32 = 4
+
+/// The move of a member in this round. Nobody drinks a potion or keeps an effect here.
+fn choose(
+    slots: [realm.rotations.Slot], wits: realm.shared.plans.Wits, f: realm.bossfight.Fighter,
+    now: realm.bossfight.Carried, boss: realm.bossfight.Boss,
+) -> u32 fails { realm.works.Fault } {
+    let foe = realm.roster.data.mob(boss.mob) ?? fail .BadRow
+    let sight = realm.shared.plans.Sight { foes: [], warnings: [], chosen: .None }
+    if boss.hp > 0 {
+        sight.foes.push(realm.shared.plans.Foe { place: 1, hp: boss.hp, cap: boss.cap, high: foe.high })
+        let (kind, power, magic, _) = realm.bossfight.pattern(boss.mob, boss.round)
+        if kind == STORM {
+            let armour: u32 = if magic == 1 { f.stats.magic_defence } else { f.stats.defence }
+            let damage: Option<u32> = .Some(realm.shared.plans.expected(foe.low, foe.high, power, 100, armour))
+            sight.warnings.push(realm.shared.plans.Warning { place: 1, magic: magic == 1, damage })
+        }
+    }
+    let me = realm.shared.plans.Me {
+        hp: now.hp, hp_cap: f.stats.cap, stamina: now.stamina, stamina_cap: f.stamina, mana: now.mana,
+        mana_cap: f.mana, marks: [], book: [std.u32.MAX; 4], potions: 0, bound: false,
+    }
+    realm.shared.plans.decide(slots, wits, now.turn, me, sight).action
+}
+
 fn load_fighter(
     mut tx: realm.works.Tx, p: realm.rows.events.boss_participants.BossParticipant,
-    profile: realm.parts.rounds.combat.Profile,
+    profile: realm.parts.rounds.combat.Profile, boss: realm.bossfight.Boss,
 ) -> realm.bossfight.Member needs { realm.sql.Database } fails { realm.works.Fault } {
     let id = p.player_id
     let hp = realm.shared.pools.hp(mut tx, id)? ?? fail .BadRow
@@ -416,15 +442,32 @@ fn load_fighter(
     let pools = realm.attributes.Stats {
         vitality: 0, strength: 0, dexterity: 0, intelligence: 0, luck: 0, evasion: std.num.min(a.evasion, 160),
     }
-    let plan = realm.parts.rounds.combat.slots(realm.shared.fighters.active_template(mut tx, id)?)
+    let template = realm.shared.fighters.template.active_template(mut tx, id)?
     let form = realm.styles.Form { ranged, magic, broken: 0 }
-    let fighter = realm.bossfight.fighter(pools, melee, 0, [0; 12], form, move plan) ?? fail .BadRow
-    fighter.stats = realm.parts.rounds.combat.stats(hp.max, skill, level, a, hp.gear)
     let now = realm.bossfight.Carried {
         hp: std.num.min(std.num.max(p.current_hp, 0).to_u32(), 900 + realm.outfit.MAX_HEALTH),
         stamina: std.num.clamp(p.current_stamina, 0, 1000).to_f64(),
         mana: std.num.clamp(p.current_mana, 0, 1000).to_f64(), threat: p.threat.to_i64().saturating_mul(2),
         turn: std.num.max(p.template_round, 1).to_u32(),
+    }
+    let plan = realm.parts.rounds.combat.slots(template.slots)
+    if template.wits() is .Some(wits) {
+        // The choice needs the limits of the fighter.
+        plan = [realm.rotations.plain(choose(
+            plan, wits,
+            {
+                let plan: Vec<realm.rotations.Slot> = []
+                let fighter = realm.bossfight.fighter(pools, melee, 0, [0; 12], form, move plan) ?? fail .BadRow
+                fighter.stats = realm.parts.rounds.combat.stats(hp.max, skill, level, a, hp.gear)
+                fighter
+            },
+            now, boss,
+        )?)]
+    }
+    let fighter: realm.bossfight.Fighter = {
+        let fighter = realm.bossfight.fighter(pools, melee, 0, [0; 12], form, move plan) ?? fail .BadRow
+        fighter.stats = realm.parts.rounds.combat.stats(hp.max, skill, level, a, hp.gear)
+        fighter
     }
     realm.bossfight.Member { fighter: move fighter, now }
 }

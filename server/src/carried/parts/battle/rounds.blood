@@ -33,7 +33,14 @@ fn player(f: realm.parts.battle.siteplay.round.Fight) -> realm.json.Json {
 }
 
 fn action(kind: u32, mini: bool, magic: bool) -> str {
-    if kind == realm.parts.battle.siteplay.data.PINNED { return "pinned" }
+    let own: str = match kind {
+        realm.parts.battle.siteplay.data.LIGHT => if magic { "trash_magic_attack" } else { "trash_attack" }
+        realm.parts.battle.siteplay.data.STRONG => if magic { "trash_magic_burst" } else { "trash_heavy_blow" }
+        realm.parts.battle.siteplay.data.STAGGERED => "staggered"
+        realm.parts.battle.siteplay.data.PINNED => "pinned"
+        _ => ""
+    }
+    if !own.is_empty() { return own.clone() }
     let key: str = match kind {
         realm.parts.battle.siteplay.data.ATTACK => if magic { "magic_attack" } else { "physical_attack" }
         realm.parts.battle.siteplay.data.ENRAGE => "enrage"
@@ -83,23 +90,104 @@ fn realm.parts.battle.session.Room.initial(
         if !start {
             realm.shared.foes.put(mut entry, "slot", .Number((realm.parts.battle.session.uint(m, "slot")?).to_f64()))
         }
+        if start && me.course.is_some() {
+            realm.shared.foes.put(mut entry, "activeEffects", .List(active(foe.effects)))
+        }
         result.push(move entry)
     }
     result
 }
 
+/// The template is missing in a fight of the original.
 fn realm.parts.battle.session.Room.start_reply(
-    me: realm.parts.battle.session.Room,
+    me: realm.parts.battle.session.Room, template: Option<realm.shared.fighters.template.Template>,
 ) -> realm.works.Done fails { realm.works.Fault } {
-    realm.parts.json(
-        200,
+    let logs: Vec<realm.json.Json> = if me.course.is_none() { me.logs.clone() } else {
+        let out: Vec<realm.json.Json> = []
+        for round in me.logs { out.push(round.get("log").cloned() ?? fail .BadRow) }
+        out
+    }
+    let answer: realm.json.Json = .Object([
+        ("currentRoom", .Number((realm.parts.battle.session.uint(me.base, "room")?).to_f64())),
+        ("totalRooms", .Number((realm.parts.battle.session.uint(me.base, "totalRooms")?).to_f64())),
+        ("mobs", .List(me.initial(true)?)), ("playerState", player(me.fight)),
+        ("roundNumber", .Number(me.fight.rounds.to_f64())), ("roundLogs", .List(move logs)),
+    ])
+    if announces(me.fight) { realm.shared.foes.put(mut answer, "telegraphs", .List(me.telegraphs()?)) }
+    if template is .Some(template) { me.show_next(template, mut answer)? }
+    realm.parts.json(200, answer)
+}
+
+/// Adds to an answer what the player can go by when they decide on the next round.
+fn realm.parts.battle.session.Room.show_next(
+    me: realm.parts.battle.session.Room, template: realm.shared.fighters.template.Template,
+    mut answer: realm.json.Json,
+) fails { realm.works.Fault } {
+    let .Some(course) = me.course else { return }
+    let f = me.fight
+    let (intended, _) = realm.parts.battle.siteplay.round.decide(f, template.plan()?, template.wits() ?? realm.shared.plans.simple(), 0)
+    let potions: realm.json.Json = .Object([])
+    for i in 0..std.num.min(f.stock.len(), f.consumed.len()) {
+        let kind = i.to_u32()
+        let held = f.stock[i]
+        let drunk = f.consumed[i]
+        let left = held.saturating_sub(drunk)
+        if left == 0 { continue }
+        let purpose = realm.shared.foes.purpose(kind) ?? fail .BadRow
+        let others: f64 = match potions.get(purpose) {
+            .Some(.Number(n)) => n
+            _ => 0.0
+        }
+        realm.shared.foes.put(mut potions, purpose, .Number(others + left.to_f64()))
+    }
+    realm.shared.foes.put(mut answer, "byHand", .Flag(course.by_hand))
+    realm.shared.foes.put(
+        mut answer, "nextAction",
         .Object([
-            ("currentRoom", .Number((realm.parts.battle.session.uint(me.base, "room")?).to_f64())),
-            ("totalRooms", .Number((realm.parts.battle.session.uint(me.base, "totalRooms")?).to_f64())),
-            ("mobs", .List(me.initial(true)?)), ("playerState", player(me.fight)),
-            ("roundNumber", .Number(me.fight.rounds.to_f64())), ("roundLogs", .List(me.logs.clone())),
+            ("actionId", .Text({
+                let action = realm.parts.battle.siteplay.round.made(f, intended)
+                match realm.rotations.data.action(action) {
+                    .Some(a) => a.id.clone()
+                    .None => fail .BadRow
+                }
+            })),
+            ("intendedActionId", .Text(match realm.rotations.data.action(intended) {
+                .Some(a) => a.id.clone()
+                .None => fail .BadRow
+            })),
         ]),
     )
+    realm.shared.foes.put(mut answer, "potions", move potions)
+}
+
+/// The latest round in a fight in which the player can pick moves. Nobody who has fallen is in it.
+fn realm.parts.battle.session.Room.round_reply(
+    me: realm.parts.battle.session.Room,
+) -> realm.json.Json fails { realm.works.Fault } {
+    let round = realm.carry.last(me.logs) ?? fail .BadRow
+    let states: Vec<realm.json.Json> = []
+    let items = realm.parts.battle.session.list(me.base, "party")?
+    let items2 = realm.parts.battle.session.list(round, "mobStates")?
+    for i in 0..std.num.min(items.len(), items2.len()) {
+        let m = items[i]
+        let state = items2[i]
+        if !(state.get("alive") is .Some(.Flag(true))) { continue }
+        let standing = state.clone()
+        realm.shared.foes.put(mut standing, "role", .Text(realm.shared.foes.text(m, "role")?))
+        states.push(move standing)
+    }
+    .Object([
+        ("roundNumber", .Number(me.fight.rounds.to_f64())),
+        ("roundLog", {
+            let name = "log"
+            round.get(name).cloned() ?? fail .BadRow
+        }),
+        ("mobStates", .List(move states)),
+        ("playerState", {
+            let name = "playerState"
+            round.get(name).cloned() ?? fail .BadRow
+        }),
+    ])
 }
 
 fn realm.parts.battle.session.Room.states(
@@ -126,9 +214,14 @@ fn realm.parts.battle.session.Room.states(
     result
 }
 
+/// What the enemies have announced for the next round.
+fn realm.parts.battle.session.Room.telegraphs(
+    me: realm.parts.battle.session.Room,
+) -> Vec<realm.json.Json> fails { realm.works.Fault } { telegraphs(me.base, me.fight)? }
+
 fn realm.parts.battle.session.Room.play(
     mut me: realm.parts.battle.session.Room, mut tx: realm.works.Tx, plan: [realm.rotations.Slot],
-    target: Option<f64>,
+    wits: Option<realm.shared.plans.Wits>, target: Option<f64>,
 ) -> realm.json.Json fails { realm.works.Fault } {
     let chosen: u32 = match (std.slice.find_index(realm.parts.battle.session.list(me.base, "party")?, { m => target.is_some() && (try realm.parts.battle.session.number(m, "slot")).ok() == target })) {
         .Some(i) => i.to_u32().saturating_add(1)
@@ -137,7 +230,12 @@ fn realm.parts.battle.session.Room.play(
     let before: u64 = 0
     for m in me.fight.foes { if m.hp > 0 { before += 1 } }
     let cures = realm.parts.battle.rounds.cures(me.fight.effects)
-    let slot = realm.parts.battle.siteplay.round.played(plan, me.fight.rounds.checked_add(1) ?? fail .BadRow)
+    let (slot, chosen): (realm.rotations.Slot, u32) = if wits is .Some(wits) {
+        let (action, place) = realm.parts.battle.siteplay.round.decide(me.fight, plan, wits, chosen)
+        (realm.rotations.plain(action), place)
+    } else {
+        (realm.parts.battle.siteplay.round.played(plan, me.fight.rounds.checked_add(1) ?? fail .BadRow), chosen)
+    }
     realm.parts.battle.siteplay.round.round(mut me.fight, slot, chosen) ?? fail .BadRow
     // Manual play has no turn limit here. Keep the real counter for plans, phases and history.
     if (me.fight.by_hand && me.fight.rounds >= realm.parts.battle.siteplay.MANUAL_ROUNDS && me.fight.hp > 0 && std.slice.any(me.fight.foes, { m => m.hp > 0 })) {
@@ -157,16 +255,17 @@ fn realm.parts.battle.session.Room.play(
     let state = player(me.fight)
     if me.fight.by_hand {
         me.logs.push(log.clone())
-        .Object([
+        return .Object([
             ("roundNumber", .Number(me.fight.rounds.to_f64())), ("roundLog", log),
             ("mobStates", .List(me.states()?)), ("playerState", state),
         ])
-    } else {
-        .Object([
-            ("roundNumber", .Number(me.fight.rounds.to_f64())), ("playerState", state), ("log", log),
-            ("mobStates", .List(me.states()?)),
-        ])
     }
+    let round: realm.json.Json = .Object([
+        ("roundNumber", .Number(me.fight.rounds.to_f64())), ("playerState", state), ("log", log),
+        ("mobStates", .List(me.states()?)),
+    ])
+    if me.course.is_some() { me.logs.push(round.clone()) }
+    round
 }
 
 /// What the latest round has drunk. A room that an earlier version saved knows one potion of each kind and no counts.
@@ -205,6 +304,40 @@ fn cures(effects: [realm.parts.battle.siteplay.round.Active]) -> str {
     let out: Vec<str> = []
     for (name, n) in found { out.push("${n}x $name") }
     std.text.join(out, ", ")
+}
+
+/// Whether the enemies of this room announce their strong attacks. Otherwise they do what they did in the original, where
+/// only a mini-boss announces its finishing blow.
+fn announces(f: realm.parts.battle.siteplay.round.Fight) -> bool { std.slice.any(f.foes, { m => m.start.is_some() }) }
+
+fn telegraphs(
+    base: realm.json.Json, f: realm.parts.battle.siteplay.round.Fight,
+) -> Vec<realm.json.Json> fails { realm.works.Fault } {
+    let r#all: Vec<realm.json.Json> = []
+    for w in realm.parts.battle.siteplay.round.warnings(f) {
+        let m = member(base, w.foe)?
+        let foe = f.foes.get_view(w.foe.to_u64().saturating_sub(1)) ?? fail .BadRow
+        let name = realm.shared.foes.text(m, "display")?
+        let mini = foe.role == 2
+        // Only the finishing blow of a mini-boss has a cry of its own.
+        let label = realm.parts.battle.siteplay.data.name(w.kind, mini, foe.magic)
+        let label: str = if w.kind == realm.parts.battle.siteplay.data.FINISH {
+            std.text.ascii_upper_str(label)
+        } else {
+            label.clone()
+        }
+        let told: realm.json.Json = .Object([
+            ("mobId", .Text(realm.shared.foes.text(m, "mobId")?)), ("mobName", .Text(name.clone())),
+            ("actionId", .Text(action(w.kind, mini, foe.magic))), ("actionLabel", .Text(label.clone())),
+            ("targetMode", .Text("single_target")), ("warningText", .Text("$name is preparing $label!")),
+        ])
+        if announces(f) {
+            realm.shared.foes.put(mut told, "damageType", .Text(if w.magic { "magic" } else { "physical" }))
+            realm.shared.foes.put(mut told, "expectedDamage", .Number(w.damage.to_f64()))
+        }
+        r#all.push(move told)
+    }
+    r#all
 }
 
 fn journal(
@@ -270,6 +403,7 @@ fn journal(
                     if s.jumped {
                         let target = member(base, s.foe)?
                         let attempt: realm.json.Json = .Object([
+                            ("targetMobId", .Text(realm.shared.foes.text(target, "mobId")?)),
                             ("targetMobName", .Text(realm.shared.foes.text(target, "display")?)), ("hit", .Flag(s.landed)),
                             ("attackerHitScore", .Number(s.aim.score.to_f64())),
                             ("defenderAvoidScore", .Number(s.aim.avoid.to_f64())),
@@ -328,7 +462,7 @@ fn journal(
             ("actionId", .Text(action(r.kind, mini, foe.magic))),
             ("actionLabel", .Text(realm.parts.battle.siteplay.data.name(r.kind, mini, foe.magic))),
             ("targetMode", .Text("single_target")),
-            ("wasTelegraphed", .Flag(r.kind == realm.parts.battle.siteplay.data.FINISH)),
+            ("wasTelegraphed", .Flag(realm.parts.battle.siteplay.round.announces(foe, r.kind))),
             ("targets", .List(move targets)),
         ]))
     }
@@ -349,22 +483,6 @@ fn journal(
         }
         realm.shared.foes.put(mut tick, "hpAfter", .Number(t.after.to_f64()))
         ticks.push(move tick)
-    }
-    let telegraphs: Vec<realm.json.Json> = []
-    let items = realm.parts.battle.session.list(base, "party")?
-    for i in 0..std.num.min(items.len(), f.foes.len()) {
-        let m = items[i]
-        let foe = f.foes[i]
-        // Elite and mini-boss moves repeat every four and five rounds respectively.
-        if foe.hp == 0 || !realm.parts.battle.siteplay.announced(foe.role, f.rounds % 20) { continue }
-        let name = realm.shared.foes.text(m, "display")?
-        let label = std.text.ascii_upper_str(realm.parts.battle.siteplay.data.name(realm.parts.battle.siteplay.data.FINISH, true, foe.magic))
-        telegraphs.push(.Object([
-            ("mobId", .Text(realm.shared.foes.text(m, "mobId")?)), ("mobName", .Text(name.clone())),
-            ("actionId", .Text(action(realm.parts.battle.siteplay.data.FINISH, true, foe.magic))),
-            ("actionLabel", .Text(label.clone())), ("targetMode", .Text("single_target")),
-            ("warningText", .Text("$name is preparing $label!")),
-        ]))
     }
     let healing: Vec<realm.json.Json> = []
     let label: Option<str> = if row.potion == realm.parts.battle.siteplay.data.NO_POTION {
@@ -400,7 +518,7 @@ fn journal(
     ])
     .Object([
         ("round", .Number(f.rounds.to_f64())), ("roomIndex", .Number(0.0)), ("phases", phases),
-        ("telegraphs", .List(move telegraphs)),
+        ("telegraphs", .List(telegraphs(base, f)?)),
     ])
 }
 

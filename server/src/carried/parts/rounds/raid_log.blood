@@ -203,11 +203,19 @@ fn logs(
                     (realm.parts.rounds.layout.deed(l.what)?, (realm.shared.hand.raidfight.data.deed(l.what) ?? fail .BadRow).name.clone())
                 }
                 if l.kind == realm.shared.hand.raidfight.WARNING {
-                    phases.warnings.push(.Object([
+                    let told: realm.json.Json = .Object([
                         ("mobId", .Text(mob_id(room, l.who))), ("mobName", .Text(foe.name.clone())),
                         ("actionId", .Text(id.clone())), ("actionLabel", .Text(name.clone())), ("targetMode", .Text("aoe")),
                         ("warningText", .Text("${foe.name} is preparing $name!")),
-                    ]))
+                    ])
+                    let part = realm.shared.hand.raidfight.magical(l.what)
+                    if l.mark == realm.shared.hand.raidfight.TOLD && part is .Some(magic) && told is .Object(_) {
+                        let .Object(fields) = std.mem.replace(mut told, .Null) else { assert false }
+                        fields.push(("damageType", .Text(if magic { "magic" } else { "physical" })))
+                        if l.amount > 0 { fields.push(("expectedDamage", .Number(l.amount.to_f64()))) }
+                        told = .Object(move fields)
+                    }
+                    phases.warnings.push(move told)
                 } else {
                     let targets: Vec<realm.json.Json> = []
                     while lines.next_if({ c => c.kind == realm.shared.hand.raidfight.STRUCK }) is .Some(hit) { targets.push(realm.parts.rounds.raid_log.target(hit, party)?) }

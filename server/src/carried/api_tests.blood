@@ -315,6 +315,56 @@ test "optional object lists preserve order and report each bad item" {
     )
 }
 
+test "reactions know more conditions than steps" {
+    let ward = "{\"actionId\":\"ward\",\"condition\":{\"type\":\"magic_announced\",\"threshold\":15},\"aim\":\"announcing\"}"
+    assert (try {
+        let body = "{\"reactions\":[$ward]}"
+        request(.Patch, "templates/example", "{}", body)?
+    }) is .Ok(.EditTemplate { slots: .None, reactions: .Some(r#all), .. }) && realm.carry.sure(realm.carry.first(r#all).cloned()).condition.kind == "magic_announced" && realm.carry.sure(realm.carry.first(r#all).cloned()).aim == .Some("announcing")
+    assert match (try {
+        let body = "{\"reactions\":[]}"
+        request(.Patch, "templates/example", "{}", body)?
+    }) { .Ok(.EditTemplate { reactions: .Some(r#all), .. }) if r#all.is_empty() => true, _ => false }
+    let many = std.text.join(realm.carry.list([ward.clone(), ward.clone(), ward.clone(), ward.clone(), ward.clone(), ward.clone()]), ",")
+    invalid(
+        .Patch, "templates/example", "{}", "{\"reactions\":[$many]}",
+        "reactions: Array must contain at most 5 element(s)",
+    )
+    invalid(
+        .Patch, "templates/example", "{}",
+        "{\"reactions\":[{\"actionId\":\"ward\",\"condition\":{\"type\":\"enemies_at_least\"}}]}",
+        "reactions.0.condition: threshold is required for conditions about the enemies",
+    )
+    invalid(
+        .Patch, "templates/example", "{}", "{\"reactions\":[{\"actionId\":\"ward\"}]}",
+        "reactions.0.condition: Required",
+    )
+    let step = try request(
+        .Patch, "templates/example", "{}",
+        "{\"slots\":[{\"actionId\":\"a\",\"sortOrder\":0,\"condition\":{\"type\":\"target_hp_below\",\"threshold\":5},\"thenActionId\":\"b\"}]}",
+    )
+    assert realm.carry.sure(error(move step)).message.starts_with("slots.0.condition.type: Invalid enum value.")
+}
+
+test "a round takes any move of up to 64 characters" {
+    let path = "combat/sites/49b2bb4e-0000-4000-8000-000000000002/round"
+    for action in ["template", "ward", std.text.repeat("x", 64)] {
+        let valid: Result<realm.api.input.Input, realm.api.Refusal> = {
+            let body = "{\"action\":\"$action\",\"targetMobSlot\":1}"
+            try request(.Post, path, "{}", body)
+        }
+        assert match valid { .Ok(.SiteRound { action: .Some(given), target_mob_slot: .Some(n), .. }) if n == 1.0 && given == action => true, _ => false }
+    }
+    assert (try {
+        let body = "{}"
+        request(.Post, path, "{}", body)?
+    }) is .Ok(.SiteRound { action: .None, target_mob_slot: .None, .. })
+    invalid(.Post, path, "{}", "{\"action\":\"\"}", "action: String must contain at least 1 character(s)")
+    let part: str = std.text.repeat("x", 65)
+    invalid(.Post, path, "{}", "{\"action\":\"$part\"}", "action: String must contain at most 64 character(s)")
+    invalid(.Post, path, "{}", "{\"action\":1}", "action: Expected string, received number")
+}
+
 test "support urls and strict attachments" {
     for url in ["mailto:a", "data:,x", "ftp://a", "HTTPS://a:443/a b", "http://[::1]", "https://u:p@x/?k=1"] { assert realm.api.text.is_url(url) }
     for url in ["relative/path", "1:a", "https://", "https://a:65536", "http://[::", "http://x%20y", "https://a b"] { assert !realm.api.text.is_url(url) }

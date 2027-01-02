@@ -141,8 +141,7 @@ from online.postgres import schema
 given = args.out.resolve() / "given"
 given.mkdir(parents=True, exist_ok=True)
 online = args.public / "realm/online"
-for file in [*(online / "trial").glob("*.py"), *(online / "trial").glob("*.sql"),
-             *(online / f"{name}.sql" for name in ("numbers", "raid_shop", "companions", "road_scenes")),
+for file in [*(online / "trial").glob("*.py"), *(online / "trial").glob("*.sql"), *online.glob("*.sql"),
              *(args.public / "online/server" / name for name in ("exercise.py", "near.py", "psql", "closed.py")),
              args.public / "online/postgres/validate.sql", pathlib.Path(__file__), pathlib.Path(__file__).with_name("shared_wheel.py")]:
     shutil.copy(file, given)

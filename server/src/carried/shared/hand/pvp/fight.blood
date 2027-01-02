@@ -19,6 +19,7 @@ struct Loadout {
     mask: u32,
     worn: [u32; 12],
     slots: Vec<realm.rotations.Slot>,
+    wits: realm.shared.plans.Wits,
     book: [u32; 4],
 }
 
@@ -37,6 +38,7 @@ struct Fighter {
     magic: f64,
     powers: [Power; 3],
     slots: Vec<realm.rotations.Slot>,
+    wits: realm.shared.plans.Wits,
     book: [u32; 4],
 }
 
@@ -161,7 +163,7 @@ fn fighter(l: Loadout) -> Fighter fails { realm.carry.Why } {
         style: realm.shared.hand.chosen(l.melee, l.form, l.mask, l.worn, true)?, hero: move hero,
         energy: energy.combat, magic: magic.combat,
         powers: [power(0, l, gear)?, power(1, l, gear)?, power(2, l, gear)?], slots: l.slots.clone(),
-        book: l.book,
+        wits: l.wits.clone(), book: l.book,
     }
 }
 
@@ -257,55 +259,6 @@ fn expire(mut active: Vec<Active>) {
         a.left = realm.tactics.age(a.left, pin)
     }
     active.retain({ a => a.left != 0 })
-}
-
-fn condition(slot: realm.rotations.Slot, f: Fighter, state: State, defender: bool) -> u32 {
-    let me = at(defender)
-    if slot.condition == 1 || slot.condition == 2 {
-        let (current, cap): (f64, u32) = match slot.resource {
-            0 => (realm.shared.hand.pvp.fp(state.hp[me]), f.hp)
-            1 => (state.stamina[me], f.stamina)
-            _ => (state.mana[me], f.mana)
-        }
-        return realm.tactics.threshold(slot.condition, current, cap, slot.threshold)
-    }
-    let named = false
-    let buff = false
-    let debuff = false
-    let dot = false
-    for a in state.active {
-        if a.defender != defender { continue }
-        let e = a.effect.clone()
-        if e.name == slot.effect {
-            named = true
-            if e.modifier > 0 { buff = true }
-        }
-        if e.modifier < 0 && a.damage == 0 { debuff = true }
-        if a.damage > 0 && !e.physical { dot = true }
-    }
-    realm.actions.condition(slot.condition, 0, 0, 0, flag(named), flag(buff), flag(debuff), flag(dot))
-}
-
-fn choose(f: Fighter, state: State, defender: bool, round: u32) -> Turn fails { realm.carry.Why } {
-    let me = at(defender)
-    let plain = realm.rotations.plain(0)
-    let slot = plain.clone()
-    if f.slots.len() != 0 {
-        let index = round.saturating_sub(1).to_u64() % f.slots.len()
-        if f.slots.get_view(index) is .Some(s) { slot = s.to_owned() }
-    }
-    let met = condition(slot, f, state, defender)
-    let pinned = has(state.active, defender, "pinned")
-    let c = realm.tactics.pick(slot, f.book, met, pinned, state.stamina[me], state.mana[me])
-    // Only one step back, even when the other branch is a potion as well.
-    let id = realm.shared.hand.pvp.usable(c.action, c.alternate)
-    Turn {
-        id, pinned, rule: realm.tactics.data.rule(id),
-        action: realm.rotations.data.action(id) ?? fail realm.carry.Why { text: "UNKNOWN_ACTION" },
-        exhausted: if realm.shared.hand.pvp.potion(c.action) {
-            c.alternate >= realm.rotations.data.COUNT
-        } else { c.reason != 0 },
-    }
 }
 
 fn line(round: u32, kind: Kind, defender: bool) -> Event {
@@ -484,7 +437,7 @@ fn ticks(mut state: State, pair: [Fighter; 2], round: u32) fails { realm.carry.W
 
 fn play(mut state: State, pair: [Fighter; 2], first: bool, round: u32) -> u32 fails { realm.carry.Why } {
     recover(mut state, pair, round)
-    let turns: [Turn; 2] = [choose(pair[0], state, false, round)?, choose(pair[1], state, true, round)?]
+    let turns: [Turn; 2] = [choose(pair, state, false, round)?, choose(pair, state, true, round)?]
     let shown: [Guard; 2] = [guard(pair[0], state.active, false), guard(pair[1], state.active, true)]
     let outcome = realm.shared.hand.pvp.OPEN
     for defender in [!first, first] {
@@ -534,5 +487,39 @@ fn fight(
         outcome: if outcome == realm.shared.hand.pvp.OPEN { realm.shared.hand.pvp.DRAW } else { outcome },
         rounds, hp: state.hp, stamina: state.stamina, mana: state.mana, hits: state.hits, damage: state.damage,
         seed: state.seed, log: move state.log,
+    }
+}
+
+/// The step of the template, or the first of its reactions that applies. Nobody announces an attack here.
+fn choose(pair: [Fighter; 2], state: State, defender: bool, round: u32) -> Turn fails { realm.carry.Why } {
+    let me = at(defender)
+    let foe = at(!defender)
+    let f = pair[me]
+    let pinned = has(state.active, defender, "pinned")
+    let marks: Vec<realm.shared.plans.Mark> = []
+    for a in state.active {
+        if a.defender != defender { continue }
+        let e = a.effect.clone()
+        marks.push(realm.shared.plans.Mark {
+            name: e.name.clone(), buff: e.modifier > 0, weakens: e.modifier < 0 && a.damage == 0,
+            poisons: a.damage > 0 && !e.physical,
+        })
+    }
+    let hero = realm.shared.plans.Me {
+        hp: state.hp[me], hp_cap: f.hp, stamina: state.stamina[me], stamina_cap: f.stamina,
+        mana: state.mana[me], mana_cap: f.mana, marks: move marks, book: f.book, potions: 0, bound: pinned,
+    }
+    let sight = realm.shared.plans.Sight { foes: [], warnings: [], chosen: .None }
+    sight.foes.push(realm.shared.plans.Foe { place: 1, hp: state.hp[foe], cap: pair[foe].hp, high: pair[foe].hero.high })
+    let choice = realm.shared.plans.decide(f.slots, f.wits, round, hero, sight)
+    let c = realm.tactics.pick(realm.rotations.plain(choice.action), f.book, 0, pinned, state.stamina[me], state.mana[me])
+    // Only one step back, even when the other branch is a potion as well.
+    let id: u32 = if choice.refused {
+        realm.shared.hand.pvp.usable(c.action, realm.rotations.data.COUNT)
+    } else { c.action }
+    Turn {
+        id, pinned, rule: realm.tactics.data.rule(id),
+        action: realm.rotations.data.action(id) ?? fail realm.carry.Why { text: "UNKNOWN_ACTION" },
+        exhausted: choice.refused || c.reason != 0,
     }
 }

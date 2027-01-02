@@ -17,3 +17,27 @@ test "bad slots are skipped and decay is idempotent" {
     assert (c.alive, c.defeated, c.decayed) == (1, 1, 1)
     assert realm.carry.sure((try realm.shared.ground.decay(mut saved, std.i64.MIN, std.u64.MAX)).ok())
 }
+
+test "a room fights by role and slot" {
+    let mobs: Vec<realm.shared.ground.Mob> = []
+    for (slot, role, status, room) in [
+        (0i32, "mini_boss", realm.shared.ground.Status.Alive, 1i32), (1, "elite", .Alive, 1),
+        (2, "trash", .Defeated, 1), (3, "trash", .Alive, 1), (4, "trash", .Alive, 2), (5, "elite", .Decayed, 1),
+        (6, "trash", .Alive, 1),
+    ] {
+        mobs.push(realm.shared.ground.Mob { slot, template_id: "x", role: role.clone(), prefix: .None, status, room })
+    }
+    assert ({
+        let room: i32 = 1
+        let out: Vec<i32> = [m.slot for m in realm.shared.ground.living(mobs, room)]
+        out
+    }, {
+        let room: i32 = 2
+        let list: Vec<i32> = [m.slot for m in realm.shared.ground.living(mobs, room)]
+        list
+    }, {
+        let room: i32 = 3
+        let all_of: Vec<i32> = [m.slot for m in realm.shared.ground.living(mobs, room)]
+        all_of
+    }) == ([3, 6, 1, 0], [4], [])
+}

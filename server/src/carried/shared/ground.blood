@@ -231,6 +231,13 @@ fn count(mobs: [Mob]) -> Counts fails { realm.works.Fault } {
     }
 }
 
+/// The living enemies of a room in the order of its fight: by role, then by slot.
+fn living(mobs: [Mob], room: i32) -> Vec<Mob> {
+    let found: Vec<Mob> = [m.clone() for m in mobs if m.room == room && m.status == .Alive]
+    found.sort_by({ a, b => realm.shared.ground.rules.priority(a.role).cmp(realm.shared.ground.rules.priority(b.role)).then(a.slot.cmp(b.slot)) })
+    found
+}
+
 /// combat/helpers.ts:144. Only previously decayed slots count against the target.
 fn decay(mut mobs: [Mob], discovered_at: i64, now: u64) -> bool fails { realm.works.Fault } {
     let age: u64 = if discovered_at < 0 {

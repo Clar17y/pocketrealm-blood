@@ -1,0 +1,106 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.fighters.template.tests
+
+test "saved reactions become rules" {
+    let template = realm.shared.fighters.template.Template {
+        slots: [realm.rows.quests.combat_template_slots.CombatTemplateSlot {
+            action_id: "defend", ..realm.rows.quests.combat_template_slots.CombatTemplateSlot.default(),
+        }],
+        aims: [.Some("strongest")],
+        reactions: .Some([
+            {
+                let action = "ward"
+                let condition: realm.json.Json = .Object([("type", .Text("magic_announced")), ("threshold", .Number(15.0))])
+                let aim: Option<str> = .None
+                let saved: realm.json.Json = .Object([
+                    ("id", .Text("r")), ("sortOrder", .Number(0.0)), ("actionId", .Text(action.clone())),
+                    ("condition", condition), ("isReaction", .Flag(true)),
+                ])
+                if aim is .Some(aim) { realm.shared.fighters.wire.put(mut saved, "aim", .Text(aim.clone())) }
+                saved
+            },
+            {
+                let action = "heavy_attack"
+                let condition: realm.json.Json = .Object([("type", .Text("target_hp_below")), ("threshold", .Number(40.0))])
+                let aim: Option<str> = .Some("announcing")
+                let saved: realm.json.Json = .Object([
+                    ("id", .Text("r")), ("sortOrder", .Number(0.0)), ("actionId", .Text(action.clone())),
+                    ("condition", condition), ("isReaction", .Flag(true)),
+                ])
+                if aim is .Some(aim) { realm.shared.fighters.wire.put(mut saved, "aim", .Text(aim.clone())) }
+                saved
+            },
+            {
+                let action = "defend"
+                let condition: realm.json.Json = .Object([("type", .Text("resource_below")), ("resource", .Text("mana")), ("threshold", .Number(5.0))])
+                let aim: Option<str> = .None
+                let saved: realm.json.Json = .Object([
+                    ("id", .Text("r")), ("sortOrder", .Number(0.0)), ("actionId", .Text(action.clone())),
+                    ("condition", condition), ("isReaction", .Flag(true)),
+                ])
+                if aim is .Some(aim) { realm.shared.fighters.wire.put(mut saved, "aim", .Text(aim.clone())) }
+                saved
+            },
+            {
+                let action = "normal_attack"
+                let condition: realm.json.Json = .Object([("type", .Text("no_debuff")), ("effectName", .Text("Rooted"))])
+                let aim: Option<str> = .Some("weakest")
+                let saved: realm.json.Json = .Object([
+                    ("id", .Text("r")), ("sortOrder", .Number(0.0)), ("actionId", .Text(action.clone())),
+                    ("condition", condition), ("isReaction", .Flag(true)),
+                ])
+                if aim is .Some(aim) { realm.shared.fighters.wire.put(mut saved, "aim", .Text(aim.clone())) }
+                saved
+            },
+            {
+                let action = "forgotten"
+                let condition: realm.json.Json = .Object([("type", .Text("any_debuff"))])
+                let aim: Option<str> = .None
+                let saved: realm.json.Json = .Object([
+                    ("id", .Text("r")), ("sortOrder", .Number(0.0)), ("actionId", .Text(action.clone())),
+                    ("condition", condition), ("isReaction", .Flag(true)),
+                ])
+                if aim is .Some(aim) { realm.shared.fighters.wire.put(mut saved, "aim", .Text(aim.clone())) }
+                saved
+            },
+        ]),
+    }
+    let wits = realm.carry.sure(template.wits())
+    assert realm.carry.same(wits.aims, [realm.shared.plans.STRONGEST])
+    let rules: Vec<(u32, u32, u32, u32, str, u32)> = []
+    for r in wits.reactions {
+        rules.push((r.slot.normal, r.slot.condition, r.slot.resource, r.slot.threshold, r.slot.effect.clone(), r.aim))
+    }
+    assert realm.carry.same_by(rules, [
+        (5, realm.shared.plans.MAGIC_ANNOUNCED, 0, 15, "", 0),
+        (2, realm.shared.plans.TARGET_HP_BELOW, 0, 40, "", 2), (3, 1, 2, 5, "", 0), (1, 6, 0, 0, "Rooted", 0),
+    ], { a, b => a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && a.3 == b.3 && a.4 == b.4 && a.5 == b.5 })
+    assert !template.drinks()
+    if template.reactions is .Some(_) {
+        let .Some(r#all) = template.reactions.take() else { assert false }
+        r#all.push({
+            let action = "use_hp_potion"
+            let condition: realm.json.Json = .Object([("type", .Text("any_debuff"))])
+            let aim: Option<str> = .None
+            let saved: realm.json.Json = .Object([
+                ("id", .Text("r")), ("sortOrder", .Number(0.0)), ("actionId", .Text(action.clone())),
+                ("condition", condition), ("isReaction", .Flag(true)),
+            ])
+            if aim is .Some(aim) { realm.shared.fighters.wire.put(mut saved, "aim", .Text(aim.clone())) }
+            saved
+        })
+        template.reactions = .Some(move r#all)
+    }
+    assert template.drinks()
+
+    let answer: realm.json.Json = .Object([("name", .Text("Plan"))])
+    template.show(mut answer)
+    let .Some(.List(slots)) = answer.get("slots") else { assert false }
+    assert realm.shared.fighters.wire.text(realm.carry.sure(realm.carry.first(slots).cloned()), "aim") == .Some("strongest")
+    assert match answer.get("reactions") { .Some(.List(r#all)) if r#all.len() == 6 => true, _ => false }
+    template.reactions = .None
+    assert template.wits().is_none()
+    let answer: realm.json.Json = .Object([("name", .Text("Plan"))])
+    template.show(mut answer)
+    assert answer.get("reactions").is_none()
+}

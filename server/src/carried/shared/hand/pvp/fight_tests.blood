@@ -18,7 +18,7 @@ fn loadout(
     realm.shared.hand.pvp.fight.Loadout {
         stats: realm.attributes.Stats { vitality, strength, dexterity, intelligence, luck, evasion },
         melee: level, form: realm.styles.Form { ranged: level, magic: level, broken: 0 }, mask: 0,
-        worn: [0; 12], slots: move slots, book: TALENTS,
+        worn: [0; 12], slots: move slots, wits: realm.shared.plans.simple(), book: TALENTS,
     }
 }
 
@@ -189,4 +189,52 @@ test "a slot must be valid" {
     l.slots = plain([0])
     l.melee = 101
     assert (try realm.shared.hand.pvp.fight.fighter(l)).is_err()
+}
+
+fn when(action: u32, condition: u32, threshold: u32) -> realm.shared.plans.Reaction {
+    let slot = realm.rotations.plain(action)
+    slot.condition = condition
+    slot.threshold = threshold
+    realm.shared.plans.Reaction { slot: move slot, aim: realm.shared.plans.WEAKEST }
+}
+
+/// One enemy is always there.
+fn always(action: u32) -> realm.shared.plans.Reaction { when(action, realm.shared.plans.ENEMIES_AT_LEAST, 1) }
+
+/// The moves of somebody with these reactions against a wall, with the health of the wall before each of them.
+fn against_a_wall(steps: [u32], move reactions: Vec<realm.shared.plans.Reaction>) -> Vec<(u32, bool, u32)> {
+    let wall = loadout(TOUGH, 50, plain([3]))
+    let hero = loadout([20, 20, 20, 20, 12, 12], 80, plain(steps))
+    hero.wits.reactions = move reactions
+    let before = realm.carry.sure((try realm.shared.hand.pvp.fight.fighter(wall)).ok()).hp
+    let moves: Vec<(u32, bool, u32)> = []
+    for e in own(clash(hero, wall, 5), false) {
+        if e.kind == .Fall { continue }
+        moves.push((e.action, e.exhausted, before))
+        before = e.hp[1]
+    }
+    moves
+}
+
+test "a reaction comes before the step" {
+    let items: Vec<(Vec<realm.shared.plans.Reaction>, u32)> = [
+        ([], 3u32), ([always(2)], 2), ([when(2, realm.shared.plans.ENEMIES_AT_LEAST, 2)], 3),
+        ([when(2, realm.shared.plans.PHYSICAL_ANNOUNCED, 0), always(0), always(2)], 0),
+    ]
+    for (reactions, second) in move items { assert against_a_wall([0, 3], move reactions)[1].0 == second }
+}
+
+test "a reaction sees how weak the other one is" {
+    let hp = realm.carry.sure((try realm.shared.hand.pvp.fight.fighter(loadout(TOUGH, 50, plain([3])))).ok()).hp
+    let moves = against_a_wall([0], [when(3, realm.shared.plans.TARGET_HP_BELOW, 50)])
+    let found: bool = for (action, _, before) in moves { if !((action == 3) == (2 * before < hp)) { break false } } else { true }
+    assert found
+    assert moves[0].0 == 0 && moves[99].0 == 3
+}
+
+test "a reaction with a potion leaves the step" {
+    // The step takes the place of the potion. Without one there is only Defend.
+    assert realm.carry.same(against_a_wall([0, 3], [always(6)]), against_a_wall([0, 3], []))
+    let found: bool = for (action, exhausted, _) in against_a_wall([6], []) { if !(action == 3 && exhausted) { break false } } else { true }
+    assert found
 }

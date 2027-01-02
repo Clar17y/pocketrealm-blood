@@ -42,18 +42,18 @@ fn play(
     let levels = prep.scaling.levels
     let form = realm.styles.Form { ranged: levels.ranged.to_u32(), magic: levels.magic.to_u32(), broken: 0 }
     let (mask, worn) = realm.shared.fighters.load.gear(prep)
-    let plan: Vec<realm.rotations.Slot> = []
-    for x in prep.template { plan.push(realm.shared.fighters.load.slot(x)?) }
+    let plan = prep.template.plan()?
+    let wits = prep.template.wits()
     let book = realm.shared.fighters.load.book(prep.unlocked_actions)?
     let (quantities, bottles) = realm.shared.foes.stock(prep.potions)?
-    let (battle, stamina, mana) = realm.shared.hand.tactics.ambush_detail(
+    let (battle, stamina, mana) = realm.shared.hand.tactics.ambush_announced(
         prep.progression.attributes, hp, stamina, mana, levels.melee.to_u32(), mask, worn, form, mob, prefix,
-        elite, tx.rng.x, plan, book, quantities, might, true,
+        elite, tx.rng.x, plan, wits, book, quantities, might,
     ) ?? fail .BadRow
     tx.rng.x = battle.fight.seed
     tx.rng.count = tx.rng.count.saturating_add(battle.fight.used.to_u64())
     let drunk = realm.shared.foes.drunk(battle.steps, bottles)?
-    let log = realm.shared.foes.journal.render(battle, username, name, drunk)?
-    let ids: Vec<str> = [b.id.clone() for it in drunk if it is .Some(b)]
+    let log = realm.shared.foes.journal.render(battle, username, name, drunk, wits.is_some())?
+    let ids: Vec<str> = [b.id.clone() for x in drunk if x is .Some(b)]
     ResultLog { battle: move battle, log: move log, ids: move ids, stamina, mana }
 }

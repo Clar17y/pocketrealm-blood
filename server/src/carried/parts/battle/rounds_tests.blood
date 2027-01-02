@@ -63,6 +63,207 @@ test "first manual round" {
     )).ok()) == 5
 }
 
+test "a blocked warning costs the next move" {
+    let base = fixture(0)
+    let mouse = realm.carry.sure(realm.carry.first(realm.carry.sure((try realm.parts.battle.session.list(base, "party")).ok())).cloned())
+    realm.shared.foes.put(mut mouse, "start", .Number(2.0))
+    realm.shared.foes.put(mut base, "party", .List([move mouse]))
+    let room = realm.carry.sure((try realm.parts.battle.session.Room.open(move base, 42, true)).ok())
+    let warnings = realm.carry.sure((try room.telegraphs()).ok())
+    let blow = realm.carry.sure(realm.carry.first(warnings).cloned())
+    let each: [str; 6] = ["mobId", "mobName", "actionId", "actionLabel", "warningText", "damageType"]
+    assert realm.carry.same([{
+        let key = each[0]
+        realm.carry.sure((try realm.shared.foes.text(blow, key)).ok())
+    }, {
+        let key = each[1]
+        realm.carry.sure((try realm.shared.foes.text(blow, key)).ok())
+    }, {
+        let key = each[2]
+        realm.carry.sure((try realm.shared.foes.text(blow, key)).ok())
+    }, {
+        let key = each[3]
+        realm.carry.sure((try realm.shared.foes.text(blow, key)).ok())
+    }, {
+        let key = each[4]
+        realm.carry.sure((try realm.shared.foes.text(blow, key)).ok())
+    }, {
+        let key = each[5]
+        realm.carry.sure((try realm.shared.foes.text(blow, key)).ok())
+    }], [
+        "encounter-mob-0", "Tough Elite Field Mouse", "trash_heavy_blow", "Heavy Blow",
+        "Tough Elite Field Mouse is preparing Heavy Blow!", "physical",
+    ])
+    // It does 1 to 3 damage, and 1.6 times as much with a strong attack.
+    assert (warnings.len(), realm.carry.sure((try realm.parts.battle.session.uint(blow, "expectedDamage")).ok())) == (1, 3)
+    let moves: Vec<(str, Option<realm.json.Json>, Option<realm.json.Json>)> = []
+    for x in 0i32..2 {
+        // The fight crosses the database between two rounds.
+        room = realm.carry.sure((try realm.parts.battle.session.Room.resume(room.snapshot(), 42)).ok())
+        realm.carry.sure((try realm.parts.battle.siteplay.round.round(mut room.fight, realm.rotations.plain(4), 0)).ok())
+        let log = realm.carry.sure((try realm.parts.battle.rounds.journal(
+            room.base, room.fight, realm.carry.sure(realm.carry.first(room.fight.log).cloned()), 1, "",
+        )).ok())
+        let moved = realm.carry.sure(realm.carry.first(realm.carry.sure((try realm.parts.battle.session.list(realm.carry.sure(log.get("phases").cloned()), "mobActions")).ok())).cloned())
+        let blocked: Option<realm.json.Json> = match realm.carry.first(realm.carry.sure((try realm.parts.battle.session.list(moved, "targets")).ok())) {
+            .Some(target) => match target.get("blocked") {
+                .Some(it) => .Some(it.to_owned())
+                .None => .None
+            }
+            .None => .None
+        }
+        moves.push((realm.carry.sure((try realm.shared.foes.text(moved, "actionId")).ok()), moved.get("wasTelegraphed").cloned(), move blocked))
+        room.logs.push(move log)
+        assert realm.carry.sure((try room.telegraphs()).ok()).is_empty()
+    }
+    assert realm.carry.same(moves, [
+        ("trash_heavy_blow", {
+            let value = true
+            .Some(.Flag(value))
+        }, {
+            let value = true
+            .Some(.Flag(value))
+        }),
+        ("staggered", {
+            let value = false
+            .Some(.Flag(value))
+        }, .None),
+    ])
+}
+
+/// A template of these steps. Each time it is saved, its steps get other IDs.
+fn template(id: str, actions: [str]) -> realm.shared.fighters.template.Template {
+    let out: Vec<realm.rows.quests.combat_template_slots.CombatTemplateSlot> = []
+    for action in actions {
+        out.push(realm.rows.quests.combat_template_slots.CombatTemplateSlot {
+            id: "$id-$action", action_id: action.clone(),
+            ..realm.rows.quests.combat_template_slots.CombatTemplateSlot.default(),
+        })
+    }
+    realm.shared.fighters.template.Template {
+        slots: move out, aims: Vec.filled(actions.len(), .None), reactions: .Some([]),
+    }
+}
+
+/// A fight in which the player can pick moves, with one Minor Health Potion and two Health Potions.
+fn course(plan: realm.shared.fighters.template.Template) -> realm.parts.battle.session.Room {
+    let base = fixture(0)
+    let mouse = realm.carry.sure(realm.carry.first(realm.carry.sure((try realm.parts.battle.session.list(base, "party")).ok())).cloned())
+    realm.shared.foes.put(mut mouse, "start", .Number(0.0))
+    realm.shared.foes.put(mut base, "party", .List([move mouse]))
+    let stock: Vec<u32> = Vec.filled(14, 0)
+    stock[0] = 1
+    stock[2] = 2
+    realm.shared.foes.put(mut base, "stock", .List(realm.json.Json.list_of_whole(stock)))
+    realm.shared.foes.put(mut base, "stamina", .Number(25.0))
+    let room = realm.carry.sure((try realm.parts.battle.session.Room.open(move base, 42, false)).ok())
+    realm.carry.sure((try room.begin(plan)).ok())
+    room
+}
+
+test "another template in the middle of a fight is a decision" {
+    let list: [realm.shared.fighters.template.Template; 3] = [template("a", ["defend", "ward"]), template("b", ["defend", "ward"]), template("a", ["ward"])]
+    let plan = list[0].clone()
+    let again = list[1].clone()
+    let other = list[2].clone()
+    let room = course(plan)
+    for (rounds, next, by_hand) in [
+        (0u32, other.clone(), false), (0, plan.clone(), false), (1, again.clone(), false),
+        (1, other.clone(), true), (1, other.clone(), true), (2, plan.clone(), true),
+    ] {
+        room.fight.rounds = rounds
+        room.follow(next)
+        // The fight crosses the database between two requests.
+        room.logs = Vec.filled(rounds.to_u64(), .Null)
+        room = realm.carry.sure((try realm.parts.battle.session.Room.resume(room.snapshot(), 42)).ok())
+        assert realm.carry.sure(room.course.clone()).by_hand == by_hand
+        assert !room.fight.by_hand
+    }
+}
+
+test "the next move is named with what comes of it" {
+    let plan = template("a", ["normal_attack", "heavy_attack", "use_hp_potion"])
+    let room = course(plan)
+    for foe in mut room.fight.foes { foe.hp = 500 }
+    let seen: Vec<(str, str, u32)> = []
+    // The player drinks by hand in the second round, and the template goes on after this step.
+    for played in ["normal_attack", "use_hp_potion", "defend"] {
+        let answer: realm.json.Json = .Object([])
+        realm.carry.sure((try room.show_next(plan, mut answer)).ok())
+        let next = realm.carry.sure(answer.get("nextAction").cloned())
+        seen.push((realm.carry.sure((try realm.shared.foes.text(next, "actionId")).ok()), realm.carry.sure((try realm.shared.foes.text(next, "intendedActionId")).ok()), realm.carry.sure((try realm.parts.battle.session.uint(realm.carry.sure(answer.get("potions").cloned()), "hp")).ok())))
+        assert answer.get("byHand") is .Some(.Flag(false))
+        realm.carry.sure((try realm.parts.battle.siteplay.round.round(
+            mut room.fight, realm.rotations.plain(realm.rotations.data.lookup(played)), 0,
+        )).ok())
+    }
+    assert realm.carry.same(seen, [
+        {
+            let action = "normal_attack"
+            let intended = "normal_attack"
+            let potions: u32 = 3
+            (action.clone(), intended.clone(), potions)
+        },
+        {
+            let action = "defend"
+            let intended = "heavy_attack"
+            let potions: u32 = 3
+            (action.clone(), intended.clone(), potions)
+        },
+        {
+            let action = "use_hp_potion"
+            let intended = "use_hp_potion"
+            let potions: u32 = 2
+            (action.clone(), intended.clone(), potions)
+        },
+    ])
+    room.fight.effects.push(realm.parts.battle.siteplay.round.Active {
+        name: "Rooted", stat: "rooted", gain: 0, loss: 0, left: 1, damage: 0, physical: false, skill: 3,
+    })
+    let answer: realm.json.Json = .Object([])
+    realm.carry.sure((try room.show_next(plan, mut answer)).ok())
+    assert realm.carry.sure((try realm.shared.foes.text(realm.carry.sure(answer.get("nextAction").cloned()), "actionId")).ok()) == "defend"
+}
+
+test "a missed blow names every enemy that it jumps to" {
+    let base = fixture(0)
+    let party: Vec<realm.json.Json> = []
+    for slot in 0u32..3 {
+        let mouse = realm.carry.sure(realm.carry.first(realm.carry.sure((try realm.parts.battle.session.list(base, "party")).ok())).cloned())
+        realm.shared.foes.put(mut mouse, "mobId", .Text("encounter-mob-$slot"))
+        party.push(move mouse)
+    }
+    realm.shared.foes.put(mut base, "party", .List(move party))
+    // All three have the same name, so only the id tells which one was hit. Most blows hit, so two misses are rare.
+    let found: Option<Vec<realm.json.Json>> = for seed in 0u32..4000 {
+        if (realm.carry.now<Option<Vec<realm.json.Json>>>({ =>
+            let room = realm.carry.sure((try realm.parts.battle.session.Room.open(base.clone(), seed, true)).ok())
+            realm.carry.sure((try realm.parts.battle.siteplay.round.round(mut room.fight, realm.rotations.plain(0), 2)).ok())
+            let log = realm.carry.sure((try realm.parts.battle.rounds.journal(
+                room.base, room.fight, realm.carry.sure(realm.carry.first(room.fight.log).cloned()), 3, "",
+            )).ok())
+            let attack = realm.carry.sure(realm.carry.first(realm.carry.sure((try realm.parts.battle.session.list(realm.carry.sure(log.get("phases").cloned()), "playerAttacks")).ok())).cloned())
+            assert realm.carry.sure((try realm.shared.foes.text(attack, "targetMobId")).ok()) == "encounter-mob-1"
+            let jumps = (match attack.get("splashCascade") {
+                .Some(x) => Option<Vec<realm.json.Json>>.Some(realm.carry.sure((try realm.parts.battle.session.list(attack, "splashCascade")).ok()))
+                .None => Option<Vec<realm.json.Json>>.None
+            })?
+            if jumps.len() == 2 { .Some(move jumps) } else { .None }
+        })) is .Some(hit) { break .Some(move hit) }
+    } else { .None }
+    let jumps = realm.carry.sure(found.clone())
+    assert realm.carry.same(({
+        let key = "targetMobId"
+        let out: Vec<str> = [realm.carry.sure((try realm.shared.foes.text(j, key)).ok()) for j in jumps]
+        out
+    }), ["encounter-mob-0", "encounter-mob-2"])
+    assert realm.carry.same(({
+        let key = "targetMobName"
+        let all_of: Vec<str> = [realm.carry.sure((try realm.shared.foes.text(j, key)).ok()) for j in jumps]
+        all_of
+    }), ["Tough Elite Field Mouse", "Tough Elite Field Mouse"])
+}
+
 test "a wound names its damage except death mark" {
     let shown = realm.parts.battle.rounds.active([
         {
