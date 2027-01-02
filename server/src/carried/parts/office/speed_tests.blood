@@ -1,0 +1,79 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.parts.office.speed.tests
+
+test "the same steps as on the other servers" {
+    for i in 0..realm.parts.office.speed.ENDS.len() {
+        let end = realm.parts.office.speed.ENDS[i]
+        assert end.to_f64() == (50.0 * 2.0f64.pow(i.to_f64() / 4.0)).round()
+    }
+    for (us, expected) in [(0u32, 0u64), (50, 0), (51, 1), (1000, 18), (25_600, 36), (25_601, 37), (31_174_351, 77), (31_174_352, 78)] { assert realm.parts.office.speed.step(us) == expected }
+}
+
+test "the same names as on the other servers" {
+    for (method, route, expected) in [
+        ("POST", "/api/v1/pvp/challenge", "POST /pvp/challenge"),
+        ("POST", "/api/v1/shop/purchase/:itemId", "POST /shop/purchase/:itemId"),
+        ("PATCH", "/api/v1/player/settings", "PATCH /player/settings"),
+        ("GET", "/api/v1/inventory/loot/:sessionId", "GET"),
+    ] {
+        assert realm.parts.office.speed.request_name(method, route) == .Some(expected.clone())
+    }
+    for (method, route) in [
+        ("GET", "/api/v1/server-speed"), ("GET", "/api/v1/admin/analytics/latency"),
+        ("POST", "/api/v1/admin/events/:id/cancel"), ("GET", "/health/live"), ("HEAD", "/api/v1/inventory"),
+        ("GET", "-"),
+    ] { assert realm.parts.office.speed.request_name(method, route) == .None }
+}
+
+test "what was not saved counts with the next minute" {
+    provide { realm.parts.office.speed.Counts.Live } {
+        {
+            let status: u16 = 200
+            let ms: u64 = 0
+            realm.parts.office.speed.measure("POST", "/api/v1/combat/start", status, realm.carry.Span.from_millis(ms))
+            ()
+        }
+        {
+            let status: u16 = 500
+            let ms: u64 = 0
+            realm.parts.office.speed.measure("POST", "/api/v1/combat/start", status, realm.carry.Span.from_millis(ms))
+            ()
+        }
+        realm.parts.office.speed.keep_speeds(realm.parts.office.speed.take_speeds())
+        {
+            let status: u16 = 201
+            let ms: u64 = 0
+            realm.parts.office.speed.measure("POST", "/api/v1/combat/start", status, realm.carry.Span.from_millis(ms))
+            ()
+        }
+        {
+            let status: u16 = 200
+            let ms: u64 = 1
+            realm.parts.office.speed.measure("POST", "/api/v1/combat/start", status, realm.carry.Span.from_millis(ms))
+            ()
+        }
+        {
+            let status: u16 = 429
+            let ms: u64 = 1
+            realm.parts.office.speed.measure("POST", "/api/v1/combat/start", status, realm.carry.Span.from_millis(ms))
+            ()
+        }
+        let r#all = realm.parts.office.speed.take_speeds()
+        assert r#all.keys.len() == 1
+        let fights = realm.carry.sure(r#all.get("POST /combat/start").cloned())
+        assert ({
+            let step: u64 = 0
+            fights.histogram.get_view(step).cloned()
+        }) == .Some(2) && ({
+            let step: u64 = 18
+            fights.histogram.get_view(step).cloned()
+        }) == .Some(1) && ({
+            let step: u64 = 78
+            fights.histogram.get_view(step).cloned()
+        }) == .Some(0) && ({
+            let step: u64 = 79
+            fights.histogram.get_view(step).cloned()
+        }) == .None && fights.failures == 1
+        assert realm.parts.office.speed.take_speeds().keys.is_empty()
+    }
+}

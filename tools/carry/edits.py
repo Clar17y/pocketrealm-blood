@@ -226,6 +226,7 @@ pub struct Numbers {"""),
         }
 """),
     ],
+    ONLINE + "parts/office/src/speed.rt": [('const SERVER: &str = "rattle";', 'const SERVER: &str = "blood";')],
     ONLINE + "parts/office/src/merge.rt": [
         # A run has its state to itself. Blood checks that when it compiles.
         ("    state: RefCell<State>,\n", "    state: State,\n"),

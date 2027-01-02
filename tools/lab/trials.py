@@ -46,6 +46,8 @@ CHANGES = {
     "awards.py": [('''    assert sql("SELECT count(*) FROM player_crowns") == [["5"]]\n''',
                    '''    assert sql("UPDATE player_crowns SET week_start=week_start-INTERVAL '7 days' RETURNING 1") == [["1"]] * 5\n''')],
     "awards_kept.py": [(", seasons, payout):", ", seasons):")],
+    # The name of the server in the numbers that PocketRealm compares.
+    "check.py": [('[size, "rattle", *row]', '[size, "blood", *row]'), ('[size, "rattle", "2", "0", "2"]', '[size, "blood", "2", "0", "2"]')],
     # The Blood server keeps more files for itself, so with 200 of them it has room for fewer visitors.
     "door.py": [("    few_files(sys.argv[1])\n", ""), ('    trial = Server("./bin/door-probe")\n', "    sys.exit()\n")],
     # The check looks at Redis first.

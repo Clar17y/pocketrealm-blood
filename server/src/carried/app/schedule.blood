@@ -292,6 +292,7 @@ fn periodic(slot: Slot, now: u64)
                 .Some(flush) => submit(realm.app.log.Trace.background("-", "latency"), move flush)
                 .None => ()
             }
+            save_speeds(now, players)
             return
         }
         .Cleanup | .Retention => return
@@ -306,6 +307,17 @@ fn periodic(slot: Slot, now: u64)
         .ExpeditionRounds => rounds(false, seed)
         .Roulette => submit(trace, realm.parts.office.casino.due_roulette(seed))
         _ => submit(trace, realm.parts.rounds.spawn_job(seed))
+    }
+}
+
+/// A minute without requests and players saves nothing, so that the database can go to sleep.
+fn save_speeds(now: u64, players: u64) needs { realm.board.Board, realm.memory.Memory, std.sys.Clock, std.sys.Stdio } {
+    let measured = realm.parts.office.speed.take_speeds()
+    if measured.keys.is_empty() && players == 0 { return }
+    let trace = realm.app.log.Trace.background("-", "speeds")
+    if !realm.board.put(realm.parts.office.speed.save_speeds(measured.clone(), now, players), .Speeds(trace.clone())) {
+        trace.crowded()
+        realm.parts.office.speed.keep_speeds(measured)
     }
 }
 

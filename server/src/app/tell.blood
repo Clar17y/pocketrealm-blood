@@ -23,6 +23,7 @@ enum Tell {
     Visit { trace: realm.app.log.Trace, player: str, now: u64 },
     Sweep { trace: realm.app.log.Trace, job: realm.app.schedule.Cleanup },
     Batch { batch: realm.app.schedule.Batch, trace: realm.app.log.Trace },
+    Speeds(realm.app.log.Trace),
     /// The clock's own look for due rounds, and one of the rounds that it has found.
     Scan { bosses: bool, seed: u32 },
     Played { bosses: bool, id: str },
@@ -37,7 +38,7 @@ enum Tell {
 /// Whether somebody misses it if the server ends without it. The clock does its own jobs again, and by then no page is open
 /// that could want to know who is where.
 fn Tell.is_missed(me: Tell) -> bool {
-    !(me is .Job(_) | .Sweep { .. } | .Batch { .. } | .Scan { .. } | .Played { .. } | .Member { .. } | .Members { .. })
+    !(me is .Job(_) | .Sweep { .. } | .Batch { .. } | .Speeds(_) | .Scan { .. } | .Played { .. } | .Member { .. } | .Members { .. })
 }
 
 /// The board has no place, so nobody hears of anything. A page that waits for its rounds gives back what it holds.
@@ -116,6 +117,10 @@ fn told(move tell: Tell, move act: realm.acts.Act, move result: Result<realm.wor
         }
         .Sweep { trace, job } => realm.app.schedule.swept(job, trace, result)
         .Batch { batch, trace } => batch.finished(trace, move result)
+        .Speeds(trace) => if result is .Err(failure) {
+            trace.failed(failure)
+            if act is .SaveSpeeds(unsaved) { realm.parts.office.speed.keep_speeds(unsaved.measured) }
+        }
         .Scan { bosses, seed } => {
             let well = result.is_ok()
             let found: Option<realm.carry.TreeSet<str>> = match move act {

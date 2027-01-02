@@ -1,0 +1,46 @@
+namespace realm.parts.office.speed
+
+// In place of Rattle's MEASURED.
+
+/// Everything since the last save, by the name of the request.
+shareable service Counts {
+    fn count(name: str, failed: bool, us: u32);
+    fn take() -> realm.carry.TreeMap<str, Answers>;
+    fn keep(unsaved: realm.carry.TreeMap<str, Answers>);
+}
+
+layer Counts.Live: Counts {
+    let counts: std.sync.Shared<std.sync.Mutex<realm.carry.TreeMap<str, Answers>>> = std.sync.Shared.new_mutex(realm.carry.TreeMap.new())
+
+    fn count(name: str, failed: bool, us: u32) {
+        counts.with_mutex({ mut all =>
+            let at = place(mut all, name)
+            all.vals[at].count(failed, us)
+        })
+    }
+    fn take() -> realm.carry.TreeMap<str, Answers> {
+        counts.with_mutex({ mut all => std.mem.replace(mut all, realm.carry.TreeMap.new()) })
+    }
+    fn keep(unsaved: realm.carry.TreeMap<str, Answers>) {
+        counts.with_mutex({ mut all =>
+            for i in 0..unsaved.keys.len() {
+                let at = place(mut all, unsaved.keys[i])
+                all.vals[at].add(unsaved.vals[i])
+            }
+        })
+    }
+}
+
+fn place(mut all: realm.carry.TreeMap<str, Answers>, name: str) -> u64 { all.spot(name) ?? all.slot(name.clone(), Answers.none()) }
+
+fn measure(method: str, route: str, status: u16, elapsed: realm.carry.Span) needs { Counts } {
+    // A refusal is neither an answer nor a failure, because the server did nothing for it.
+    if status >= 400 && status < 500 { return }
+    let .Some(name) = request_name(method, route) else { return }
+    Counts.count(name, status >= 500, (elapsed.ns.to_f64() / 1000.0).round().to_u32())
+}
+
+fn take_speeds() -> realm.carry.TreeMap<str, Answers> needs { Counts } { Counts.take() }
+
+/// What could not be saved counts together with the next minute.
+fn keep_speeds(unsaved: realm.carry.TreeMap<str, Answers>) needs { Counts } { Counts.keep(unsaved) }

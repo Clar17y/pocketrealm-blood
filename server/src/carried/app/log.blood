@@ -75,9 +75,11 @@ fn Trace.left(me: Trace)
     needs { realm.works.Log, std.sys.Clock, std.sys.Stdio } { me.write(499, "CLIENT_LEFT", .None) }
 
 fn Trace.answered(me: Trace, status: u16, body: str, failure: Option<realm.works.Failure>)
-    needs { realm.parts.office.admin.Samples, realm.works.Log, std.sys.Clock, std.sys.Stdio } {
+    needs { realm.parts.office.admin.Samples, realm.parts.office.speed.Counts, realm.works.Log, std.sys.Clock, std.sys.Stdio } {
     if me.since is .Some(since) {
-        realm.parts.office.admin.record_latency(me.method, me.path, status, since.elapsed())
+        let elapsed = since.elapsed()
+        realm.parts.office.admin.record_latency(me.method, me.path, status, elapsed)
+        realm.parts.office.speed.measure(me.method, me.path, status, elapsed)
     }
     if status >= 500 { me.write(status, code(body), failure) }
 }
