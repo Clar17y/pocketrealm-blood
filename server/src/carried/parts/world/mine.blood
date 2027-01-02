@@ -19,7 +19,7 @@ fn template(mut tx: realm.works.Tx, kind: str) -> Option<(str, bool)>
 
 fn gems(
     mut tx: realm.works.Tx, player: str, node: realm.parts.world.gathering.Node, level: i32, premium: bool,
-    actions: u32, mut ids: realm.shared.bag.Granted,
+    actions: u32, mut ids: realm.shared.bag.Granted, numbers: realm.shared.numbers.table.Numbers,
 ) -> Option<(realm.json.Json, realm.json.Json)>
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
     let .Some(name) = realm.parts.world.cache.gem(node.skill, node.level) else { return .None }
@@ -29,7 +29,8 @@ fn gems(
     )?
     let .Some(r) = rows.get(0) else { return .None }
     let id = realm.parts.world.string(r, 0)?
-    let luck = (realm.shared.gear.stats(mut tx, player)?).luck
+    let own = (realm.shared.growth.progression(mut tx, player)? ?? fail .BadRow).attributes.luck
+    let luck = numbers.rules().profession((realm.shared.gear.stats(mut tx, player, numbers)?).luck, own)
     let p = realm.rolls.gem(
         std.num.max(level, 0).to_u32(), std.num.max(node.level, 0).to_u32(), luck.to_u32(),
         if premium { 1 } else { 0 },
@@ -53,9 +54,11 @@ fn gems(
 
 fn realm.parts.world.World.inventory(
     me: realm.parts.world.World, mut tx: realm.works.Tx, move ids: realm.shared.bag.Granted,
+    numbers: realm.shared.numbers.table.Numbers,
 ) -> realm.json.Json needs { realm.sql.Database } fails { realm.works.Fault } {
-    let data = realm.shared.bag.updates(
+    let data = realm.shared.bag.updates_at(
         mut tx, me.player, [.Skills, .CharacterProgression, .Resources, .InventoryUsedSlots, .MaterialTotals],
+        numbers,
     )?
     let items2: Vec<(str, Vec<str>)> = [("inventoryAdded", move ids.new_item_ids), ("inventoryUpdated", move ids.updated_item_ids)]
     for (key, list) in move items2 {
@@ -88,7 +91,8 @@ fn realm.parts.world.World.mine(
 ) -> realm.works.Done
     needs { realm.memory.Memory, realm.sql.Database, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     let player = me.player
-    let .Some(hp) = realm.shared.pools.hp(mut tx, player)? else { return me.error(404, "NOT_FOUND", "Player not found") }
+    let numbers = realm.shared.numbers.table.read(mut tx)?
+    let .Some(hp) = realm.shared.pools.hp(mut tx, player, numbers)? else { return me.error(404, "NOT_FOUND", "Player not found") }
     if hp.recovering { return me.error(400, "IS_RECOVERING", "Cannot perform action while recovering") }
     let .Some(node) = me.node(mut tx, id)? else { return me.error(404, "NOT_FOUND", "Resource node not found") }
     let (left, target) = node.capacity(tx.now)
@@ -102,7 +106,7 @@ fn realm.parts.world.World.mine(
     if level < node.level {
         return me.error(400, "INSUFFICIENT_LEVEL", "Insufficient level to gather this resource")
     }
-    let cost = (realm.shared.numbers.table.read(mut tx)?).cost(.Gathering)
+    let cost = numbers.cost(.Gathering)
     if offer < cost { return me.error(400, "INVALID_TURNS", "Minimum is $cost turns") }
     let .Some((resource, stackable)) = template(mut tx, node.kind)? else {
         let message = "No resource item template found for resourceType=${node.kind}"
@@ -166,7 +170,7 @@ fn realm.parts.world.World.mine(
     } else {
         ids.new_item_ids.push(stack.item_id.clone())
     }
-    let crit = gems(mut tx, player, node, level, premium, actions, mut ids)?
+    let crit = gems(mut tx, player, node, level, premium, actions, mut ids, numbers)?
     let keys: Vec<str> = ["totalGatheringActions"]
     if grant.new_level > 0 { keys.push("highestSkillLevel") }
     if grant.character_level_after.to_i64() > grant.character_level_before.to_i64() {
@@ -175,7 +179,7 @@ fn realm.parts.world.World.mine(
     let live: Vec<realm.works.Live> = []
     let counters: [(str, u32); 2] = [("totalGatheringActions", actions), ("totalTurnsSpent", actual)]
     realm.shared.progress.achieve(mut tx, player, counters, .Some(keys.clone()), [], mut live)?
-    let updates = me.inventory(mut tx, move ids)?
+    let updates = me.inventory(mut tx, move ids, numbers)?
     let xp = realm.shared.growth.grant_json(grant)
     let depleted = plan.depleted == 1
     let limited = plan.unclamped > left.to_u32()

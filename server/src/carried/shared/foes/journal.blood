@@ -35,12 +35,19 @@ fn interaction(s: realm.shared.hand.tactics.Step, action: realm.rotations.data.A
 
 fn check(mut row: realm.json.Json, e: realm.shared.hand.tactics.journal.Event) {
     let .Some(c) = e.check else { return }
-    realm.shared.foes.put(mut row, "roll", .Number(c.face.to_f64()))
-    realm.shared.foes.put(mut row, "hitChance", .Number(std.f64.from_bits(c.chance)))
-    realm.shared.foes.put(mut row, "hitRollValue", .Number(std.f64.from_bits(c.sample)))
-    realm.shared.foes.put(mut row, "attackerHitScore", .Number(std.num.max(c.accuracy, 1).to_f64()))
-    realm.shared.foes.put(mut row, "defenderAvoidScore", .Number(c.dodge.saturating_add(c.evasion).to_f64()))
-    if e.kind == .Hit {
+    // A second hit has no roll of its own.
+    let again = e.kind == .Again
+    let landed = again || e.kind == .Hit
+    if again {
+        realm.shared.foes.put(mut row, "doubleHit", .Flag(true))
+    } else {
+        realm.shared.foes.put(mut row, "roll", .Number(c.face.to_f64()))
+        realm.shared.foes.put(mut row, "hitChance", .Number(std.f64.from_bits(c.chance)))
+        realm.shared.foes.put(mut row, "hitRollValue", .Number(std.f64.from_bits(c.sample)))
+        realm.shared.foes.put(mut row, "attackerHitScore", .Number(std.num.max(c.accuracy, 1).to_f64()))
+        realm.shared.foes.put(mut row, "defenderAvoidScore", .Number(c.dodge.saturating_add(c.evasion).to_f64()))
+    }
+    if landed {
         realm.shared.foes.put(mut row, "damage", .Number(e.damage.to_f64()))
         realm.shared.foes.put(mut row, "rawDamage", .Number(c.raw.to_f64()))
         realm.shared.foes.put(mut row, "isCritical", .Flag(c.critical))
@@ -49,10 +56,12 @@ fn check(mut row: realm.json.Json, e: realm.shared.hand.tactics.journal.Event) {
         }
         if e.gain > 0 { realm.shared.foes.put(mut row, "leechHeal", .Number(e.gain.to_f64())) }
     }
-    realm.shared.foes.put(mut row, "accuracyModifier", .Number(c.accuracy.to_f64()))
-    realm.shared.foes.put(mut row, "targetDodge", .Number(c.dodge.to_f64()))
-    realm.shared.foes.put(mut row, "targetEvasion", .Number(c.evasion.to_f64()))
-    if e.kind == .Hit {
+    if !again {
+        realm.shared.foes.put(mut row, "accuracyModifier", .Number(c.accuracy.to_f64()))
+        realm.shared.foes.put(mut row, "targetDodge", .Number(c.dodge.to_f64()))
+        realm.shared.foes.put(mut row, "targetEvasion", .Number(c.evasion.to_f64()))
+    }
+    if landed {
         realm.shared.foes.put(
             mut row, if c.magic { "targetMagicDefence" } else { "targetDefence" }, .Number(c.defence.to_f64()),
         )
@@ -166,8 +175,9 @@ fn entry(
         .Fall => "$target falls defeated!"
         .Avoided => "$target avoids $who's $name!"
         .Miss => "$who uses $name but misses $target!"
-        .Hit => {
-            let text = "$who uses $name on $target for ${e.damage} damage!"
+        .Hit | .Again => {
+            let start: str = if e.kind == .Hit { "$who uses $name on $target" } else { "$who hits $target again" }
+            let text = "$start for ${e.damage} damage!"
             if e.check is .Some(c) && c.critical { text.push(" CRITICAL HIT!") }
             if e.gain > 0 { text.push(" Leeches ${e.gain} HP!") }
             text

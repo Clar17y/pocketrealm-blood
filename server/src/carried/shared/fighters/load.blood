@@ -49,17 +49,26 @@ fn book(unlocked: [str]) -> [u32; 4] fails { realm.works.Fault } {
 
 /// The sums of the start, in the form that the fights take (`../hand`). The original keeps them for a whole trip, so a piece
 /// that breaks on the way still counts until its end.
-fn gear(p: realm.shared.fighters.Prepared) -> (u32, [u32; 12]) { equipped(p.scaling.required_skill, p.equipment) }
+fn gear(p: realm.shared.fighters.Prepared) -> (u32, [u32; 12]) { equipped(p.scaling.required_skill, p.equipment, p.progression, p.rules) }
 
-/// A friendly duel needs no live pools or allocation writes to use the same gear.
-fn equipped(skill: Option<str>, e: realm.shared.gear.Stats) -> (u32, [u32; 12]) {
+/// A friendly duel needs no live pools or allocation writes to use the same gear. What the attributes add to health and
+/// to the chance of a critical hit is in the sums.
+fn equipped(
+    skill: Option<str>, e: realm.shared.gear.Stats, p: realm.shared.growth.Progression,
+    rules: realm.shared.stats.rules.Rules,
+) -> (u32, [u32; 12]) {
     let weapon: u32 = match skill {
         .Some("melee") => 0
         .Some("ranged") => 1
         .Some("magic") => 2
         _ => 3
     }
-    let sums: [f64; 8] = [e.attack, e.ranged_power, e.magic_power, e.accuracy, e.armor, e.magic_defence, e.health, e.dodge]
+    let sums: [f64; 8] = [
+        e.attack, e.ranged_power, e.magic_power, e.accuracy, e.armor, e.magic_defence,
+        rules.maximum(std.num.max(p.character_level, 0).to_u32(), p.attributes.vitality, e.health.to_u32()).to_f64(),
+        e.dodge,
+    ]
+    let chance = rules.critical(e.crit_chance, p.attributes.luck, e.luck)
     realm.shared.hand.packed(
         weapon,
         [{
@@ -87,6 +96,6 @@ fn equipped(skill: Option<str>, e: realm.shared.gear.Stats) -> (u32, [u32; 12]) 
             let n = sums[7]
             n.to_u32()
         }],
-        [e.crit_chance, e.crit_damage],
+        [chance, e.crit_damage],
     )
 }

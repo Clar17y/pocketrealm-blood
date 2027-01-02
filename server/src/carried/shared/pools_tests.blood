@@ -1,17 +1,136 @@
 // Carried over from the Rattle server by tools/carry. Change the rules there, not here.
 namespace realm.shared.pools.tests
 
+fn original() -> realm.shared.stats.rules.Rules { realm.shared.stats.rules.Rules.default() }
+
+fn hp(vitality: u32, gear: u32, stored: u32, age: u64, down: bool) -> Option<realm.resources.Pool> { realm.shared.pools.vital(original(), 30, vitality, gear, stored, age, down) }
+
+fn energy(
+    melee: u32, ranged: u32, evasion: u32, magic: u32, s_age: u64, m_age: u64,
+) -> (realm.resources.Pool, realm.resources.Pool) {
+    realm.carry.sure(realm.shared.pools.rules.energy(melee, ranged, evasion, magic, 0, 0.0, 0, 0, s_age, m_age))
+}
+
+fn real(n: f64) -> f64 { std.f64.from_bits(n.to_bits()) }
+
+fn fields(p: realm.resources.Pool) -> (u32, u32, [u64; 3], u32, u32, u32) {
+    let each: [f64; 3] = [p.passive, p.combat, p.per_turn]
+    (p.level, p.maximum, [{
+        let rate = each[0]
+        rate.to_bits()
+    }, {
+        let rate = each[1]
+        rate.to_bits()
+    }, {
+        let rate = each[2]
+        rate.to_bits()
+    }], p.current, p.recovery_cost, p.exit_hp)
+}
+
+/// The original's own pool and rest. A loop proves nothing about its numbers, so these two look at the limits again.
+fn original_pool(
+    kind: u32, level: u32, gear: u32, stored: u32, age: u64, down: bool,
+) -> Option<realm.resources.Pool> {
+    if kind > 2 || level > 160 || gear > 65_535 || stored > 1_000_000 { return .None }
+    .Some(realm.resources.read_at_level(
+        kind, level, gear, stored, realm.shared.growth.rules.elapsed(age), if down { 1 } else { 0 },
+    ))
+}
+
+fn original_rest(
+    kind: u32, level: u32, max: u32, current: u32, turns: u32,
+) -> Option<realm.resources.Rest> {
+    if kind > 2 || level > 160 || kind > 0 && level > 100 || max == 0 || max > 1_000_000 || current > max || turns > 95_042 {
+        return .None
+    }
+    .Some(realm.resources.rest_at_level(kind, level, max, current, turns))
+}
+
 test "independent caps and clocks" {
-    let hp = realm.carry.sure(realm.shared.pools.rules.hp(0, 4, 1000, 0, false))
-    assert hp.current == 104
-    let down = realm.carry.sure(realm.shared.pools.rules.hp(0, 4, 0, std.u64.MAX, true))
+    assert realm.carry.sure(hp(0, 4, 1000, 0, false)).current == 104
+    let down = realm.carry.sure(hp(0, 4, 0, std.u64.MAX, true))
     assert (down.current, down.exit_hp, down.recovery_cost) == (0, 26, 104)
-    let (s, m) = realm.carry.sure(realm.shared.pools.rules.energy(20, 20, 1, 20, 0, 0, 0, std.u64.MAX))
+    let (s, m) = energy(20, 20, 1, 20, 0, std.u64.MAX)
     assert (s.maximum, m.maximum, m.current) == (139, 110, 110)
-    assert realm.carry.sure((try realm.shared.pools.heal(1, s, 10)).ok()).value == 89
-    assert realm.carry.sure((try realm.shared.pools.heal(2, m, 10)).ok()).used == 0
-    assert realm.carry.sure(realm.shared.pools.rules.hp(0, 150, 1000, 0, false)).current == 250
-    assert realm.carry.sure(realm.shared.pools.rules.hp(160, 65535, 0, 0, false)).maximum == 66435
-    assert realm.shared.pools.rules.hp(0, 65536, 0, 0, false).is_none()
-    assert realm.shared.pools.rules.hp(161, 0, 0, 0, false).is_none()
+    assert realm.carry.sure((try realm.shared.pools.heal(s, 10, true)).ok()).value == 89
+    assert realm.carry.sure((try realm.shared.pools.heal(m, 10, true)).ok()).used == 0
+    assert realm.carry.sure(hp(0, 150, 1000, 0, false)).current == 250
+    assert realm.carry.sure(hp(160, 65535, 0, 0, false)).maximum == 66435
+    assert hp(0, 65536, 0, 0, false).is_none()
+    assert hp(161, 0, 0, 0, false).is_none()
+}
+
+/// Every level, with amounts and times around the limits.
+test "the originals numbers give the originals pools" {
+    for level in 0u32..=160 {
+        for (gear, stored, age) in [
+            (0u32, 0u32, 0u64), (4, 1, 999), (25, 99, 1_000), (137, 250, 61_234), (65_535, 70_000, 86_400_000),
+            (7, 40, std.u64.MAX),
+        ] {
+            for down in [false, true] {
+                let cap = 100 + 5 * level + gear
+                let expected = realm.carry.sure(original_pool(0, level, gear, std.num.min(stored, cap), age, down))
+                let both = fields(realm.carry.sure(hp(level, gear, stored, age, down)))
+                let all = fields(expected)
+                assert both.0 == all.0 && both.1 == all.1 && realm.carry.same(both.2, all.2) && both.3 == all.3 && both.4 == all.4 && both.5 == all.5
+            }
+        }
+        if level >= 1 && level <= 100 {
+            for (stored, age) in [(0u32, 0u64), (12, 1_999), (399, 77_777), (1_000, 5), (3, std.u64.MAX)] {
+                let (s, m) = realm.carry.sure(realm.shared.pools.rules.energy(level, level, level, level, 0, 0.0, stored, stored, age, age))
+                let items: Vec<(u32, realm.resources.Pool)> = [(1u32, move s), (2, move m)]
+                for (kind, pool) in move items {
+                    let expected = realm.carry.sure(original_pool(kind, level, 0, std.num.min(stored, pool.maximum), age, false))
+                    let both2 = fields(pool)
+                    let both3 = fields(expected)
+                    assert both2.0 == both3.0 && both2.1 == both3.1 && realm.carry.same(both2.2, both3.2) && both2.3 == both3.3 && both2.4 == both3.4 && both2.5 == both3.5
+                }
+            }
+        }
+    }
+}
+
+test "the originals numbers give the originals rest" {
+    for kind in 0u32..=2 {
+        for level in 1u32..=100 {
+            let empty = realm.carry.sure(original_pool(kind, level, 0, 0, 0, false))
+            for current in [0u32, 1, empty.maximum / 3, empty.maximum - 1, empty.maximum] {
+                for turns in [0u32, 1, 2, 7, 40, 95_042] {
+                    let now = realm.carry.sure(realm.shared.pools.rules.heal(empty.per_turn, empty.maximum, current, turns, kind > 0))
+                    let then = realm.carry.sure(original_rest(kind, level, empty.maximum, current, turns))
+                    assert (now.used, real(now.credit).to_bits(), real(now.restored).to_bits()) == (then.used, real(then.credit).to_bits(), real(then.restored).to_bits())
+                }
+            }
+        }
+    }
+}
+
+/// The values are those of the TypeScript server at the same numbers.
+test "a share of the maximum heals whole points" {
+    let rules = realm.shared.stats.rules.Rules {
+        health_per_vitality: 3.0, health_per_level: 1.0, rest_share: 0.024, ..original(),
+    }
+    let pool = realm.carry.sure(realm.shared.pools.vital(rules, 20, 15, 12, 60, 10_500, false))
+    assert (pool.maximum, pool.exit_hp, pool.recovery_cost) == (177, 44, 177)
+    assert (real(pool.per_turn), real(pool.passive)) == (177.0 * 0.024, 177.0 * 0.024 * 0.2)
+    assert pool.current == 60 + realm.carry.f64(10.5 * (177.0 * 0.024 * 0.2)).to_u32()
+    let some = realm.carry.sure((try realm.shared.pools.heal(pool, 10, true)).ok())
+    assert (some.used, some.credit, some.value) == (10, 42.0, pool.current + 42)
+    let r#all = realm.carry.sure((try realm.shared.pools.heal(pool, 95_042, true)).ok())
+    assert (r#all.value, r#all.used) == (177, ((177 - pool.current).to_f64() / (177.0 * 0.024)).ceil().to_u32())
+    // A point of Vitality is worth nothing at 0, and everybody still has 100.
+    let bare = realm.shared.stats.rules.Rules { health_per_vitality: 0.0, ..original() }
+    assert realm.carry.sure(realm.shared.pools.vital(bare, 20, 160, 0, 0, 0, false)).maximum == 100
+    let most = realm.shared.stats.rules.Rules { health_per_vitality: 20.0, health_per_level: 20.0, ..original() }
+    assert realm.carry.sure(realm.shared.pools.vital(most, 100, 160, 65_535, 0, 0, false)).maximum == 70_835
+}
+
+test "spirit widens both pools" {
+    let rules = realm.shared.stats.rules.Rules { pool_per_spirit: 5.0, regen_per_spirit: 0.3, ..original() }
+    let edge = rules.edge(0, realm.shared.stats.rules.Extra { spirit: 12, speed: 50, perception: 0 })
+    let (s, m) = realm.carry.sure(realm.shared.pools.rules.energy(20, 20, 2, 20, edge.pool, edge.regen, 1_000, 30, 0, 4_000))
+    assert (s.maximum, s.current, m.maximum, m.current) == (100 + 14 * 3 + 60, 202, 50 + 20 * 3 + 60, 30 + realm.carry.f64(4.0 * (0.5 + 20.0 * 0.015)).to_u32())
+    assert (real(s.combat), real(s.per_turn)) == (10.0 + 14.0 * 0.2 + 12.0 * 0.3, 5.0 + 14.0 * 0.3 + 12.0 * 0.3)
+    assert (real(m.combat), real(m.per_turn)) == (5.0 + 20.0 * 0.15 + 12.0 * 0.3, 3.0 + 20.0 * 0.2 + 12.0 * 0.3)
+    assert real(s.passive) == 1.0 + 14.0 * 0.02
 }

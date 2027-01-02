@@ -65,7 +65,13 @@ fn realm.parts.world.World.estimate(
     } else if rate == 0 { turns } else {
         (turns * (1.0 - rate.to_f64() / 100.0)).floor()
     }
-    let finds = (realm.shared.numbers.table.read(mut tx)?).finds(spawn, false, realm.shared.growth.premium(mut tx, me.player)?)
+    let perception: u32 = match realm.shared.growth.progression(mut tx, me.player)? {
+        .Some(p) => p.extra.perception
+        .None => 0
+    }
+    let finds = (realm.shared.numbers.table.read(mut tx)?).finds(
+        spawn, false, realm.shared.growth.premium(mut tx, me.player)?, perception,
+    )
     let estimate = preview(effective, exit, finds)
     realm.parts.json(
         200,

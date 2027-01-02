@@ -51,31 +51,34 @@ struct After { bank: realm.online.turns.State, hp: Hp, resources: Resources }
 /// resources if nobody has loaded the skills.
 fn ahead(mut tx: realm.works.Tx, player: str, gear: bool, levels: bool) needs { realm.sql.Database } {
     tx.soon({ mut tx => try { load(mut tx, player)? } })
-    if gear { tx.soon({ mut tx => try { realm.shared.gear.stats(mut tx, player)? } }) }
+    if gear { realm.shared.gear.ahead(mut tx, player) }
     if levels { tx.soon({ mut tx => try { skills(mut tx, player)? } }) }
 }
 
-/// hpService.ts:32
-fn hp(mut tx: realm.works.Tx, player: str) -> Option<Hp>
-    needs { realm.sql.Database } fails { realm.works.Fault } {
+/// hpService.ts:32 The numbers are the one reading of the action.
+fn hp(
+    mut tx: realm.works.Tx, player: str, numbers: realm.shared.numbers.table.Numbers,
+) -> Option<Hp> needs { realm.sql.Database } fails { realm.works.Fault } {
     match load(mut tx, player)? {
-        .Some(p) => .Some(hp_from(mut tx, p)?)
+        .Some(p) => .Some(hp_from(mut tx, p, numbers)?)
         .None => .None
     }
 }
 
 fn hp_from(
     mut tx: realm.works.Tx, p: realm.rows.accounts.players.Player,
+    numbers: realm.shared.numbers.table.Numbers,
 ) -> Hp needs { realm.sql.Database } fails { realm.works.Fault } {
-    let (pool, gear) = health(mut tx, p)?
+    let (pool, gear) = health(mut tx, p, numbers)?
     hp_view(p, pool, gear)
 }
 
 /// Return the rate and recovery exit from the same projection as the HP view.
-fn hp_for_rest(mut tx: realm.works.Tx, player: str) -> Option<(Hp, f64, u32)>
-    needs { realm.sql.Database } fails { realm.works.Fault } {
+fn hp_for_rest(
+    mut tx: realm.works.Tx, player: str, numbers: realm.shared.numbers.table.Numbers,
+) -> Option<(Hp, f64, u32)> needs { realm.sql.Database } fails { realm.works.Fault } {
     let .Some(p) = load(mut tx, player)? else { return .None }
-    let (pool, gear) = health(mut tx, p)?
+    let (pool, gear) = health(mut tx, p, numbers)?
     .Some((hp_view(p, pool, gear), std.f64.from_bits(pool.per_turn.to_bits()), pool.exit_hp))
 }
 
@@ -91,17 +94,19 @@ fn hp_view(
 /// resourceService.ts:64 None loads stored skills including evasion (default one).
 fn resources(
     mut tx: realm.works.Tx, player: str, levels: Option<Levels>,
+    numbers: realm.shared.numbers.table.Numbers,
 ) -> Option<Resources> needs { realm.sql.Database } fails { realm.works.Fault } {
     match load(mut tx, player)? {
-        .Some(p) => .Some(resources_from(mut tx, p, levels)?)
+        .Some(p) => .Some(resources_from(mut tx, p, levels, numbers)?)
         .None => .None
     }
 }
 
 fn resources_from(
     mut tx: realm.works.Tx, p: realm.rows.accounts.players.Player, levels: Option<Levels>,
+    numbers: realm.shared.numbers.table.Numbers,
 ) -> Resources needs { realm.sql.Database } fails { realm.works.Fault } {
-    let (stamina, mana) = energy(mut tx, p, levels)?
+    let (stamina, mana) = energy(mut tx, p, levels, numbers)?
     Resources { stamina: r#view(stamina, p.last_stamina_regen_at), mana: r#view(mana, p.last_mana_regen_at) }
 }
 
@@ -157,8 +162,10 @@ fn rest(
     if kind == .All && p.is_recovering {
         return .Err(realm.api.refusal(400, "IS_RECOVERING", "Cannot rest while recovering. Spend recovery turns first."))
     }
-    let (stamina, mana) = realm.shared.pools.energy(mut tx, p, .None)?
-    let (hp, gear) = health(mut tx, p)?
+    let numbers = realm.shared.numbers.table.read(mut tx)?
+    let (stamina, mana) = realm.shared.pools.energy(mut tx, p, .None, numbers)?
+    let (hp, gear) = health(mut tx, p, numbers)?
+    let whole = numbers.rules().healing(hp.maximum).is_some()
     let rate = realm.shared.tax.rate(mut tx, player)?
     let effective = std.num.min(realm.shared.tax.effective_turns(turns, rate.percent)?, 95_042)
     let (chosen, used, r#all): (Heal, u32, Option<(u32, u32)>) = match kind {
@@ -166,19 +173,17 @@ fn rest(
             if hp.current >= hp.maximum && stamina.current >= stamina.maximum && mana.current >= mana.maximum {
                 return .Err(realm.api.refusal(400, "FULLY_RESTED", "Already fully rested"))
             }
-            let h = heal(0, hp, effective)?
-            let s = heal(1, stamina, effective)?
-            let m = heal(2, mana, effective)?
+            let h = heal(hp, effective, whole)?
+            let s = heal(stamina, effective, true)?
+            let m = heal(mana, effective, true)?
             (h, std.num.max(std.num.max(h.used, s.used), m.used), .Some((s.value, m.value)))
         }
         _ => {
-            let (index, pool, full): (u32, realm.resources.Pool, str) = if kind == .Stamina {
-                (1, stamina.clone(), "Stamina is already full")
-            } else {
-                (2, mana.clone(), "Mana is already full")
-            }
+            let (pool, full): (realm.resources.Pool, str) = if kind == .Stamina {
+                (stamina.clone(), "Stamina is already full")
+            } else { (mana.clone(), "Mana is already full") }
             if pool.current >= pool.maximum { return .Err(realm.api.refusal(400, "RESOURCE_FULL", full)) }
-            let one = heal(index, pool, effective)?
+            let one = heal(pool, effective, true)?
             (one, one.used, .None)
         }
     }
@@ -233,13 +238,14 @@ fn recover(
     if !p.is_recovering {
         return .Err(realm.api.refusal(400, "NOT_RECOVERING", "Not in recovering state"))
     }
-    let (hp, gear) = health(mut tx, p)?
+    let numbers = realm.shared.numbers.table.read(mut tx)?
+    let (hp, gear) = health(mut tx, p, numbers)?
     let turns_spent = std.num.max(p.recovery_cost ?? 0, 0).to_u32()
     let bank: realm.online.turns.State = match debit(mut tx, player, turns_spent)? {
         .Ok(value) => value
         .Err(e) => return .Err(move e)
     }
-    let (s, m) = energy(mut tx, p, .None)?
+    let (s, m) = energy(mut tx, p, .None, numbers)?
     let after = p.clone()
     after.current_hp = hp.exit_hp.to_i32()
     after.last_hp_regen_at = realm.carry.u64_to_i64(tx.now) ?? fail .BadRow
@@ -275,17 +281,31 @@ fn load(
 
 fn health(
     mut tx: realm.works.Tx, p: realm.rows.accounts.players.Player,
+    numbers: realm.shared.numbers.table.Numbers,
 ) -> (realm.resources.Pool, realm.shared.gear.Stats)
     needs { realm.sql.Database } fails { realm.works.Fault } {
-    let vitality = (realm.shared.growth.normalize(realm.json.read(realm.carry.bytes(p.attributes)) ?? fail .BadRow)?).vitality
-    let gear = realm.shared.gear.stats(mut tx, p.id)?
+    let (stats, _) = realm.shared.growth.stored(p.attributes)?
+    let gear = realm.shared.gear.stats(mut tx, p.id, numbers)?
     let bonus = gear.health
     if bonus < 0.0 || bonus > 65535.0 || bonus.floor() != bonus { fail .BadRow }
-    let pool = realm.shared.pools.rules.hp(
-        vitality, bonus.to_u32(), std.num.max(p.current_hp, 0).to_u32(),
-        realm.shared.growth.age(tx.now, p.last_hp_regen_at), p.is_recovering,
+    let pool = vital(
+        numbers.rules(), std.num.max(p.character_level, 0).to_u32(), stats.vitality, bonus.to_u32(),
+        std.num.max(p.current_hp, 0).to_u32(), realm.shared.growth.age(tx.now, p.last_hp_regen_at),
+        p.is_recovering,
     )
     (move pool ?? fail .BadRow, gear)
+}
+
+fn vital(
+    rules: realm.shared.stats.rules.Rules, level: u32, vitality: u32, gear: u32, stored: u32, age: u64,
+    down: bool,
+) -> Option<realm.resources.Pool> {
+    let maximum = rules.maximum(level, vitality, gear)
+    let rates: Option<realm.shared.pools.rules.Rates> = match rules.healing(maximum) {
+        .Some((turn, second)) => .Some(realm.shared.pools.rules.Rates { turn, second })
+        .None => .None
+    }
+    realm.shared.pools.rules.hp(vitality, gear, maximum, rates, stored, age, down)
 }
 
 fn skills(mut tx: realm.works.Tx, player: str) -> Levels
@@ -307,12 +327,15 @@ fn skills(mut tx: realm.works.Tx, player: str) -> Levels
 
 fn energy(
     mut tx: realm.works.Tx, p: realm.rows.accounts.players.Player, levels: Option<Levels>,
+    numbers: realm.shared.numbers.table.Numbers,
 ) -> (realm.resources.Pool, realm.resources.Pool) needs { realm.sql.Database } fails { realm.works.Fault } {
     let levels: Levels = if levels is .Some(levels) { levels } else { skills(mut tx, p.id)? }
+    let (stats, extra) = realm.shared.growth.stored(p.attributes)?
+    let edge = numbers.rules().edge(stats.evasion, extra)
     realm.shared.pools.rules.energy(
         levels.melee.to_u32(), levels.ranged.to_u32(), levels.evasion.to_u32(), levels.magic.to_u32(),
-        std.num.max(p.current_stamina, 0).to_u32(), std.num.max(p.current_mana, 0).to_u32(),
-        realm.shared.growth.age(tx.now, p.last_stamina_regen_at),
+        edge.pool, edge.regen, std.num.max(p.current_stamina, 0).to_u32(),
+        std.num.max(p.current_mana, 0).to_u32(), realm.shared.growth.age(tx.now, p.last_stamina_regen_at),
         realm.shared.growth.age(tx.now, p.last_mana_regen_at),
     ) ?? fail .BadRow
 }
@@ -329,11 +352,11 @@ fn r#view(pool: realm.resources.Pool, last: i64) -> Pool {
 @derive(Copy)
 struct Heal { previous: u32, max: u32, used: u32, credit: f64, value: u32 }
 
-fn heal(kind: u32, pool: realm.resources.Pool, turns: u32) -> Heal fails { realm.works.Fault } {
+fn heal(pool: realm.resources.Pool, turns: u32, whole: bool) -> Heal fails { realm.works.Fault } {
     let previous = pool.current
     let max = pool.maximum
     if previous >= max { return Heal { previous, max, used: 0, credit: 0.0, value: previous } }
-    let change = realm.shared.pools.rules.heal(kind, pool.level, max, previous, turns) ?? fail .BadRow
+    let change = realm.shared.pools.rules.heal(pool.per_turn, max, previous, turns, whole) ?? fail .BadRow
     Heal {
         previous, max, used: change.used, credit: std.f64.from_bits(change.credit.to_bits()),
         value: std.f64.from_bits(change.restored.to_bits()).to_u32(),

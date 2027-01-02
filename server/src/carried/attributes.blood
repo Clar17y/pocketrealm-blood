@@ -23,27 +23,3 @@ fn funded(s: Stats, balance: u32, named: bool, earned: u32) -> bool {
 
 /// Check a snapshot against the achievement points already claimed by this character.
 fn extended(s: Stats, named: bool, earned: u32) -> bool { funded(s, 0, named, earned) }
-
-fn spend(s: Stats, balance: u32, attr: u32, quantity: u32) -> (Stats, u32) {
-    let next = s
-    match attr {
-        0 => { next.vitality += quantity }
-        1 => { next.strength += quantity }
-        2 => { next.dexterity += quantity }
-        3 => { next.intelligence += quantity }
-        4 => { next.luck += quantity }
-        _ => { next.evasion += quantity }
-    }
-    (next, balance - quantity)
-}
-
-/// Claimed points raise the ceiling only. The caller has already credited the balance.
-fn rewarded(
-    s: Stats, balance: u32, attr: u32, quantity: u32, named: bool, earned: u32,
-) -> (Stats, u32) fails { realm.carry.Why } {
-    if quantity == 0 { fail realm.carry.Why { text: "INVALID_POINTS" } }
-    if attr > 5 { fail realm.carry.Why { text: "INVALID_ATTRIBUTE" } }
-    if !funded(s, balance, named, earned) { fail realm.carry.Why { text: "INVALID_STATE" } }
-    if quantity > balance { fail realm.carry.Why { text: "INSUFFICIENT_ATTRIBUTE_POINTS" } }
-    spend(s, balance, attr, quantity)
-}

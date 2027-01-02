@@ -191,6 +191,107 @@ test "a slot must be valid" {
     assert (try realm.shared.hand.pvp.fight.fighter(l)).is_err()
 }
 
+fn edge(speed: u32, double: f64) -> realm.shared.stats.Edge { realm.shared.stats.Edge { speed, double, ..realm.shared.stats.plain() } }
+
+fn duel(
+    a: realm.shared.stats.Edge, b: realm.shared.stats.Edge, plan: [u32], seed: u32,
+) -> realm.shared.hand.pvp.fight.Fight {
+    let hero = loadout([30, 20, 20, 20, 12, 2], 80, plain(plan))
+    let a = realm.carry.sure((try realm.shared.hand.pvp.fight.gifted(hero, a)).ok())
+    let b = realm.carry.sure((try realm.shared.hand.pvp.fight.gifted(hero, b)).ok())
+    realm.carry.sure((try realm.shared.hand.pvp.fight.fight(a, [a.hp, a.stamina, a.mana], b, seed)).ok())
+}
+
+test "without the later attributes a fight is the same" {
+    let plan: [u32; 4] = [0, 12, 26, 34]
+    let hero = loadout([30, 20, 20, 20, 12, 2], 80, plain(plan))
+    for seed in 0u32..30 {
+        let one = clash(hero, hero, seed)
+        let two = duel(realm.shared.stats.plain(), realm.shared.stats.plain(), plan, seed)
+        assert one.outcome == two.outcome && one.rounds == two.rounds && realm.carry.same(one.hp, two.hp) && realm.carry.same(one.hits, two.hits) && realm.carry.same(one.damage, two.damage) && one.seed == two.seed && one.log.len() == two.log.len()
+    }
+}
+
+test "a hit lands twice on both sides while the other stands" {
+    let seconds: [i32; 2] = [0, 0]
+    for seed in 0u32..40 {
+        let f = duel(edge(0, 1.0), edge(0, if seed < 20 { 1.0 } else { 0.0 }), [0, 12, 26, 34, 24], seed)
+        let dealt: [u32; 2] = [0, 0]
+        for i in 0..f.log.len() {
+            let e = f.log[i]
+            if e.kind == .Harm { dealt[if e.defender { 1 } else { 0 }] += e.damage }
+            if !(e.kind is .Hit | .Again) { continue }
+            let me: u64 = if e.defender { 1 } else { 0 }
+            let foe: u64 = if !e.defender { 1 } else { 0 }
+            dealt[me] += e.damage
+            let next = f.log.get_view(i + 1)
+            if e.hp[foe] == 0 {
+                assert next is .Some(n) && n.kind == .Fall && n.defender == e.defender
+            } else if e.kind == .Hit && (seed < 20 || !e.defender) {
+                let again = realm.carry.sure(next.cloned())
+                assert (again.kind, again.round, again.defender, again.action) == (.Again, e.round, e.defender, e.action)
+                assert again.hp[foe] == e.hp[foe].saturating_sub(again.damage)
+                assert again.applied.is_none() && again.damage > 0 && realm.carry.same(again.stamina, e.stamina) && realm.carry.same(again.mana, e.mana)
+                let one = realm.carry.sure(e.check)
+                let two = realm.carry.sure(again.check)
+                assert (one.face, one.defence, one.magic) == (two.face, two.defence, two.magic)
+                seconds[me] += 1
+            } else if e.kind == .Hit {
+                assert match next {
+                    .Some(n) => n.kind != .Again
+                    .None => true
+                }
+            }
+        }
+        assert realm.carry.same(dealt, f.damage)
+        assert realm.carry.same([
+            {
+                let defender = false
+                let count: u64 = 0
+                for e in f.log { if e.defender == defender && e.kind is .Hit | .Again | .Harm { count += 1 } }
+                count.to_u32()
+            },
+            {
+                let defender = true
+                let total: u64 = 0
+                for e in f.log { if e.defender == defender && e.kind is .Hit | .Again | .Harm { total += 1 } }
+                total.to_u32()
+            },
+        ], f.hits)
+    }
+    assert seconds[0] > 100 && seconds[1] > 50
+}
+
+test "spirit and speed reach the fighter" {
+    let hero = loadout([30, 20, 20, 20, 12, 2], 80, realm.shared.hand.pvp.fight_tests.plain([3]))
+    let plain = realm.carry.sure((try realm.shared.hand.pvp.fight.fighter(hero)).ok())
+    let calm = realm.carry.sure((try realm.shared.hand.pvp.fight.gifted(hero, realm.shared.stats.Edge { pool: 50, regen: 4.5, ..edge(19, 0.0) })).ok())
+    assert (calm.hp, calm.stamina, calm.mana, calm.style) == (plain.hp, plain.stamina + 50, plain.mana + 50, plain.style)
+    let end = realm.carry.sure((try realm.shared.hand.pvp.fight.fight(calm, [1, 0, 0], plain, 3)).ok())
+    let old = realm.carry.sure((try realm.shared.hand.pvp.fight.fight(plain, [1, 0, 0], plain, 3)).ok())
+    // Defending costs nothing, so the second round shows what one round gives back.
+    let (stamina, mana): (f64, f64) = {
+        let found: Option<view realm.shared.hand.pvp.fight.Event> = for e in old.log { if e.round == 2 && e.kind == .Recovery { break .Some(e) } } else { .None }
+        realm.carry.sure(match found {
+            .Some(e) => .Some((e.stamina[0], e.mana[0]))
+            .None => .None
+        })
+    }
+    let (more, magic): (f64, f64) = {
+        let hit: Option<view realm.shared.hand.pvp.fight.Event> = for e in end.log { if e.round == 2 && e.kind == .Recovery { break .Some(e) } } else { .None }
+        realm.carry.sure(match hit {
+            .Some(e) => .Some((e.stamina[0], e.mana[0]))
+            .None => .None
+        })
+    }
+    assert more == stamina + 4.5 && magic == mana + 4.5
+    for seed in 0u32..50 {
+        let f = realm.carry.sure((try realm.shared.hand.pvp.fight.fight(calm, [calm.hp, calm.stamina, calm.mana], plain, seed * 21_000_000)).ok())
+        assert !realm.carry.sure(realm.carry.first(f.log).cloned()).defender
+        assert (try realm.shared.hand.pvp.fight.fight(calm, [1, plain.stamina + 51, 0], plain, seed)).is_err()
+    }
+}
+
 fn when(action: u32, condition: u32, threshold: u32) -> realm.shared.plans.Reaction {
     let slot = realm.rotations.plain(action)
     slot.condition = condition

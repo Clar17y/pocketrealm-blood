@@ -114,6 +114,19 @@ fn resource(row: realm.sql.Row) -> Option<str> fails { realm.works.Fault } {
     if !known { .Some("resource_nodes.resource_type/zone") } else { .None }
 }
 
+/// The pieces that came with the jewellery sets: their places, and the skill of each recipe.
+fn newer(name: str) -> Option<(str, str)> {
+    match name {
+        "Ancient Staff" => .Some(("main_hand", "weaponsmithing"))
+        "Mithril Bulwark" => .Some(("off_hand", "armorsmithing"))
+        "Naga Scale Buckler" => .Some(("off_hand", "leatherworking"))
+        "Fae Orb" | "Cursed Grimoire" | "Spectral Grimoire" => .Some(("off_hand", "tailoring"))
+        "Golem Band" => .Some(("ring", "jewelcrafting"))
+        "Windsong Necklace" | "Clover Pendant" => .Some(("neck", "jewelcrafting"))
+        _ => .None
+    }
+}
+
 fn item(row: realm.sql.Row) -> Option<str> fails { realm.works.Fault } {
     let name = text(row, 1)?
     let known: bool = if realm.rows.common.flag(row, 4)? == .Some(true) {
@@ -122,20 +135,20 @@ fn item(row: realm.sql.Row) -> Option<str> fails { realm.works.Fault } {
         } else { false }
         found
     } else {
-        let required: Option<u32> = match realm.rows.common.int(row, 2)? {
-            .Some(level) => match (try realm.carry.i32_to_u32(level)).ok() {
-                .Some(x) => .Some(x)
-                .None => .None
-            }
-            .None => .None
-        }
+        // The later original moves pieces to other levels and has a name of its own for the second of two crowns.
+        // The game reads the level from the row.
+        let first: str = if name == "Goblin Hoarder's Crown" { "Goblin King's Crown" } else { name.clone() }
+        let level = realm.rows.common.int(row, 2)? is .Some(level) && level >= 1 && level <= 100
         let slot = realm.rows.common.text(row, 3)?
-        let fits: bool = for it in 1..=realm.wardrobe.data.COUNT {
-            if realm.wardrobe.data.piece(it) is .Some(p) {
-                if p.name == name && Option<u32>.Some(p.required) == required && slot == .Some(p.slot.clone()) { break true }
-            }
-        } else { false }
-        fits || slot is .Some(slot) && realm.parts.rounds.shop.sold(name, slot)
+        level && ((match newer(name) {
+            .Some((place, _)) => slot == .Some(place.clone())
+            .None => false
+        }) || ({
+            let fits: bool = for x in 1..=realm.wardrobe.data.COUNT {
+                if realm.wardrobe.data.piece(x) is .Some(p) { if p.name == first && slot == .Some(p.slot.clone()) { break true } }
+            } else { false }
+            fits
+        })) || slot is .Some(slot) && realm.parts.rounds.shop.sold(name, slot)
     }
     if !known { .Some("item_templates.name/level/slot") } else { .None }
 }
@@ -157,15 +170,21 @@ fn bottle(row: realm.sql.Row) -> Option<str> fails { realm.works.Fault } {
 fn recipe(row: realm.sql.Row) -> Option<str> fails { realm.works.Fault } {
     let skill = text(row, 1)?
     let name = text(row, 2)?
-    let known: bool = for x in 0..realm.artisan.data.COUNT {
-        if realm.artisan.data.recipe(x) is .Some(r) {
-            if (realm.artisan.skill(r.skill) == skill && (if r.equipment == 0 {
-                realm.artisan.data.part(r.output) is .Some(part) && part.name == name
-            } else {
-                realm.wardrobe.data.piece(r.equipment) is .Some(p) && p.name == name
-            })) { break true }
-        }
-    } else { false }
+    let known = (match newer(name) {
+        .Some((_, craft)) => craft == skill
+        .None => false
+    }) || ({
+        let found: bool = for x in 0..realm.artisan.data.COUNT {
+            if realm.artisan.data.recipe(x) is .Some(r) {
+                if (realm.artisan.skill(r.skill) == skill && (if r.equipment == 0 {
+                    realm.artisan.data.part(r.output) is .Some(part) && part.name == name
+                } else {
+                    realm.wardrobe.data.piece(r.equipment) is .Some(p) && p.name == name
+                })) { break true }
+            }
+        } else { false }
+        found
+    })
     if !known { .Some("crafting_recipes.skill/output") } else { .None }
 }
 

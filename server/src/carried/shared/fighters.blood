@@ -24,7 +24,12 @@ struct Prepared {
     potions: Vec<realm.json.Json>,
     resources: realm.shared.pools.Resources,
     unlocked_actions: Vec<str>,
+    /// What the attributes give at the numbers of this action.
+    rules: realm.shared.stats.rules.Rules,
 }
+
+/// What the original does not know about this hero.
+fn Prepared.edge(me: Prepared) -> realm.shared.stats.Edge { me.rules.edge(me.progression.attributes.evasion, me.progression.extra) }
 
 struct Victory {
     mob_id: str,
@@ -86,8 +91,9 @@ fn main_hand(mut tx: realm.works.Tx, player: str) -> Option<str>
 /// combatStatsService.ts:43
 fn scaling(
     mut tx: realm.works.Tx, player: str, guild_damage: Option<f64>,
+    numbers: realm.shared.numbers.table.Numbers,
 ) -> Scaling needs { realm.sql.Database } fails { realm.works.Fault } {
-    let equipment = realm.shared.gear.stats(mut tx, player)?
+    let equipment = realm.shared.gear.stats(mut tx, player, numbers)?
     let attributes = (realm.shared.growth.progression(mut tx, player)? ?? fail .BadRow).attributes
     let hand = main_hand(mut tx, player)?
     let levels = BySkill { melee: 1.0, ranged: 1.0, magic: 1.0 }
@@ -121,8 +127,9 @@ fn build(
 /// The gear comes from the health's reading. A second one could find other values, because a worn item can change at any time.
 fn prepare(
     mut tx: realm.works.Tx, player: str, requested_skill: Option<str>, hp: realm.shared.pools.Hp,
+    numbers: realm.shared.numbers.table.Numbers,
 ) -> Prepared
-    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } { load(mut tx, player, requested_skill, hp.gear, .Some(hp.max))? }
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } { load(mut tx, player, requested_skill, hp.gear, .Some(hp.max), numbers)? }
 
 /// Names the questions of `prepare`, so that they travel together. Some depend on the answer to another one. They are
 /// named as soon as that one is here.
@@ -134,12 +141,12 @@ fn prepare_ahead(mut tx: realm.works.Tx, player: str) needs { realm.sql.Database
     realm.shared.growth.skill_points_ahead(mut tx, player)
 }
 
-/// Names the question for the potions, which only a plan with potions asks.
-fn potions_ahead(mut tx: realm.works.Tx, player: str, max_hp: u32) needs { realm.sql.Database } {
+/// Names the question for the potions, which only a plan with potions asks. It is the same for every health.
+fn potions_ahead(mut tx: realm.works.Tx, player: str) needs { realm.sql.Database } {
     tx.soon({ mut tx =>
         try {
             if (realm.shared.fighters.template.active_template(mut tx, player)?).drinks() {
-                let _ = potions(mut tx, player, max_hp)?
+                let _ = potions(mut tx, player, 1)?
             }
         }
     })
@@ -148,12 +155,13 @@ fn potions_ahead(mut tx: realm.works.Tx, player: str, max_hp: u32) needs { realm
 /// trainingService.ts. Town practice excludes potions and guild bonuses.
 fn practice(
     mut tx: realm.works.Tx, player: str, gear: realm.shared.gear.Stats,
+    numbers: realm.shared.numbers.table.Numbers,
 ) -> Prepared
-    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } { load(mut tx, player, .None, gear, .None)? }
+    needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } { load(mut tx, player, .None, gear, .None, numbers)? }
 
 fn load(
     mut tx: realm.works.Tx, player: str, requested_skill: Option<str>, equipment: realm.shared.gear.Stats,
-    field_hp: Option<u32>,
+    field_hp: Option<u32>, numbers: realm.shared.numbers.table.Numbers,
 ) -> Prepared
     needs { realm.rows.common.write.Ids, realm.sql.Database, std.sys.Random } fails { realm.works.Fault } {
     let hand = main_hand(mut tx, player)?
@@ -172,7 +180,7 @@ fn load(
     let ranged = points.levels[1]
     let magic = points.levels[2]
     let pools = realm.shared.pools.Levels { melee: melee.to_i32(), ranged: ranged.to_i32(), magic: magic.to_i32(), evasion: 1 }
-    let resources = realm.shared.pools.resources(mut tx, player, .Some(pools))? ?? fail .BadRow
+    let resources = realm.shared.pools.resources(mut tx, player, .Some(pools), numbers)? ?? fail .BadRow
     let levels = BySkill { melee: melee.to_f64(), ranged: ranged.to_f64(), magic: magic.to_f64() }
     let scaling = build(
         levels, equipment, progression.attributes, move hand,
@@ -194,7 +202,7 @@ fn load(
     Prepared {
         attack_skill: move attack_skill, attack_level, progression: move progression, equipment, guild,
         scaling: move scaling, template: move template, potions: move potions, resources,
-        unlocked_actions: move points.unlocked_actions,
+        unlocked_actions: move points.unlocked_actions, rules: numbers.rules(),
     }
 }
 

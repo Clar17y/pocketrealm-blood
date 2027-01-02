@@ -2,9 +2,9 @@
 namespace realm.shared.numbers.table
 
 /// The ambushes of a road, the levels for the raids of tier 1 to 3, the points that gear asks for, the percentages of
-/// the raid sets, the finds of an exploration, the costs in the order of `Cost`, the K-factor of the Arena, and the road
-/// scenes of explorations and journeys.
-const KEYS: [str; 26] = [
+/// the raid sets, the finds of an exploration, the costs in the order of `Cost`, the K-factor of the Arena, the road scenes of
+/// explorations and journeys, what attributes give in the order of `onlinestats::Rules`, and the two bonuses of each jewellery set.
+const KEYS: [str; 48] = [
     "EXPLORATION_CONSTANTS.TRAVEL_AMBUSH_CHANCE_PER_TURN",
     "EXPEDITION_CONSTANTS.LEVEL_REQUIREMENT_BY_TIER.1", "EXPEDITION_CONSTANTS.LEVEL_REQUIREMENT_BY_TIER.2",
     "EXPEDITION_CONSTANTS.LEVEL_REQUIREMENT_BY_TIER.3", "EQUIPMENT_CONSTANTS.ARMOR_ATTRIBUTE_PER_LEVEL",
@@ -19,6 +19,23 @@ const KEYS: [str; 26] = [
     "EXPEDITION_CONSTANTS.SIGNUP_TURN_COST", "SPAR_CONSTANTS.TURN_COST", "PVP_CONSTANTS.SCOUT_TURN_COST",
     "PVP_CONSTANTS.CHALLENGE_TURN_COST", "PVP_CONSTANTS.REVENGE_TURN_COST", "PVP_CONSTANTS.K_FACTOR",
     "EXPLORATION_CONSTANTS.SCENE_CHANCE_PER_TURN", "EXPLORATION_CONSTANTS.TRAVEL_SCENE_CHANCE_PER_TURN",
+    "HP_CONSTANTS.HP_PER_VITALITY", "HP_CONSTANTS.HP_PER_LEVEL", "HP_CONSTANTS.REST_HEAL_SHARE",
+    "CHARACTER_CONSTANTS.CRIT_CHANCE_PER_LUCK", "CHARACTER_CONSTANTS.PROFESSION_LUCK_PER_LUCK",
+    "COMBAT_CONSTANTS.GLANCING_BLOW_DAMAGE", "WORLD_EVENT_CONSTANTS.BOSS_ATTACKS_CAN_MISS",
+    "WORLD_EVENT_CONSTANTS.BOSS_DAMAGE_MULTIPLIER", "CHARACTER_CONSTANTS.STAMINA_AND_MANA_PER_SPIRIT",
+    "CHARACTER_CONSTANTS.REGEN_PER_SPIRIT", "CHARACTER_CONSTANTS.DOUBLE_HIT_CHANCE_PER_SPEED",
+    "CHARACTER_CONSTANTS.INITIATIVE_PER_SPEED", "CHARACTER_CONSTANTS.FIND_BONUS_PER_PERCEPTION",
+    "CHARACTER_CONSTANTS.MAX_FIND_BONUS", "JEWELLERY_SET_CONSTANTS.MIGHT_SMALL_BONUS",
+    "JEWELLERY_SET_CONSTANTS.MIGHT_BIG_BONUS", "JEWELLERY_SET_CONSTANTS.STONE_SMALL_BONUS",
+    "JEWELLERY_SET_CONSTANTS.STONE_BIG_BONUS", "JEWELLERY_SET_CONSTANTS.WIND_SMALL_BONUS",
+    "JEWELLERY_SET_CONSTANTS.WIND_BIG_BONUS", "JEWELLERY_SET_CONSTANTS.FORTUNE_SMALL_BONUS",
+    "JEWELLERY_SET_CONSTANTS.FORTUNE_BIG_BONUS",
+]
+
+/// The highest value of each of the 14 keys for attributes, and whether it has to be whole. The lowest is 0.
+const STATS: [(f64, bool); 14] = [
+    (20.0, true), (20.0, true), (1.0, false), (0.05, false), (1.0, false), (1.0, false), (1.0, true),
+    (10.0, false), (20.0, true), (2.0, false), (0.05, false), (2.0, false), (1.0, false), (1.0, false),
 ]
 
 const THERE: str = "SELECT 1 WHERE to_regclass('public.game_numbers') IS NOT NULL"
@@ -43,6 +60,8 @@ struct Numbers {
     costs: [u32; 8],
     k: u32,
     scenes: [f64; 2],
+    stats: [f64; 14],
+    sets: [u32; 8],
 }
 
 impl std.Default for Numbers {
@@ -53,6 +72,7 @@ impl std.Default for Numbers {
             levels: [realm.raids.least_level(each[0]), realm.raids.least_level(each[1]), realm.raids.least_level(each[2])],
             armor: 0.0, weapon: 0.0, percents: [10, 10, 15, 15, 30], finds: [0.005, 0.0015, 0.0005, 0.0002],
             costs: [50, 30, 200, 300, 200, 100, 500, 250], k: 32, scenes: [0.0; 2],
+            stats: realm.shared.stats.rules.ORIGINAL, sets: [0; 8],
         }
     }
 }
@@ -119,6 +139,21 @@ fn Numbers.set(mut me: Numbers, key: str, value: f64) -> bool {
             me.scenes[at - 24] = value
             true
         }
+        .Some(at) if at >= 26 && at <= 39 => {
+            let pair = STATS[at - 26]
+            let most = pair.0
+            let steps = pair.1
+            let allowed = value >= 0.0 && value <= most && (!steps || value.fract() == 0.0)
+            if allowed { me.stats[at - 26] = value }
+            allowed
+        }
+        .Some(at) if at >= 40 && at <= 47 => (match realm.shared.numbers.whole(value, 0, 100) {
+            .Some(bonus) => {
+                me.sets[at - 40] = bonus
+                Option<()>.Some(())
+            }
+            .None => Option<()>.None
+        }).is_some()
         _ => false
     }
 }
@@ -131,14 +166,28 @@ fn Numbers.least_level(me: Numbers, tier: u32) -> u32 { me.levels[std.num.clamp(
 /// The percentages of the raid sets, in the order of the page.
 fn Numbers.percents(me: Numbers) -> [u32; 5] { me.percents }
 
-/// The chances of one turn for an ambush, an encounter site, a resource node and a hidden cache.
-fn Numbers.finds(me: Numbers, spawn: f64, prospector: bool, champion: bool) -> [f64; 4] {
+/// What the attributes of a player give.
+fn Numbers.rules(me: Numbers) -> realm.shared.stats.rules.Rules { realm.shared.stats.rules.Rules.of(me.stats) }
+
+/// What so many worn pieces of a jewellery set add. The sets have the order of the page: Might, Stone, Wind, Fortune.
+fn Numbers.jewellery(me: Numbers, set: u64, pieces: u32) -> f64 {
+    if pieces < 2 || set > 3 { return 0.0 }
+    me.sets[set * 2 + (if pieces > 2 { 1 } else { 0 })].to_f64()
+}
+
+/// The chances of one turn for an ambush, an encounter site, a resource node and a hidden cache. `perception` are
+/// the points of the player.
+fn Numbers.finds(me: Numbers, spawn: f64, prospector: bool, champion: bool, perception: u32) -> [f64; 4] {
     let ambush = me.finds[0]
     let site = me.finds[1]
     let node = me.finds[2]
     let cache = me.finds[3]
     let (rarer, richer): (f64, f64) = if prospector { (1.0 / 3.0, 3.0) } else { (1.0, 1.0) }
-    [ambush * spawn, site * spawn * rarer, node * richer, cache * (if champion { 1.1 } else { 1.0 })]
+    let finding = me.rules().finding(perception)
+    [
+        ambush * spawn, site * spawn * rarer * finding, node * richer * finding,
+        cache * (if champion { 1.1 } else { 1.0 }) * finding,
+    ]
 }
 
 /// The chances of one turn that an exploration ends with a road scene, and that a journey does.
@@ -198,5 +247,7 @@ fn Numbers.shown(me: Numbers) -> realm.json.Json {
     for turns in me.costs { values.push(turns.to_f64()) }
     values.push(me.k.to_f64())
     for chance in me.scenes { values.push(chance) }
+    for value in me.stats { values.push(value) }
+    for bonus in me.sets { values.push(bonus.to_f64()) }
     .Object([(KEYS[i].clone(), .Number(values[i])) for i in 0..KEYS.len()])
 }

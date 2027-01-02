@@ -1,28 +1,6 @@
 // Carried over from the Rattle server by tools/carry. Change the rules there, not here.
 namespace realm.parts.goods.temper
 
-fn upgrade(
-    previous: realm.json.Json, added: realm.json.Json,
-) -> (realm.json.Json, realm.json.Json) fails { realm.works.Fault } {
-    let .Object(pick) = added else { fail .BadRow }
-    let .Some(pair) = realm.carry.first(pick) else { fail .BadRow }
-    let .Number(value) = pair.1 else { fail .BadRow }
-    let fields: Vec<(str, realm.json.Json)> = []
-    let total = value
-    if previous is .Object(old) {
-        for (name, field) in old {
-            if field is .Number(n) {
-                if !n.is_finite() || n == 0.0 { continue }
-                if name == pair.0 { total += n } else {
-                    fields.push((name.clone(), field.clone()))
-                }
-            }
-        }
-    }
-    fields.push((pair.0.clone(), .Number(total)))
-    (.Object(move fields), .Object([("addedBonusStat", .Text(pair.0.clone())), ("addedBonusValue", .Number(value))]))
-}
-
 fn realm.parts.goods.Goods.sacrifice(
     me: realm.parts.goods.Goods, mut tx: realm.works.Tx, item: realm.rows.items.items.Item,
     t: realm.rows.items.item_templates.ItemTemplate, other: str, reroll: bool,
@@ -107,7 +85,6 @@ fn realm.parts.goods.Goods.forge(
         .Some(raw) => realm.json.read(realm.carry.bytes(raw)) ?? fail .BadRow
         .None => .Null
     }
-    let pool = realm.parts.goods.roll.Pool.read(t)?
     let result: realm.json.Json = .Object([("itemId", .Text(id.clone())), ("templateId", .Text(t.id.clone())), ("sacrificialItem", .Object([
         ("itemId", .Text(other.clone())), ("templateId", .Text(move s.template_id)),
         ("rarity", .Text(move s.rarity)),
@@ -120,7 +97,7 @@ fn realm.parts.goods.Goods.forge(
     let replacement: Option<realm.json.Json> = .None
     let kind: str = if reroll { "forge_reroll" } else { "forge_upgrade" }
     if reroll {
-        let stats = pool.bonus(mut tx, k) ?? realm.json.Json.Null
+        let stats = realm.shared.bag.bonus.bonus(mut tx.rng, t, k, .Null)? ?? realm.json.Json.Null
         let change: realm.json.Json = .Object([("rarity", .Text(item.rarity.clone())), ("bonusStats", stats.clone())])
         realm.parts.goods.make.extend(mut result, change.clone())
         realm.parts.goods.make.extend(mut answer, move change)
@@ -128,7 +105,8 @@ fn realm.parts.goods.Goods.forge(
         replacement = .Some(move stats)
     } else {
         let attributes = (realm.shared.growth.progression(mut tx, p)? ?? fail .BadRow).attributes
-        let luck = (realm.shared.gear.stats(mut tx, p)?).luck + attributes.luck.to_f64()
+        let numbers = realm.shared.numbers.table.read(mut tx)?
+        let luck = (realm.shared.gear.stats(mut tx, p, numbers)?).luck + attributes.luck.to_f64()
         let bonus: f64 = match realm.shared.growth.buff(mut tx, p, "forge_luck")? {
             .Some(b) => b.bonus
             .None => 0.0
@@ -168,9 +146,9 @@ fn realm.parts.goods.Goods.forge(
         )
         realm.shared.progress.achieve(mut tx, p, [("totalForgeUpgrades", 1)], .None, [], mut live)?
         if success {
-            let added = pool.bonus(mut tx, 1) ?? fail .BadRow
-            let (stats, change) = upgrade(old, added)?
-            realm.parts.goods.append(mut change, "bonusStats", stats.clone())
+            let added = realm.shared.bag.bonus.bonus(mut tx.rng, t, 1, old)? ?? fail .BadRow
+            let stats = realm.shared.bag.bonus.add_stats(old, added)?
+            let change: realm.json.Json = .Object([("addedBonusStats", added), ("bonusStats", stats.clone())])
             realm.parts.goods.make.extend(mut result, change.clone())
             realm.parts.goods.make.extend(mut answer, move change)
             item.rarity = next.clone()

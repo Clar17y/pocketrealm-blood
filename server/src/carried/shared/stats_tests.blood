@@ -1,0 +1,147 @@
+// Carried over from the Rattle server by tools/carry. Change the rules there, not here.
+namespace realm.shared.stats.tests
+
+/// The numbers of the live game since 2027-01-01.
+const LIVE: [f64; 14] = [3.0, 1.0, 0.024, 0.015, 1.0, 0.5, 1.0, 1.5, 5.0, 0.3, 0.0125, 0.5, 0.03, 0.6]
+
+fn real(n: f64) -> f64 { std.f64.from_bits(n.to_bits()) }
+
+fn fields(e: realm.shared.stats.Edge) -> (u32, f64, u32, f64) { (e.speed, real(e.double), e.pool, real(e.regen)) }
+
+test "a chance decides with one word and no chance draws none" {
+    let seed: u32 = 5
+    for x in 0i32..1000 {
+        let word = realm.wilds.next(seed)
+        for chance in [0.01f64, 0.15, 0.5, 0.99, 1.0, 8.0] {
+            let lands = word.to_f64() / 4_294_967_296.0 < chance
+            assert realm.shared.stats.again(chance, seed) == (lands, word)
+        }
+        for never in [0.0f64, -0.0, -1.0, std.f64.NAN] { assert realm.shared.stats.again(never, seed) == (false, seed) }
+        seed = word
+    }
+}
+
+test "a glancing blow does its share and at least one" {
+    let half: f64 = 0.5
+    let each: [u32; 7] = [0, 1, 2, 3, 7, 100, 101]
+    assert realm.carry.same([{
+        let damage = each[0]
+        realm.shared.stats.glancing(damage, half)
+    }, {
+        let damage = each[1]
+        realm.shared.stats.glancing(damage, half)
+    }, {
+        let damage = each[2]
+        realm.shared.stats.glancing(damage, half)
+    }, {
+        let damage = each[3]
+        realm.shared.stats.glancing(damage, half)
+    }, {
+        let damage = each[4]
+        realm.shared.stats.glancing(damage, half)
+    }, {
+        let damage = each[5]
+        realm.shared.stats.glancing(damage, half)
+    }, {
+        let damage = each[6]
+        realm.shared.stats.glancing(damage, half)
+    }], [1, 1, 1, 1, 3, 50, 50])
+    let all_of: [u32; 3] = [0, 1, 9]
+    assert realm.carry.same([{
+        let damage = all_of[0]
+        realm.shared.stats.glancing(damage, 1.0)
+    }, {
+        let damage = all_of[1]
+        realm.shared.stats.glancing(damage, 1.0)
+    }, {
+        let damage = all_of[2]
+        realm.shared.stats.glancing(damage, 1.0)
+    }], [1, 1, 9])
+    assert realm.shared.stats.glancing(1000, 0.0) == 1
+}
+
+test "the originals numbers change nothing" {
+    let rules: realm.shared.stats.rules.Rules = realm.shared.stats.rules.Rules.default()
+    let r#all = realm.shared.stats.rules.Extra { spirit: 50, speed: 60, perception: 70 }
+    for points in [0u32, 9, 10, 55, 160] {
+        for gear in [0u32, 1, 138, 65_535] {
+            assert rules.maximum(std.num.max(points, 1), points, gear) == 100 + 5 * points + gear
+        }
+        assert fields(rules.edge(points, r#all)) == fields(realm.shared.stats.plain())
+        assert rules.critical(0.1 + 0.2, points, 7.0).to_bits() == realm.carry.f64(0.1 + 0.2).to_bits()
+        assert (rules.profession(7.5, points), rules.finding(points), rules.bossed(points)) == (7.5, 1.0, points)
+    }
+    assert rules.healing(500).is_none() && !rules.boss_misses && rules.glancing == 1.0
+    for name in ["spirit", "speed", "perception"] { assert !rules.offers(name) }
+    assert rules.offers("vitality")
+}
+
+test "the live numbers give what the page says" {
+    let rules = realm.shared.stats.rules.Rules.of(LIVE)
+    assert rules.maximum(30, 40, 25) == 100 + 30 + 120 + 25
+    assert rules.healing(275) == .Some((275.0 * 0.024, 275.0 * 0.024 * 0.2))
+    assert rules.critical(0.05, 10, 4.0) == 0.05 + 14.0 * 0.015
+    assert (rules.profession(4.0, 10), rules.bossed(11), rules.bossed(15)) == (14.0, 17, 23)
+    assert (rules.finding(0), rules.finding(10), rules.finding(20), rules.finding(160)) == (1.0, 1.3, 1.6, 1.6)
+    assert rules.boss_misses && std.slice.all(["spirit", "speed", "perception"], { name => rules.offers(name) })
+    assert ({
+        let spirit: u32 = 3
+        let speed: u32 = 4
+        realm.shared.stats.rules.Extra { spirit, speed, perception: 9 }
+    }).sum() == 16
+    assert fields(rules.edge(0, {
+        let spirit: u32 = 20
+        let speed: u32 = 0
+        realm.shared.stats.rules.Extra { spirit, speed, perception: 9 }
+    })) == (0, 0.0, 100, 20.0 * 0.3)
+    // The sum of both kinds of initiative is rounded down once: 1.5 and 0.5 are 2.
+    let each: [(u32, u32); 6] = [(15, 0), (15, 1), (10, 1), (19, 1), (0, 21), (9, 20)]
+    assert realm.carry.same([{
+        let evasion = each[0].0
+        let speed = each[0].1
+        rules.edge(evasion, {
+            let spirit: u32 = 0
+            realm.shared.stats.rules.Extra { spirit, speed, perception: 9 }
+        }).speed
+    }, {
+        let evasion = each[1].0
+        let speed = each[1].1
+        rules.edge(evasion, {
+            let spirit: u32 = 0
+            realm.shared.stats.rules.Extra { spirit, speed, perception: 9 }
+        }).speed
+    }, {
+        let evasion = each[2].0
+        let speed = each[2].1
+        rules.edge(evasion, {
+            let spirit: u32 = 0
+            realm.shared.stats.rules.Extra { spirit, speed, perception: 9 }
+        }).speed
+    }, {
+        let evasion = each[3].0
+        let speed = each[3].1
+        rules.edge(evasion, {
+            let spirit: u32 = 0
+            realm.shared.stats.rules.Extra { spirit, speed, perception: 9 }
+        }).speed
+    }, {
+        let evasion = each[4].0
+        let speed = each[4].1
+        rules.edge(evasion, {
+            let spirit: u32 = 0
+            realm.shared.stats.rules.Extra { spirit, speed, perception: 9 }
+        }).speed
+    }, {
+        let evasion = each[5].0
+        let speed = each[5].1
+        rules.edge(evasion, {
+            let spirit: u32 = 0
+            realm.shared.stats.rules.Extra { spirit, speed, perception: 9 }
+        }).speed
+    }], [0, 1, 0, 1, 10, 10])
+    assert real(rules.edge(0, {
+        let spirit: u32 = 0
+        let speed: u32 = 40
+        realm.shared.stats.rules.Extra { spirit, speed, perception: 9 }
+    }).double) == 0.5
+}

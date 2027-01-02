@@ -1,6 +1,11 @@
 // Carried over from the Rattle server by tools/carry. Change the rules there, not here.
 namespace realm.parts.hero.admin
 
+/// The original's answer to an attribute that it does not know.
+fn unknown(name: str) -> str {
+    "attributes.$name: Invalid enum value. Expected 'vitality' | 'strength' | 'dexterity' | 'intelligence' | 'luck' | 'evasion', received '$name'"
+}
+
 fn realm.parts.hero.Hero.outside_limits(me: realm.parts.hero.Hero) -> realm.works.Done {
     me.error(400, "VALIDATION_ERROR", "Character XP or attribute total exceeds the supported limit")
 }
@@ -42,33 +47,28 @@ fn realm.parts.hero.Hero.admin(
             (move details, move response)
         }
         .SetAttributes(balance, attributes) => {
+            let rules = (realm.shared.numbers.table.read(mut tx)?).rules()
+            let list: Vec<(str, f64)> = []
+            if attributes is .Some(it) { for item in it { list.push(item.clone()) } }
+            let found: Option<(str, f64)> = for (name, other) in list { if !rules.offers(name) { break .Some((name.clone(), other)) } } else { .None }
+            if found is .Some((name, _)) { return me.error(400, "VALIDATION_ERROR", unknown(name)) }
             let p = realm.shared.growth.progression(mut tx, player)? ?? fail .BadRow
-            let merged = realm.parts.hero.profile.attributes(p.attributes)
-            if attributes is .Some(fields) {
-                if merged is .Object(_) {
-                    let .Object(values) = std.mem.replace(mut merged, .Null) else { assert false }
-                    for (name, number) in fields {
-                        if number > 160.0 {
-                            let result: realm.works.Done = me.outside_limits()
-                            merged = .Object(move values)
-                            return result
-                        }
-                        if values.find_index({ it => it.0 == name }) is .Some(at) { values[at].1 = .Number(number) }
-                    }
-                    merged = .Object(move values)
+            if attributes is .Some(x2) {
+                for (name, number) in x2 {
+                    if number > 160.0 { return me.outside_limits() }
+                    p.set(name, number.to_u32())
                 }
             }
+            let merged = p.shown(rules)
             let audit: realm.json.Json = .Object([("action", .Text("set_attributes")), ("attributes", merged.clone())])
             if balance is .Some(n) {
                 if n > 160.0 { return me.outside_limits() }
                 p.attribute_points = n.to_i32()
                 realm.parts.hero.append(mut audit, "attributePoints", .Number(n))
             }
-            if !realm.attributes.funded(realm.shared.growth.normalize(merged)?, p.attribute_points.to_u32(), true, 56) {
-                return me.outside_limits()
-            }
+            if !p.funded() { return me.outside_limits() }
             let data: Option<str> = match attributes {
-                .Some(item) => .Some(realm.parts.encode(merged))
+                .Some(x3) => .Some(realm.parts.encode(merged))
                 .None => .None
             }
             let _ = tx.ask(
@@ -76,7 +76,7 @@ fn realm.parts.hero.Hero.admin(
                 [.Some(player.clone()), data.clone(), .Some("${p.attribute_points}")],
             )?
             let updates = realm.shared.bag.updates(mut tx, player, [.Hp, .Resources])?
-            realm.parts.hero.append(mut updates, "characterProgression", realm.parts.hero.profile.progression(p, false))
+            realm.parts.hero.append(mut updates, "characterProgression", realm.parts.hero.profile.progression(p))
             (move audit, .Object([
                 ("success", .Flag(true)), ("attributes", merged),
                 ("attributePoints", .Number(p.attribute_points.to_f64())), ("stateUpdates", updates),
@@ -95,15 +95,15 @@ fn realm.parts.hero.Hero.admin(
             }
             let gained = std.num.max(level.to_i32().saturating_sub(p.character_level), 0)
             let .Some(points) = (try p.attribute_points.checked_add(gained)).ok() else { return me.outside_limits() }
-            if !realm.attributes.funded(p.attributes, points.to_u32(), true, 56) { return me.outside_limits() }
             p.attribute_points = points
+            if !p.funded() { return me.outside_limits() }
             p.character_level = level.to_i32()
             p.character_xp = xp
             let _ = tx.ask(
                 "UPDATE players SET character_xp=$2::bigint,character_level=$3::integer,attribute_points=$4::integer\n                    WHERE id=$1::text",
                 [.Some(player.clone()), .Some("$xp"), .Some("$level"), .Some("${p.attribute_points}")],
             )?
-            let updates: realm.json.Json = .Object([("characterProgression", realm.parts.hero.profile.progression(p, false))])
+            let updates: realm.json.Json = .Object([("characterProgression", realm.parts.hero.profile.progression(p))])
             if me.action is .Xp(amount) {
                 (.Object([
                     ("action", .Text("grant_xp")), ("amount", .Number(amount)), ("newLevel", .Number(level.to_f64())),

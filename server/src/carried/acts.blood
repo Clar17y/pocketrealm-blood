@@ -5,9 +5,9 @@ namespace realm.acts
 enum Act {
     /// An action that is away while it changes itself.
     Gone,
+    Page(realm.shared.numbers.table.Page),
     Delivery(realm.shared.champion.Delivery),
     Status(realm.shared.champion.Status),
-    Page(realm.shared.numbers.table.Page),
     Awards(realm.parts.awards.Awards),
     Ranking(realm.parts.awards.leaderboard.Ranking),
     Monday(realm.parts.awards.weekly.Monday),
@@ -36,9 +36,9 @@ enum Act {
 
 fn Act.players(me: Act) -> Vec<str> {
     match me {
+        .Page(x) => x.players()
         .Delivery(x) => x.players()
         .Status(x) => x.players()
-        .Page(x) => x.players()
         .Awards(x) => x.players()
         .Ranking(x) => x.players()
         .Monday(x) => x.players()
@@ -83,9 +83,9 @@ fn Act.shared_keys(me: Act) -> Vec<str> {
 
 fn Act.mode(me: Act) -> realm.works.Mode needs { realm.parts.discord.links.Links } {
     match me {
+        .Page(x) => x.mode()
         .Delivery(x) => x.mode()
         .Status(x) => x.mode()
-        .Page(x) => x.mode()
         .Awards(x) => x.mode()
         .Ranking(x) => x.mode()
         .Monday(x) => x.mode()
@@ -123,9 +123,9 @@ fn Act.may_have_saved(me: Act) -> bool {
 
 fn Act.seed(me: Act) -> u32 {
     match me {
+        .Page(x) => x.seed()
         .Delivery(x) => x.seed()
         .Status(x) => x.seed()
-        .Page(x) => x.seed()
         .Awards(x) => x.seed()
         .Ranking(x) => x.seed()
         .Monday(x) => x.seed()
@@ -370,6 +370,12 @@ fn Act.leave(mut me: Act, known: bool)
 fn Act.run(mut me: Act, mut tx: realm.works.Tx) -> realm.works.Done
     needs { realm.link.Redis, realm.memory.Memory, realm.push.Push, realm.sql.Database, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { realm.works.Fault } {
     match std.mem.replace(mut me, .Gone) {
+        .Page(x) => {
+            let x = move x
+            let r = try x.run(mut tx)
+            me = .Page(move x)
+            r?
+        }
         .Delivery(x) => {
             let x = move x
             let r = try x.run(mut tx)
@@ -380,12 +386,6 @@ fn Act.run(mut me: Act, mut tx: realm.works.Tx) -> realm.works.Done
             let x = move x
             let r = try x.run(mut tx)
             me = .Status(move x)
-            r?
-        }
-        .Page(x) => {
-            let x = move x
-            let r = try x.run(mut tx)
-            me = .Page(move x)
             r?
         }
         .Awards(x) => {

@@ -398,7 +398,8 @@ fn signup(
         }
     }
 
-    let .Some(hp_state) = realm.shared.pools.hp(mut tx, player_id)? else {
+    let numbers = realm.shared.numbers.table.read(mut tx)?
+    let .Some(hp_state) = realm.shared.pools.hp(mut tx, player_id, numbers)? else {
         return {
             let status: u16 = 404
             let code = "NOT_FOUND"
@@ -453,7 +454,7 @@ fn signup(
             .None => fail .BadRow
         }
         let count = realm.carry.i64_to_u64(count) ?? fail .BadRow
-        if realm.parts.rounds.rules.vacancies(realm.bossfight.ROSTER, count) == 0 {
+        if realm.parts.rounds.rules.vacancies(realm.shared.hand.bossfight.ROSTER, count) == 0 {
             return {
                 let status: u16 = 409
                 let code = "ROUND_FULL"
@@ -472,8 +473,8 @@ fn signup(
             }
         }
 
-        let (max_stamina, max_mana) = realm.parts.rounds.expedition.pools(mut tx, player_id)?
-        let cost = (realm.shared.numbers.table.read(mut tx)?).cost(.Boss)
+        let (max_stamina, max_mana) = realm.parts.rounds.expedition.pools(mut tx, player_id, numbers)?
+        let cost = numbers.cost(.Boss)
         if realm.shared.pools.debit(mut tx, player_id, cost)? is .Err(err) {
             return realm.parts.refused(err, request_id)
         }
